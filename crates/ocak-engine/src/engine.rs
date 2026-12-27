@@ -867,9 +867,9 @@ impl NativeEngine {
         self.pager.stats()
     }
 
-    /// The tokens that open and close a reasoning block: `<think>`, or Gemma 4's thinking channel.
+    /// The tokens that open and close a reasoning block: `<think>`, Gemma 4's thinking channel, or Mistral's `[THINK]`.
     fn think_tokens(&self) -> Option<(u32, u32)> {
-        [("<think>", "</think>"), ("<|channel>", "<channel|>")]
+        [("<think>", "</think>"), ("<|channel>", "<channel|>"), ("[THINK]", "[/THINK]")]
             .iter()
             .find_map(|(open, close)| Some((self.tokenizer.token_id(open)?, self.tokenizer.token_id(close)?)))
     }

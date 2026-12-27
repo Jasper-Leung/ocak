@@ -675,7 +675,7 @@ fn reasoning_limit_closes_the_block() {
     const OPEN: usize = 40;
     const CLOSE: usize = 41;
     const LIMIT: usize = 3;
-    for (open, close) in [("<think>", "</think>"), ("<|channel>", "<channel|>")] {
+    for (open, close) in [("<think>", "</think>"), ("<|channel>", "<channel|>"), ("[THINK]", "[/THINK]")] {
         let mut toks = Model::tiny().tokens();
         (toks[OPEN], toks[CLOSE]) = (open.into(), close.into());
         let types = (0..toks.len()).map(|i| if i == OPEN || i == CLOSE { 4 } else { 1 }).collect();
