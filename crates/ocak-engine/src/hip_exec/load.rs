@@ -29,6 +29,7 @@ pub(crate) fn hip_wtype(ty: GgmlType) -> Result<HipWType, EngineError> {
         GgmlType::IQ4XS => Ok(HipWType::IQ4XS),
         GgmlType::PTQ1_0 => Ok(HipWType::PTQ1_0),
         GgmlType::MXFP4 => Ok(HipWType::MXFP4),
+        GgmlType::Q2_0 => Ok(HipWType::Q2_0),
         other => Err(EngineError::Unsupported(format!(
             "HIP backend does not yet support weight format {other:?}"
         ))),
