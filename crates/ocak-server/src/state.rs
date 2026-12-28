@@ -537,36 +537,7 @@ impl AppState {
         let presets = Presets::load(&cfg.presets_path);
         let gpu = discover_amd_gpu();
         let vk_devices = ocak_engine::list_gpu_devices();
-        let selected_vk = ocak_engine::resolve_gpu_index(&vk_devices, ocak_engine::preferred_gpu().as_deref())
-            .ok()
-            .and_then(|i| vk_devices.iter().find(|d| d.index == i));
-        let vram_total = match selected_vk {
-            Some(d) if d.vendor_id == 0x10de => ocak_sysfs::discover_nvidia_gpu(Some(&d.name))
-                .map(|g| g.telemetry().vram_total_bytes)
-                .filter(|&b| b > 0)
-                .unwrap_or(if d.vram_bytes > 0 { d.vram_bytes } else { 12 << 30 }),
-            _ => gpu
-                .as_ref()
-                .map(|g| {
-                    let t = g.telemetry();
-                    if t.is_apu() && ocak_engine::amd_apu_selected() {
-                        let host = ocak_sysfs::amdgpu::host_memory().available_bytes;
-                        if host > 0 {
-                            t.effective_total_bytes().min(host)
-                        } else {
-                            t.effective_total_bytes()
-                        }
-                    } else {
-                        t.effective_total_bytes()
-                    }
-                })
-                .or_else(|| {
-                    ocak_sysfs::discover_nvidia_gpu(None)
-                        .map(|g| g.telemetry().vram_total_bytes)
-                        .filter(|&b| b > 0)
-                })
-                .unwrap_or(12 << 30),
-        };
+        let vram_total = selected_vram_total(&vk_devices, gpu.as_ref(), ocak_engine::preferred_gpu().as_deref());
         let sleep_secs = if cfg.sleep_idle_seconds > 0 {
             cfg.sleep_idle_seconds
         } else {
@@ -1518,16 +1489,26 @@ impl AppState {
             self.sleep_model_locked(&id).await;
             unloaded = true;
         }
-        if self.vision.lock().await.take().is_some() {
+        if let Some(old) = self.vision.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
             unloaded = true;
         }
-        if self.audio.lock().await.take().is_some() {
+        if let Some(old) = self.audio.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
             unloaded = true;
         }
-        if self.asr.lock().await.take().is_some() {
+        if let Some((asr_id, old)) = self.asr.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+            self.governor
+                .lock()
+                .await
+                .set_state(&asr_id, 0, ModelResidencyState::WarmSleep, Instant::now());
             unloaded = true;
         }
         ocak_engine::set_preferred_gpu(clean);
+        let vram_total = selected_vram_total(&self.vk_devices, self.gpu.as_ref(), ocak_engine::preferred_gpu().as_deref());
+        self.governor.lock().await.cfg.vram_total_bytes = vram_total;
+        *self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(unloaded)
     }
 }
@@ -1600,6 +1581,45 @@ pub struct StatusSnapshot {
     pub active: Option<ActiveEngineStatus>,
 }
 
+fn amd_vram_total(g: &GpuDevice) -> u64 {
+    let t = g.telemetry();
+    if t.is_apu() && ocak_engine::amd_apu_selected() {
+        let host = ocak_sysfs::amdgpu::host_memory().available_bytes;
+        if host > 0 {
+            return t.effective_total_bytes().min(host);
+        }
+    }
+    t.effective_total_bytes()
+}
+
+fn vram_total_for_selected(selected: Option<&ocak_engine::GpuDeviceInfo>, amd_bytes: Option<u64>, nv_bytes: Option<u64>) -> u64 {
+    const FALLBACK: u64 = 12 << 30;
+    let positive = |b: Option<u64>| b.filter(|&v| v > 0);
+    match selected {
+        Some(d) if d.vendor_id == 0x10de => positive(nv_bytes).or_else(|| positive(Some(d.vram_bytes))).unwrap_or(FALLBACK),
+        Some(d) if d.vendor_id == 0x1002 => positive(amd_bytes).or_else(|| positive(Some(d.vram_bytes))).unwrap_or(FALLBACK),
+        Some(d) => positive(Some(d.vram_bytes)).unwrap_or(FALLBACK),
+        None => positive(amd_bytes).or_else(|| positive(nv_bytes)).unwrap_or(FALLBACK),
+    }
+}
+
+fn selected_vram_total(vk_devices: &[ocak_engine::GpuDeviceInfo], amd_gpu: Option<&GpuDevice>, selector: Option<&str>) -> u64 {
+    let selected = ocak_engine::resolve_gpu_index(vk_devices, selector)
+        .ok()
+        .and_then(|i| vk_devices.iter().find(|d| d.index == i));
+    let amd_bytes = match selected {
+        Some(d) if d.vendor_id == 0x1002 => amd_gpu.map(amd_vram_total),
+        None => amd_gpu.map(amd_vram_total),
+        Some(_) => None,
+    };
+    let nv_bytes = match selected {
+        Some(d) if d.vendor_id == 0x10de => ocak_sysfs::discover_nvidia_gpu(Some(&d.name)).map(|g| g.telemetry().vram_total_bytes),
+        None => ocak_sysfs::discover_nvidia_gpu(None).map(|g| g.telemetry().vram_total_bytes),
+        Some(_) => None,
+    };
+    vram_total_for_selected(selected, amd_bytes, nv_bytes)
+}
+
 fn default_kv_pages(max_ctx: usize, low_ram_uma: bool, low_vram_discrete: bool) -> usize {
     if low_ram_uma || low_vram_discrete {
         (max_ctx.div_ceil(16) + 16).max(256)
@@ -1610,7 +1630,11 @@ fn default_kv_pages(max_ctx: usize, low_ram_uma: bool, low_vram_discrete: bool) 
 
 #[cfg(test)]
 mod tests {
-    use super::default_kv_pages;
+    use super::{default_kv_pages, vram_total_for_selected, AppState};
+    use crate::ServerConfig;
+    use ocak_engine::GpuDeviceInfo;
+    use ocak_sysfs::{cpu_info, HostMemory};
+    use std::time::Instant;
 
     #[test]
     fn default_kv_pages_scales_for_low_vram_and_uma() {
@@ -1622,5 +1646,78 @@ mod tests {
         assert_eq!(default_kv_pages(2048, false, true), 256);
         // <=16 GiB APU keeps the same 1x context + 16 pages default.
         assert_eq!(default_kv_pages(4096, true, false), 272);
+    }
+
+    #[test]
+    fn vram_total_matches_selected_device_vendor() {
+        const GIB: u64 = 1 << 30;
+        let dev = |vendor_id, vram_bytes| GpuDeviceInfo {
+            index: 0,
+            name: "test".into(),
+            vendor_id,
+            subgroup_size: 32,
+            vram_bytes,
+            discrete: true,
+        };
+        let nv = dev(0x10de, 8 * GIB);
+        let amd = dev(0x1002, 12 * GIB);
+        let intel = dev(0x8086, 16 * GIB);
+        let empty_intel = dev(0x8086, 0);
+        // NVIDIA prefers NVML reading, else Vulkan heap, else 12 GiB fallback.
+        assert_eq!(vram_total_for_selected(Some(&nv), Some(24 * GIB), Some(6 * GIB)), 6 * GIB);
+        assert_eq!(vram_total_for_selected(Some(&nv), Some(24 * GIB), None), 8 * GIB);
+        // AMD prefers sysfs reading, else Vulkan heap.
+        assert_eq!(vram_total_for_selected(Some(&amd), Some(10 * GIB), Some(6 * GIB)), 10 * GIB);
+        assert_eq!(vram_total_for_selected(Some(&amd), None, Some(6 * GIB)), 12 * GIB);
+        // Intel / other vendors use their Vulkan heap, never an unrelated AMD/NVIDIA reading.
+        assert_eq!(vram_total_for_selected(Some(&intel), Some(10 * GIB), Some(6 * GIB)), 16 * GIB);
+        assert_eq!(vram_total_for_selected(Some(&empty_intel), Some(10 * GIB), Some(6 * GIB)), 12 * GIB);
+        // No Vulkan selection falls back AMD -> NVIDIA -> 12 GiB.
+        assert_eq!(vram_total_for_selected(None, Some(10 * GIB), Some(6 * GIB)), 10 * GIB);
+        assert_eq!(vram_total_for_selected(None, None, Some(6 * GIB)), 6 * GIB);
+        assert_eq!(vram_total_for_selected(None, None, None), 12 * GIB);
+    }
+
+    #[tokio::test]
+    async fn set_gpu_refreshes_vram_budget_and_clears_telemetry_cache() {
+        struct Restore(Option<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ocak_engine::set_preferred_gpu(self.0.take());
+            }
+        }
+        let _restore = Restore(ocak_engine::preferred_gpu());
+        const GIB: u64 = 1 << 30;
+        let dir = std::env::temp_dir().join(format!("ocak-set-gpu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState::new(ServerConfig {
+            models_dirs: vec![dir.clone()],
+            ..Default::default()
+        });
+        std::sync::Arc::get_mut(&mut state).unwrap().vk_devices = vec![
+            GpuDeviceInfo {
+                index: 0,
+                name: "Intel Arc A".into(),
+                vendor_id: 0x8086,
+                subgroup_size: 16,
+                vram_bytes: 8 * GIB,
+                discrete: true,
+            },
+            GpuDeviceInfo {
+                index: 1,
+                name: "Intel Arc B".into(),
+                vendor_id: 0x8086,
+                subgroup_size: 16,
+                vram_bytes: 16 * GIB,
+                discrete: true,
+            },
+        ];
+        ocak_engine::set_preferred_gpu(Some("0".into()));
+        *state.telemetry_cache.lock().unwrap() = Some((Instant::now(), None, HostMemory::default(), cpu_info()));
+        state.set_gpu(Some("1".into())).await.unwrap();
+        assert_eq!(state.governor.lock().await.cfg.vram_total_bytes, 16 * GIB);
+        assert!(state.telemetry_cache.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
