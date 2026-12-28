@@ -12,8 +12,8 @@ VRAM footprint inside the 12 GB budget.
 This document collects the project-specific Qwen4 HIP notes that previously lived in `README.md`;
 the repository `README.md` is kept as the upstream Ocak README.
 
-Latest code milestone: `b709ee3` (dynamic growable/shrinkable device KV cache; shrink test and
-workspace fmt/clippy cleanup).
+Latest code milestone: dynamic growable/shrinkable device KV cache, Phase 1 MoE IQ decode kernel
+tuning, and the opt-in wide BF16 matvec for Phase 2 (see commit list below).
 
 ## Key points
 
@@ -42,6 +42,7 @@ workspace fmt/clippy cleanup).
   keeping 26/40 VRAM layers in place. `OCAK_QWEN4_KV_Q8=0` forces f32; `=1` forces Q8.
 - **Escape hatches**: `OCAK_QWEN4_KV_Q8=0`, `OCAK_QWEN4_KV_BASE=256`, `OCAK_QWEN4_KV_GROW=0`,
   `OCAK_QWEN4_SHRINK=0`, `OCAK_QWEN4_KV_RESERVE_MB=1024`, `OCAK_QWEN4_IDLE_SHRINK_MS=0`,
+  `OCAK_HIP_QMV_BF16_WG=1` (opt-in wide BF16 matvec; non-bitwise),
   `OCAK_QWEN4_MTP_DEV=0`, `OCAK_QWEN4_QMV_SW=0`, `OCAK_QWEN4_VERIFY_BATCH=0`,
   `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`, `OCAK_QWEN4_HIP_GRAPH=0`,
   `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=8`, `OCAK_QWEN4_NO_STAGE=1`,
@@ -251,6 +252,19 @@ workspace fmt/clippy cleanup).
   from the grown tier back to the base tier via `reserve_context(0, true)` and runs a post-shrink forward;
   workspace formatting and CI clippy (Rust 1.97.0) are clean, with behavior-preserving lint fixes in
   `ocak-engine` and formatting-only changes in previously unformatted `ocak-hip`/example files.
+- Phase 1 follow-ups (`9c06db6`, `e745c34`, `ea89914`, `254c533`) and Phase 2 (`1e27213`):
+  - Stabilized `hip_qwen4_decode_bench` with finite weights, warmup, 3×300 launches and checksums;
+    added the kernel-level bitwise test `hip_qmvid_row_packed_matches_legacy_bitwise` for the row-packed
+    IQ3_S/IQ3_XXS path and a `legacy_median` comparison in the bench. Row-packed down projection
+    measured ~65/62 µs vs ~78/77 µs legacy for IQ3_S/IQ3_XXS at `k=512, m=2048`.
+  - Added `hip_bf16_qmv_bench` and tried a bitwise-safe 8-row BF16 variant; it was slower than the
+    existing 4-row path (6.1 vs 5.8 µs at `k=2048, m=512, batch=1`) and was reverted.
+  - Added the opt-in Vulkan-style wide BF16 matvec `qmv_bf16_wg` (256 threads/row, 128-bit loads,
+    batch 1..4) behind `OCAK_HIP_QMV_BF16_WG=1` (default off; not bitwise-identical to the exact path).
+    It is correctness-tested against the exact kernel by `hip_bf16_wg_matches_reference` (tolerance
+    2e-3 relative). Measured: 5.8→4.6 µs (`k=2048,m=512,b=1`) and 13.0→6.4 µs
+    (`k=8192,m=256,b=1`); one default 512/128 run gave 843.2/74.7 exact vs 834.4/76.0 wide
+    (run variance dominates the end-to-end delta).
 
 ## Developer note on upstream files
 The project-specific documentation lives here; `README.md` is intentionally left as the upstream Ocak

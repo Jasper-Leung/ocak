@@ -874,6 +874,72 @@ DEFINE_QMV_FLOAT_EXACT(qmv7_bf16, u16, bf16_bits_to_f32, 7u)
 DEFINE_QMV_FLOAT_EXACT(qmv8_bf16, u16, bf16_bits_to_f32, 8u)
 #undef CVT_F32
 
+// Wide BF16 matvec: one 256-thread workgroup per output row, 128-bit weight/activation loads,
+// batch 1..4. Mirrors Vulkan's qmv_bf16_wg.comp. Not bitwise-identical to the 32-lane exact path
+// (different reduction tree); selected only when OCAK_HIP_QMV_BF16_WG=1.
+#define DEFINE_QMV_BF16_WG(NAME, B) \
+extern "C" __global__ __launch_bounds__(256) \
+void NAME( \
+    const u16* __restrict__ w, \
+    const float* __restrict__ x, \
+    float* __restrict__ y, \
+    u32 k, u32 m \
+) { \
+    __shared__ float sm[4][8]; \
+    u32 tid = threadIdx.x; \
+    u32 row = blockIdx.x; \
+    u32 nv = k >> 3; \
+    u32 kv4 = k >> 2; \
+    const u32x4* w4 = (const u32x4*)w; \
+    const f32x4* x4 = (const f32x4*)x; \
+    float acc[(B)]; \
+    _Pragma("unroll") \
+    for (u32 t = 0u; t < (B); t++) acc[t] = 0.0f; \
+    if (row < m) { \
+        for (u32 i = tid; i < nv; i += 256u) { \
+            u32x4 wv = w4[(u64)row * nv + i]; \
+            float w0 = __uint_as_float(wv.x << 16); \
+            float w1 = __uint_as_float(wv.x & 0xffff0000u); \
+            float w2 = __uint_as_float(wv.y << 16); \
+            float w3 = __uint_as_float(wv.y & 0xffff0000u); \
+            float w4f = __uint_as_float(wv.z << 16); \
+            float w5 = __uint_as_float(wv.z & 0xffff0000u); \
+            float w6 = __uint_as_float(wv.w << 16); \
+            float w7 = __uint_as_float(wv.w & 0xffff0000u); \
+            _Pragma("unroll") \
+            for (u32 t = 0u; t < (B); t++) { \
+                u64 xb = (u64)t * kv4 + 2u * i; \
+                f32x4 xa = x4[xb]; \
+                f32x4 xc = x4[xb + 1u]; \
+                acc[t] = __fmaf_rn(w0, xa.x, acc[t]); \
+                acc[t] = __fmaf_rn(w1, xa.y, acc[t]); \
+                acc[t] = __fmaf_rn(w2, xa.z, acc[t]); \
+                acc[t] = __fmaf_rn(w3, xa.w, acc[t]); \
+                acc[t] = __fmaf_rn(w4f, xc.x, acc[t]); \
+                acc[t] = __fmaf_rn(w5, xc.y, acc[t]); \
+                acc[t] = __fmaf_rn(w6, xc.z, acc[t]); \
+                acc[t] = __fmaf_rn(w7, xc.w, acc[t]); \
+            } \
+        } \
+    } \
+    _Pragma("unroll") \
+    for (u32 t = 0u; t < (B); t++) { \
+        float v = wave32_sum_f32(acc[t]); \
+        if ((tid & 31u) == 0u) sm[t][tid >> 5] = v; \
+    } \
+    lds_barrier(); \
+    if (tid < (B) && row < m) { \
+        float tot = 0.0f; \
+        _Pragma("unroll") \
+        for (u32 j = 0u; j < 8u; j++) tot += sm[tid][j]; \
+        y[(u64)tid * m + row] = tot; \
+    } \
+}
+DEFINE_QMV_BF16_WG(qmv1_bf16_wg, 1u)
+DEFINE_QMV_BF16_WG(qmv2_bf16_wg, 2u)
+DEFINE_QMV_BF16_WG(qmv3_bf16_wg, 3u)
+DEFINE_QMV_BF16_WG(qmv4_bf16_wg, 4u)
+
 #define DEFINE_QMV_NOMIN(NAME, UNPACK) \
 extern "C" __global__ __launch_bounds__(128) \
 void NAME( \
@@ -2547,6 +2613,18 @@ void qmm_bf16(
 }
 "#;
 
+/// Whether the opt-in wide 256-thread/row BF16 matvec is enabled (`OCAK_HIP_QMV_BF16_WG=1`).
+/// Off by default because its reduction tree is not bitwise-identical to the exact 32-lane path.
+fn bf16_wg_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        matches!(
+            std::env::var("OCAK_HIP_QMV_BF16_WG").ok().as_deref(),
+            Some("1") | Some("true") | Some("TRUE")
+        )
+    })
+}
+
 /// Compiled matvec/matmul/quant/norm kernel bundle for `HipContext`.
 /// Largest batch (above the 8-row matvec limit) that `qmm_with_split` runs as groups of matvecs.
 /// `OCAK_HIP_SMALL_BATCH` overrides it (0 disables).
@@ -2586,6 +2664,8 @@ pub struct HipKernels {
     qmv3_bf16: HipFunction,
     /// `qmvB_{f32,f16,bf16}` for B = 4..=8, indexed `type * 5 + (B - 4)` (type 0 = f32, 1 = f16, 2 = bf16).
     qmv_float_wide: Vec<HipFunction>,
+    /// Wide 256-thread/row BF16 matvecs for batch 1..4 (`OCAK_HIP_QMV_BF16_WG=1`).
+    qmv_bf16_wg: Vec<HipFunction>,
     qmv_q4_0: HipFunction,
     qmv_q4_1: HipFunction,
     qmv_q5_0: HipFunction,
@@ -2692,6 +2772,13 @@ impl HipKernels {
                     for b in 4..=8 {
                         v.push(module.function(&format!("qmv{b}_{ty}"))?);
                     }
+                }
+                v
+            },
+            qmv_bf16_wg: {
+                let mut v = Vec::with_capacity(4);
+                for b in 1..=4 {
+                    v.push(module.function(&format!("qmv{b}_bf16_wg"))?);
                 }
                 v
             },
@@ -3059,6 +3146,17 @@ impl HipKernels {
         if batch == 0 || batch > 8 {
             return Err(HipError::InvalidArg(format!("qmv batch={batch} out of 1..=8")));
         }
+        if ty == HipWType::BF16
+            && batch <= 4
+            && bf16_wg_enabled()
+            && k >= 1024
+            && m <= 512
+            && k.is_multiple_of(8)
+            && (w.as_device_ptr() as usize).is_multiple_of(16)
+            && (x_f32.as_device_ptr() as usize).is_multiple_of(16)
+        {
+            return self.launch_qmv_bf16_wg(&self.qmv_bf16_wg[(batch - 1) as usize], stream, w, x_f32, y, k, m);
+        }
         if batch == 1 || batch == 2 || batch == 3 {
             return match (batch, ty) {
                 (1, HipWType::F32) => self.launch_qmv_float_exact(&self.qmv1_f32, stream, w, x_f32, y, k, m),
@@ -3334,6 +3432,72 @@ impl HipKernels {
             &mut m as *mut _ as *mut c_void,
         ];
         unsafe { func.launch(stream, (m.div_ceil(4), 1, 1), (32, 4, 1), 0, &mut params) }
+    }
+
+    fn launch_qmv_bf16_wg(
+        &self,
+        func: &HipFunction,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+    ) -> Result<(), HipError> {
+        let mut wp = w.as_device_ptr();
+        let mut xp = x.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut k = k;
+        let mut m = m;
+        let mut params: [*mut c_void; 5] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+        ];
+        unsafe { func.launch(stream, (m, 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Direct exact-path BF16 launch for tests/benchmarks (ignores `OCAK_HIP_QMV_BF16_WG`).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qmv_bf16_exact(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        match batch {
+            1 => self.launch_qmv_float_exact(&self.qmv1_bf16, stream, w, x, y, k, m),
+            2 => self.launch_qmv_float_exact(&self.qmv2_bf16, stream, w, x, y, k, m),
+            3 => self.launch_qmv_float_exact(&self.qmv3_bf16, stream, w, x, y, k, m),
+            4..=8 => self.launch_qmv_float_exact(&self.qmv_float_wide[10 + (batch - 4) as usize], stream, w, x, y, k, m),
+            _ => Err(HipError::InvalidArg(format!("qmv_bf16_exact invalid batch={batch}"))),
+        }
+    }
+
+    /// Direct wide-BF16 launch for tests/benchmarks (batch 1..4, k % 8 == 0).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qmv_bf16_wide(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        if !(1..=4).contains(&batch) || !k.is_multiple_of(8) {
+            return Err(HipError::InvalidArg(format!("qmv_bf16_wide invalid batch={batch} k={k}")));
+        }
+        self.launch_qmv_bf16_wg(&self.qmv_bf16_wg[(batch - 1) as usize], stream, w, x, y, k, m)
     }
 
     /// The generic float matvec (runtime batch loop): what `qmv` used for 4 to 8 rows before the unrolled kernels, kept

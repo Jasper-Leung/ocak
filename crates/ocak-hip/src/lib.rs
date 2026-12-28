@@ -351,6 +351,44 @@ mod tests {
     }
 
     #[test]
+    fn hip_bf16_wg_matches_reference() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let shapes = [(2048usize, 512usize), (8192, 256), (512, 2048)];
+        for (si, &(k, m)) in shapes.iter().enumerate() {
+            for batch in 1u32..=4 {
+                let mut rng = Lcg(0xbf16u64 + si as u64 * 10 + batch as u64);
+                let w = rand_weights(GgmlType::BF16, k, m, &mut rng);
+                let bw = ctx.buffer_from_slice(&w).unwrap();
+                let x: Vec<f32> = (0..batch as usize * k).map(|_| rng.f()).collect();
+                let bx = ctx.buffer_from_slice(&x).unwrap();
+                let y_ref = ctx.alloc_buffer(batch as usize * m * 4).unwrap();
+                let y_wg = ctx.alloc_buffer(batch as usize * m * 4).unwrap();
+                kernels
+                    .qmv_bf16_exact(&stream, &bw, &bx, &y_ref, k as u32, m as u32, batch)
+                    .unwrap();
+                kernels.qmv_bf16_wide(&stream, &bw, &bx, &y_wg, k as u32, m as u32, batch).unwrap();
+                stream.synchronize().unwrap();
+                let mut a = vec![0f32; batch as usize * m];
+                let mut b = vec![0f32; batch as usize * m];
+                y_ref.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+                y_wg.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+                for i in 0..a.len() {
+                    assert!(b[i].is_finite(), "k={k} m={m} batch={batch} non-finite at {i}");
+                    let tol = 2e-3 * (1.0 + a[i].abs());
+                    assert!(
+                        (a[i] - b[i]).abs() <= tol,
+                        "k={k} m={m} batch={batch} at {i}: wide {} vs exact {} (tol {tol})",
+                        b[i],
+                        a[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "benchmark"]
     fn hip_bf16_qmv_bench() {
         let Some((_g, ctx)) = try_ctx() else { return };
@@ -358,35 +396,47 @@ mod tests {
         let kernels = HipKernels::compile(&ctx).unwrap();
         let stream = ctx.create_stream().unwrap();
         let shapes = [(2048usize, 512usize), (8192, 256), (512, 2048), (256, 8192)];
-        for &(k, m) in &shapes {
+        let n = 200usize;
+        let time = |run: &dyn Fn()| -> f32 {
+            for _ in 0..10 {
+                run();
+            }
+            stream.synchronize().unwrap();
+            let ev0 = ctx.create_event(true).unwrap();
+            let ev1 = ctx.create_event(true).unwrap();
+            ev0.record(&stream).unwrap();
+            for _ in 0..n {
+                run();
+            }
+            ev1.record(&stream).unwrap();
+            ev1.synchronize().unwrap();
+            ev1.elapsed_ms(&ev0).unwrap() * 1000.0 / n as f32
+        };
+        for (si, &(k, m)) in shapes.iter().enumerate() {
             for batch in [1u32, 2, 3, 4] {
-                let w: Vec<f32> = (0..k * m).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
+                let mut rng = Lcg(0xbf16u64 + si as u64 * 10 + batch as u64);
+                let w = rand_weights(GgmlType::BF16, k, m, &mut rng);
                 let bw = ctx.buffer_from_slice(&w).unwrap();
-                let x: Vec<f32> = (0..batch as usize * k).map(|i| ((i % 29) as f32 - 14.0) * 0.01).collect();
+                let x: Vec<f32> = (0..batch as usize * k).map(|_| rng.f()).collect();
                 let bx = ctx.buffer_from_slice(&x).unwrap();
                 let by = ctx.alloc_buffer(batch as usize * m * 4).unwrap();
-                for _ in 0..10 {
-                    kernels
-                        .qmv(HipWType::BF16, &stream, &bw, &bx, &bx, &bx, &by, k as u32, m as u32, batch)
-                        .unwrap();
+                let exact = time(&|| {
+                    kernels.qmv_bf16_exact(&stream, &bw, &bx, &by, k as u32, m as u32, batch).unwrap();
+                });
+                let wide = if k >= 1024 && m <= 512 {
+                    Some(time(&|| {
+                        kernels.qmv_bf16_wide(&stream, &bw, &bx, &by, k as u32, m as u32, batch).unwrap();
+                    }))
+                } else {
+                    None
+                };
+                let mut out = vec![0f32; batch as usize * m];
+                by.download(bytemuck::cast_slice_mut(&mut out)).unwrap();
+                assert!(out.iter().all(|v| v.is_finite()), "k={k} m={m} batch={batch} non-finite");
+                match wide {
+                    Some(wide) => eprintln!("hip_bf16_qmv_bench k={k} m={m} batch={batch}: exact={exact:.1} wide={wide:.1} us/call"),
+                    None => eprintln!("hip_bf16_qmv_bench k={k} m={m} batch={batch}: exact={exact:.1} wide=skipped us/call"),
                 }
-                stream.synchronize().unwrap();
-                let ev0 = ctx.create_event(true).unwrap();
-                let ev1 = ctx.create_event(true).unwrap();
-                let n = 200usize;
-                ev0.record(&stream).unwrap();
-                for _ in 0..n {
-                    kernels
-                        .qmv(HipWType::BF16, &stream, &bw, &bx, &bx, &bx, &by, k as u32, m as u32, batch)
-                        .unwrap();
-                }
-                ev1.record(&stream).unwrap();
-                ev1.synchronize().unwrap();
-                let ms = ev1.elapsed_ms(&ev0).unwrap();
-                eprintln!(
-                    "hip_bf16_qmv_bench k={k} m={m} batch={batch}: {:.1} us/call",
-                    ms * 1000.0 / n as f32
-                );
             }
         }
     }
