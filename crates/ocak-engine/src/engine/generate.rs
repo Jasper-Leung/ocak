@@ -601,10 +601,7 @@ impl NativeEngine {
                 req.json_schema.as_deref(),
             )
         });
-        let think_gov = req.thinking.as_ref().and_then(|tc| {
-            let (open, close) = self.think_tokens()?;
-            Some(ThinkingGovernor::new(open, close, tc.max_tokens).starting_in_thinking(in_think))
-        });
+        let think_gov = req.thinking.as_ref().and_then(|tc| self.think_governor(tc, in_think));
 
         let hidden = if use_mtp { self.exec.hidden().to_vec() } else { Vec::new() };
         let st = SoloState {

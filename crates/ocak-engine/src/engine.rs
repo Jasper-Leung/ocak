@@ -891,6 +891,23 @@ impl NativeEngine {
         TAGS.iter().find_map(|(open, close)| Some((ids(open)?, ids(close)?)))
     }
 
+    /// The reasoning limit of a request. Models with `<think>` or `[THINK]` that are cut in the middle of a sentence often
+    /// go on thinking in the answer and write the closing tag again, so the cut gets an ending of its own.
+    fn think_governor(&self, cfg: &ThinkingCfg, in_think: bool) -> Option<ThinkingGovernor> {
+        let (open, close) = self.think_tokens()?;
+        let tagged = ["</think>", "[/THINK]"]
+            .iter()
+            .any(|t| self.tokenizer.token_id(t) == Some(close[0]));
+        let mut gov = ThinkingGovernor::new(open, close, cfg.max_tokens);
+        if tagged {
+            let ids = |t: &str| self.tokenizer.encode(t, false, false);
+            let before = [ids("\n\nI have to give the answer now.\n"), ids("\n")];
+            let before = before.into_iter().find(|b| b.len() < cfg.max_tokens).unwrap_or_default();
+            gov = gov.with_ending(&before, &ids("\n\n"));
+        }
+        Some(gov.starting_in_thinking(in_think))
+    }
+
     /// Whether the prompt ends inside an open reasoning block (opened by the chat template for
     /// the model to continue), i.e. its last opening token comes after its last closing one.
     fn prompt_in_think(&self, tokens: &[u32]) -> bool {

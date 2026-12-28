@@ -1,16 +1,18 @@
 use crate::tokenizer::Tokenizer;
 
 /// Enforces a token budget inside `<think>...</think>` blocks. The opening tag may take several tokens; the first
-/// closing token ends the block, and a forced close writes them all.
+/// closing token ends the block, and a forced close writes `ending`, which holds them all.
 pub struct ThinkingGovernor {
     think_open: Vec<u32>,
-    think_close: Vec<u32>,
+    think_close: u32,
+    /// What a forced close writes.
+    ending: Vec<u32>,
     max_tokens: usize,
     in_thinking: bool,
     /// Tokens of `think_open` seen so far.
     opened: usize,
     used: usize,
-    /// Tokens of `think_close` already written; 0 when no forced close is under way.
+    /// Tokens of `ending` already written; 0 when no forced close is under way.
     forced: usize,
 }
 
@@ -18,13 +20,24 @@ impl ThinkingGovernor {
     pub fn new(think_open: Vec<u32>, think_close: Vec<u32>, max_reasoning_tokens: usize) -> Self {
         Self {
             think_open,
-            think_close,
+            think_close: think_close[0],
+            ending: think_close,
             max_tokens: max_reasoning_tokens,
             in_thinking: false,
             opened: 0,
             used: 0,
             forced: 0,
         }
+    }
+
+    /// Writes `before` and `after` around the closing tokens of a forced close. `before` counts as reasoning.
+    pub fn with_ending(mut self, before: &[u32], after: &[u32]) -> Self {
+        if before.len() < self.max_tokens {
+            self.max_tokens -= before.len();
+            self.ending.splice(0..0, before.iter().copied());
+        }
+        self.ending.extend_from_slice(after);
+        self
     }
 
     /// For prompts that already end inside an open `<think>` block (templates that open it for
@@ -38,7 +51,7 @@ impl ThinkingGovernor {
         if self.forced_next() == Some(tok) {
             self.in_thinking = false;
             self.opened = 0;
-            self.forced = (self.forced + 1) % self.think_close.len();
+            self.forced = (self.forced + 1) % self.ending.len();
             return;
         }
         if tok != self.think_open[self.opened] {
@@ -51,7 +64,7 @@ impl ThinkingGovernor {
             self.in_thinking = true;
             self.opened = 0;
             self.used = 0;
-        } else if tok == self.think_close[0] {
+        } else if tok == self.think_close {
             self.in_thinking = false;
         } else if self.in_thinking {
             self.used += 1;
@@ -61,7 +74,7 @@ impl ThinkingGovernor {
     /// The token that must come next. Only `observe` moves on: with drafts the same position is asked for twice.
     pub fn forced_next(&self) -> Option<u32> {
         let limit = self.in_thinking && self.max_tokens > 0 && self.used >= self.max_tokens;
-        (limit || self.forced > 0).then(|| self.think_close[self.forced])
+        (limit || self.forced > 0).then(|| self.ending[self.forced])
     }
 
     pub fn in_thinking(&self) -> bool {

@@ -46,6 +46,30 @@ mod tests {
     }
 
     #[test]
+    fn thinking_governor_ends_with_a_sentence_inside_the_limit() {
+        let mut g = ThinkingGovernor::new(vec![10], vec![11], 5)
+            .with_ending(&[7, 8], &[9])
+            .starting_in_thinking(true);
+        for t in [1, 2, 3] {
+            assert_eq!(g.forced_next(), None);
+            g.observe(t);
+        }
+        for want in [7, 8, 11, 9] {
+            assert_eq!(g.forced_next(), Some(want));
+            g.observe(want);
+        }
+        assert_eq!(g.forced_next(), None);
+        assert!(!g.in_thinking());
+        // Reasoning that ends by itself gets nothing added, and a sentence without room is left out.
+        let mut g = ThinkingGovernor::new(vec![10], vec![11], 2).with_ending(&[7, 8], &[9]);
+        for t in [10, 1, 11, 2, 3, 10, 1, 2] {
+            assert_eq!(g.forced_next(), None);
+            g.observe(t);
+        }
+        assert_eq!(g.forced_next(), Some(11));
+    }
+
+    #[test]
     fn thinking_governor_handles_tags_of_several_tokens() {
         let mut g = ThinkingGovernor::new(vec![10, 20, 30], vec![11, 12, 10, 21, 30], 2);
         // Another channel is not reasoning.
