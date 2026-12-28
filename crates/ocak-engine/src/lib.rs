@@ -72,8 +72,8 @@ pub mod zaya_vk;
 
 pub use config::{is_native_arch, ModelConfig};
 pub use engine::{
-    normalize, ActiveSlot, BackendKind, DraftChoice, EngineOptions, FinishReason, GenRequest, GenResult, Generated, NativeEngine,
-    PendingSlot, ThinkingCfg, Timings, TokenLogprob,
+    normalize, ActiveSlot, BackendKind, DraftChoice, EmbedInput, EngineOptions, FinishReason, GenRequest, GenResult, Generated,
+    NativeEngine, PendingSlot, ThinkingCfg, Timings, TokenLogprob,
 };
 pub use exec::{EngineError, Executor, Out, SlotStep};
 pub use sampler::{Sampler, SamplerParams};

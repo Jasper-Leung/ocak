@@ -3,7 +3,9 @@
 //!
 //! `cargo test --release -p ocak-engine --test hostile_models -- --ignored` corrupts it `OCAK_FUZZ_ITERS` times from
 //! `OCAK_FUZZ_SEED` on; the seed is printed before each file, so the last one names a crash.
-use ocak_engine::engine::{BackendKind, EngineOptions, FinishReason, GenRequest, GenResult, Generated, NativeEngine, ThinkingCfg};
+use ocak_engine::engine::{
+    BackendKind, EmbedInput, EngineOptions, FinishReason, GenRequest, GenResult, Generated, NativeEngine, ThinkingCfg,
+};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[derive(Clone, Debug)]
@@ -1332,7 +1334,7 @@ fn encode(bytes: &[u8]) -> Result<Vec<f32>, String> {
             let s = e.score("which one?", &texts).map_err(|e| e.to_string())?;
             return Ok(s.into_iter().map(|s| s.0).collect());
         }
-        let v = e.embed(&texts).map_err(|e| e.to_string())?;
+        let v = e.embed(&texts.map(EmbedInput::Text)).map_err(|e| e.to_string())?;
         Ok(v.into_iter().flat_map(|v| v.0).collect())
     }));
     std::fs::remove_file(&p).ok();
@@ -1347,6 +1349,49 @@ fn text_encoders_run() {
         assert_eq!(v.len(), if head { 3 } else { 3 * N_EMBD as usize });
         assert!(v.iter().all(|v| v.is_finite()) && v.iter().any(|v| *v != 0.0));
     }
+}
+
+/// The embedding of token ids is that of the text they came from, and too many of them are cut like a long text.
+#[test]
+fn token_ids_are_embedded_like_their_text() {
+    let inputs = |tokens: Vec<u32>, long: Vec<u32>| {
+        let long_text = EmbedInput::Text("abc ".repeat(300));
+        [
+            EmbedInput::Text("abc".into()),
+            EmbedInput::Tokens(tokens),
+            long_text,
+            EmbedInput::Tokens(long),
+        ]
+    };
+    let check = |v: Vec<(Vec<f32>, usize)>, ctx: usize| {
+        assert_eq!(v[0], v[1]);
+        assert_eq!(v[2], v[3]);
+        assert_eq!(v[2].1, ctx);
+    };
+    let p = std::env::temp_dir().join(format!("ocak-embed-tokens-{}.gguf", std::process::id()));
+    let tokenizer = || ocak_tok::Tokenizer::from_gguf(&ocak_gguf::GgufFile::open(&p).unwrap()).unwrap();
+
+    std::fs::write(&p, tiny_encoder(false, false, false).bytes()).unwrap();
+    let ids = |t: &str| tokenizer().encode_for_encoder(t, None, usize::MAX).0;
+    let e = ocak_engine::text_encoder::TextEncoder::load(&p).unwrap();
+    check(e.embed(&inputs(ids("abc"), ids(&"abc ".repeat(300)))).unwrap(), e.max_tokens());
+
+    for add_eos in [false, true] {
+        let m = Model::tiny().set("tokenizer.ggml.add_eos_token", Kv::Bool(add_eos));
+        std::fs::write(&p, m.bytes()).unwrap();
+        let tok = tokenizer();
+        let ids = |t: &str| [tok.encode(t, true, false), tok.eos().filter(|_| add_eos).into_iter().collect()].concat();
+        let opts = EngineOptions {
+            backend: BackendKind::CpuAvx2,
+            max_ctx: 128,
+            kv_pages: 16,
+        };
+        let mut e = NativeEngine::load(&p, opts).unwrap();
+        let v = inputs(ids("abc"), ids(&"abc ".repeat(300)));
+        check(v.iter().map(|i| e.embed(i).unwrap()).collect(), 128);
+        assert!(e.embed(&EmbedInput::Tokens(vec![N_VOCAB as u32])).is_err());
+    }
+    std::fs::remove_file(&p).ok();
 }
 
 #[test]

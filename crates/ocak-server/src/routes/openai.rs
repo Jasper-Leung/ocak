@@ -5,7 +5,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use ocak_engine::{FinishReason, GenRequest, SamplerParams, ThinkingCfg};
+use ocak_engine::{EmbedInput, FinishReason, GenRequest, SamplerParams, ThinkingCfg};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -988,12 +988,12 @@ pub(crate) struct EmbReq {
     pub(crate) encoding_format: Option<String>,
 }
 
-/// The texts of an embeddings request: `input` is one string or an array of them.
-fn embedding_inputs(input: Value) -> Result<Vec<String>, String> {
+/// The `input` of an embeddings request: a string, a list of tokens, or an array of them.
+fn embedding_inputs(input: Value) -> Result<Vec<EmbedInput>, String> {
     const MAX_EMBED_INPUTS: usize = 256;
-    const INVALID: &str = "input must be a non-empty string or a non-empty array of them";
+    const INVALID: &str = "input must be a non-empty string, a non-empty list of tokens, or a non-empty array of them";
     let items = match input {
-        Value::Array(a) => a,
+        Value::Array(a) if !a.first().is_some_and(Value::is_number) => a,
         v => vec![v],
     };
     if items.is_empty() {
@@ -1002,11 +1002,13 @@ fn embedding_inputs(input: Value) -> Result<Vec<String>, String> {
     if items.len() > MAX_EMBED_INPUTS {
         return Err(format!("at most {MAX_EMBED_INPUTS} inputs per embeddings request"));
     }
-    let text = |v| match v {
-        Value::String(s) if !s.is_empty() => Ok(s),
-        _ => Err(INVALID.to_string()),
+    let token = |v: &Value| v.as_u64().and_then(|t| u32::try_from(t).ok());
+    let one = |v| match v {
+        Value::String(s) if !s.is_empty() => Some(EmbedInput::Text(s)),
+        Value::Array(a) if !a.is_empty() => a.iter().map(token).collect::<Option<_>>().map(EmbedInput::Tokens),
+        _ => None,
     };
-    items.into_iter().map(text).collect()
+    items.into_iter().map(|v| one(v).ok_or_else(|| INVALID.to_string())).collect()
 }
 
 fn embedding_base64(v: &[f32]) -> Value {
@@ -1039,6 +1041,21 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
         Some("base64") => true,
         Some(_) => return oai_error(StatusCode::BAD_REQUEST, "encoding_format must be \"float\" or \"base64\""),
     };
+    let largest = inputs.iter().filter_map(|i| match i {
+        EmbedInput::Tokens(t) => t.iter().max(),
+        EmbedInput::Text(_) => None,
+    });
+    if let Some(&t) = largest.max() {
+        let rows = ocak_gguf::GgufFile::open(&entry.path)
+            .ok()
+            .and_then(|g| g.tensor("token_embd.weight").map(|e| e.ne[1]));
+        if rows.is_some_and(|n| u64::from(t) >= n) {
+            return oai_error(
+                StatusCode::BAD_REQUEST,
+                format!("input has token {t}, which the model does not know"),
+            );
+        }
+    }
     let dimensions = req.dimensions;
     if let Some(d) = dimensions {
         let width = ocak_gguf::GgufFile::open(&entry.path)
@@ -1059,9 +1076,7 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
         let vectors = if encoder {
             st_c.with_encoder(&model, |enc| enc.embed(&inputs).map_err(|e| e.to_string()))
         } else {
-            st_c.with_native_blocking(&model.id, |eng| {
-                inputs.iter().map(|t| eng.embed_text(t)).collect::<Result<Vec<_>, _>>()
-            })
+            st_c.with_native_blocking(&model.id, |eng| inputs.iter().map(|t| eng.embed(t)).collect::<Result<Vec<_>, _>>())
         }?;
         let n_tokens: usize = vectors.iter().map(|v| v.1).sum();
         let row = |(idx, (mut vec, _)): (usize, (Vec<f32>, usize))| {

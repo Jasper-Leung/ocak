@@ -198,6 +198,14 @@ pub struct ThinkingCfg {
     pub max_tokens: usize,
 }
 
+/// What to make an embedding of.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EmbedInput {
+    Text(String),
+    /// The model's own token ids, run as they are: no BOS, EOS or other mark is added.
+    Tokens(Vec<u32>),
+}
+
 #[derive(Debug, Clone)]
 pub struct GenRequest {
     pub prompt: std::sync::Arc<str>,
@@ -1097,10 +1105,14 @@ impl NativeEngine {
         })
     }
 
-    /// L2-normalized embedding of `text`, plus the number of tokens it ran: the last token's hidden state for models
+    /// L2-normalized embedding of `input`, plus the number of tokens it ran: the last token's hidden state for models
     /// made for that (`pooling_type` 3, such as Qwen3-Embedding), else the mean over all tokens.
-    pub fn embed_text(&mut self, text: &str) -> Result<(Vec<f32>, usize), EngineError> {
-        self.scratch_eval(|e| e.embed_text_inner(text))
+    pub fn embed(&mut self, input: &EmbedInput) -> Result<(Vec<f32>, usize), EngineError> {
+        let tokens = match input {
+            EmbedInput::Text(t) => self.embed_tokens(t),
+            EmbedInput::Tokens(t) => self.tokenizer.cut_tokens(t, self.max_ctx),
+        };
+        self.scratch_eval(|e| e.embed_inner(&tokens))
     }
 
     /// How well a document answers a query, 0 to 1 (Qwen3-Reranker: the probability of its first label, "yes"), and the
@@ -1221,7 +1233,7 @@ impl NativeEngine {
         res
     }
 
-    /// The tokens `embed_text` runs. A text over the context is cut, but keeps its EOS token.
+    /// The tokens `embed` runs for a text. A text over the context is cut, but keeps its EOS token.
     fn embed_tokens(&self, text: &str) -> Vec<u32> {
         let eos = self.tokenizer.eos().filter(|_| self.tokenizer.add_eos());
         // Some model cards say to write the EOS token into the text.
@@ -1238,10 +1250,9 @@ impl NativeEngine {
         tokens
     }
 
-    fn embed_text_inner(&mut self, text: &str) -> Result<(Vec<f32>, usize), EngineError> {
+    fn embed_inner(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, usize), EngineError> {
         const ROWS: usize = 512;
-        let tokens = self.embed_tokens(text);
-        self.check_tokens(&tokens)?;
+        self.check_tokens(tokens)?;
         self.exec.reset_recurrent()?;
         let _ = self.exec.set_rope_delta(0); // a vision slot may have left a non-zero delta
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
@@ -1254,7 +1265,7 @@ impl NativeEngine {
         let exec = &mut self.exec;
         let mut run = || -> Result<(), EngineError> {
             if self.last_token_embeddings {
-                exec.forward_batch(&tokens, 0, &pages, out)?;
+                exec.forward_batch(tokens, 0, &pages, out)?;
                 add(exec.hidden());
             } else if exec.collects_hiddens() {
                 for (i, chunk) in tokens.chunks(ROWS).enumerate() {
