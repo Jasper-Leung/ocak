@@ -2185,7 +2185,7 @@ impl HipHybridOps {
         row: u32,
         batch: u32,
     ) -> Result<(), HipError> {
-        if row == 0 || row % 32 != 0 || batch == 0 {
+        if row == 0 || !row.is_multiple_of(32) || batch == 0 {
             return Err(HipError::InvalidArg(format!("kv_store_q8 invalid row={row} batch={batch}")));
         }
         let mut dp = dst.as_device_ptr();
@@ -2217,7 +2217,7 @@ impl HipHybridOps {
         pos: u32,
         row: u32,
     ) -> Result<(), HipError> {
-        if row == 0 || row % 32 != 0 {
+        if row == 0 || !row.is_multiple_of(32) {
             return Err(HipError::InvalidArg(format!("kv_store_q8_pos invalid row={row}")));
         }
         let mut dp = dst.as_device_ptr();

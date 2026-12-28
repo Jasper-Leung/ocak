@@ -4980,7 +4980,7 @@ impl HipMoeOps {
         hc: u32,
         eps: f32,
     ) -> Result<(), HipError> {
-        if n == 0 || n % 32 != 0 {
+        if n == 0 || !n.is_multiple_of(32) {
             return Err(HipError::InvalidArg(format!("hc_combine_norm_q8: n={n} must be >0 and %32==0")));
         }
         if hc == 0 {
@@ -5101,7 +5101,7 @@ impl HipMoeOps {
         inject: bool,
         batch: u32,
     ) -> Result<(), HipError> {
-        let head = rows.checked_sub(if inject { hc } else { 0 }).unwrap_or(0);
+        let head = rows.saturating_sub(if inject { hc } else { 0 });
         if hc == 0 || batch == 0 || !head.is_multiple_of(32) {
             return Err(HipError::InvalidArg(format!(
                 "hc_lo_batch_q8 invalid geometry rows={rows} hc={hc} inject={inject} batch={batch}"
@@ -5440,7 +5440,7 @@ impl HipMoeOps {
         m: u32,
         row_bytes: u32,
     ) -> Result<bool, HipError> {
-        if k % 32 != 0 {
+        if !k.is_multiple_of(32) {
             return Ok(false);
         }
         let (func, group) = match k / 32 {
@@ -5492,7 +5492,7 @@ impl HipMoeOps {
         m_up: u32,
         q8_row_bytes: u32,
     ) -> Result<bool, HipError> {
-        if k == 0 || k % 32 != 0 || m_router == 0 || m_gate == 0 || m_up == 0 {
+        if k == 0 || !k.is_multiple_of(32) || m_router == 0 || m_gate == 0 || m_up == 0 {
             return Ok(false);
         }
         let blocks_router = m_router.div_ceil(4);

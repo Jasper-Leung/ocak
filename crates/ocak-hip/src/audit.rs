@@ -264,7 +264,7 @@ pub fn report() {
         .lock()
         .map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect::<Vec<_>>())
         .unwrap_or_default();
-    kernels.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    kernels.sort_by_key(|k| std::cmp::Reverse(k.1 .0));
     for (name, (count, shared)) in kernels.iter().take(15) {
         eprintln!("[hip-audit] kernel {count:8} launches {:>6} B shared  {name}", shared / (*count).max(1));
     }

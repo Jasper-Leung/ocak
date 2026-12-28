@@ -18,9 +18,9 @@ Latest code milestone: `3edf493` (grouped Q8 dead-column skipping).
   double-buffered `2 x 330 MiB` GTT-to-VRAM prefill staging. The model directory is read-only; the
   PLE n-gram table stays host-mmap.
 - **Native HIP executor**: device-resident 4-stream residual pipeline, full decode hipGraph, cached
-  batched verify graph for both greedy and sampled verify, device sparse indexer/attention up to
-  5120 positions, chunkwise Gated DeltaNet prefill, and a device-resident MTP draft block with its own
-  KV/indexer cache and cached draft graph.
+  batched verify graph for both greedy and sampled verify, a growable device sparse indexer/attention
+  cache (base 5120 positions, grows on demand up to max_ctx), chunkwise Gated DeltaNet prefill, and
+  a device-resident MTP draft block with its own KV/indexer cache and cached draft graph.
 - **Lossless optimization policy**: optimizations preserve the exact arithmetic and accumulation
   order of the kernels they replace. Bitwise unit tests cover the HC combine/norm/FFN-epilogue
   fusions, Q8_0 subwarp decode kernels, FFN preamble and shared-down+gate fusion, PLE norm fusions,
@@ -36,9 +36,11 @@ Latest code milestone: `3edf493` (grouped Q8 dead-column skipping).
 - **Long-context Q8 KV**: device KV and MTP KV switch to packed 9-word Q8 blocks automatically when
   `max_ctx > attention.indexer.top_k` (2048 in this model), cutting KV bytes to ~28% of f32 and
   keeping 26/40 VRAM layers in place. `OCAK_QWEN4_KV_Q8=0` forces f32; `=1` forces Q8.
-- **Escape hatches**: `OCAK_QWEN4_KV_Q8=0`, `OCAK_QWEN4_MTP_DEV=0`, `OCAK_QWEN4_QMV_SW=0`,
-  `OCAK_QWEN4_VERIFY_BATCH=0`, `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`,
-  `OCAK_QWEN4_HIP_GRAPH=0`, `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=8`, `OCAK_QWEN4_NO_STAGE=1`,
+- **Escape hatches**: `OCAK_QWEN4_KV_Q8=0`, `OCAK_QWEN4_KV_BASE=256`, `OCAK_QWEN4_KV_GROW=0`,
+  `OCAK_QWEN4_SHRINK=0`, `OCAK_QWEN4_KV_RESERVE_MB=1024`, `OCAK_QWEN4_IDLE_SHRINK_MS=0`,
+  `OCAK_QWEN4_MTP_DEV=0`, `OCAK_QWEN4_QMV_SW=0`, `OCAK_QWEN4_VERIFY_BATCH=0`,
+  `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`, `OCAK_QWEN4_HIP_GRAPH=0`,
+  `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=8`, `OCAK_QWEN4_NO_STAGE=1`,
   `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_PROFILE=1`,
   `OCAK_HIP_PROFILE_KERNELS=1`, `HIP_AUDIT=1`.
 
@@ -285,11 +287,34 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
     524.1 / 40.4 and 506.2 / 46.4; f32 at the same shape was 495.3 / 33.8).
   - Batched-vs-sequential verify bitwise check at `n=4100`, `max_ctx=5000`, two consecutive verify
     chunks with Q8 KV: `cmp` of all 6 logits rows + 6 hidden rows exits 0.
-  - Host fallback past the device cap: `qwen4_long_ab` `n=5200`, `max_ctx=6000` exits 0 with
-    `first64sum=129.539296` (device KV covers 5120 positions, then dequantized host prefix continues).
+  - Dynamic device KV: base capacity 5120, grows on demand (powers of two up to max_ctx, VRAM
+    permitting) with `OCAK_QWEN4_KV_BASE` / `OCAK_QWEN4_KV_GROW` / `OCAK_QWEN4_SHRINK` /
+    `OCAK_QWEN4_KV_RESERVE_MB` (default 512) / `OCAK_QWEN4_IDLE_SHRINK_MS` (default 30000). All three
+    captured graphs (decode, verify, MTP) are invalidated and recaptured on every capacity change.
+  - Host fallback remains available past the current cap and with `OCAK_QWEN4_KV_GROW=0`:
+    `qwen4_long_ab` `n=5200`, `max_ctx=6000` exits 0 with `first64sum=129.539296`.
+  - Dynamic growth path: `qwen4_long_ab` `n=5200`, `max_ctx=6000` exits 0 with
+    `first64sum=110.995192` and matches the preallocated reference (`OCAK_QWEN4_KV_BASE=6000`)
+    byte-for-byte; `OCAK_QWEN4_KV_BASE=64` MTP check keeps 34/60 acceptance.
+  - Growth integration check: `qwen4_hip_kv_grow` (prefill+decode+verify) is bit-identical
+    between `OCAK_QWEN4_KV_BASE=256` and `=6000`.
   - Stage 3E HIP-vs-Vulkan reference at `n=2100`: same argmax (62), top-20 overlap 19/20,
     full-logit maxdiff 0.464; `n=4100` with `max_ctx=5000`: same argmax (1101), top-20 overlap
     19/20.
+
+- **Dynamic device KV cache**: replaces the fixed `DEV_KV_MAX = 5120` cap with an
+  on-demand growable/shrinkable device KV cache. Base capacity stays `min(max_ctx, 5120)` so default
+  placement and benchmarks are unchanged; `Qwen4HipExec` now implements `Executor::kv_capacity`,
+  `reserve_context` and `idle_shrink_target`. Growth covers main KV, indexer raw/pooled buffers,
+  `idx_scores` and MTP KV, preserves existing prefixes, updates the indexer stride, and invalidates
+  the decode, verify and MTP graphs. Host fallback is never started mid-sequence after growth; state
+  resets on `reset_recurrent` and fresh requests, with MTP host-prefix restoration. New env switches:
+  `OCAK_QWEN4_KV_BASE` (default 5120), `OCAK_QWEN4_KV_GROW` (default on), `OCAK_QWEN4_SHRINK`
+  (default on), `OCAK_QWEN4_KV_RESERVE_MB` (default 512), `OCAK_QWEN4_IDLE_SHRINK_MS` (default 30000).
+  New example `qwen4_hip_kv_grow` checks prefill+decode+verify bit-identical between a 256-token base
+  and a preallocated reference. 6.2k/11.7k benches now finish on device (6200: 581.0 prefill / 44.0
+  decode tok/s; 11700: 506.8 / 39.1). Default 512/128 bench 837.9 / 72.2, MTP 74/74; 4100 goldens
+  unchanged (327.531336 / 330.790979); 5200 growth golden 110.995192.
 
 Typical build and gate commands:
 
