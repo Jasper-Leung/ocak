@@ -1700,7 +1700,7 @@ async fn speech_models_with_a_chat_decoder_are_not_loaded_for_chat() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("turns speech into text and cannot chat"), "{body}");
     // Loading it through the router goes to the speech engine (which needs its projector), not the chat engine.
     let (status, body) = call(&app, "POST", "/models/load", Some(json!({ "model": "Qwen3-ASR-1.7B" }))).await;
@@ -1978,5 +1978,114 @@ async fn chat_rejects_reranker_and_decision_models() {
     .await;
     assert_ne!(st, StatusCode::BAD_REQUEST, "{body}");
     assert!(!body.contains("cannot chat"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn chat_rejects_tts_encoder_and_speech_models() {
+    let dir = std::env::temp_dir().join(format!("ocak-non-chat-more-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_arch(&dir.join("kokoro.gguf"), "kokoro");
+    tiny_gguf_arch(&dir.join("bge-embed.gguf"), "bert");
+    tiny_gguf_arch(&dir.join("whisper.gguf"), "whisper");
+    tiny_gguf_arch(&dir.join("Qwen3-ASR-1.7B.gguf"), "qwen3vl");
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    for (model, route) in [
+        ("kokoro", "/v1/audio/speech"),
+        ("bge-embed", "/v1/embeddings"),
+        ("whisper", "/v1/audio/transcriptions"),
+        ("Qwen3-ASR-1.7B", "/v1/audio/transcriptions"),
+    ] {
+        let requests = [
+            (
+                "/v1/chat/completions",
+                json!({ "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}] }),
+            ),
+            ("/v1/completions", json!({ "model": model, "max_tokens": 1, "prompt": "hi" })),
+            (
+                "/v1/messages",
+                json!({ "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}] }),
+            ),
+        ];
+        for (uri, body) in requests {
+            let (st, reply) = call(&app, "POST", uri, Some(body)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{model} {uri}: {reply}");
+            assert!(reply.contains("cannot chat"), "{model} {uri}: {reply}");
+            assert!(reply.contains(route), "{model} {uri}: {reply}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn embeddings_reject_non_embedding_models() {
+    let dir = std::env::temp_dir().join(format!("ocak-non-embed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_arch(&dir.join("kokoro.gguf"), "kokoro");
+    tiny_gguf_arch(&dir.join("whisper.gguf"), "whisper");
+    tiny_gguf_arch(&dir.join("Qwen3-ASR-1.7B.gguf"), "qwen3vl");
+    tiny_gguf_reranker(&dir.join("reranker.gguf"));
+    tiny_gguf_kv_str(&dir.join("decider.gguf"), "llama.decision.type", "d1");
+    tiny_gguf_arch(&dir.join("bge-embed.gguf"), "bert");
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    for (model, route) in [
+        ("kokoro", "/v1/audio/speech"),
+        ("whisper", "/v1/audio/transcriptions"),
+        ("Qwen3-ASR-1.7B", "/v1/audio/transcriptions"),
+        ("reranker", "/v1/rerank"),
+        ("decider", "/v1/systemone"),
+    ] {
+        let (st, reply) = call(&app, "POST", "/v1/embeddings", Some(json!({ "model": model, "input": "hello" }))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{model}: {reply}");
+        assert!(reply.contains(route), "{model}: {reply}");
+    }
+    for model in ["bge-embed", "tiny"] {
+        let (st, reply) = call(&app, "POST", "/v1/embeddings", Some(json!({ "model": model, "input": "hello" }))).await;
+        assert_ne!(st, StatusCode::BAD_REQUEST, "{model}: {reply}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn find_model_and_routes_ignore_companion_mmproj_files() {
+    let dir = std::env::temp_dir().join(format!("ocak-mmproj-find-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mmproj = dir.join("mmproj-demo.gguf");
+    tiny_gguf_arch(&mmproj, "clip");
+    tiny_gguf(&dir.join("demo.gguf"));
+    let state = AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    });
+    assert!(state.find_model("mmproj-demo").is_none());
+    assert!(state.find_model("MMPROJ-DEMO").is_none());
+    assert!(state.find_model(&mmproj.to_string_lossy()).is_none());
+    let app = build_router(state);
+    let (st, body) = call(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({ "model": "mmproj-demo", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+    let (st, body) = call(
+        &app,
+        "POST",
+        "/v1/embeddings",
+        Some(json!({ "model": "mmproj-demo", "input": "hello" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
     let _ = std::fs::remove_dir_all(&dir);
 }

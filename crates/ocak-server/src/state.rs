@@ -170,12 +170,53 @@ fn speech_cannot_chat(entry: &CatalogEntry) -> String {
 
 /// Why a model that is not a chat decoder cannot answer chat requests.
 pub(crate) fn not_a_chat_model(entry: &CatalogEntry) -> Option<String> {
+    if entry.is_speech() {
+        return Some(speech_cannot_chat(entry));
+    }
+    if entry.is_tts() {
+        return Some(format!(
+            "`{}` turns text into speech and cannot chat; send text to /v1/audio/speech",
+            entry.id
+        ));
+    }
     if entry.is_reranker {
         return Some(format!("`{}` scores documents and cannot chat; send text to /v1/rerank", entry.id));
+    }
+    if entry.is_encoder() {
+        return Some(format!(
+            "`{}` makes embeddings and cannot chat; send text to /v1/embeddings",
+            entry.id
+        ));
     }
     if entry.is_decision {
         return Some(format!(
             "`{}` answers typed questions and cannot chat; send requests to /v1/systemone",
+            entry.id
+        ));
+    }
+    None
+}
+
+/// Why a model cannot produce embeddings on `/v1/embeddings`.
+pub(crate) fn not_an_embedding_model(entry: &CatalogEntry) -> Option<String> {
+    if entry.is_reranker {
+        return Some(format!("`{}` scores documents; use /v1/rerank", entry.id));
+    }
+    if entry.is_decision {
+        return Some(format!(
+            "`{}` answers typed questions and makes no embeddings; use /v1/systemone",
+            entry.id
+        ));
+    }
+    if entry.is_speech() {
+        return Some(format!(
+            "`{}` turns speech into text and makes no embeddings; use /v1/audio/transcriptions",
+            entry.id
+        ));
+    }
+    if entry.is_tts() {
+        return Some(format!(
+            "`{}` turns text into speech and makes no embeddings; use /v1/audio/speech",
             entry.id
         ));
     }
@@ -699,21 +740,20 @@ impl AppState {
             return None;
         }
         let catalog = self.catalog();
-        catalog
-            .iter()
+        let models = || catalog.iter().filter(|e| !e.is_mmproj);
+        models()
             .find(|e| e.id == clean || e.path.as_os_str() == id)
-            .or_else(|| catalog.iter().find(|e| self.preset_aliases(e).contains(id)))
-            .or_else(|| catalog.iter().find(|e| e.id.eq_ignore_ascii_case(clean)))
+            .or_else(|| models().find(|e| self.preset_aliases(e).contains(id)))
+            .or_else(|| models().find(|e| e.id.eq_ignore_ascii_case(clean)))
             .or_else(|| {
                 // Substring fallback: lowercase the query once, not per catalog entry.
                 let q = clean.to_lowercase();
-                let hit = |e: &&CatalogEntry| !e.is_mmproj && e.id.to_lowercase().contains(&q);
+                let hit = |e: &&CatalogEntry| e.id.to_lowercase().contains(&q);
                 // A part of a name means a chat model when there is one.
-                catalog
-                    .iter()
+                models()
                     .filter(|e| !e.is_speech() && !is_tts_arch(&e.arch) && !is_encoder_arch(&e.arch) && !e.is_reranker && !e.is_decision)
                     .find(hit)
-                    .or_else(|| catalog.iter().find(hit))
+                    .or_else(|| models().find(hit))
             })
             .cloned()
     }

@@ -1020,8 +1020,8 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
     let Some(entry) = st.find_model(&req.model) else {
         return oai_error(StatusCode::NOT_FOUND, "model not found");
     };
-    if entry.is_reranker {
-        return oai_error(StatusCode::BAD_REQUEST, format!("`{}` scores documents; use /v1/rerank", entry.id));
+    if let Some(e) = not_an_embedding_model(&entry) {
+        return oai_error(StatusCode::BAD_REQUEST, e);
     }
     let encoder = entry.is_encoder();
     if !encoder && st.engine_kind(&entry) != "native-vulkan" {
