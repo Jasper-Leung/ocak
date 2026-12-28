@@ -543,6 +543,11 @@ mod tests {
         bxq_g.download(bytemuck::cast_slice_mut(&mut qg)).unwrap();
         bxq_u.download(bytemuck::cast_slice_mut(&mut qu)).unwrap();
         assert_eq!(qg, qu, "xq bits differ");
+        let mut scg = vec![0u32; (batch * ch / 32) * 4];
+        let mut scu = vec![0u32; (batch * ch / 32) * 4];
+        bxsc_g.download(bytemuck::cast_slice_mut(&mut scg)).unwrap();
+        bxsc_u.download(bytemuck::cast_slice_mut(&mut scu)).unwrap();
+        assert_eq!(scg, scu, "xsc bits differ");
     }
 
     #[test]

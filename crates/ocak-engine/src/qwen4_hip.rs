@@ -3176,23 +3176,13 @@ impl Qwen4HipExec {
         let st = &self.stream;
         let ch = (hc * n) as u32;
         self.qops
-            .rms_norm_groups2(
+            .ple_norm_fused(
                 st,
                 &self.ple_key_buf,
                 l.ple_norm_key_dev.as_ref().unwrap(),
                 &self.ple_keyn_buf,
                 &self.res_dev,
                 l.ple_norm_query_dev.as_ref().unwrap(),
-                &self.ple_qn_buf,
-                n as u32,
-                hc as u32,
-                self.eps,
-            )
-            .map_err(be)?;
-        self.qops
-            .ple_gate_norm(
-                st,
-                &self.ple_keyn_buf,
                 &self.ple_qn_buf,
                 &self.ple_val_buf,
                 l.ple_norm_conv_dev.as_ref().unwrap(),
@@ -4000,23 +3990,13 @@ impl Qwen4HipExec {
             let res = self.res_batch.sub_buffer(t * ch * 4, ch * 4).map_err(be)?;
             let st = &self.stream;
             self.qops
-                .rms_norm_groups2(
+                .ple_norm_fused(
                     st,
                     &key_t,
                     l.ple_norm_key_dev.as_ref().unwrap(),
                     &self.ple_keyn_buf,
                     &res,
                     l.ple_norm_query_dev.as_ref().unwrap(),
-                    &self.ple_qn_buf,
-                    n_embd as u32,
-                    hc as u32,
-                    self.eps,
-                )
-                .map_err(be)?;
-            self.qops
-                .ple_gate_norm(
-                    st,
-                    &self.ple_keyn_buf,
                     &self.ple_qn_buf,
                     &val_t,
                     l.ple_norm_conv_dev.as_ref().unwrap(),
