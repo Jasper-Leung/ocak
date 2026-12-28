@@ -442,6 +442,41 @@ mod tests {
     }
 
     #[test]
+    fn hip_mul_sigmoid_q8_matches_unfused() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let hybrid = HipHybridOps::compile(&ctx).unwrap();
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let n = 2048usize;
+        let x: Vec<f32> = (0..n).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
+        let g: Vec<f32> = (0..n).map(|i| ((i % 29) as f32 - 14.0) * 0.01).collect();
+        let bg = ctx.buffer_from_slice(&g).unwrap();
+        let bxq_a = ctx.alloc_buffer(n).unwrap();
+        let bxsc_a = ctx.alloc_buffer((n / 32) * 16).unwrap();
+        let bxq_b = ctx.alloc_buffer(n).unwrap();
+        let bxsc_b = ctx.alloc_buffer((n / 32) * 16).unwrap();
+        // fused
+        let bx2 = ctx.buffer_from_slice(&x).unwrap();
+        hybrid.mul_sigmoid_q8(&stream, &bx2, &bg, &bxq_b, &bxsc_b, n as u32).unwrap();
+        // unfused: mul_sigmoid in place then quant_q8
+        let xo = x.clone();
+        let bxo = ctx.buffer_from_slice(&xo).unwrap();
+        hybrid.mul_sigmoid(&stream, &bxo, &bg, n as u32).unwrap();
+        kernels.quant_q8(&stream, &bxo, &bxq_a, &bxsc_a, (n / 32) as u32).unwrap();
+        stream.synchronize().unwrap();
+        let mut aq = vec![0u32; n / 4];
+        let mut bq = vec![0u32; n / 4];
+        let mut as_ = vec![0f32; n / 32];
+        let mut bs = vec![0f32; n / 32];
+        bxq_a.download(bytemuck::cast_slice_mut(&mut aq)).unwrap();
+        bxq_b.download(bytemuck::cast_slice_mut(&mut bq)).unwrap();
+        bxsc_a.download(bytemuck::cast_slice_mut(&mut as_)).unwrap();
+        bxsc_b.download(bytemuck::cast_slice_mut(&mut bs)).unwrap();
+        assert_eq!(aq, bq, "q8 bits differ");
+        assert!(as_.iter().zip(&bs).all(|(a, b)| a.to_bits() == b.to_bits()), "scale bits differ");
+    }
+
+    #[test]
     fn wave32_sum_reduces_every_lane_identically() {
         let Some((_g, ctx)) = try_ctx() else { return };
         if ctx.info.warp_size != 32 {

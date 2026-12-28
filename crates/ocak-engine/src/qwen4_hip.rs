@@ -3575,9 +3575,10 @@ impl Qwen4HipExec {
         let (nh, hd) = (self.n_head, self.head_dim);
         let n = (n_rows * nh * hd) as u32;
         let g = self.attn_g.sub_buffer(gate_off * 4, n as usize * 4).map_err(be)?;
-        self.hops.mul_sigmoid(&self.stream, &self.attn_o, &g, n).map_err(be)?;
         if o_w.ty.uses_q8_act() {
-            self.kernels.quant_q8(&self.stream, &self.attn_o, xq, xsc, n / 32).map_err(be)?;
+            self.hops.mul_sigmoid_q8(&self.stream, &self.attn_o, &g, xq, xsc, n).map_err(be)?;
+        } else {
+            self.hops.mul_sigmoid(&self.stream, &self.attn_o, &g, n).map_err(be)?;
         }
         Ok(())
     }
