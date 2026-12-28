@@ -2595,6 +2595,98 @@ fn spark_cpu_and_vk_match() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Muse Glimmer: sliding-window layers with RoPE and a global one without, sandwich norms with an epsilon of their own,
+/// QK-norm, elementwise output gate, normalized input embeddings, logit multiplier and soft-cap.
+fn build_muse(path: &std::path::Path) {
+    let mut r = Rng(0x3D5C_90B2_71E8_46AF);
+    let mut ts = Vec::new();
+    let mut mat = |name: String, dims: &[usize], scale: f32| {
+        let n: usize = dims.iter().product();
+        ts.push(T {
+            name,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: (0..n).map(|_| if dims.len() == 1 { scale } else { r.next() * scale }).collect(),
+            rotate: false,
+        });
+    };
+    let n_layer = 4usize;
+    mat("token_embd.weight".into(), &[E, V], 3.0);
+    mat("output.weight".into(), &[E, V], 1.0);
+    mat("output_norm.weight".into(), &[E], 1.0);
+    for l in 0..n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}.weight");
+        mat(p("attn_norm"), &[E], 1.0);
+        mat(p("ffn_norm"), &[E], 1.0);
+        mat(p("post_attention_norm"), &[E], 0.5);
+        mat(p("post_ffw_norm"), &[E], 0.5);
+        mat(p("attn_q_norm"), &[HD], 1.5);
+        mat(p("attn_k_norm"), &[HD], 1.0);
+        mat(p("attn_q"), &[E, HD * NH], 1.0);
+        mat(p("attn_k"), &[E, HD * NKV], 1.0);
+        mat(p("attn_v"), &[E, HD * NKV], 1.0);
+        mat(p("attn_gate"), &[E, HD * NH], 1.0);
+        // Small outputs, so that the epsilon of the post-norms matters.
+        mat(p("attn_output"), &[HD * NH, E], 0.002);
+        mat(p("ffn_gate"), &[E, FF], 1.0);
+        mat(p("ffn_up"), &[E, FF], 1.0);
+        mat(p("ffn_down"), &[FF, E], 0.002);
+    }
+    let kvs = vec![
+        Kv::Str("general.architecture", "muse-glimmer".into()),
+        Kv::U32("muse-glimmer.block_count", n_layer as u32),
+        Kv::U32("muse-glimmer.embedding_length", E as u32),
+        Kv::U32("muse-glimmer.feed_forward_length", FF as u32),
+        Kv::U32("muse-glimmer.attention.head_count", NH as u32),
+        Kv::U32("muse-glimmer.attention.head_count_kv", NKV as u32),
+        Kv::U32("muse-glimmer.attention.key_length", HD as u32),
+        Kv::U32("muse-glimmer.attention.value_length", HD as u32),
+        Kv::U32("muse-glimmer.attention.sliding_window", 8),
+        Kv::U32("muse-glimmer.attention.sliding_window_pattern", 4),
+        Kv::U32("muse-glimmer.rope.dimension_count", HD as u32),
+        Kv::U32("muse-glimmer.context_length", 256),
+        Kv::F32("muse-glimmer.rope.freq_base", 10000.0),
+        Kv::F32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5),
+        Kv::F32("muse-glimmer.logit_scale", 0.5),
+        Kv::F32("muse-glimmer.final_logit_softcapping", 20.0),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn muse_glimmer_cpu_vk_and_hip_match() {
+    use ocak_engine::config::LayerKind;
+    let path = std::env::temp_dir().join(format!("ocak-muse-synth-{}.gguf", std::process::id()));
+    build_muse(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    assert!(cfg.embd_norm && cfg.has_post_norms && cfg.post_eps < cfg.eps && cfg.logit_scale == 0.5 && cfg.logit_softcap == 20.0);
+    assert!(cfg.spec().hip_supported);
+    let layers: Vec<_> = cfg
+        .layer_kinds
+        .iter()
+        .map(|k| match *k {
+            LayerKind::FullAttn {
+                n_rot,
+                sliding_window,
+                qk_norm,
+                attn_gate,
+                ..
+            } => (n_rot, sliding_window, qk_norm, attn_gate),
+            _ => panic!("not an attention layer"),
+        })
+        .collect();
+    let (swa, global) = ((HD, 8, true, true), (0, 0, true, true));
+    assert_eq!(layers, [swa, swa, swa, global]);
+    let a = logits_per_token(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+    let b = logits_batched(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+    assert!(a.iter().all(|v| v.is_finite()));
+    let err = a.iter().zip(&b).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
+    assert!(err < 1e-5, "muse CPU batched != per-token (err={err})");
+    #[cfg(any(feature = "vulkan", feature = "hip"))]
+    verify_vk_and_hip("muse", &g, &cfg, &a, 0);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// Granite's constants: embeddings, residuals, attention, logits.
 const GRANITE: [f32; 4] = [12.0, 0.22, 0.05, 8.0];
 

@@ -13,7 +13,6 @@ impl HipExec {
         let ne = self.cfg.n_embd as u32;
         let nh = self.cfg.n_head as u32;
         let hd = self.cfg.head_dim as u32;
-        let nr = self.cfg.n_rot as u32;
         let eps = self.cfg.eps;
         let mode = self.cfg.rope_mode;
         let sb = &self.stream_b;
@@ -50,6 +49,7 @@ impl HipExec {
                     k_norm,
                     gated_q,
                     n_head_kv,
+                    n_rot: nr,
                     kv_layer_idx,
                     sliding_window,
                     rope_base,
@@ -116,7 +116,7 @@ impl HipExec {
                                 nh,
                                 *n_head_kv,
                                 hd,
-                                nr,
+                                *nr,
                                 0,
                                 Some(&self.step_meta),
                                 mode,
@@ -126,9 +126,9 @@ impl HipExec {
                             )?;
                         } else {
                             self.ops
-                                .rope_or_meta(s, &self.q, nh, hd, nr, 0, Some(&self.step_meta), *rope_base, mode, 1)?;
+                                .rope_or_meta(s, &self.q, nh, hd, *nr, 0, Some(&self.step_meta), *rope_base, mode, 1)?;
                             self.ops
-                                .rope_or_meta(s, &self.k, *n_head_kv, hd, nr, 0, Some(&self.step_meta), *rope_base, mode, 1)?;
+                                .rope_or_meta(s, &self.k, *n_head_kv, hd, *nr, 0, Some(&self.step_meta), *rope_base, mode, 1)?;
                         }
                         if self.kv_hadamard_k {
                             self.ops.hadamard(s, &self.q, None, &self.q, nh * hd, bs, 1, false, None)?;
@@ -164,7 +164,7 @@ impl HipExec {
                             nh,
                             *n_head_kv,
                             hd,
-                            nr,
+                            *nr,
                             *rope_base,
                             mode,
                             true,
@@ -183,7 +183,7 @@ impl HipExec {
                             nh,
                             *n_head_kv,
                             hd,
-                            nr,
+                            *nr,
                             *rope_base,
                             mode,
                             self.kv_mode,
@@ -448,7 +448,7 @@ impl HipExec {
             };
             if self.cfg.loop_norm_after(li) {
                 if let Some(pfn) = &l.post_ffw_norm {
-                    self.kernels.rms_norm(s, &self.o, pfn, &self.o, ne, 1, eps)?;
+                    self.kernels.rms_norm(s, &self.o, pfn, &self.o, ne, 1, self.cfg.post_eps)?;
                 }
                 self.ops.add(s, &self.x, &self.o, &self.x, ne)?;
                 self.kernels.rms_norm(s, &self.x, &self.out_norm, &self.x, ne, 1, eps)?;
