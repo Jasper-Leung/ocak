@@ -190,6 +190,7 @@ routes, `thinking` blocks on `/v1/messages`.
 - OpenAI: `chat_template_kwargs: {"enable_thinking": true|false}` switches thinking on templates
   that support it; `reasoning_max_tokens: N` caps the reasoning length.
 - Anthropic: `thinking: {"type": "enabled", "budget_tokens": N}` or `{"type": "disabled"}`.
+- gpt-oss ignores the limit in requests with tools: cut short, it often answers instead of calling one.
 
 **Tool calling.** OpenAI `tools` / `tool_calls` and Anthropic `tools` / `tool_use` are supported
 in both streaming and non-streaming mode. While a reply is streamed, text is sent as it is

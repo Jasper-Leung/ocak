@@ -360,6 +360,12 @@ pub fn check_stop_sequences(stop: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a reasoning limit applies. gpt-oss chooses between an answer and a call after its reasoning; cut short, it
+/// often answered although a call was needed, so with tools it reasons without a limit.
+pub fn reasoning_limit_applies(dialect: ToolDialect, has_tools: bool) -> bool {
+    !(has_tools && dialect == ToolDialect::Harmony)
+}
+
 /// Stop sequence for a reply prefilled with a forced call: the reply is the call, so generation ends at its closing
 /// tag. Without it a thinking model (Qwen3) went on with `</think>` and an answer, which made the call look like
 /// reasoning. `None` when the user's own stop sequences already hold the tag (their stop then reports as usual).
@@ -2033,6 +2039,13 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpt_oss_reasons_without_a_limit_when_it_may_call_a_tool() {
+        assert!(!reasoning_limit_applies(ToolDialect::Harmony, true));
+        assert!(reasoning_limit_applies(ToolDialect::Harmony, false));
+        assert!(reasoning_limit_applies(ToolDialect::Hermes, true));
+    }
 
     #[test]
     fn lfm_python_calls_round_trip() {
