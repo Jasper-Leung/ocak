@@ -220,7 +220,7 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         // RoPE, the fourth global with YaRN.
         layout: LayerLayout::PeriodicSwa,
         moe: MoeStyle::Softmax,
-        hip_supported: false,
+        hip_spills_experts: true,
         moe_vram_reserve_mb: 2048,
         ..ArchSpec::base("mellum")
     },
@@ -228,7 +228,6 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         // Hugging Face SmolLM3 3B: Llama layers, every fourth one without RoPE.
         rope_mode: 0,
         nope_every: 4,
-        hip_supported: false, // it rotates every layer
         ..ArchSpec::base("smollm3")
     },
     ArchSpec {

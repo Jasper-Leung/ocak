@@ -10,7 +10,7 @@ Small Q4_K_M GGUFs, greedy decoding, prompt `The three laws of thermodynamics ar
 | OLMo-2-0425-1B-Instruct | `olmo2` | **supported on Vulkan, HIP and CPU** (HIP added later; originally added after the sweep): Vulkan matches llama.cpp exactly on 3 of 4 prompts (the fourth shares 134 chars); 326 tok/s decode on the RX 6700 XT vs 7.5 on CPU |
 | Granite-3.3-2B-Instruct | `granite` | **supported on Vulkan, HIP and CPU** (added after the sweep, tested with Granite 4.2 3B / 8B / 30B, 4.1 3B / 30B, 4.0 Micro / 350M and 3.1 1B-A400M / 3B-A800M): next-token distributions within 0.03 KL of llama.cpp on Q4_K_M, the usual distance between two backends |
 | Gemma-2-2B-it | `gemma2` | **supported on Vulkan, HIP and CPU** (HIP added later; originally added after the sweep): Vulkan equals the CPU reference on 2 of 3 prompts (the third drifts after 76 chars, plausibly Q8-KV rounding); the CPU run equals llama.cpp's CPU run on the first prompt while llama.cpp's own GPU and CPU runs disagree on two prompts (near-ties). 155 tok/s decode on the RX 6700 XT vs 3.6 on CPU |
-| SmolLM3-3B | `smollm3` | not supported |
+| SmolLM3-3B | `smollm3` | **supported on Vulkan, HIP and CPU** (added after the sweep): the most likely next token equals llama.cpp's at 29-32 of 32 positions, within 0.02 KL |
 | Phi-3.5-mini-instruct | `phi3` | **supported** (added after the sweep): identical to llama.cpp for 3 of 4 short prompts and for 40 tokens with the long-context factors; one prompt diverges after a long shared prefix |
 | OLMoE-1B-7B-0125-Instruct | `olmoe` | not supported |
 
@@ -25,7 +25,6 @@ wrongly. They can still be served through the llama-server bridge.
   Now matches llama.cpp.
 
 ## Likely next architectures, by reuse
-- Dense, near the existing path: `smollm3` (NoPE layers, which `muse-glimmer` already has).
 - MoE on the `qwen3moe` router path: `olmoe`, Mixtral/Qwen2-MoE variants.
 
 ## phi3 notes
