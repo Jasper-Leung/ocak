@@ -1693,7 +1693,8 @@ mod tests {
             for &(k, m) in &shapes {
                 let rb = gty.row_bytes(k).unwrap();
                 let slice_bytes = rb * m;
-                let w: Vec<u8> = (0..slice_bytes).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+                let mut rng = Lcg(1337);
+                let w = rand_weights(gty, k, m, &mut rng);
                 let bw = ctx.buffer_from_slice(&w).unwrap();
                 let x: Vec<f32> = (0..count as usize * k).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
                 let bx = ctx.buffer_from_slice(&x).unwrap();
@@ -1748,6 +1749,7 @@ mod tests {
                 // verify output not optimized away
                 let mut out = vec![0f32; count as usize * m];
                 by.download(bytemuck::cast_slice_mut(&mut out)).unwrap();
+                assert!(out.iter().all(|v| v.is_finite()), "non-finite output");
                 let checksum: f32 = out.iter().fold(0.0f32, |a, v| a + *v);
                 let mut sorted = times.clone();
                 sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
