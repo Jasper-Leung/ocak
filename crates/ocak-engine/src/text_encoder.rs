@@ -3,6 +3,7 @@
 
 use crate::audio::conformer::f32s;
 use crate::audio::conv::{Conv, Grid};
+use crate::engine::EmbedInput;
 use crate::exec::EngineError;
 use ocak_gguf::GgufFile;
 use ocak_tok::Tokenizer;
@@ -279,12 +280,20 @@ impl TextEncoder {
         self.ctx
     }
 
-    /// The embedding of every text, scaled to length 1, and the number of its tokens.
-    pub fn embed(&self, texts: &[String]) -> Result<Vec<(Vec<f32>, usize)>, EngineError> {
+    /// The embedding of every input, scaled to length 1, and the number of its tokens.
+    pub fn embed(&self, inputs: &[EmbedInput]) -> Result<Vec<(Vec<f32>, usize)>, EngineError> {
         if self.is_reranker() {
             return Err(bad("this model scores documents (/v1/rerank) and makes no embeddings"));
         }
-        let inputs: Vec<_> = texts.par_iter().map(|t| self.tok.encode_for_encoder(t, None, self.ctx)).collect();
+        let tokens = |i: &EmbedInput| match i {
+            EmbedInput::Text(t) => self.tok.encode_for_encoder(t, None, self.ctx),
+            EmbedInput::Tokens(t) => {
+                let t = self.tok.cut_tokens(t, self.ctx);
+                let n = t.len();
+                (t, n)
+            }
+        };
+        let inputs: Vec<_> = inputs.par_iter().map(tokens).collect();
         self.each(&inputs, |x| {
             let mut v = self.pool(x);
             if let Some(p) = &self.project {

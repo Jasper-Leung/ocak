@@ -473,7 +473,7 @@ fn hybrid_prefix_reuse_matches_full_prefill() {
 #[ignore = "needs OCAK_QWEN4_TEST_MODEL and a GPU"]
 fn qwen4_follow_up_turn_resumes_like_plain_decoding() {
     let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use super::{BackendKind, EmbedInput, EngineOptions, GenRequest, NativeEngine};
     use crate::sampler::SamplerParams;
     let Ok(model) = std::env::var("OCAK_QWEN4_TEST_MODEL") else {
         eprintln!("skipping: OCAK_QWEN4_TEST_MODEL not set");
@@ -545,8 +545,10 @@ fn qwen4_follow_up_turn_resumes_like_plain_decoding() {
     e.clear_kv();
     let p1 = turn(questions[0]);
     let r1 = e.generate(&mk(p1.clone(), 48), |_, _| true).unwrap();
-    e.embed_text("Completely unrelated text about mountains, rivers and the weather in spring.")
-        .unwrap();
+    e.embed(&EmbedInput::Text(
+        "Completely unrelated text about mountains, rivers and the weather in spring.".into(),
+    ))
+    .unwrap();
     let r2 = e.generate(&mk(follow(&p1, &r1.text), 4), |_, _| true).unwrap();
     assert_eq!(r2.timings.cache_n, 0, "resumed on the state an embeddings call overwrote");
 

@@ -1355,7 +1355,7 @@ async fn invalid_embeddings_input_is_rejected() {
     let dir = std::env::temp_dir().join(format!("ocak-bad-embeddings-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    tiny_gguf(&dir.join("tiny.gguf"));
+    tiny_gguf_tensor(&dir.join("tiny.gguf"), "token_embd.weight");
     let app = build_router(AppState::new(ServerConfig {
         models_dirs: vec![dir.clone()],
         ..Default::default()
@@ -1369,7 +1369,17 @@ async fn invalid_embeddings_input_is_rejected() {
         (json!([]), invalid),
         (json!([""]), invalid),
         (json!(["hi", 1]), invalid),
+        (json!([1, "hi"]), invalid),
+        (json!([[]]), invalid),
+        (json!([1, -1]), invalid),
+        (json!([1.5]), invalid),
+        (json!([[4294967296u64]]), invalid),
+        (json!([[1], [[2]]]), invalid),
+        (json!([0, 1]), "token 1"),
+        (json!(["hi", [7]]), "token 7"),
         (json!(vec!["hi"; 257]), "at most 256"),
+        (json!(vec![[0]; 257]), "at most 256"),
+        (json!(vec![1; 257]), "token 1"),
     ];
     for (input, message) in cases {
         let (st, body) = call(&app, "POST", "/v1/embeddings", Some(json!({ "model": "tiny", "input": input }))).await;
@@ -1905,7 +1915,8 @@ fn tiny_gguf_kv_str(path: &std::path::Path, key: &str, value: &str) {
     std::fs::write(path, b).unwrap();
 }
 
-fn tiny_gguf_reranker(path: &std::path::Path) {
+/// A model file with one tensor of one value.
+fn tiny_gguf_tensor(path: &std::path::Path, name: &str) {
     let mut b = b"GGUF".to_vec();
     b.extend_from_slice(&3u32.to_le_bytes());
     b.extend_from_slice(&1u64.to_le_bytes()); // tensors
@@ -1915,9 +1926,8 @@ fn tiny_gguf_reranker(path: &std::path::Path) {
     b.extend_from_slice(&8u32.to_le_bytes());
     b.extend_from_slice(&5u64.to_le_bytes());
     b.extend_from_slice(b"llama");
-    let name = b"cls.output.weight";
     b.extend_from_slice(&(name.len() as u64).to_le_bytes());
-    b.extend_from_slice(name);
+    b.extend_from_slice(name.as_bytes());
     b.extend_from_slice(&2u32.to_le_bytes()); // n_dims
     b.extend_from_slice(&1u64.to_le_bytes());
     b.extend_from_slice(&1u64.to_le_bytes());
@@ -1933,7 +1943,7 @@ async fn chat_rejects_reranker_and_decision_models() {
     let dir = std::env::temp_dir().join(format!("ocak-non-chat-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    tiny_gguf_reranker(&dir.join("reranker.gguf"));
+    tiny_gguf_tensor(&dir.join("reranker.gguf"), "cls.output.weight");
     tiny_gguf_kv_str(&dir.join("decider.gguf"), "llama.decision.type", "d1");
     tiny_gguf(&dir.join("tiny.gguf"));
     let app = build_router(AppState::new(ServerConfig {

@@ -441,6 +441,15 @@ impl Tokenizer {
     pub fn add_eos(&self) -> bool {
         self.add_eos
     }
+    /// The first `max` of ready tokens. An end mark (EOS or SEP) stays the last one.
+    pub fn cut_tokens(&self, tokens: &[u32], max: usize) -> Vec<u32> {
+        if tokens.len() <= max {
+            return tokens.to_vec();
+        }
+        let end = tokens.last().copied().filter(|&t| self.eos == Some(t) || self.sep == Some(t));
+        let kept = &tokens[..max - usize::from(end.is_some())];
+        kept.iter().copied().chain(end).collect()
+    }
     /// The tokens a text encoder reads for one text, or for a pair (a query and a document), and where the second
     /// text starts. At most `max`: the end of the longer text is dropped.
     pub fn encode_for_encoder(&self, a: &str, b: Option<&str>, max: usize) -> (Vec<u32>, usize) {
