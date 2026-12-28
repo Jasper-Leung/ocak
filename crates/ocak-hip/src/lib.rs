@@ -106,7 +106,7 @@ mod tests {
                     blk[26..28].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
                 }
             }
-            GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => {
+            GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => {
                 for blk in v.chunks_exact_mut(bb) {
                     blk[0..2].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
                 }
@@ -288,6 +288,7 @@ mod tests {
             (GgmlType::F16, HipWType::F16),
             (GgmlType::BF16, HipWType::BF16),
             (GgmlType::NVFP4, HipWType::NVFP4),
+            (GgmlType::Q2_0, HipWType::Q2_0),
             (GgmlType::Q4_0, HipWType::Q4_0),
             (GgmlType::Q4_1, HipWType::Q4_1),
             (GgmlType::Q5_0, HipWType::Q5_0),
@@ -518,6 +519,7 @@ mod tests {
         // 1) Embed Q4K + Q6K + IQ3S + IQ4NL + IQ4XS
         let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).unwrap();
         for (ty, hty) in [
+            (GgmlType::Q2_0, HipWType::Q2_0),
             (GgmlType::Q4K, HipWType::Q4K),
             (GgmlType::Q6K, HipWType::Q6K),
             (GgmlType::IQ3S, HipWType::IQ3S),
@@ -1298,6 +1300,7 @@ mod tests {
             (GgmlType::Q4K, HipWType::Q4K),
             (GgmlType::Q6K, HipWType::Q6K),
             (GgmlType::Q8_0, HipWType::Q8_0),
+            (GgmlType::Q2_0, HipWType::Q2_0),
         ] {
             let (k, m, n_groups) = (256usize, 40usize, 4usize);
             let slice_bytes = ty.row_bytes(k).unwrap() * m;

@@ -363,6 +363,11 @@ __device__ __forceinline__ float dequant_elem(
         u8 q = row[b + 8u + (l & 15u)];
         u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
         return (float)(nib | (((qh >> l) & 1u) << 4)) * f16at_u8(row, b) + f16at_u8(row, b + 2u);
+    } else if (wtype == 25u) {
+        // Q2_0: 18 bytes / 64
+        u32 b = (col >> 6) * 18u, l = col & 63u;
+        u32 q = (row[b + 2u + (l >> 2)] >> (2u * (l & 3u))) & 3u;
+        return f16at_u8(row, b) * (float)((i32)q - 1);
     } else {
         // PTQ1_0 (wtype == 23): 28 bytes / 128 (qs[24] + qh[2] + f16 d)
         static const u8 POW3[5] = {1u, 3u, 9u, 27u, 81u};
