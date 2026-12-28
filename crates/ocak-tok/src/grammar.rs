@@ -1,24 +1,29 @@
 use crate::tokenizer::Tokenizer;
 
-/// Enforces a token budget inside `<think>...</think>` blocks.
+/// Enforces a token budget inside `<think>...</think>` blocks. The opening tag may take several tokens; the first
+/// closing token ends the block, and a forced close writes them all.
 pub struct ThinkingGovernor {
-    think_open: u32,
-    think_close: u32,
+    think_open: Vec<u32>,
+    think_close: Vec<u32>,
     max_tokens: usize,
     in_thinking: bool,
+    /// Tokens of `think_open` seen so far.
+    opened: usize,
     used: usize,
-    forced_done: bool,
+    /// Tokens of `think_close` already written; 0 when no forced close is under way.
+    forced: usize,
 }
 
 impl ThinkingGovernor {
-    pub fn new(think_open: u32, think_close: u32, max_reasoning_tokens: usize) -> Self {
+    pub fn new(think_open: Vec<u32>, think_close: Vec<u32>, max_reasoning_tokens: usize) -> Self {
         Self {
             think_open,
             think_close,
             max_tokens: max_reasoning_tokens,
             in_thinking: false,
+            opened: 0,
             used: 0,
-            forced_done: false,
+            forced: 0,
         }
     }
 
@@ -30,24 +35,33 @@ impl ThinkingGovernor {
     }
 
     pub fn observe(&mut self, tok: u32) {
-        if tok == self.think_open {
+        if self.forced_next() == Some(tok) {
+            self.in_thinking = false;
+            self.opened = 0;
+            self.forced = (self.forced + 1) % self.think_close.len();
+            return;
+        }
+        if tok != self.think_open[self.opened] {
+            self.opened = 0;
+        }
+        if tok == self.think_open[self.opened] {
+            self.opened += 1;
+        }
+        if self.opened == self.think_open.len() {
             self.in_thinking = true;
+            self.opened = 0;
             self.used = 0;
-            self.forced_done = false;
-        } else if tok == self.think_close {
+        } else if tok == self.think_close[0] {
             self.in_thinking = false;
         } else if self.in_thinking {
             self.used += 1;
         }
     }
 
-    pub fn forced_next(&mut self) -> Option<u32> {
-        if self.in_thinking && self.max_tokens > 0 && self.used >= self.max_tokens && !self.forced_done {
-            self.forced_done = true;
-            self.in_thinking = false;
-            return Some(self.think_close);
-        }
-        None
+    /// The token that must come next. Only `observe` moves on: with drafts the same position is asked for twice.
+    pub fn forced_next(&self) -> Option<u32> {
+        let limit = self.in_thinking && self.max_tokens > 0 && self.used >= self.max_tokens;
+        (limit || self.forced > 0).then(|| self.think_close[self.forced])
     }
 
     pub fn in_thinking(&self) -> bool {

@@ -672,25 +672,43 @@ fn log_probabilities_come_with_the_tokens() {
 /// The limit ends a reasoning block with the model's own tag, on the single-request path and in a slot.
 #[test]
 fn reasoning_limit_closes_the_block() {
-    const OPEN: usize = 40;
-    const CLOSE: usize = 41;
+    const FIRST: usize = 40;
     const LIMIT: usize = 3;
-    for (open, close) in [("<think>", "</think>"), ("<|channel>", "<channel|>")] {
+    let tags: [(&[&str], &[&str]); 4] = [
+        (&["<think>"], &["</think>"]),
+        (&["<|channel>"], &["<channel|>"]),
+        (&["[THINK]"], &["[/THINK]"]),
+        (
+            &["<|channel|>", "analysis", "<|message|>"],
+            &["<|end|>", "<|start|>", "assistant", "<|channel|>", "final", "<|message|>"],
+        ),
+    ];
+    for (open, close) in tags {
         let mut toks = Model::tiny().tokens();
-        (toks[OPEN], toks[CLOSE]) = (open.into(), close.into());
-        let types = (0..toks.len()).map(|i| if i == OPEN || i == CLOSE { 4 } else { 1 }).collect();
+        let mut types = vec![1; toks.len()];
+        let mut names: Vec<&str> = Vec::new();
+        for &t in open.iter().chain(close) {
+            if !names.contains(&t) {
+                (toks[FIRST + names.len()], types[FIRST + names.len()]) = (t.into(), 4);
+                names.push(t);
+            }
+        }
+        // With this one `<|end|>` ends a gpt-oss message, not the reply.
+        toks[FIRST + names.len()] = "<|return|>".into();
+        let close_ids = close.iter().map(|t| (FIRST + names.iter().position(|n| n == t).unwrap()) as u32);
+        let open = open.concat();
         let m = Model::tiny()
             .set("tokenizer.ggml.tokens", Kv::Strs(toks))
             .set("tokenizer.ggml.token_type", Kv::Ints(types));
         let (mut e, req) = lone_request(m, BackendKind::CpuAvx2);
         let free = GenRequest {
             prompt: format!("{open}abc").into(),
-            max_tokens: 2 * LIMIT,
+            max_tokens: LIMIT + close.len() + 2,
             ..req
         };
         let mut want = e.generate(&free, |_, _| true).unwrap().tokens;
         want.truncate(LIMIT);
-        want.push(CLOSE as u32);
+        want.extend(close_ids);
         // JSON starts after the block, so it changes nothing inside.
         for json_mode in [false, true] {
             let req = GenRequest {

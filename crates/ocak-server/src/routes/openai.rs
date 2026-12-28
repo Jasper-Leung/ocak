@@ -522,7 +522,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         json_mode,
         json_schema,
         logprobs,
-        thinking: req.reasoning_max_tokens.map(|m| ThinkingCfg { max_tokens: m }),
+        thinking: req
+            .reasoning_max_tokens
+            .filter(|_| tools::reasoning_limit_applies(dialect, has_tools))
+            .map(|m| ThinkingCfg { max_tokens: m }),
         images,
     };
 

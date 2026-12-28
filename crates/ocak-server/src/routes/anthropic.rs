@@ -229,7 +229,9 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
         json_mode: strict_schema.is_some(),
         json_schema: strict_schema,
         logprobs: None,
-        thinking: think_budget.map(|m| ThinkingCfg { max_tokens: m }),
+        thinking: think_budget
+            .filter(|_| tools::reasoning_limit_applies(dialect, has_tools))
+            .map(|m| ThinkingCfg { max_tokens: m }),
         images,
     };
     let msg_id = format!("msg_{}", Uuid::new_v4().simple());
