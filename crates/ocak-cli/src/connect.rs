@@ -70,6 +70,25 @@ fn is_chat(id: &str, arch: &str) -> bool {
         && !ocak_gguf::catalog::is_speech_model(id, arch)
 }
 
+/// A model from `/v1/models`: chat models only. When the server lists `ocak.modalities`, the model must accept text
+/// (rerankers, decision models, speech, TTS and embeddings do not); an older server without that field falls back to
+/// the id and architecture filter.
+fn server_chat(m: &Value) -> bool {
+    let id = m["id"].as_str().unwrap_or("");
+    let arch = m["ocak"]["arch"].as_str().unwrap_or("");
+    if !is_chat(id, arch) {
+        return false;
+    }
+    m["ocak"]["modalities"]
+        .as_array()
+        .is_none_or(|l| l.is_empty() || l.iter().any(|x| x == "text"))
+}
+
+/// A local catalog entry that can chat: not a companion file, reranker or decision model, and passes `is_chat`.
+fn is_chat_entry(e: &ocak_gguf::catalog::CatalogEntry) -> bool {
+    !e.is_mmproj && !e.is_reranker && !e.is_decision && is_chat(&e.id, &e.arch)
+}
+
 fn base_url(addr: &str) -> String {
     let a = addr.trim().trim_end_matches('/');
     if a.starts_with("http://") || a.starts_with("https://") {
@@ -106,7 +125,7 @@ fn server_models(base: &str, key: &Option<String>) -> Result<Option<Vec<Model>>>
             a.iter()
                 .filter_map(|m| {
                     let id = m["id"].as_str()?;
-                    is_chat(id, m["ocak"]["arch"].as_str().unwrap_or("")).then(|| Model {
+                    server_chat(m).then(|| Model {
                         id: id.to_string(),
                         max_ctx: m["ocak"]["max_ctx"].as_u64(),
                     })
@@ -120,7 +139,7 @@ fn server_models(base: &str, key: &Option<String>) -> Result<Option<Vec<Model>>>
 fn local_models(dir: &Path) -> Vec<Model> {
     ocak_gguf::catalog::scan(&[dir.to_path_buf()])
         .into_iter()
-        .filter(|e| !e.is_mmproj && is_chat(&e.id, &e.arch))
+        .filter(is_chat_entry)
         .map(|e| Model { id: e.id, max_ctx: None })
         .collect()
 }
@@ -650,6 +669,57 @@ mod tests {
         assert!(!is_chat("nomic-embed-text-v1.5", "nomic-bert"));
         assert!(!is_chat("qwen3-reranker-0.6b", "qwen3"));
         assert!(is_chat("RVN-IQ2_S-mtp", "qwen35"));
+    }
+
+    fn server_model(id: &str, arch: &str, modalities: Option<Value>) -> Value {
+        let mut m = json!({"id": id, "ocak": {"arch": arch}});
+        if let Some(v) = modalities {
+            m["ocak"]["modalities"] = v;
+        }
+        m
+    }
+
+    fn entry(id: &str, arch: &str) -> ocak_gguf::catalog::CatalogEntry {
+        ocak_gguf::catalog::CatalogEntry {
+            id: id.into(),
+            path: PathBuf::new(),
+            size_bytes: 0,
+            arch: arch.into(),
+            quant_summary: String::new(),
+            n_layers: 0,
+            n_ctx_train: 0,
+            sha256: None,
+            is_mmproj: false,
+            is_reranker: false,
+            is_decision: false,
+        }
+    }
+
+    #[test]
+    fn server_models_without_text_modality_are_not_chat_models() {
+        assert!(server_chat(&server_model("Qwen3-4B", "qwen3", Some(json!(["text", "image"])))));
+        assert!(
+            server_chat(&server_model("Qwen3-4B", "qwen3", None)),
+            "older server without modalities"
+        );
+        for mods in ["rerank", "decisions", "audio", "speech", "embedding"] {
+            assert!(!server_chat(&server_model("model", "llama", Some(json!([mods])))), "{mods}");
+        }
+        assert!(!server_chat(&server_model("Qwen3-ASR-1.7B", "qwen3a", None)));
+    }
+
+    #[test]
+    fn local_models_skip_companions_rerankers_and_decision_models() {
+        assert!(is_chat_entry(&entry("Qwen3-4B-Q4_K_M", "qwen3")));
+        let mut r = entry("bge-scorer", "llama");
+        r.is_reranker = true;
+        assert!(!is_chat_entry(&r));
+        let mut d = entry("decider", "llama");
+        d.is_decision = true;
+        assert!(!is_chat_entry(&d));
+        let mut m = entry("mmproj-x", "clip");
+        m.is_mmproj = true;
+        assert!(!is_chat_entry(&m));
     }
 
     #[test]
