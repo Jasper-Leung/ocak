@@ -265,6 +265,92 @@ mod tests {
     }
 
     #[test]
+    fn hip_qmvid_row_packed_matches_legacy_bitwise() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        if ctx.info.warp_size != 32 {
+            return;
+        }
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).unwrap();
+        let count = 4u32;
+        for (gty, hty) in [(GgmlType::IQ3S, HipWType::IQ3S), (GgmlType::IQ3XXS, HipWType::IQ3XXS)] {
+            for (k, m) in [(512usize, 40usize), (2048usize, 40usize)] {
+                let mut rng = Lcg(0x51ed + k as u64 + m as u64);
+                let w = rand_weights(gty, k, m, &mut rng);
+                let slice_bytes = gty.row_bytes(k).unwrap() * m;
+                assert_eq!(w.len(), slice_bytes);
+                let bw = ctx.buffer_from_slice(&w).unwrap();
+                let x: Vec<f32> = (0..count as usize * k).map(|_| rng.f()).collect();
+                let bx = ctx.buffer_from_slice(&x).unwrap();
+                let bxq = ctx.alloc_buffer(count as usize * k).unwrap();
+                let bxsc = ctx.alloc_buffer((count as usize * k / 32) * 16).unwrap();
+                let bids = ctx.buffer_from_slice(&vec![0u32; count as usize]).unwrap();
+                let y_new = ctx.alloc_buffer(count as usize * m * 4).unwrap();
+                let y_legacy = ctx.alloc_buffer(count as usize * m * 4).unwrap();
+                kernels
+                    .quant_q8(&stream, &bx, &bxq, &bxsc, (count as usize * k / 32) as u32)
+                    .unwrap();
+                assert!(moe
+                    .qmv_id_q8_batch(
+                        &stream,
+                        hty,
+                        &bw,
+                        &bxq,
+                        &bxsc,
+                        &iq_tbl,
+                        &bids,
+                        0,
+                        count,
+                        &y_new,
+                        0,
+                        k as u32,
+                        m as u32,
+                        slice_bytes as u64,
+                        (k / 32) as u32,
+                    )
+                    .unwrap());
+                assert!(moe
+                    .qmv_id_q8_batch_legacy_rows(
+                        &stream,
+                        hty,
+                        &bw,
+                        &bxq,
+                        &bxsc,
+                        &iq_tbl,
+                        &bids,
+                        0,
+                        count,
+                        &y_legacy,
+                        0,
+                        k as u32,
+                        m as u32,
+                        slice_bytes as u64,
+                        (k / 32) as u32,
+                        true,
+                    )
+                    .unwrap());
+                stream.synchronize().unwrap();
+                let mut a = vec![0f32; count as usize * m];
+                let mut b = vec![0f32; count as usize * m];
+                y_new.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+                y_legacy.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+                for i in 0..a.len() {
+                    assert!(a[i].is_finite(), "{hty:?} k={k} m={m} non-finite at {i}: {}", a[i]);
+                    assert_eq!(
+                        a[i].to_bits(),
+                        b[i].to_bits(),
+                        "{hty:?} k={k} m={m} at {i}: row-packed {} vs legacy {}",
+                        a[i],
+                        b[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wave32_sum_reduces_every_lane_identically() {
         let Some((_g, ctx)) = try_ctx() else { return };
         if ctx.info.warp_size != 32 {
@@ -1728,6 +1814,27 @@ mod tests {
                     )
                     .unwrap();
                 };
+                let run_legacy = || {
+                    moe.qmv_id_q8_batch_legacy_rows(
+                        &stream,
+                        hty,
+                        &bw,
+                        &bxq,
+                        &bxsc,
+                        &iq_tbl,
+                        &bids,
+                        0,
+                        count,
+                        &by,
+                        0,
+                        k as u32,
+                        m as u32,
+                        slice_bytes as u64,
+                        (k / 32) as u32,
+                        true,
+                    )
+                    .unwrap();
+                };
                 for _ in 0..warmup {
                     run();
                 }
@@ -1746,6 +1853,29 @@ mod tests {
                     let ms = ev1.elapsed_ms(&ev0).unwrap();
                     times.push(ms * 1000.0 / iters as f32);
                 }
+                let legacy_median = if matches!(hty, HipWType::IQ3S | HipWType::IQ3XXS) {
+                    for _ in 0..warmup {
+                        run_legacy();
+                    }
+                    stream.synchronize().unwrap();
+                    let mut ltimes = Vec::with_capacity(trials);
+                    for _ in 0..trials {
+                        let ev0 = ctx.create_event(true).unwrap();
+                        let ev1 = ctx.create_event(true).unwrap();
+                        ev0.record(&stream).unwrap();
+                        for _ in 0..iters {
+                            run_legacy();
+                        }
+                        ev1.record(&stream).unwrap();
+                        ev1.synchronize().unwrap();
+                        let ms = ev1.elapsed_ms(&ev0).unwrap();
+                        ltimes.push(ms * 1000.0 / iters as f32);
+                    }
+                    ltimes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    Some(ltimes[ltimes.len() / 2])
+                } else {
+                    None
+                };
                 // verify output not optimized away
                 let mut out = vec![0f32; count as usize * m];
                 by.download(bytemuck::cast_slice_mut(&mut out)).unwrap();
@@ -1755,8 +1885,12 @@ mod tests {
                 sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 let median = sorted[sorted.len() / 2];
                 let min = sorted[0];
+                let legacy_note = match legacy_median {
+                    Some(v) => format!(" legacy_median={v:.1}"),
+                    None => String::new(),
+                };
                 eprintln!(
-                    "hip_qwen4_decode_bench {hty:?} k={k} m={m} count={count}: trials={times:?} median={median:.1} min={min:.1} us/call (checksum={checksum:.3})"
+                    "hip_qwen4_decode_bench {hty:?} k={k} m={m} count={count}: trials={times:?} median={median:.1} min={min:.1}{legacy_note} us/call (checksum={checksum:.3})"
                 );
             }
         }

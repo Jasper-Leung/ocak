@@ -1814,7 +1814,7 @@ extern "C" __global__ __launch_bounds__(512)
 void qmvid_q8_iq3_xxs_b32(
     const u8* __restrict__ w, const u32x4* __restrict__ xq4, const f32x4* __restrict__ xsc,
     float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ ids,
-    u32 slot_base, u32 y_off, u32 k, u32 m, u32 row_bytes, u64 slice_bytes, u32 x_stride_blk
+    u32 slot_base, u32 y_off, u32 k, u32 m, u32 row_bytes, u64 slice_bytes, u32 x_stride_blk, u32 legacy_rows
 ) {
     __shared__ u32 stab[896];
     u32 tid = threadIdx.x;
@@ -1825,7 +1825,7 @@ void qmvid_q8_iq3_xxs_b32(
     u32 kblocks = k >> 5;
     float acc = 0.0f;
     u32 row;
-    if (kblocks <= 16u) {
+    if (kblocks <= 16u && legacy_rows == 0u) {
         // k <= 512: pack two rows into one 32-lane warp (16 lanes/row). The 16-lane
         // butterfly lane-0 result is bitwise-identical to the original 32-lane tree
         // with the upper half contributing zero.
@@ -1908,7 +1908,7 @@ extern "C" __global__ __launch_bounds__(512)
 void qmvid_q8_iq3_s_b32(
     const u8* __restrict__ w, const u32x4* __restrict__ xq4, const f32x4* __restrict__ xsc,
     float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ ids,
-    u32 slot_base, u32 y_off, u32 k, u32 m, u32 row_bytes, u64 slice_bytes, u32 x_stride_blk
+    u32 slot_base, u32 y_off, u32 k, u32 m, u32 row_bytes, u64 slice_bytes, u32 x_stride_blk, u32 legacy_rows
 ) {
     __shared__ u32 stab[512];
     u32 tid = threadIdx.x;
@@ -1919,7 +1919,7 @@ void qmvid_q8_iq3_s_b32(
     u32 kblocks = k >> 5;
     float acc = 0.0f;
     u32 row;
-    if (kblocks <= 16u) {
+    if (kblocks <= 16u && legacy_rows == 0u) {
         u32 half = tid >> 4;
         u32 slane = tid & 15u;
         row = (blockIdx.x * 16u + threadIdx.y) * 2u + half;
@@ -5983,6 +5983,89 @@ impl HipMoeOps {
         slice_bytes: u64,
         x_stride_blk: u32,
     ) -> Result<bool, HipError> {
+        self.qmv_id_q8_batch_impl(
+            stream,
+            ty,
+            w,
+            xq,
+            xsc,
+            tbl,
+            ids,
+            slot_base,
+            count,
+            y,
+            y_off,
+            k,
+            m,
+            slice_bytes,
+            x_stride_blk,
+            false,
+        )
+    }
+
+    /// Test/A-B entry: `legacy_rows` forces the original 32-lane-per-row geometry for IQ3_S/IQ3_XXS
+    /// even when `k <= 512` (the row-packed path is used otherwise).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qmv_id_q8_batch_legacy_rows(
+        &self,
+        stream: &HipStream,
+        ty: HipWType,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        tbl: &HipBuffer,
+        ids: &HipBuffer,
+        slot_base: u32,
+        count: u32,
+        y: &HipBuffer,
+        y_off: u32,
+        k: u32,
+        m: u32,
+        slice_bytes: u64,
+        x_stride_blk: u32,
+        legacy_rows: bool,
+    ) -> Result<bool, HipError> {
+        self.qmv_id_q8_batch_impl(
+            stream,
+            ty,
+            w,
+            xq,
+            xsc,
+            tbl,
+            ids,
+            slot_base,
+            count,
+            y,
+            y_off,
+            k,
+            m,
+            slice_bytes,
+            x_stride_blk,
+            legacy_rows,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qmv_id_q8_batch_impl(
+        &self,
+        stream: &HipStream,
+        ty: HipWType,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        tbl: &HipBuffer,
+        ids: &HipBuffer,
+        slot_base: u32,
+        count: u32,
+        y: &HipBuffer,
+        y_off: u32,
+        k: u32,
+        m: u32,
+        slice_bytes: u64,
+        x_stride_blk: u32,
+        legacy_rows: bool,
+    ) -> Result<bool, HipError> {
         let func = match ty {
             HipWType::NVFP4 => &self.qmvid_q8_nvfp4,
             HipWType::IQ3XXS => &self.qmvid_q8_iq3_xxs,
@@ -6010,6 +6093,57 @@ impl HipMoeOps {
         let mut rb = ty.row_bytes(k);
         let mut sb = slice_bytes;
         let mut xsb = x_stride_blk;
+        if ty == HipWType::IQ3S && k.is_multiple_of(32) && slice_bytes.is_multiple_of(4) {
+            let grid_x = if k <= 512 && !legacy_rows { m.div_ceil(32) } else { m.div_ceil(16) };
+            let mut legacy = u32::from(legacy_rows);
+            let mut params: [*mut c_void; 14] = [
+                &mut wp as *mut _ as *mut c_void,
+                &mut xqp as *mut _ as *mut c_void,
+                &mut xsp as *mut _ as *mut c_void,
+                &mut yp as *mut _ as *mut c_void,
+                &mut tp as *mut _ as *mut c_void,
+                &mut ip as *mut _ as *mut c_void,
+                &mut sl as *mut _ as *mut c_void,
+                &mut yo as *mut _ as *mut c_void,
+                &mut km as *mut _ as *mut c_void,
+                &mut mm as *mut _ as *mut c_void,
+                &mut rb as *mut _ as *mut c_void,
+                &mut sb as *mut _ as *mut c_void,
+                &mut xsb as *mut _ as *mut c_void,
+                &mut legacy as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.qmvid_q8_iq3_s_b32
+                    .launch(stream, (grid_x, count, 1), (32, 16, 1), 0, &mut params)
+            }
+            .map(|_| true);
+        }
+        if ty == HipWType::IQ3XXS && k.is_multiple_of(32) && slice_bytes.is_multiple_of(4) {
+            // 32-weight block decoder with the table in LDS (16 rows per workgroup).
+            let grid_x = if k <= 512 && !legacy_rows { m.div_ceil(32) } else { m.div_ceil(16) };
+            let mut legacy = u32::from(legacy_rows);
+            let mut params: [*mut c_void; 14] = [
+                &mut wp as *mut _ as *mut c_void,
+                &mut xqp as *mut _ as *mut c_void,
+                &mut xsp as *mut _ as *mut c_void,
+                &mut yp as *mut _ as *mut c_void,
+                &mut tp as *mut _ as *mut c_void,
+                &mut ip as *mut _ as *mut c_void,
+                &mut sl as *mut _ as *mut c_void,
+                &mut yo as *mut _ as *mut c_void,
+                &mut km as *mut _ as *mut c_void,
+                &mut mm as *mut _ as *mut c_void,
+                &mut rb as *mut _ as *mut c_void,
+                &mut sb as *mut _ as *mut c_void,
+                &mut xsb as *mut _ as *mut c_void,
+                &mut legacy as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.qmvid_q8_iq3_xxs_b32
+                    .launch(stream, (grid_x, count, 1), (32, 16, 1), 0, &mut params)
+            }
+            .map(|_| true);
+        }
         let mut params: [*mut c_void; 13] = [
             &mut wp as *mut _ as *mut c_void,
             &mut xqp as *mut _ as *mut c_void,
@@ -6040,23 +6174,6 @@ impl HipMoeOps {
                 &self.qmvid_q8_q8_0_b32
             };
             return unsafe { f.launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params) }.map(|_| true);
-        }
-        if ty == HipWType::IQ3S && k.is_multiple_of(32) && slice_bytes.is_multiple_of(4) {
-            let grid_x = if k <= 512 { m.div_ceil(32) } else { m.div_ceil(16) };
-            return unsafe {
-                self.qmvid_q8_iq3_s_b32
-                    .launch(stream, (grid_x, count, 1), (32, 16, 1), 0, &mut params)
-            }
-            .map(|_| true);
-        }
-        if ty == HipWType::IQ3XXS && k.is_multiple_of(32) && slice_bytes.is_multiple_of(4) {
-            // 32-weight block decoder with the table in LDS (16 rows per workgroup).
-            let grid_x = if k <= 512 { m.div_ceil(32) } else { m.div_ceil(16) };
-            return unsafe {
-                self.qmvid_q8_iq3_xxs_b32
-                    .launch(stream, (grid_x, count, 1), (32, 16, 1), 0, &mut params)
-            }
-            .map(|_| true);
         }
         if ty == HipWType::Q4K && k.is_multiple_of(256) && slice_bytes.is_multiple_of(4) {
             return unsafe {
