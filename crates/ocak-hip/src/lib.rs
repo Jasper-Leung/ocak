@@ -534,7 +534,16 @@ mod tests {
                 .qmv(HipWType::Q8_0, &stream, &bw, &bx, &bxq, &bxsc, &y_ref, k as u32, m as u32, 1)
                 .unwrap();
             let handled = moe
-                .qmv1_q8_0_subwarp(&stream, &bw, &bxq, &bxsc, &y_sw, k as u32, m as u32, HipWType::Q8_0.row_bytes(k as u32))
+                .qmv1_q8_0_subwarp(
+                    &stream,
+                    &bw,
+                    &bxq,
+                    &bxsc,
+                    &y_sw,
+                    k as u32,
+                    m as u32,
+                    HipWType::Q8_0.row_bytes(k as u32),
+                )
                 .unwrap();
             assert!(handled, "k={k} should use the subwarp kernel");
             stream.synchronize().unwrap();
@@ -678,13 +687,7 @@ mod tests {
             a.download(bytemuck::cast_slice_mut(&mut va)).unwrap();
             b.download(bytemuck::cast_slice_mut(&mut vb)).unwrap();
             for i in 0..len {
-                assert_eq!(
-                    va[i].to_bits(),
-                    vb[i].to_bits(),
-                    "{label}[{i}]: generic {} fused {}",
-                    va[i],
-                    vb[i]
-                );
+                assert_eq!(va[i].to_bits(), vb[i].to_bits(), "{label}[{i}]: generic {} fused {}", va[i], vb[i]);
             }
         }
     }
@@ -715,9 +718,7 @@ mod tests {
         kernels
             .qmv(HipWType::Q8_0, &stream, &bwd, &bx, &bxq, &bxsc, &y_ref, k as u32, m as u32, 1)
             .unwrap();
-        kernels
-            .dot_sig(&stream, &bdx, &bdw, &sg_ref, ne as u32, 1)
-            .unwrap();
+        kernels.dot_sig(&stream, &bdx, &bdw, &sg_ref, ne as u32, 1).unwrap();
         let handled = moe
             .qwen4_sh_down_dotsig(
                 &stream,
@@ -779,32 +780,24 @@ mod tests {
             ctx.alloc_buffer(ch * 4).unwrap(),
         );
         let eps = 1e-6f32;
-        qops.rms_norm_groups(&stream, &bx0, &bw0, &y0r, n as u32, streams as u32, eps).unwrap();
-        qops.rms_norm_groups(&stream, &x1b, &bw1, &y1r, n as u32, streams as u32, eps).unwrap();
+        qops.rms_norm_groups(&stream, &bx0, &bw0, &y0r, n as u32, streams as u32, eps)
+            .unwrap();
+        qops.rms_norm_groups(&stream, &x1b, &bw1, &y1r, n as u32, streams as u32, eps)
+            .unwrap();
         qops.ple_gate(&stream, &y0r, &y1r, &bval, &gr, n as u32, streams as u32).unwrap();
-        qops.rms_norm_groups(&stream, &gr, &bwn, &nr, n as u32, streams as u32, eps).unwrap();
+        qops.rms_norm_groups(&stream, &gr, &bwn, &nr, n as u32, streams as u32, eps)
+            .unwrap();
         qops.rms_norm_groups2(&stream, &bx0, &bw0, &y0s, &x1b, &bw1, &y1s, n as u32, streams as u32, eps)
             .unwrap();
         qops.ple_gate_norm(&stream, &y0s, &y1s, &bval, &bwn, &gs, &ns, n as u32, streams as u32, eps)
             .unwrap();
         stream.synchronize().unwrap();
-        for (label, a, b) in [
-            ("keyn", &y0r, &y0s),
-            ("qn", &y1r, &y1s),
-            ("gated", &gr, &gs),
-            ("nrm", &nr, &ns),
-        ] {
+        for (label, a, b) in [("keyn", &y0r, &y0s), ("qn", &y1r, &y1s), ("gated", &gr, &gs), ("nrm", &nr, &ns)] {
             let (mut va, mut vb) = (vec![0f32; ch], vec![0f32; ch]);
             a.download(bytemuck::cast_slice_mut(&mut va)).unwrap();
             b.download(bytemuck::cast_slice_mut(&mut vb)).unwrap();
             for i in 0..ch {
-                assert_eq!(
-                    va[i].to_bits(),
-                    vb[i].to_bits(),
-                    "{label}[{i}]: unfused {} fused {}",
-                    va[i],
-                    vb[i]
-                );
+                assert_eq!(va[i].to_bits(), vb[i].to_bits(), "{label}[{i}]: unfused {} fused {}", va[i], vb[i]);
             }
         }
     }
@@ -1147,13 +1140,37 @@ mod tests {
         let b_o_step = ctx.alloc_buffer(batch * nvh * hd * 4).unwrap();
         let b_o_chunk = ctx.alloc_buffer(batch * nvh * hd * 4).unwrap();
         hops.deltanet_step_ab(
-            &stream, &b_qkv, &b_al, &b_bt, &b_dt, &b_sa, &b_st_step, &b_o_step,
-            nkh as u32, nvh as u32, hd as u32, 1e-6, batch as u32, nvh as u32,
+            &stream,
+            &b_qkv,
+            &b_al,
+            &b_bt,
+            &b_dt,
+            &b_sa,
+            &b_st_step,
+            &b_o_step,
+            nkh as u32,
+            nvh as u32,
+            hd as u32,
+            1e-6,
+            batch as u32,
+            nvh as u32,
         )
         .unwrap();
         hops.deltanet_chunk(
-            &stream, &b_qkv, &b_al, &b_bt, &b_dt, &b_sa, &b_st_chunk, &b_o_chunk,
-            nkh as u32, nvh as u32, hd as u32, 1e-6, batch as u32, nvh as u32,
+            &stream,
+            &b_qkv,
+            &b_al,
+            &b_bt,
+            &b_dt,
+            &b_sa,
+            &b_st_chunk,
+            &b_o_chunk,
+            nkh as u32,
+            nvh as u32,
+            hd as u32,
+            1e-6,
+            batch as u32,
+            nvh as u32,
         )
         .unwrap();
         stream.synchronize().unwrap();
@@ -1213,10 +1230,40 @@ mod tests {
             let b_st2 = ctx.buffer_from_slice(&st0).unwrap();
             let b_o1 = ctx.alloc_buffer(batch * nvh * hd * 4).unwrap();
             let b_o2 = ctx.alloc_buffer(batch * nvh * hd * 4).unwrap();
-            hops.deltanet_step_ab(&stream, &b_qkv, &b_al, &b_bt, &b_dt, &b_sa, &b_st1, &b_o1, nkh as u32, nvh as u32, hd as u32, 1e-6, batch as u32, nvh as u32)
-                .unwrap();
-            hops.deltanet_chunk(&stream, &b_qkv, &b_al, &b_bt, &b_dt, &b_sa, &b_st2, &b_o2, nkh as u32, nvh as u32, hd as u32, 1e-6, batch as u32, nvh as u32)
-                .unwrap();
+            hops.deltanet_step_ab(
+                &stream,
+                &b_qkv,
+                &b_al,
+                &b_bt,
+                &b_dt,
+                &b_sa,
+                &b_st1,
+                &b_o1,
+                nkh as u32,
+                nvh as u32,
+                hd as u32,
+                1e-6,
+                batch as u32,
+                nvh as u32,
+            )
+            .unwrap();
+            hops.deltanet_chunk(
+                &stream,
+                &b_qkv,
+                &b_al,
+                &b_bt,
+                &b_dt,
+                &b_sa,
+                &b_st2,
+                &b_o2,
+                nkh as u32,
+                nvh as u32,
+                hd as u32,
+                1e-6,
+                batch as u32,
+                nvh as u32,
+            )
+            .unwrap();
             stream.synchronize().unwrap();
             let (mut o1, mut o2) = (vec![0f32; batch * nvh * hd], vec![0f32; batch * nvh * hd]);
             b_o1.download(bytemuck::cast_slice_mut(&mut o1)).unwrap();
@@ -1238,7 +1285,10 @@ mod tests {
                 let sc = s1[i].abs().max(s2[i].abs()).max(1e-3);
                 ms = ms.max(d / sc);
             }
-            eprintln!("[chunk-diag] {label}: out rel {mo:.6} at tok {}, state rel {ms:.6}", mi / (nvh * hd));
+            eprintln!(
+                "[chunk-diag] {label}: out rel {mo:.6} at tok {}, state rel {ms:.6}",
+                mi / (nvh * hd)
+            );
         }
     }
 
@@ -1260,16 +1310,44 @@ mod tests {
         let bv = ctx.buffer_from_slice(&v).unwrap();
         let bo = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
         let scale = 1.0 / (hd as f32).sqrt();
-        hops.qwen4_attn(&stream, &bq, &bk, &bv, &bo, None, nh as u32, nkv as u32, hd as u32, pos0 as u32, ntok as u32, scale, false)
-            .unwrap();
+        hops.qwen4_attn(
+            &stream,
+            &bq,
+            &bk,
+            &bv,
+            &bo,
+            None,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            pos0 as u32,
+            ntok as u32,
+            scale,
+            false,
+        )
+        .unwrap();
         stream.synchronize().unwrap();
         let mut o = vec![0f32; ntok * nh * hd];
         bo.download(bytemuck::cast_slice_mut(&mut o)).unwrap();
         // The graph-replay path: base position from a device buffer must be bit-identical.
         let bpos = ctx.buffer_from_slice(&[0u32, pos0 as u32, 0u32]).unwrap();
         let bo2 = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
-        hops.qwen4_attn(&stream, &bq, &bk, &bv, &bo2, Some(&bpos), nh as u32, nkv as u32, hd as u32, 0, ntok as u32, scale, false)
-            .unwrap();
+        hops.qwen4_attn(
+            &stream,
+            &bq,
+            &bk,
+            &bv,
+            &bo2,
+            Some(&bpos),
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            0,
+            ntok as u32,
+            scale,
+            false,
+        )
+        .unwrap();
         stream.synchronize().unwrap();
         let mut o2 = vec![0f32; ntok * nh * hd];
         bo2.download(bytemuck::cast_slice_mut(&mut o2)).unwrap();
@@ -1332,8 +1410,21 @@ mod tests {
             let scratch = ctx.alloc_buffer(ntok * nh * nsplits * (hd + 2) * 4).unwrap();
             let bo = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
             hops.qwen4_attn_split(
-                &stream, &bq, &bk, &bv, &bo, None, nh as u32, nkv as u32, hd as u32, pos0 as u32, ntok as u32,
-                scale, false, &scratch, nsplits as u32,
+                &stream,
+                &bq,
+                &bk,
+                &bv,
+                &bo,
+                None,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos0 as u32,
+                ntok as u32,
+                scale,
+                false,
+                &scratch,
+                nsplits as u32,
             )
             .unwrap();
             stream.synchronize().unwrap();
@@ -1353,8 +1444,21 @@ mod tests {
                 let bpos_t = ctx.buffer_from_slice(&[0u32, (pos0 + t) as u32, 0u32]).unwrap();
                 let bo_t = ctx.alloc_buffer(nh * hd * 4).unwrap();
                 hops.qwen4_attn_split(
-                    &stream, &bq_t, &bk, &bv, &bo_t, Some(&bpos_t), nh as u32, nkv as u32, hd as u32, 0, 1,
-                    scale, false, &scratch, nsplits as u32,
+                    &stream,
+                    &bq_t,
+                    &bk,
+                    &bv,
+                    &bo_t,
+                    Some(&bpos_t),
+                    nh as u32,
+                    nkv as u32,
+                    hd as u32,
+                    0,
+                    1,
+                    scale,
+                    false,
+                    &scratch,
+                    nsplits as u32,
                 )
                 .unwrap();
                 stream.synchronize().unwrap();
@@ -1380,14 +1484,38 @@ mod tests {
             hops.kv_store_q8(&stream, &bvq8, &bv, &bpos0, row_vals as u32, npos as u32).unwrap();
             let bo_ref = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
             hops.qwen4_attn(
-                &stream, &bq, &bkq8, &bvq8, &bo_ref, None, nh as u32, nkv as u32, hd as u32, pos0 as u32,
-                ntok as u32, scale, true,
+                &stream,
+                &bq,
+                &bkq8,
+                &bvq8,
+                &bo_ref,
+                None,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos0 as u32,
+                ntok as u32,
+                scale,
+                true,
             )
             .unwrap();
             let bo_q8 = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
             hops.qwen4_attn_split(
-                &stream, &bq, &bkq8, &bvq8, &bo_q8, None, nh as u32, nkv as u32, hd as u32, pos0 as u32,
-                ntok as u32, scale, true, &scratch, nsplits as u32,
+                &stream,
+                &bq,
+                &bkq8,
+                &bvq8,
+                &bo_q8,
+                None,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos0 as u32,
+                ntok as u32,
+                scale,
+                true,
+                &scratch,
+                nsplits as u32,
             )
             .unwrap();
             stream.synchronize().unwrap();
@@ -1429,14 +1557,38 @@ mod tests {
                 let run = || {
                     if splits > 1 {
                         hops.qwen4_attn_split(
-                            &stream, &bq, &bk, &bv, &bo, None, nh as u32, nkv as u32, hd as u32, pos0 as u32,
-                            ntok as u32, scale, false, &scratch, splits,
+                            &stream,
+                            &bq,
+                            &bk,
+                            &bv,
+                            &bo,
+                            None,
+                            nh as u32,
+                            nkv as u32,
+                            hd as u32,
+                            pos0 as u32,
+                            ntok as u32,
+                            scale,
+                            false,
+                            &scratch,
+                            splits,
                         )
                         .unwrap();
                     } else {
                         hops.qwen4_attn(
-                            &stream, &bq, &bk, &bv, &bo, None, nh as u32, nkv as u32, hd as u32, pos0 as u32,
-                            ntok as u32, scale, false,
+                            &stream,
+                            &bq,
+                            &bk,
+                            &bv,
+                            &bo,
+                            None,
+                            nh as u32,
+                            nkv as u32,
+                            hd as u32,
+                            pos0 as u32,
+                            ntok as u32,
+                            scale,
+                            false,
                         )
                         .unwrap();
                     }
@@ -1453,7 +1605,10 @@ mod tests {
                 e1.record(&stream).unwrap();
                 e1.synchronize().unwrap();
                 let ms = e1.elapsed_ms(&e0).unwrap();
-                eprintln!("qwen4_attn npos={npos} ntok={ntok} splits={splits}: {:.1} us/launch", ms * 1000.0 / n as f32);
+                eprintln!(
+                    "qwen4_attn npos={npos} ntok={ntok} splits={splits}: {:.1} us/launch",
+                    ms * 1000.0 / n as f32
+                );
             }
         }
     }
@@ -1511,8 +1666,22 @@ mod tests {
         }
         let bo = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
         let scale = 1.0 / (hd as f32).sqrt();
-        hops.qwen4_attn(&stream, &bq, &bkq8, &bvq8, &bo, None, nh as u32, nkv as u32, hd as u32, pos0 as u32, ntok as u32, scale, true)
-            .unwrap();
+        hops.qwen4_attn(
+            &stream,
+            &bq,
+            &bkq8,
+            &bvq8,
+            &bo,
+            None,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            pos0 as u32,
+            ntok as u32,
+            scale,
+            true,
+        )
+        .unwrap();
         stream.synchronize().unwrap();
         let mut o = vec![0f32; ntok * nh * hd];
         bo.download(bytemuck::cast_slice_mut(&mut o)).unwrap();
@@ -1533,11 +1702,12 @@ mod tests {
                 let ex: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect();
                 let sum: f32 = ex.iter().sum();
                 for d in 0..hd {
-                    let want: f32 = (0..n_p)
-                        .map(|p| ex[p] / sum * vdeq[p * row_vals + kvh * hd + d])
-                        .sum();
+                    let want: f32 = (0..n_p).map(|p| ex[p] / sum * vdeq[p * row_vals + kvh * hd + d]).sum();
                     let got = o[(t * nh + h) * hd + d];
-                    assert!((got - want).abs() < 2e-3 * (1.0 + want.abs()), "q8 attn t{t} h{h} d{d}: {got} vs {want}");
+                    assert!(
+                        (got - want).abs() < 2e-3 * (1.0 + want.abs()),
+                        "q8 attn t{t} h{h} d{d}: {got} vs {want}"
+                    );
                 }
             }
         }
@@ -1645,12 +1815,32 @@ mod tests {
         let bcnt = ctx.alloc_buffer(n_tokens * 4).unwrap();
         let wscale = 1.0f32 / (dim as f32).sqrt();
         moe.idx_score(
-            &stream, &bq, &bpool, &bscores, None, pos0 as u32, n_tokens as u32, kpool as u32, top as u32,
-            n_heads as u32, dim as u32, stride, wscale,
+            &stream,
+            &bq,
+            &bpool,
+            &bscores,
+            None,
+            pos0 as u32,
+            n_tokens as u32,
+            kpool as u32,
+            top as u32,
+            n_heads as u32,
+            dim as u32,
+            stride,
+            wscale,
         )
         .unwrap();
         moe.idx_topk(
-            &stream, &bscores, &bids, &bcnt, None, pos0 as u32, n_tokens as u32, kpool as u32, top as u32, stride,
+            &stream,
+            &bscores,
+            &bids,
+            &bcnt,
+            None,
+            pos0 as u32,
+            n_tokens as u32,
+            kpool as u32,
+            top as u32,
+            stride,
         )
         .unwrap();
         // Single-token graph-style pos_buf.
@@ -1660,20 +1850,51 @@ mod tests {
         let bids1 = ctx.alloc_buffer(top * 4).unwrap();
         let bcnt1 = ctx.alloc_buffer(4).unwrap();
         moe.idx_score(
-            &stream, &bq1, &bpool, &bscores1, Some(&bpos2), 0, 1, kpool as u32, top as u32,
-            n_heads as u32, dim as u32, stride, wscale,
+            &stream,
+            &bq1,
+            &bpool,
+            &bscores1,
+            Some(&bpos2),
+            0,
+            1,
+            kpool as u32,
+            top as u32,
+            n_heads as u32,
+            dim as u32,
+            stride,
+            wscale,
         )
         .unwrap();
         moe.idx_topk(
-            &stream, &bscores1, &bids1, &bcnt1, Some(&bpos2), 0, 1, kpool as u32, top as u32, stride,
+            &stream,
+            &bscores1,
+            &bids1,
+            &bcnt1,
+            Some(&bpos2),
+            0,
+            1,
+            kpool as u32,
+            top as u32,
+            stride,
         )
         .unwrap();
         // nv <= top: all visible blocks are emitted.
         let bpos3 = ctx.buffer_from_slice(&[0u32, (top * kpool - 1) as u32, 0u32]).unwrap();
         let bids3 = ctx.alloc_buffer(top * 4).unwrap();
         let bcnt3 = ctx.alloc_buffer(4).unwrap();
-        moe.idx_topk(&stream, &bscores1, &bids3, &bcnt3, Some(&bpos3), 0, 1, kpool as u32, top as u32, stride)
-            .unwrap();
+        moe.idx_topk(
+            &stream,
+            &bscores1,
+            &bids3,
+            &bcnt3,
+            Some(&bpos3),
+            0,
+            1,
+            kpool as u32,
+            top as u32,
+            stride,
+        )
+        .unwrap();
         stream.synchronize().unwrap();
 
         let mut ids = vec![0u32; n_tokens * top];
@@ -1696,9 +1917,7 @@ mod tests {
                 .map(|b| {
                     let mut s = 0.0f32;
                     for h in 0..n_heads {
-                        let dot: f32 = (0..dim)
-                            .map(|d| q[(t * n_heads + h) * dim + d] * pooled[b * dim + d])
-                            .sum();
+                        let dot: f32 = (0..dim).map(|d| q[(t * n_heads + h) * dim + d] * pooled[b * dim + d]).sum();
                         s += dot.max(0.0) * wscale;
                     }
                     (s, b)
@@ -1717,9 +1936,7 @@ mod tests {
                 .map(|b| {
                     let mut s = 0.0f32;
                     for h in 0..n_heads {
-                        let dot: f32 = (0..dim)
-                            .map(|d| q[h * dim + d] * pooled[b * dim + d])
-                            .sum();
+                        let dot: f32 = (0..dim).map(|d| q[h * dim + d] * pooled[b * dim + d]).sum();
                         s += dot.max(0.0) * wscale;
                     }
                     (s, b)
@@ -1755,8 +1972,23 @@ mod tests {
         let scale = 1.0f32 / (hd2 as f32).sqrt();
         let bpos_a = ctx.buffer_from_slice(&[0u32, pos0b as u32, 0u32]).unwrap();
         moe.qwen4_attn_sparse(
-            &stream, &bqa, &bka, &bva, &boa, &bida, &bcna, Some(&bpos_a),
-            nh2 as u32, nkv2 as u32, hd2 as u32, 0, ntok2 as u32, kpool as u32, top as u32, scale, false,
+            &stream,
+            &bqa,
+            &bka,
+            &bva,
+            &boa,
+            &bida,
+            &bcna,
+            Some(&bpos_a),
+            nh2 as u32,
+            nkv2 as u32,
+            hd2 as u32,
+            0,
+            ntok2 as u32,
+            kpool as u32,
+            top as u32,
+            scale,
+            false,
         )
         .unwrap();
         stream.synchronize().unwrap();
@@ -1831,7 +2063,11 @@ mod tests {
         let sig = |x: f32| 1.0f32 / (1.0 + (-x).exp());
         for d in 0..n {
             let want: f32 = (0..hc).map(|s| xn[s * n + d] * sig(gate[s * n + d])).sum::<f32>() / hc as f32;
-            assert!((mixed[d] - want).abs() < 2e-4 * (1.0 + want.abs()), "reduce d{d}: {} vs {want}", mixed[d]);
+            assert!(
+                (mixed[d] - want).abs() < 2e-4 * (1.0 + want.abs()),
+                "reduce d{d}: {} vs {want}",
+                mixed[d]
+            );
         }
         for s in 0..hc {
             for d in 0..n {
@@ -1901,21 +2137,9 @@ mod tests {
         kernels
             .hc_reduce_batch(&stream, &bxn, &bg, &bm1, n as u32, hc as u32, batch as u32)
             .unwrap();
-        kernels
-            .quant_q8(&stream, &bm1, &bq1, &bs1, (batch * n / 32) as u32)
+        kernels.quant_q8(&stream, &bm1, &bq1, &bs1, (batch * n / 32) as u32).unwrap();
+        moe.hc_reduce_batch_q8(&stream, &bxn, &bg, &bm2, &bq2, &bs2, n as u32, hc as u32, batch as u32)
             .unwrap();
-        moe.hc_reduce_batch_q8(
-            &stream,
-            &bxn,
-            &bg,
-            &bm2,
-            &bq2,
-            &bs2,
-            n as u32,
-            hc as u32,
-            batch as u32,
-        )
-        .unwrap();
         stream.synchronize().unwrap();
         let (mut m1, mut m2) = (vec![0f32; batch * n], vec![0f32; batch * n]);
         bm1.download(bytemuck::cast_slice_mut(&mut m1)).unwrap();
@@ -1957,22 +2181,9 @@ mod tests {
         kernels
             .hc_lo(&stream, &bli, &bi1, &bj1, rows as u32, hc as u32, true, batch as u32)
             .unwrap();
-        kernels
-            .quant_q8(&stream, &bi1, &bq1, &bs1, (batch * head / 32) as u32)
+        kernels.quant_q8(&stream, &bi1, &bq1, &bs1, (batch * head / 32) as u32).unwrap();
+        moe.hc_lo_batch_q8(&stream, &bli, &bi2, &bj2, &bq2, &bs2, rows as u32, hc as u32, true, batch as u32)
             .unwrap();
-        moe.hc_lo_batch_q8(
-            &stream,
-            &bli,
-            &bi2,
-            &bj2,
-            &bq2,
-            &bs2,
-            rows as u32,
-            hc as u32,
-            true,
-            batch as u32,
-        )
-        .unwrap();
         stream.synchronize().unwrap();
         let (mut i1, mut i2) = (vec![0f32; batch * head], vec![0f32; batch * head]);
         bi1.download(bytemuck::cast_slice_mut(&mut i1)).unwrap();
@@ -2016,7 +2227,11 @@ mod tests {
             let sc = 1.0 / (ss + eps).sqrt();
             for d in 0..n {
                 let want = row[d] * sc * w[d];
-                assert!((y[r * n + d] - want).abs() < 1e-4 * (1.0 + want.abs()), "r{r} d{d}: {} vs {want}", y[r * n + d]);
+                assert!(
+                    (y[r * n + d] - want).abs() < 1e-4 * (1.0 + want.abs()),
+                    "r{r} d{d}: {} vs {want}",
+                    y[r * n + d]
+                );
             }
         }
     }
@@ -2090,12 +2305,39 @@ mod tests {
         // The exact sequence hc_mix_dev used before: one strided norm per stream, then quant_q8.
         for s in 0..rows {
             let ws = bw.sub_buffer(s * n * 4, n * 4).unwrap();
-            moe.rms_norm_strided(&stream, &bx, (s * n) as u32, n as u32, &ws, &by1, (s * n) as u32, n as u32, n as u32, 1, eps)
-                .unwrap();
+            moe.rms_norm_strided(
+                &stream,
+                &bx,
+                (s * n) as u32,
+                n as u32,
+                &ws,
+                &by1,
+                (s * n) as u32,
+                n as u32,
+                n as u32,
+                1,
+                eps,
+            )
+            .unwrap();
         }
         kernels.quant_q8(&stream, &by1, &bq1, &bs1, (rows * n / 32) as u32).unwrap();
-        moe.rms_norm_strided_q8(&stream, &bx, 0, n as u32, &bw, n as u32, &by2, 0, n as u32, &bq2, &bs2, n as u32, rows as u32, eps)
-            .unwrap();
+        moe.rms_norm_strided_q8(
+            &stream,
+            &bx,
+            0,
+            n as u32,
+            &bw,
+            n as u32,
+            &by2,
+            0,
+            n as u32,
+            &bq2,
+            &bs2,
+            n as u32,
+            rows as u32,
+            eps,
+        )
+        .unwrap();
         stream.synchronize().unwrap();
         let (mut y1, mut y2) = (vec![0f32; rows * n], vec![0f32; rows * n]);
         by1.download(bytemuck::cast_slice_mut(&mut y1)).unwrap();
@@ -2129,9 +2371,13 @@ mod tests {
         let bs1 = ctx.alloc_buffer(n / 32 * 16).unwrap();
         let bq2 = ctx.alloc_buffer(n).unwrap();
         let bs2 = ctx.alloc_buffer(n / 32 * 16).unwrap();
-        kernels.hc_lo(&stream, &bli, &b_inp1, &b_inj1, n as u32, hc as u32, true, 1).unwrap();
+        kernels
+            .hc_lo(&stream, &bli, &b_inp1, &b_inj1, n as u32, hc as u32, true, 1)
+            .unwrap();
         kernels.quant_q8(&stream, &b_inp1, &bq1, &bs1, ((n - hc) / 32) as u32).unwrap();
-        kernels.hc_lo_q8(&stream, &bli, &b_inp2, &b_inj2, &bq2, &bs2, n as u32, hc as u32, true).unwrap();
+        kernels
+            .hc_lo_q8(&stream, &bli, &b_inp2, &b_inj2, &bq2, &bs2, n as u32, hc as u32, true)
+            .unwrap();
         stream.synchronize().unwrap();
         let (mut i1, mut i2) = (vec![0f32; n], vec![0f32; n]);
         b_inp1.download(bytemuck::cast_slice_mut(&mut i1)).unwrap();
@@ -2754,7 +3000,7 @@ mod tests {
                     m as u32,
                     n_groups as u32,
                     None,
-                    1
+                    1,
                 )
                 .unwrap();
             // Grouped Q8 kernels exist for all sdot4-specialised types here (incl. IQ1_M).
@@ -2853,8 +3099,7 @@ mod tests {
                     let off = g * slice_bytes + r * rb;
                     ocak_gguf::quant::dequantize_row(ty, &w_all[off..off + rb], &mut row_f32, k);
                     for t in 0..n_tokens {
-                        dots[(g * m + r) * n_tokens + t] =
-                            row_f32.iter().zip(&x[t * k..(t + 1) * k]).map(|(a, b)| a * b).sum();
+                        dots[(g * m + r) * n_tokens + t] = row_f32.iter().zip(&x[t * k..(t + 1) * k]).map(|(a, b)| a * b).sum();
                     }
                 }
             }
@@ -3545,8 +3790,10 @@ mod tests {
         let eps = 1e-6f32;
         // Unfused: hc_combine then rms_norm_strided_q8 (x_off=0,x_stride=n,w_stride=n,y_off=0,y_stride=n).
         kernels.hc_combine(&stream, &br1, &by, &binj, n as u32, hc as u32).unwrap();
-        moe.rms_norm_strided_q8(&stream, &br1, 0, n as u32, &bw, n as u32, &by1, 0, n as u32, &bq1, &bs1, n as u32, hc as u32, eps)
-            .unwrap();
+        moe.rms_norm_strided_q8(
+            &stream, &br1, 0, n as u32, &bw, n as u32, &by1, 0, n as u32, &bq1, &bs1, n as u32, hc as u32, eps,
+        )
+        .unwrap();
         // Fused.
         moe.hc_combine_norm_q8(&stream, &br2, &by, &binj, &bw, &by2, &bq2, &bs2, n as u32, hc as u32, eps)
             .unwrap();
@@ -3595,7 +3842,8 @@ mod tests {
         // then hc_combine(res_copy, out, inject, n, hc).
         let bout = ctx.alloc_buffer(n * 4).unwrap();
         bout.copy_from_at_async(0, &brouted, 0, n * 4, &stream).unwrap();
-        moe.add_scaled_id(&stream, &bout, 0, &bshared, 0, &bsg, n as u32, 0, 1, false, 1).unwrap();
+        moe.add_scaled_id(&stream, &bout, 0, &bshared, 0, &bsg, n as u32, 0, 1, false, 1)
+            .unwrap();
         kernels.hc_combine(&stream, &br1, &bout, &binj, n as u32, hc as u32).unwrap();
         // Fused.
         moe.hc_scaled_add_combine(&stream, &br2, &brouted, &bshared, &bsg, &binj, n as u32, hc as u32)
@@ -3606,5 +3854,4 @@ mod tests {
         br2.download(bytemuck::cast_slice_mut(&mut r2)).unwrap();
         assert_eq!(r1, r2, "res differs");
     }
-
 }

@@ -337,7 +337,7 @@ impl HipExpertCache {
         let mut bufs = Vec::with_capacity(slice_bytes.len());
         for &b in slice_bytes {
             let bytes = b as usize * slots;
-            if cur.checked_add(bytes).map_or(true, |end| end > arena.size()) {
+            if cur.checked_add(bytes).is_none_or(|end| end > arena.size()) {
                 return None;
             }
             bufs.push(arena.sub_buffer(cur, bytes).ok()?);

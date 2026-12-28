@@ -453,10 +453,7 @@ impl Qwen4Exec {
     /// Same as `load_mtp` without a loaded CPU model: `n_layers`, `n_embd` and `kpool` are the main model's.
     pub(crate) fn load_mtp_for(mg: &GgufFile, n_layers: usize, n_embd: usize, kpool: usize) -> Option<MtpW> {
         let il = mg.arch_u64("block_count")? as usize - 1;
-        if mg.arch_u64("nextn_predict_layers") != Some(1)
-            || il != n_layers
-            || mg.arch_u64("embedding_length")? as usize != n_embd
-        {
+        if mg.arch_u64("nextn_predict_layers") != Some(1) || il != n_layers || mg.arch_u64("embedding_length")? as usize != n_embd {
             return None;
         }
         let p = format!("blk.{il}");
@@ -1451,18 +1448,6 @@ impl Qwen4Exec {
     }
     pub(crate) fn n_expert_used(&self) -> (usize, usize) {
         (self.n_expert, self.n_used)
-    }
-
-    pub(crate) fn gguf(&self) -> &GgufFile {
-        &self.g
-    }
-
-    pub(crate) fn rope_delta(&self) -> i64 {
-        self.rope_delta
-    }
-
-    pub(crate) fn rope_base(&self) -> f32 {
-        self.rope_base
     }
 
     /// Dequantised embedding row of `token`.

@@ -34,10 +34,37 @@ fn main() {
         Box::new(ocak_engine::qwen4_hip::Qwen4HipExec::new(g, max_ctx).expect("hip executor"))
     };
     if std::env::var_os("AB_DECODE").is_some() {
-        ex.forward_batch(&toks[..n - 1], 0, &[], Out { logits: false, hidden: false }).expect("forward_batch");
-        ex.forward(toks[n - 1], n - 1, &[], Out { logits: true, hidden: false }).expect("forward");
+        ex.forward_batch(
+            &toks[..n - 1],
+            0,
+            &[],
+            Out {
+                logits: false,
+                hidden: false,
+            },
+        )
+        .expect("forward_batch");
+        ex.forward(
+            toks[n - 1],
+            n - 1,
+            &[],
+            Out {
+                logits: true,
+                hidden: false,
+            },
+        )
+        .expect("forward");
     } else {
-        ex.forward_batch(&toks, 0, &[], Out { logits: true, hidden: false }).expect("forward_batch");
+        ex.forward_batch(
+            &toks,
+            0,
+            &[],
+            Out {
+                logits: true,
+                hidden: false,
+            },
+        )
+        .expect("forward_batch");
     }
     let lg = ex.logits().to_vec();
     let mut blob = Vec::with_capacity(lg.len() * 4);

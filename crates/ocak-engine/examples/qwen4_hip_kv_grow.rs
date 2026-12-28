@@ -1,4 +1,4 @@
-//! Growth integration check for the dynamic device KV cache.
+//! Growth and shrink integration check for the dynamic device KV cache.
 //!
 //! Usage: qwen4_hip_kv_grow [model] [prefill] [decode] [dump.bin]
 //! Env: OCAK_QWEN4_KV_BASE (default 5120), MAX_CTX/AB_MAX_CTX (default 6000).
@@ -79,4 +79,40 @@ fn main() {
         decode_n,
         lg.iter().take(64).map(|&v| v as f64).sum::<f64>()
     );
+
+    // Shrink back to the base tier (the engine does this on fresh requests / idle release) and
+    // verify the smaller buffers can still run a forward.
+    let base = std::env::var("OCAK_QWEN4_KV_BASE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(5120)
+        .min(max_ctx);
+    let shrink_on = !matches!(
+        std::env::var("OCAK_QWEN4_SHRINK").ok().as_deref(),
+        Some("0") | Some("false") | Some("FALSE")
+    );
+    let before_shrink = ex.kv_capacity().expect("kv capacity");
+    if shrink_on && base > 0 && before_shrink > base {
+        assert!(ex.idle_shrink_target().is_some(), "grown KV should have an idle shrink target");
+        ex.reserve_context(0, true).expect("shrink");
+        let after_shrink = ex.kv_capacity().expect("kv capacity");
+        assert_eq!(after_shrink, base, "shrink target");
+        ex.reset_recurrent().expect("reset after shrink");
+        let sanity: Vec<u32> = (0..32).map(|i| (i as u32) % 3000 + 1).collect();
+        ex.forward_batch(
+            &sanity,
+            0,
+            &pt,
+            Out {
+                logits: true,
+                hidden: false,
+            },
+        )
+        .expect("post-shrink forward");
+        assert!(ex.logits().iter().all(|v| v.is_finite()), "post-shrink logits must be finite");
+        println!(
+            "kv_shrink max_ctx={} {} -> {} tokens, post-shrink forward ok",
+            max_ctx, before_shrink, after_shrink
+        );
+    }
 }

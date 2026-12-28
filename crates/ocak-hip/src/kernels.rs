@@ -2925,7 +2925,10 @@ impl HipKernels {
             &mut h as *mut _ as *mut c_void,
         ];
         let total = n * hc;
-        unsafe { self.hc_combine.launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.hc_combine
+                .launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     /// Batched hyper-connection reduce: `mixed[t][d] = mean_s(xn[t][s*n+d] * sigmoid(gate[t][s*n+d]))`.
@@ -2953,7 +2956,10 @@ impl HipKernels {
             &mut h as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
         ];
-        unsafe { self.hc_reduce_batch.launch(stream, (n.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.hc_reduce_batch
+                .launch(stream, (n.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     /// Batched hyper-connection combine: `res[t][s*n+d] += y[t][d] * 2*sigmoid(inject[t][s])`.
@@ -2982,19 +2988,14 @@ impl HipKernels {
             &mut b as *mut _ as *mut c_void,
         ];
         let total = n * hc;
-        unsafe { self.hc_combine_batch.launch(stream, (total.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.hc_combine_batch
+                .launch(stream, (total.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     /// Shared-expert scalar gate: `out[t] = sigmoid(dot(x[t*n..], w))` for `batch` rows, one block each.
-    pub fn dot_sig(
-        &self,
-        stream: &HipStream,
-        x: &HipBuffer,
-        w: &HipBuffer,
-        out: &HipBuffer,
-        n: u32,
-        batch: u32,
-    ) -> Result<(), HipError> {
+    pub fn dot_sig(&self, stream: &HipStream, x: &HipBuffer, w: &HipBuffer, out: &HipBuffer, n: u32, batch: u32) -> Result<(), HipError> {
         let mut xp = x.as_device_ptr();
         let mut wp = w.as_device_ptr();
         let mut op = out.as_device_ptr();

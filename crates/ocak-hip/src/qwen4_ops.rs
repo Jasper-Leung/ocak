@@ -634,10 +634,7 @@ impl HipQwen4Ops {
             &mut ss as *mut _ as *mut _,
             &mut ee as *mut _ as *mut _,
         ];
-        unsafe {
-            self.ple_gate_norm_f32
-                .launch(stream, (streams, 1, 1), (256, 1, 1), 0, &mut params)
-        }
+        unsafe { self.ple_gate_norm_f32.launch(stream, (streams, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
     #[allow(clippy::too_many_arguments)]

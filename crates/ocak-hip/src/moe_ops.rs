@@ -4959,7 +4959,10 @@ impl HipMoeOps {
             &mut nm as *mut _ as *mut c_void,
             &mut ep as *mut _ as *mut c_void,
         ];
-        unsafe { self.rms_norm_strided_q8_f32.launch(stream, (rows, 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.rms_norm_strided_q8_f32
+                .launch(stream, (rows, 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     /// `hc_combine_f32` + `rms_norm_strided_q8_f32` fused: `res[s*n+d] += 2*sigmoid(inject[s])*y[d]`
@@ -5082,7 +5085,10 @@ impl HipMoeOps {
             &mut b as *mut _ as *mut c_void,
         ];
         let grid_x = (n >> 2).div_ceil(256);
-        unsafe { self.hc_reduce_batch_q8_f32.launch(stream, (grid_x, batch, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.hc_reduce_batch_q8_f32
+                .launch(stream, (grid_x, batch, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     /// Batched hyper-connection low-rank epilogue that also writes the Q8 form of the silu head
@@ -5128,7 +5134,10 @@ impl HipMoeOps {
             &mut b as *mut _ as *mut c_void,
         ];
         let grid_x = rows.div_ceil(256);
-        unsafe { self.hc_lo_batch_q8_f32.launch(stream, (grid_x, batch, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.hc_lo_batch_q8_f32
+                .launch(stream, (grid_x, batch, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     /// Graph-safe raw indexer key store: `raw[pos_buf[1] * dim ..] = src[..dim]`.
@@ -5262,10 +5271,7 @@ impl HipMoeOps {
             &mut bs as *mut _ as *mut c_void,
             &mut ep as *mut _ as *mut c_void,
         ];
-        unsafe {
-            self.idx_pool_posrows_f32
-                .launch(stream, (rows, 1, 1), (128, 1, 1), 0, &mut params)
-        }
+        unsafe { self.idx_pool_posrows_f32.launch(stream, (rows, 1, 1), (128, 1, 1), 0, &mut params) }
     }
 
     /// Score pooled indexer blocks for `n_tokens` starting at `pos0` (or `pos_buf[1]` for graph replay).
@@ -5423,7 +5429,10 @@ impl HipMoeOps {
             &mut sc as *mut _ as *mut c_void,
             &mut q8 as *mut _ as *mut c_void,
         ];
-        unsafe { self.qwen4_attn_sparse_f32.launch(stream, (n_heads, n_tokens, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.qwen4_attn_sparse_f32
+                .launch(stream, (n_heads, n_tokens, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     /// Q8_0 decode matvec (1 row) for K = 256 or 512, using 8- or 16-lane subwarps to pack multiple
@@ -5465,9 +5474,7 @@ impl HipMoeOps {
             &mut mm as *mut _ as *mut c_void,
             &mut rb as *mut _ as *mut c_void,
         ];
-        unsafe {
-            func.launch(stream, (m.div_ceil(rows_per_block), 1, 1), (32, 4, 1), 0, &mut params)
-        }?;
+        unsafe { func.launch(stream, (m.div_ceil(rows_per_block), 1, 1), (32, 4, 1), 0, &mut params) }?;
         Ok(true)
     }
 

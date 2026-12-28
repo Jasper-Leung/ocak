@@ -25,7 +25,16 @@ const TOKS: [u32; 5] = [760, 6511, 314, 9338, 369];
 fn run(mut ex: Box<dyn Executor>) -> Vec<Vec<f32>> {
     let mut rows = Vec::new();
     for (pos, &tok) in TOKS.iter().enumerate() {
-        ex.forward(tok, pos, &[], Out { logits: true, hidden: false }).expect("forward");
+        ex.forward(
+            tok,
+            pos,
+            &[],
+            Out {
+                logits: true,
+                hidden: false,
+            },
+        )
+        .expect("forward");
         rows.push(ex.logits().to_vec());
     }
     rows
@@ -50,12 +59,15 @@ fn compare(name: &str, a: &[Vec<f32>], b: &[Vec<f32>]) {
         ia_sorted.sort_unstable_by(|&x, &y| ra[y].total_cmp(&ra[x]));
         ia_sorted.truncate(20);
         let maxdiff = ia_sorted.iter().map(|&i| (ra[i] - rb[i]).abs()).fold(0f32, f32::max);
-        let overlap = ia_sorted.iter().filter(|&&i| {
-            let mut top: Vec<usize> = (0..rb.len()).collect();
-            top.sort_unstable_by(|&x, &y| rb[y].total_cmp(&rb[x]));
-            top.truncate(20);
-            top.contains(&i)
-        }).count();
+        let overlap = ia_sorted
+            .iter()
+            .filter(|&&i| {
+                let mut top: Vec<usize> = (0..rb.len()).collect();
+                top.sort_unstable_by(|&x, &y| rb[y].total_cmp(&rb[x]));
+                top.truncate(20);
+                top.contains(&i)
+            })
+            .count();
         let sum: f32 = rb.iter().sum();
         println!(
             "{name} pos {pos}: argmax vk={ia} ({va:.5}) hip={ib} ({vb:.5}) {} | top20 overlap {overlap}/20 maxdiff {maxdiff:.6} | sum {sum:.4}",

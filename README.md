@@ -297,8 +297,9 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
     `first64sum=110.995192` and matches the preallocated reference (`OCAK_QWEN4_KV_BASE=6000`)
     byte-for-byte; `OCAK_QWEN4_KV_BASE=64` MTP check keeps 34/60 acceptance
     (growth-disabled fallback `OCAK_QWEN4_KV_GROW=0 OCAK_QWEN4_KV_BASE=64` also exits 0, maxdiff 0.0000).
-  - Growth integration check: `qwen4_hip_kv_grow` (prefill+decode+verify) is bit-identical
-    between `OCAK_QWEN4_KV_BASE=256` and `=6000`.
+  - Growth/shrink integration check: `qwen4_hip_kv_grow` (prefill+decode+verify) is bit-identical
+    between `OCAK_QWEN4_KV_BASE=256` and `=6000`; the dynamic run also shrinks back to its base tier
+    through `reserve_context(0, true)` and runs a post-shrink forward successfully.
   - Stage 3E HIP-vs-Vulkan reference at `n=2100`: same argmax (62), top-20 overlap 19/20,
     full-logit maxdiff 0.464; `n=4100` with `max_ctx=5000`: same argmax (1101), top-20 overlap
     19/20.

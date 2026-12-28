@@ -2,8 +2,8 @@
 //! Loads the same qwen4exp model twice in-process (Vulkan, then HIP after dropping the first engine),
 //! runs an identical greedy generation on both, and compares text + logits. Model path: arg 1, else
 //! `OCAK_QWEN4_TEST_MODEL`, else `$HOME/PolyStrata-data/models/qwen4-gsq-swift-IQ3_XXS/<first shard>`.
-use ocak_engine::{BackendKind, EngineOptions, GenRequest, NativeEngine};
 use ocak_engine::sampler::SamplerParams;
+use ocak_engine::{BackendKind, EngineOptions, GenRequest, NativeEngine};
 
 fn model_path() -> String {
     if let Some(p) = std::env::args().nth(1) {
@@ -21,7 +21,10 @@ fn req(prompt: &str) -> GenRequest {
         prompt: prompt.into(),
         parse_special: false,
         max_tokens: 16,
-        sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+        sampler: SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
         stop: Vec::new(),
         json_mode: false,
         json_schema: None,
@@ -37,7 +40,11 @@ fn main() {
         eprintln!("skipping: {path} not found");
         return;
     }
-    let opts = EngineOptions { backend: BackendKind::Vulkan, max_ctx: 512, kv_pages: 64 };
+    let opts = EngineOptions {
+        backend: BackendKind::Vulkan,
+        max_ctx: 512,
+        kv_pages: 64,
+    };
     let prompt = "The capital of France is";
     let r = {
         let mut a = NativeEngine::load(&path, opts.clone()).unwrap();
@@ -47,7 +54,13 @@ fn main() {
 
     // Free the Vulkan engine's VRAM before loading HIP.
     let mut hip_eng = loop {
-        match NativeEngine::load(&path, EngineOptions { backend: BackendKind::Hip, ..opts }) {
+        match NativeEngine::load(
+            &path,
+            EngineOptions {
+                backend: BackendKind::Hip,
+                ..opts
+            },
+        ) {
             Ok(e) => break e,
             Err(ocak_engine::EngineError::Gguf(e)) => panic!("hip load failed: {e}"),
             Err(other) => {

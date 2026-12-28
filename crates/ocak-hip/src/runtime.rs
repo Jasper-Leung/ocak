@@ -930,9 +930,7 @@ impl HipFunction {
         }
         let t0 = (prof && !prof_events).then(std::time::Instant::now);
         if prof_events {
-            if PROFILE_EVENTS.with(|cell| {
-                cell.borrow().as_ref().is_some_and(|pe| pe.pending.len() >= PROFILE_EVENT_PAIRS)
-            }) {
+            if PROFILE_EVENTS.with(|cell| cell.borrow().as_ref().is_some_and(|pe| pe.pending.len() >= PROFILE_EVENT_PAIRS)) {
                 flush_profile_events();
             }
             PROFILE_EVENTS.with(|cell| {
@@ -993,7 +991,10 @@ fn hip_profile_on() -> bool {
                 if hip_profile_events_on() && std::env::var_os("OCAK_HIP_PROFILE_KERNELS").is_some() {
                     eprintln!("[hip-profile] per-kernel times from GPU events (OCAK_HIP_PROFILE_EVENTS=1)");
                 }
-                let top = std::env::var("OCAK_HIP_PROFILE_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(14);
+                let top = std::env::var("OCAK_HIP_PROFILE_TOP")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(14);
                 for (n, (c, t)) in v.iter().take(top) {
                     eprintln!(
                         "[hip-profile] {:>9.1} ms {:>7} calls {:>8.1} us/call  {}",
@@ -1013,9 +1014,7 @@ fn hip_profile_on() -> bool {
 /// Whether per-kernel GPU-event timing is requested (`OCAK_HIP_PROFILE_EVENTS=1` with `OCAK_HIP_PROFILE=1`).
 fn hip_profile_events_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("OCAK_HIP_PROFILE_EVENTS").is_ok_and(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-    })
+    *ON.get_or_init(|| std::env::var("OCAK_HIP_PROFILE_EVENTS").is_ok_and(|v| v != "0" && !v.eq_ignore_ascii_case("false")))
 }
 
 /// Ensures this thread has a pool of timing events created on `ctx` for the GPU-event profiler.

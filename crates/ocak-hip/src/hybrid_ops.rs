@@ -1878,7 +1878,9 @@ impl HipHybridOps {
         eps: f32,
         batch: u32,
     ) -> Result<(), HipError> {
-        self.deltanet_step_ab(stream, qkv, alpha, beta, dt_bias, ssm_a, st, o, n_k_heads, n_v_heads, head_dim, eps, batch, n_v_heads)
+        self.deltanet_step_ab(
+            stream, qkv, alpha, beta, dt_bias, ssm_a, st, o, n_k_heads, n_v_heads, head_dim, eps, batch, n_v_heads,
+        )
     }
 
     /// `deltanet_step` with an explicit alpha/beta row stride: a batch chunk's beta|alpha rows are
@@ -2209,14 +2211,7 @@ impl HipHybridOps {
 
     /// Q8 KV store for one row at a scalar position.
     #[allow(clippy::too_many_arguments)]
-    pub fn kv_store_q8_pos(
-        &self,
-        stream: &HipStream,
-        dst: &HipBuffer,
-        src: &HipBuffer,
-        pos: u32,
-        row: u32,
-    ) -> Result<(), HipError> {
+    pub fn kv_store_q8_pos(&self, stream: &HipStream, dst: &HipBuffer, src: &HipBuffer, pos: u32, row: u32) -> Result<(), HipError> {
         if row == 0 || !row.is_multiple_of(32) {
             return Err(HipError::InvalidArg(format!("kv_store_q8_pos invalid row={row}")));
         }
@@ -2259,7 +2254,10 @@ impl HipHybridOps {
             &mut pp as *mut _ as *mut c_void,
             &mut r as *mut _ as *mut c_void,
         ];
-        unsafe { self.kv_store_f32.launch(stream, (row.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.kv_store_f32
+                .launch(stream, (row.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn gated_rms_norm_q8(
@@ -2557,10 +2555,7 @@ impl HipHybridOps {
             &mut xp as *mut _ as *mut c_void,
             &mut n as *mut _ as *mut c_void,
         ];
-        unsafe {
-            self.silu_f32
-                .launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
-        }
+        unsafe { self.silu_f32.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn mul_sigmoid(&self, stream: &HipStream, x: &HipBuffer, g: &HipBuffer, n: u32) -> Result<(), HipError> {

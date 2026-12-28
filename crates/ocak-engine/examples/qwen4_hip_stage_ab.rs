@@ -40,7 +40,16 @@ fn main() {
     let toks: Vec<u32> = (0..n).map(|i| (i as u32) % 3000 + 1).collect();
 
     let mut ex = ocak_engine::qwen4_hip::Qwen4HipExec::new(Arc::clone(&g), max_ctx).expect("hip executor");
-    ex.forward_batch(&toks, 0, &[], Out { logits: true, hidden: true }).expect("forward_batch");
+    ex.forward_batch(
+        &toks,
+        0,
+        &[],
+        Out {
+            logits: true,
+            hidden: true,
+        },
+    )
+    .expect("forward_batch");
     let logits = ex.logits().to_vec();
     let hidden = ex.hidden().to_vec();
 
@@ -52,7 +61,12 @@ fn main() {
     for &v in logits.iter().chain(hidden.iter()).take(64) {
         sum += v as f64;
     }
-    println!("n={n} logits={} hidden={} first64sum={sum:.6} bytes={}", logits.len(), hidden.len(), blob.len());
+    println!(
+        "n={n} logits={} hidden={} first64sum={sum:.6} bytes={}",
+        logits.len(),
+        hidden.len(),
+        blob.len()
+    );
 
     if let Some(d) = dump {
         std::fs::write(&d, &blob).expect("write dump");

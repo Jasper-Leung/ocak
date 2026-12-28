@@ -64,7 +64,11 @@ fn touched() -> bool {
 }
 
 fn counters_tensors() -> Vec<((String, String), (u64, u64))> {
-    counters().tensors.lock().map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect()).unwrap_or_default()
+    counters()
+        .tensors
+        .lock()
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect())
+        .unwrap_or_default()
 }
 
 /// One kernel launch.
@@ -221,10 +225,7 @@ pub fn report() {
         c.downloads.load(Ordering::Relaxed),
         human(c.d2d_bytes.load(Ordering::Relaxed))
     );
-    eprintln!(
-        "[hip-audit] stream syncs {syncs} waiting {:.3} s",
-        nanos as f64 / 1e9
-    );
+    eprintln!("[hip-audit] stream syncs {syncs} waiting {:.3} s", nanos as f64 / 1e9);
     if let Ok(m) = c.modules.lock() {
         for line in m.iter() {
             eprintln!("[hip-audit] module {line}");
@@ -266,6 +267,9 @@ pub fn report() {
         .unwrap_or_default();
     kernels.sort_by_key(|k| std::cmp::Reverse(k.1 .0));
     for (name, (count, shared)) in kernels.iter().take(15) {
-        eprintln!("[hip-audit] kernel {count:8} launches {:>6} B shared  {name}", shared / (*count).max(1));
+        eprintln!(
+            "[hip-audit] kernel {count:8} launches {:>6} B shared  {name}",
+            shared / (*count).max(1)
+        );
     }
 }

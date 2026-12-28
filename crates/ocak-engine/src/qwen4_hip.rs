@@ -1517,10 +1517,8 @@ impl Qwen4HipExec {
             audit::record_tensor(&t.info.ty.name(), "cpu-mmap", t.info.n_bytes);
         }
         for l in &layers {
-            for m in [&l.ple_key, &l.ple_value] {
-                if let Some(m) = m {
-                    audit::record_tensor(&m.info.ty.name(), "cpu-mmap", m.info.n_bytes);
-                }
+            for m in [&l.ple_key, &l.ple_value].into_iter().flatten() {
+                audit::record_tensor(&m.info.ty.name(), "cpu-mmap", m.info.n_bytes);
             }
         }
         // The n-gram table (14 GB) is read one row at a time at random: read-ahead off (see `Qwen4Exec::new`).
@@ -1648,11 +1646,11 @@ impl Qwen4HipExec {
         // Past `kv_cap` the host sparse path takes over after rebuilding its caches from the device buffers.
         let kv_base = kv_base_cap(max_ctx);
         let kv_cap = kv_base;
-        let top_pool = if kpool > 0 { idx_top_k / kpool } else { 0 };
+        let top_pool = idx_top_k.checked_div(kpool).unwrap_or(0);
         let idx_dev_on = idx_heads > 0 && idx_dim > 0 && idx_dim <= 128 && kpool > 0 && top_pool > 0 && max_ctx > idx_top_k;
         let idx_pool_rows = if idx_dev_on { kv_cap / kpool + 1 } else { 0 };
         let kv_row_vals = n_head_kv * head_dim;
-        let kv_q8 = kv_q8_enabled(max_ctx, idx_top_k) && res_dev_enabled() && res_dev_host_mask() == 0 && kv_row_vals % 32 == 0;
+        let kv_q8 = kv_q8_enabled(max_ctx, idx_top_k) && res_dev_enabled() && res_dev_host_mask() == 0 && kv_row_vals.is_multiple_of(32);
         let kv_layer_bytes = if kv_q8 {
             kv_q8_buffer_bytes(kv_cap, kv_row_vals)
         } else {
@@ -3889,7 +3887,7 @@ impl Qwen4HipExec {
         let rows = down.m as usize;
         let inp_rows = rows - if with_inject { hc } else { 0 };
         let up_q8 = hcw.up.ty.uses_q8_act();
-        if up_q8 && inp_rows % 32 == 0 {
+        if up_q8 && inp_rows.is_multiple_of(32) {
             moe.hc_lo_batch_q8(
                 &self.stream,
                 &self.by,
@@ -5061,7 +5059,7 @@ impl Qwen4HipExec {
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(usize::MAX)
-                && il + 1 <= self.layers.len()
+                && il < self.layers.len()
             {
                 // Compare the device HC stages against the host reference on the actual current res.
                 self.sync()?;
@@ -7030,7 +7028,7 @@ impl Qwen4HipExec {
         let mut done = false;
         if ex_q8_type(ty_d) {
             self.kernels
-                .quant_q8(&self.stream, &sc.act, &sc.qbuf, &sc.qsc, (total_slots * k_d / 32) as u32)
+                .quant_q8(&self.stream, &sc.act, &sc.qbuf, &sc.qsc, total_slots * k_d / 32)
                 .map_err(be)?;
             done = moe
                 .qmm_grouped_q8(
@@ -7234,7 +7232,7 @@ impl Qwen4HipExec {
     /// is long enough for the grouped-expert kernels (n >= 8) and fits the device KV cache, RoPE is plain
     /// text positions, the dense indexer covers the chunk, and the HC low-rank input widths are Q8-aligned.
     fn batch_dev_eligible(&self, n: usize, pos0: usize) -> bool {
-        n >= 8 && n <= BATCH_MAX && self.batch_dev_common_eligible(n, pos0)
+        (8..=BATCH_MAX).contains(&n) && self.batch_dev_common_eligible(n, pos0)
     }
 
     /// Shared eligibility for the device batch pipeline (also used by the batched verify graph, whose
@@ -7246,7 +7244,7 @@ impl Qwen4HipExec {
         if self.moe_ops.is_none() || self.ex.is_none() {
             return false;
         }
-        if n == 0 || n > BATCH_MAX || self.hc == 0 || self.n_embd % 32 != 0 {
+        if n == 0 || n > BATCH_MAX || self.hc == 0 || !self.n_embd.is_multiple_of(32) {
             return false;
         }
         if self.rope_delta != 0 || pos0 + n > self.kv_cap {
@@ -7261,7 +7259,7 @@ impl Qwen4HipExec {
         let kpool = self.kpool.max(1);
         let top_pool = self.idx_top_k / kpool;
         let nv = (pos0 + n) / kpool;
-        if self.head.up.k % 32 != 0 || self.head.down.is_none() {
+        if !self.head.up.k.is_multiple_of(32) || self.head.down.is_none() {
             return false;
         }
         for (il, l) in self.layers.iter().enumerate() {
@@ -7274,18 +7272,17 @@ impl Qwen4HipExec {
             {
                 return false;
             }
-            if l.ple_key.is_some() {
-                if self.ple_hash.is_none()
+            if l.ple_key.is_some()
+                && (self.ple_hash.is_none()
                     || l.ple_key_dev.is_none()
                     || l.ple_value_dev.is_none()
                     || l.ple_norm_key_dev.is_none()
                     || l.ple_norm_query_dev.is_none()
                     || l.ple_norm_conv_dev.is_none()
                     || l.ple_conv_dev.is_none()
-                    || l.ple_hist_dev.is_none()
-                {
-                    return false;
-                }
+                    || l.ple_hist_dev.is_none())
+            {
+                return false;
             }
             if l.hc_attn.up.k % 32 != 0 || l.hc_ffn.up.k % 32 != 0 {
                 return false;
@@ -7730,7 +7727,7 @@ impl Qwen4HipExec {
     fn run_verify_argmax_graph(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<bool, EngineError> {
         let n = tokens.len();
         let _ = self.ensure_kv_cap(pos0 + n);
-        if n < 2 || n > 4 || n > self.ver_cap + 1 {
+        if !(2..=4).contains(&n) || n > self.ver_cap + 1 {
             return Ok(false);
         }
         if hip_profile_kernels_only()
@@ -7870,9 +7867,8 @@ impl Qwen4HipExec {
                             self.ver_snap_res[i]
                                 .copy_from_at_async(0, &self.res_dev, 0, hc_n * 4, &self.stream)
                                 .map_err(maph)?;
-                            if self.ple_hash.is_some() {
+                            if let Some(h) = self.ple_hash.as_ref() {
                                 let il = self.layers.iter().position(|l| l.ple_hist_dev.is_some()).unwrap();
-                                let h = self.ple_hash.as_ref().unwrap();
                                 let bytes = (h.conv_kernel.saturating_sub(1) * h.ngram) * hc_n * 4;
                                 self.ver_snap_ple[i]
                                     .copy_from_at_async(0, self.layers[il].ple_hist_dev.as_ref().unwrap(), 0, bytes, &self.stream)
@@ -8045,14 +8041,13 @@ impl Qwen4HipExec {
         let (idim, kpool) = (self.idx_dim, self.kpool);
         self.st.toks.truncate(keep);
         self.st.rope_pos.truncate(keep);
-        if self.ple_hash.is_some() {
+        if let Some(h) = self.ple_hash.as_ref() {
             let ple_dev = ver.ple_dev;
             let ple_snap_host = ver.ple_snaps.get(k).cloned();
             let ple_il = self.layers.iter().position(|l| l.ple_hist_dev.is_some());
             let mut restored_dev = false;
             if ple_dev {
                 if let (Some(snap), Some(il)) = (self.ver_snap_ple.get(k), ple_il) {
-                    let h = self.ple_hash.as_ref().unwrap();
                     let bytes = (h.conv_kernel.saturating_sub(1) * h.ngram) * self.hc * self.n_embd * 4;
                     let hist = self.layers[il].ple_hist_dev.as_ref().unwrap();
                     hist.copy_from_at_async(0, snap, 0, bytes, &self.stream).map_err(be)?;
@@ -8085,8 +8080,8 @@ impl Qwen4HipExec {
                 self.st.kv_v[il].truncate(kv);
                 if idim > 0 {
                     self.st.idx_k[il].truncate(keep * idim);
-                    if kpool > 0 {
-                        self.st.idx_p[il].truncate((keep / kpool) * idim);
+                    if let Some(pooled) = keep.checked_div(kpool) {
+                        self.st.idx_p[il].truncate(pooled * idim);
                     }
                 }
             }
