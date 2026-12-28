@@ -664,7 +664,7 @@ impl NemoChonkVkExec {
                     cpu_tis.push(down_ti.clone());
                 }
             }
-            exec.g.will_need(&cpu_tis);
+            exec.g.will_need(cpu_tis);
         }
         Ok(exec)
     }

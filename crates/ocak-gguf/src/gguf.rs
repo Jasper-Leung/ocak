@@ -861,26 +861,27 @@ impl GgufFile {
 
     /// Asks the system to read these tensors into the page cache in the background (`MADV_WILLNEED`, Unix): for weights the
     /// CPU computes with straight from the mapping, whose first use would otherwise wait for one small read after another.
-    pub fn will_need<'a>(&self, tensors: impl IntoIterator<Item = &'a TensorInfo>) {
+    pub fn will_need(self: &std::sync::Arc<Self>, tensors: Vec<TensorInfo>) {
         #[cfg(unix)]
-        for t in tensors {
-            let d = self.tensor_data(t);
-            if d.is_empty() {
-                continue;
-            }
-            // The address must be the start of a page.
-            let start = d.as_ptr() as usize & !4095;
-            // SAFETY: a range inside the live read-only mapping; the advice only starts reads.
-            unsafe {
-                libc::madvise(
-                    start as *mut libc::c_void,
-                    d.as_ptr() as usize + d.len() - start,
-                    libc::MADV_WILLNEED,
-                )
-            };
+        if !tensors.is_empty() {
+            // Linux reads no more than one read-ahead window (128 KiB by default) per call, however long the range is.
+            const PIECE: usize = 128 << 10;
+            let g = self.clone();
+            // The calls wait when the drive's queue is full, so not on the caller's thread.
+            std::thread::spawn(move || {
+                for t in &tensors {
+                    let d = g.tensor_data(t);
+                    // The address must be the start of a page.
+                    let (start, end) = (d.as_ptr() as usize & !4095, d.as_ptr() as usize + d.len());
+                    for at in (start..end).step_by(PIECE).take_while(|_| !d.is_empty()) {
+                        // SAFETY: a range inside the live read-only mapping; the advice only starts reads.
+                        unsafe { libc::madvise(at as *mut libc::c_void, PIECE.min(end - at), libc::MADV_WILLNEED) };
+                    }
+                }
+            });
         }
         #[cfg(not(unix))]
-        let _ = tensors.into_iter().count();
+        let _ = tensors;
     }
 
     /// Unmaps the tensor pages from this process (`MADV_DONTNEED` on Unix). After the weights were copied to the GPU, on
