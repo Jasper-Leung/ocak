@@ -31,7 +31,7 @@ impl JsonG {
 
 pub(super) struct JsonGate {
     g: JsonG,
-    /// `</think>` id while the generation is still inside the reasoning block.
+    /// Last token of the closing tag (`</think>`) while the generation is still before the answer.
     wait_close: Option<u32>,
     /// Nothing is written yet, and the prompt has not opened a reasoning block.
     at_start: bool,

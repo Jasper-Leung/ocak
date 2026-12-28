@@ -30,7 +30,7 @@ mod tests {
 
     #[test]
     fn thinking_governor_forces_close() {
-        let mut g = ThinkingGovernor::new(10, 11, 3);
+        let mut g = ThinkingGovernor::new(vec![10], vec![11], 3);
         g.observe(10);
         assert!(g.in_thinking());
         g.observe(1);
@@ -43,6 +43,32 @@ mod tests {
         g.observe(11);
         assert!(!g.in_thinking());
         assert_eq!(g.forced_next(), None);
+    }
+
+    #[test]
+    fn thinking_governor_handles_tags_of_several_tokens() {
+        let mut g = ThinkingGovernor::new(vec![10, 20, 30], vec![11, 12, 10, 21, 30], 2);
+        // Another channel is not reasoning.
+        for t in [10, 21, 30, 1, 2, 3] {
+            g.observe(t);
+            assert_eq!(g.forced_next(), None);
+        }
+        // A block the model closes itself, then one over the limit.
+        for t in [10, 10, 20, 30, 1, 11, 12, 10, 20, 30, 1] {
+            g.observe(t);
+            assert_eq!(g.forced_next(), None);
+        }
+        g.observe(2);
+        for want in [11, 12, 10, 21, 30] {
+            assert_eq!(g.forced_next(), Some(want));
+            assert_eq!(g.forced_next(), Some(want), "asking again must not skip a token");
+            g.observe(want);
+        }
+        assert!(!g.in_thinking());
+        for t in [1, 2, 3] {
+            assert_eq!(g.forced_next(), None);
+            g.observe(t);
+        }
     }
 
     #[test]

@@ -867,11 +867,20 @@ impl NativeEngine {
         self.pager.stats()
     }
 
-    /// The tokens that open and close a reasoning block: `<think>`, Gemma 4's thinking channel, or Mistral's `[THINK]`.
-    fn think_tokens(&self) -> Option<(u32, u32)> {
-        [("<think>", "</think>"), ("<|channel>", "<channel|>"), ("[THINK]", "[/THINK]")]
-            .iter()
-            .find_map(|(open, close)| Some((self.tokenizer.token_id(open)?, self.tokenizer.token_id(close)?)))
+    /// The tokens that open and close a reasoning block: `<think>`, Gemma 4's thinking channel, Mistral's `[THINK]`, or
+    /// gpt-oss's `analysis` channel, whose close also opens the `final` one for the answer.
+    fn think_tokens(&self) -> Option<(Vec<u32>, Vec<u32>)> {
+        const TAGS: [(&[&str], &[&str]); 4] = [
+            (&["<think>"], &["</think>"]),
+            (&["<|channel>"], &["<channel|>"]),
+            (&["[THINK]"], &["[/THINK]"]),
+            (
+                &["<|channel|>", "analysis", "<|message|>"],
+                &["<|end|>", "<|start|>", "assistant", "<|channel|>", "final", "<|message|>"],
+            ),
+        ];
+        let ids = |tag: &[&str]| tag.iter().map(|t| self.tokenizer.token_id(t)).collect::<Option<Vec<_>>>();
+        TAGS.iter().find_map(|(open, close)| Some((ids(open)?, ids(close)?)))
     }
 
     /// Whether the prompt ends inside an open reasoning block (opened by the chat template for
@@ -880,8 +889,8 @@ impl NativeEngine {
         let Some((open, close)) = self.think_tokens() else {
             return false;
         };
-        let last_open = tokens.iter().rposition(|&t| t == open);
-        let last_close = tokens.iter().rposition(|&t| t == close);
+        let last_open = tokens.windows(open.len()).rposition(|w| w == open);
+        let last_close = tokens.iter().rposition(|&t| t == close[0]);
         last_open.is_some() && last_open > last_close
     }
 

@@ -581,7 +581,7 @@ impl NativeEngine {
                 &self.tokenizer,
                 &tokens,
                 in_think,
-                self.think_tokens().map(|(_, close)| close),
+                self.think_tokens().and_then(|(_, close)| close.last().copied()),
                 req.json_schema.as_deref(),
             )
         });
