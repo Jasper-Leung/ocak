@@ -57,6 +57,23 @@ __device__ __forceinline__ u32 bytes4(const u32* __restrict__ w32, u32 byte_off)
 // Sum across the 32 lanes of a wave, result in every lane (butterfly). On RDNA this stays in the register crossbar
 // (DPP row_xmask within 16-lane rows, `permlanex16` across rows) instead of `ds_bpermute`, which goes through the
 // LDS pipe: 5 of those per reduction dominated per-key attention loops. Every lane gets a bitwise-identical sum.
+// DPP reduction that reproduces the legacy `__shfl_xor` butterfly order 16->8->4->2->1 exactly,
+// so kernels converted from `__shfl_xor` stay bitwise-identical on gfx10/gfx11.
+__device__ __forceinline__ float wave32_sum_f32_shfl_order(float v) {
+#if defined(__GFX10__) || defined(__GFX11__)
+    v += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, v), 0x76543210u, 0xFEDCBA98u, false, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x168, 0xF, 0xF, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x164, 0xF, 0xF, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x162, 0xF, 0xF, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x161, 0xF, 0xF, false));
+    return v;
+#else
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+    return v;
+#endif
+}
+
 __device__ __forceinline__ float wave32_sum_f32(float v) {
 #if defined(__GFX10__) || defined(__GFX11__)
     v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x161, 0xF, 0xF, false));

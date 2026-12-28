@@ -1753,11 +1753,7 @@ void NAME( \
             acc = __fmaf_rn(d * xsc[xb].x, (float)dot, acc); \
         } \
     } \
-        acc += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, acc), 0x76543210u, 0xFEDCBA98u, false, false)); \
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x168, 0xF, 0xF, false)); \
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x164, 0xF, 0xF, false)); \
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x162, 0xF, 0xF, false)); \
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x161, 0xF, 0xF, false)); \
+        acc = wave32_sum_f32_shfl_order(acc); \
     if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc; \
 }
 
@@ -1787,11 +1783,7 @@ void NAME( \
             if (part == 0u) acc = __fmaf_rn(-mn, sc.y + sc.z, acc); \
         } \
     } \
-        acc += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, acc), 0x76543210u, 0xFEDCBA98u, false, false)); \
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x168, 0xF, 0xF, false)); \
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x164, 0xF, 0xF, false)); \
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x162, 0xF, 0xF, false)); \
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x161, 0xF, 0xF, false)); \
+        acc = wave32_sum_f32_shfl_order(acc); \
     if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc; \
 }
 
@@ -1829,31 +1821,58 @@ void qmvid_q8_iq3_xxs_b32(
     u32 lid = threadIdx.y * 32u + tid;
     for (u32 i = lid; i < 896u; i += 512u) stab[i] = tbl[1024u + i];
     lds_barrier();
-    u32 row = blockIdx.x * 16u + threadIdx.y;
     u32 s = blockIdx.y;
+    u32 kblocks = k >> 5;
     float acc = 0.0f;
-    if (row < m) {
-        const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
-        u32 rb = row * row_bytes;
-        u32 kblocks = k >> 5;
-        u32 xb0 = s * x_stride_blk;
-        for (u32 blk = tid; blk < kblocks; blk += 32u) {
-            u32 q[8]; float d;
-            dqi32_moe_iq3_xxs(w32, stab, rb, blk, q, d);
-            u32x4 xa = xq4[(xb0 + blk) * 2u];
-            u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
-            i32 sd = sdot4_zero(q[0], xa.x);
-            sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
-            sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
-            acc = __fmaf_rn(d * xsc[xb0 + blk].x, (float)sd, acc);
+    u32 row;
+    if (kblocks <= 16u) {
+        // k <= 512: pack two rows into one 32-lane warp (16 lanes/row). The 16-lane
+        // butterfly lane-0 result is bitwise-identical to the original 32-lane tree
+        // with the upper half contributing zero.
+        u32 half = tid >> 4;
+        u32 slane = tid & 15u;
+        row = (blockIdx.x * 16u + threadIdx.y) * 2u + half;
+        if (row < m) {
+            const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
+            u32 rb = row * row_bytes;
+            u32 xb0 = s * x_stride_blk;
+            for (u32 blk = slane; blk < kblocks; blk += 16u) {
+                u32 q[8]; float d;
+                dqi32_moe_iq3_xxs(w32, stab, rb, blk, q, d);
+                u32x4 xa = xq4[(xb0 + blk) * 2u];
+                u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+                i32 sd = sdot4_zero(q[0], xa.x);
+                sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+                sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+                acc = __fmaf_rn(d * xsc[xb0 + blk].x, (float)sd, acc);
+            }
         }
+        if (half == 0u) {
+            if (tid < 16u) for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 16);
+        } else {
+            if (tid >= 16u) for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 16);
+        }
+        if ((tid == 0u || tid == 16u) && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
+    } else {
+        row = blockIdx.x * 16u + threadIdx.y;
+        if (row < m) {
+            const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
+            u32 rb = row * row_bytes;
+            u32 xb0 = s * x_stride_blk;
+            for (u32 blk = tid; blk < kblocks; blk += 32u) {
+                u32 q[8]; float d;
+                dqi32_moe_iq3_xxs(w32, stab, rb, blk, q, d);
+                u32x4 xa = xq4[(xb0 + blk) * 2u];
+                u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+                i32 sd = sdot4_zero(q[0], xa.x);
+                sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+                sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+                acc = __fmaf_rn(d * xsc[xb0 + blk].x, (float)sd, acc);
+            }
+        }
+        acc = wave32_sum_f32_shfl_order(acc);
+        if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
     }
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, acc), 0x76543210u, 0xFEDCBA98u, false, false));
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x168, 0xF, 0xF, false));
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x164, 0xF, 0xF, false));
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x162, 0xF, 0xF, false));
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x161, 0xF, 0xF, false));
-    if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
 }
 
 // IQ3_S counterpart of `qmvid_q8_iq3_xxs_b32` (grid in LDS: global table words 1280..1791).
@@ -1896,31 +1915,55 @@ void qmvid_q8_iq3_s_b32(
     u32 lid = threadIdx.y * 32u + tid;
     stab[lid] = tbl[1280u + lid];
     lds_barrier();
-    u32 row = blockIdx.x * 16u + threadIdx.y;
     u32 s = blockIdx.y;
+    u32 kblocks = k >> 5;
     float acc = 0.0f;
-    if (row < m) {
-        const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
-        u32 rb = row * row_bytes;
-        u32 kblocks = k >> 5;
-        u32 xb0 = s * x_stride_blk;
-        for (u32 blk = tid; blk < kblocks; blk += 32u) {
-            u32 q[8]; float d;
-            dqi32_moe_iq3_s(w32, stab, rb, blk, q, d);
-            u32x4 xa = xq4[(xb0 + blk) * 2u];
-            u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
-            i32 sd = sdot4_zero(q[0], xa.x);
-            sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
-            sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
-            acc = __fmaf_rn(d * xsc[xb0 + blk].x, (float)sd, acc);
+    u32 row;
+    if (kblocks <= 16u) {
+        u32 half = tid >> 4;
+        u32 slane = tid & 15u;
+        row = (blockIdx.x * 16u + threadIdx.y) * 2u + half;
+        if (row < m) {
+            const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
+            u32 rb = row * row_bytes;
+            u32 xb0 = s * x_stride_blk;
+            for (u32 blk = slane; blk < kblocks; blk += 16u) {
+                u32 q[8]; float d;
+                dqi32_moe_iq3_s(w32, stab, rb, blk, q, d);
+                u32x4 xa = xq4[(xb0 + blk) * 2u];
+                u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+                i32 sd = sdot4_zero(q[0], xa.x);
+                sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+                sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+                acc = __fmaf_rn(d * xsc[xb0 + blk].x, (float)sd, acc);
+            }
         }
+        if (half == 0u) {
+            if (tid < 16u) for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 16);
+        } else {
+            if (tid >= 16u) for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 16);
+        }
+        if ((tid == 0u || tid == 16u) && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
+    } else {
+        row = blockIdx.x * 16u + threadIdx.y;
+        if (row < m) {
+            const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
+            u32 rb = row * row_bytes;
+            u32 xb0 = s * x_stride_blk;
+            for (u32 blk = tid; blk < kblocks; blk += 32u) {
+                u32 q[8]; float d;
+                dqi32_moe_iq3_s(w32, stab, rb, blk, q, d);
+                u32x4 xa = xq4[(xb0 + blk) * 2u];
+                u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+                i32 sd = sdot4_zero(q[0], xa.x);
+                sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+                sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+                acc = __fmaf_rn(d * xsc[xb0 + blk].x, (float)sd, acc);
+            }
+        }
+        acc = wave32_sum_f32_shfl_order(acc);
+        if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
     }
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, acc), 0x76543210u, 0xFEDCBA98u, false, false));
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x168, 0xF, 0xF, false));
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x164, 0xF, 0xF, false));
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x162, 0xF, 0xF, false));
-    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x161, 0xF, 0xF, false));
-    if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
 }
 
 // 32-weight-per-lane indexed-expert matvecs for Q8_0 and NVFP4 (same structure as `qmvid_q8_iq3_xxs_b32`, no table).
@@ -5999,17 +6042,19 @@ impl HipMoeOps {
             return unsafe { f.launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params) }.map(|_| true);
         }
         if ty == HipWType::IQ3S && k.is_multiple_of(32) && slice_bytes.is_multiple_of(4) {
+            let grid_x = if k <= 512 { m.div_ceil(32) } else { m.div_ceil(16) };
             return unsafe {
                 self.qmvid_q8_iq3_s_b32
-                    .launch(stream, (m.div_ceil(16), count, 1), (32, 16, 1), 0, &mut params)
+                    .launch(stream, (grid_x, count, 1), (32, 16, 1), 0, &mut params)
             }
             .map(|_| true);
         }
         if ty == HipWType::IQ3XXS && k.is_multiple_of(32) && slice_bytes.is_multiple_of(4) {
             // 32-weight block decoder with the table in LDS (16 rows per workgroup).
+            let grid_x = if k <= 512 { m.div_ceil(32) } else { m.div_ceil(16) };
             return unsafe {
                 self.qmvid_q8_iq3_xxs_b32
-                    .launch(stream, (m.div_ceil(16), count, 1), (32, 16, 1), 0, &mut params)
+                    .launch(stream, (grid_x, count, 1), (32, 16, 1), 0, &mut params)
             }
             .map(|_| true);
         }

@@ -1686,9 +1686,10 @@ mod tests {
             (GgmlType::Q4K, HipWType::Q4K),
         ];
         let shapes = [(2048usize, 512usize), (512usize, 2048usize)];
-        let n = 50usize;
+        let warmup = 10usize;
+        let iters = 300usize;
+        let trials = 3usize;
         for (gty, hty) in types {
-            let mut type_total_us = 0.0f64;
             for &(k, m) in &shapes {
                 let rb = gty.row_bytes(k).unwrap();
                 let slice_bytes = rb * m;
@@ -1726,22 +1727,36 @@ mod tests {
                     )
                     .unwrap();
                 };
-                run();
-                stream.synchronize().unwrap();
-                let ev0 = ctx.create_event(true).unwrap();
-                let ev1 = ctx.create_event(true).unwrap();
-                ev0.record(&stream).unwrap();
-                for _ in 0..n {
+                for _ in 0..warmup {
                     run();
                 }
-                ev1.record(&stream).unwrap();
-                ev1.synchronize().unwrap();
-                let ms = ev1.elapsed_ms(&ev0).unwrap();
-                let us = ms * 1000.0 / n as f32;
-                type_total_us += us as f64;
-                eprintln!("hip_qwen4_decode_bench {hty:?} k={k} m={m} count={count}: {us:.1} us/call");
+                stream.synchronize().unwrap();
+
+                let mut times = Vec::with_capacity(trials);
+                for _ in 0..trials {
+                    let ev0 = ctx.create_event(true).unwrap();
+                    let ev1 = ctx.create_event(true).unwrap();
+                    ev0.record(&stream).unwrap();
+                    for _ in 0..iters {
+                        run();
+                    }
+                    ev1.record(&stream).unwrap();
+                    ev1.synchronize().unwrap();
+                    let ms = ev1.elapsed_ms(&ev0).unwrap();
+                    times.push(ms * 1000.0 / iters as f32);
+                }
+                // verify output not optimized away
+                let mut out = vec![0f32; count as usize * m];
+                by.download(bytemuck::cast_slice_mut(&mut out)).unwrap();
+                let checksum: f32 = out.iter().fold(0.0f32, |a, v| a + *v);
+                let mut sorted = times.clone();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let median = sorted[sorted.len() / 2];
+                let min = sorted[0];
+                eprintln!(
+                    "hip_qwen4_decode_bench {hty:?} k={k} m={m} count={count}: trials={times:?} median={median:.1} min={min:.1} us/call (checksum={checksum:.3})"
+                );
             }
-            eprintln!("hip_qwen4_decode_bench {hty:?} TOTAL gate/up+down: {type_total_us:.1} us/call");
         }
     }
 
