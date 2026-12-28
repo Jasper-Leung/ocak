@@ -109,11 +109,18 @@ fn listed_sum(sums: &str, asset: &str) -> Option<String> {
 /// The folder to update: where the running program is, unless something else looks after that one.
 fn install_dir(exe: &Path) -> Result<PathBuf> {
     let dir = exe.parent().ok_or_else(|| anyhow!("{} has no folder", exe.display()))?;
-    if exe.file_name().is_none_or(|n| n != names()[0]) {
+    let expected = names()[0];
+    let matches_name = exe.file_name().is_some_and(|n| {
+        if cfg!(windows) {
+            n.to_str().is_some_and(|s| s.eq_ignore_ascii_case(expected))
+        } else {
+            n == expected
+        }
+    });
+    if !matches_name {
         bail!(
-            "{} was renamed; `ocak update` only replaces a program called {}",
-            exe.display(),
-            names()[0]
+            "{exe} was renamed; `ocak update` only replaces a program called {expected}",
+            exe = exe.display()
         );
     }
     if dir.join(".cargo-lock").exists() {
@@ -264,6 +271,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join(names()[0]);
         assert_eq!(install_dir(&exe).unwrap(), dir);
+        #[cfg(windows)]
+        {
+            assert_eq!(install_dir(&dir.join("OCAK.EXE")).unwrap(), dir);
+            assert_eq!(install_dir(&dir.join("Ocak.exe")).unwrap(), dir);
+        }
         assert!(install_dir(&dir.join("my-ocak")).is_err());
         std::fs::write(dir.join(".cargo-lock"), "").unwrap();
         assert!(install_dir(&exe).is_err());

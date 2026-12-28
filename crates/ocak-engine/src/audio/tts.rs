@@ -23,11 +23,15 @@ pub fn find_voices(model: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The voices of a speech model, the default first, without loading it.
-pub fn list_voices(model: &Path) -> Vec<String> {
-    let Some(g) = find_voices(model).and_then(|p| GgufFile::open(p).ok()) else {
-        return Vec::new();
+/// The voices of a speech model (using `voices` when given, else the companion `mmproj*.gguf`), the default first,
+/// reading only the GGUF header without loading weights.
+pub fn list_voices_for(model: &Path, voices: Option<&Path>) -> Result<Vec<String>, EngineError> {
+    let found = match voices {
+        Some(v) => v.to_path_buf(),
+        None => find_voices(model)
+            .ok_or_else(|| EngineError::Unsupported("this speech model needs its mmproj file (the voices) in the same folder".into()))?,
     };
+    let g = GgufFile::open(&found).map_err(|e| EngineError::Gguf(e.to_string()))?;
     let default = g.get_str("clip.gen.audio.default_voice");
     let mut names: Vec<String> = g
         .tensors
@@ -35,7 +39,12 @@ pub fn list_voices(model: &Path) -> Vec<String> {
         .filter_map(|t| t.name.strip_prefix("voice.").map(str::to_string))
         .collect();
     names.sort_by_key(|n| Some(n.as_str()) != default);
-    names
+    Ok(names)
+}
+
+/// The voices of a speech model, the default first, without loading it.
+pub fn list_voices(model: &Path) -> Vec<String> {
+    list_voices_for(model, None).unwrap_or_default()
 }
 
 /// A loaded text-to-speech model.

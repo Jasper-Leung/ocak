@@ -478,7 +478,15 @@ async fn async_main(cli: Cli) -> Result<()> {
                     t.power_watts, t.temp_celsius, t.gpu_busy_percent
                 );
             }
-            if let Some(ng) = ocak_sysfs::discover_nvidia_gpu(None) {
+            let vk_devices = ocak_vk::VkContext::list_devices();
+            let vk_sel = vk_devices.as_ref().ok().map(|devs| ocak_vk::VkContext::selected_device_index(devs));
+            let nvidia_pref = vk_devices
+                .as_ref()
+                .ok()
+                .zip(vk_sel.as_ref().and_then(|s| s.as_ref().ok()))
+                .and_then(|(devs, &idx)| devs.iter().find(|d| d.index == idx && d.vendor_id == 0x10de))
+                .map(|d| d.name.clone());
+            if let Some(ng) = ocak_sysfs::discover_nvidia_gpu(nvidia_pref.as_deref()) {
                 let t = ng.telemetry();
                 println!("NVIDIA GPU ({}):", ng.name);
                 println!(
@@ -491,9 +499,9 @@ async fn async_main(cli: Cli) -> Result<()> {
                     t.power_watts, t.temp_celsius, t.gpu_busy_percent
                 );
             }
-            match ocak_vk::VkContext::list_devices() {
+            match vk_devices {
                 Ok(devs) if !devs.is_empty() => {
-                    let sel = ocak_vk::VkContext::selected_device_index(&devs);
+                    let sel = vk_sel.unwrap_or_else(|| ocak_vk::VkContext::selected_device_index(&devs));
                     println!("Vulkan 1.3+ devices (select with --gpu <index|name> or OCAK_GPU):");
                     for d in &devs {
                         let kind = if d.discrete { "discrete" } else { "integrated" };
@@ -540,11 +548,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 "MODEL", "ARCH", "SIZE", "BACKEND", "SHA256"
             );
             for e in entries {
-                let eng = if ocak_engine::is_native_arch(&e.arch) {
-                    "native-vk"
-                } else {
-                    "bridge-llama"
-                };
+                let eng = inspect_backend(&e.arch);
                 let sha = e.sha256.as_deref().map(|s| &s[..8]).unwrap_or("none");
                 let has_p = if presets.models.contains_key(&e.id) { "*" } else { " " };
                 println!(
@@ -994,7 +998,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             phonemes,
             voices,
         } => {
-            use ocak_engine::audio::tts::{wav, Mp3, TtsEngine};
+            use ocak_engine::audio::tts::{list_voices_for, wav, Mp3, TtsEngine};
             let model = match model {
                 Some(m) => m,
                 None => ocak_gguf::catalog::scan(&[default_models_dir()])
@@ -1003,16 +1007,20 @@ async fn async_main(cli: Cli) -> Result<()> {
                     .map(|e| e.path)
                     .ok_or_else(|| anyhow::anyhow!("no text-to-speech model in the models folder; `--model` names one"))?,
             };
-            let t0 = std::time::Instant::now();
-            let mut tts = TtsEngine::load(&model, mmproj.as_deref())?;
-            let load = t0.elapsed().as_secs_f64();
             if voices {
-                for v in tts.voices() {
+                for v in list_voices_for(&model, mmproj.as_deref())? {
                     println!("{v}");
                 }
                 return Ok(());
             }
             anyhow::ensure!((0.25..=4.0).contains(&speed), "--speed goes from 0.25 to 4");
+            let text = match file {
+                Some(f) => std::fs::read_to_string(&f).with_context(|| format!("cannot read {}", f.display()))?,
+                None => text.unwrap_or_default(),
+            };
+            let t0 = std::time::Instant::now();
+            let mut tts = TtsEngine::load(&model, mmproj.as_deref())?;
+            let load = t0.elapsed().as_secs_f64();
             let voice = match &voice {
                 Some(v) => tts
                     .find_voice(v)
@@ -1020,10 +1028,6 @@ async fn async_main(cli: Cli) -> Result<()> {
                 None => tts.default_voice(),
             }
             .to_string();
-            let text = match file {
-                Some(f) => std::fs::read_to_string(&f).with_context(|| format!("cannot read {}", f.display()))?,
-                None => text.unwrap_or_default(),
-            };
             let t1 = std::time::Instant::now();
             let mut samples = Vec::new();
             let mut first = None;
@@ -1343,4 +1347,31 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn inspect_backend(arch: &str) -> &'static str {
+    if ocak_gguf::catalog::is_tts_arch(arch) || ocak_gguf::catalog::is_encoder_arch(arch) {
+        "native-cpu"
+    } else if ocak_engine::is_native_arch(arch) || ocak_gguf::catalog::is_speech_arch(arch) {
+        "native-vk"
+    } else {
+        "bridge-llama"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inspect_backend;
+
+    #[test]
+    fn inspect_backend_matches_server_engine_routing() {
+        assert_eq!(inspect_backend("llama"), "native-vk");
+        assert_eq!(inspect_backend("whisper"), "native-vk");
+        assert_eq!(inspect_backend("parakeet"), "native-vk");
+        assert_eq!(inspect_backend("cohere_v2"), "native-vk");
+        assert_eq!(inspect_backend("kokoro"), "native-cpu");
+        assert_eq!(inspect_backend("bert"), "native-cpu");
+        assert_eq!(inspect_backend("nomic-bert"), "native-cpu");
+        assert_eq!(inspect_backend("unknown-arch"), "bridge-llama");
+    }
 }
