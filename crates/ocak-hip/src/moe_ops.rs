@@ -517,6 +517,52 @@ void rms_norm_strided_q8_f32(
     }
 }
 
+// Grouped per-stream RMSNorm+Q8: one block per (token, stream), preserving rms_norm_strided_q8_f32 math.
+extern "C" __global__ __launch_bounds__(256)
+void rms_norm_hc_batch_q8_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ y,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n_embd,
+    u32 hc,
+    u32 batch,
+    float eps
+) {
+    __shared__ float smem[8];
+    u32 lid = threadIdx.x;
+    u32 idx = blockIdx.x; // t*hc + s
+    u32 t = idx / hc;
+    u32 s = idx % hc;
+    if (t >= batch) return;
+    u32 ch = hc * n_embd;
+    const float* xr = x + (u64)(s * n_embd) + (u64)t * ch;
+    const float* wr = w + (u64)(s * n_embd);
+    float* yr = y + (u64)(s * n_embd) + (u64)t * ch;
+    float ss = 0.0f;
+    for (u32 i = lid; i < n_embd; i += 256u) {
+        float v = xr[i];
+        ss = __fmaf_rn(v, v, ss);
+    }
+    ss = wave32_sum_f32(ss);
+    if ((lid & 31u) == 0u) smem[lid >> 5] = ss;
+    lds_barrier();
+    if (lid < 8u) {
+        float v = smem[lid];
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_xor(v, off, 8);
+        smem[lid] = v;
+    }
+    lds_barrier();
+    float scale = rsqrtf(smem[0] / (float)n_embd + eps);
+    for (u32 i = lid; i < n_embd; i += 256u) {
+        float v = xr[i] * scale * wr[i];
+        yr[i] = v;
+        u32 yoff = s * n_embd + t * ch;
+        warp_quant_q8_block(v, lid & 31u, (yoff + i) >> 5, xq, xsc);
+    }
+}
+
 // Combined hc_combine_f32 + rms_norm_strided_q8_f32.
 // res[s*n+d] += 2/(1+exp(-inject[s])) * y[d], then RMSNorm(res[s*n..]) * norm_w[s*n+d] with the Q8
 // form written in the same launch (bit-identical to hc_combine then rms_norm_strided_q8).
@@ -4355,6 +4401,7 @@ pub struct HipMoeOps {
     rms_norm_strided_f32: HipFunction,
     hc_combine_norm_q8_f32: HipFunction,
     rms_norm_strided_q8_f32: HipFunction,
+    rms_norm_hc_batch_q8_f32: HipFunction,
     hc_reduce_q8_f32: HipFunction,
     hc_reduce_batch_q8_f32: HipFunction,
     hc_lo_batch_q8_f32: HipFunction,
@@ -4450,6 +4497,7 @@ impl HipMoeOps {
             rms_norm_strided_f32: module.function("rms_norm_strided_f32")?,
             hc_combine_norm_q8_f32: module.function("hc_combine_norm_q8_f32")?,
             rms_norm_strided_q8_f32: module.function("rms_norm_strided_q8_f32")?,
+            rms_norm_hc_batch_q8_f32: module.function("rms_norm_hc_batch_q8_f32")?,
             hc_reduce_q8_f32: module.function("hc_reduce_q8_f32")?,
             hc_reduce_batch_q8_f32: module.function("hc_reduce_batch_q8_f32")?,
             hc_lo_batch_q8_f32: module.function("hc_lo_batch_q8_f32")?,
@@ -5017,6 +5065,44 @@ impl HipMoeOps {
         unsafe {
             self.rms_norm_strided_q8_f32
                 .launch(stream, (rows, 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+    pub fn rms_norm_hc_batch_q8(
+        &self,
+        stream: &HipStream,
+        x: &HipBuffer,
+        w: &HipBuffer,
+        y: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n_embd: u32,
+        hc: u32,
+        batch: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        let mut xp = x.as_device_ptr();
+        let mut wp = w.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut ne = n_embd;
+        let mut h = hc;
+        let mut b = batch;
+        let mut ep = eps;
+        let mut params: [*mut c_void; 9] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut ne as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.rms_norm_hc_batch_q8_f32
+                .launch(stream, (batch * hc, 1, 1), (256, 1, 1), 0, &mut params)
         }
     }
 

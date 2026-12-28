@@ -3850,31 +3850,23 @@ impl Qwen4HipExec {
     ) -> Result<(), EngineError> {
         let _p = phase::begin(phase::HC);
         let (n_embd, hc) = (self.n_embd, self.hc);
-        let ch = hc * n_embd;
         let moe = self
             .moe_ops
             .as_ref()
             .ok_or_else(|| unsupported("qwen4exp: batch_dev needs the MoE kernels"))?;
-        for s in 0..hc {
-            let nw = hcw.norm_dev.sub_buffer(s * n_embd * 4, n_embd * 4).map_err(be)?;
-            moe.rms_norm_strided_q8(
-                &self.stream,
-                res,
-                (s * n_embd) as u32,
-                ch as u32,
-                &nw,
-                0,
-                &self.bx,
-                (s * n_embd) as u32,
-                ch as u32,
-                &self.bxq,
-                &self.bxsc,
-                n_embd as u32,
-                batch as u32,
-                self.eps,
-            )
-            .map_err(be)?;
-        }
+        moe.rms_norm_hc_batch_q8(
+            &self.stream,
+            res,
+            &hcw.norm_dev,
+            &self.bx,
+            &self.bxq,
+            &self.bxsc,
+            n_embd as u32,
+            hc as u32,
+            batch as u32,
+            self.eps,
+        )
+        .map_err(be)?;
         let down = match (hcw.down_inject.as_ref(), hcw.down.as_ref()) {
             (Some(di), _) => di,
             (None, Some(d)) => d,

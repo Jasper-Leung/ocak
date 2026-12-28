@@ -477,6 +477,75 @@ mod tests {
     }
 
     #[test]
+    fn hip_rms_norm_hc_batch_q8_matches_unfused() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let (hc, n_embd, batch) = (4usize, 2048usize, 8usize);
+        let ch = hc * n_embd;
+        let mut rng = Lcg(77);
+        let x: Vec<f32> = (0..batch * ch).map(|_| rng.f()).collect();
+        let w: Vec<f32> = (0..hc * n_embd).map(|_| rng.f()).collect();
+        let bx = ctx.buffer_from_slice(&x).unwrap();
+        let bw = ctx.buffer_from_slice(&w).unwrap();
+        // grouped outputs
+        let by_g = ctx.alloc_buffer(batch * ch * 4).unwrap();
+        let bxq_g = ctx.alloc_buffer(batch * ch).unwrap();
+        let bxsc_g = ctx.alloc_buffer((batch * ch / 32) * 16).unwrap();
+        moe.rms_norm_hc_batch_q8(
+            &stream,
+            &bx,
+            &bw,
+            &by_g,
+            &bxq_g,
+            &bxsc_g,
+            n_embd as u32,
+            hc as u32,
+            batch as u32,
+            1e-6,
+        )
+        .unwrap();
+        // unfused per-stream
+        let by_u = ctx.alloc_buffer(batch * ch * 4).unwrap();
+        let bxq_u = ctx.alloc_buffer(batch * ch).unwrap();
+        let bxsc_u = ctx.alloc_buffer((batch * ch / 32) * 16).unwrap();
+        for s in 0..hc {
+            let nw = ctx.buffer_from_slice(&w[s * n_embd..(s + 1) * n_embd]).unwrap();
+            moe.rms_norm_strided_q8(
+                &stream,
+                &bx,
+                (s * n_embd) as u32,
+                ch as u32,
+                &nw,
+                0,
+                &by_u,
+                (s * n_embd) as u32,
+                ch as u32,
+                &bxq_u,
+                &bxsc_u,
+                n_embd as u32,
+                batch as u32,
+                1e-6,
+            )
+            .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let mut yg = vec![0f32; batch * ch];
+        let mut yu = vec![0f32; batch * ch];
+        by_g.download(bytemuck::cast_slice_mut(&mut yg)).unwrap();
+        by_u.download(bytemuck::cast_slice_mut(&mut yu)).unwrap();
+        for i in 0..yg.len() {
+            assert_eq!(yg[i].to_bits(), yu[i].to_bits(), "y[{i}]");
+        }
+        // q8 bits
+        let mut qg = vec![0u32; batch * ch / 4];
+        let mut qu = vec![0u32; batch * ch / 4];
+        bxq_g.download(bytemuck::cast_slice_mut(&mut qg)).unwrap();
+        bxq_u.download(bytemuck::cast_slice_mut(&mut qu)).unwrap();
+        assert_eq!(qg, qu, "xq bits differ");
+    }
+
+    #[test]
     fn wave32_sum_reduces_every_lane_identically() {
         let Some((_g, ctx)) = try_ctx() else { return };
         if ctx.info.warp_size != 32 {
