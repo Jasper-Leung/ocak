@@ -1019,6 +1019,9 @@ fn mtp_indexer_update_k(ex: &Qwen4HipExec, mixer: &HipMixer, st: &mut MtpState, 
     if kpool == 0 || idim == 0 {
         return Ok(());
     }
+    if st.idx_k.len() != pos * idim {
+        return Ok(());
+    }
     ex.prepare_x(x, ik.ty.uses_q8_act())?;
     ex.gpu_mv_prepared(ik, &ex.lo)?;
     ex.sync()?;
@@ -1062,6 +1065,9 @@ fn mtp_indexer_select(
         return Ok(None);
     }
     let top_pool = ex.idx_top_k / kpool;
+    if st.idx_k.len() != pos * idim {
+        return Ok(None);
+    }
     {
         let need_q8 = ik.ty.uses_q8_act() || iq.ty.uses_q8_act();
         ex.prepare_x(x, need_q8)?;
@@ -8677,7 +8683,6 @@ impl Qwen4HipExec {
     }
 }
 
-
 impl Executor for Qwen4HipExec {
     fn name(&self) -> String {
         "HIP (qwen4exp)".into()
@@ -8706,9 +8711,13 @@ impl Executor for Qwen4HipExec {
         let want = kv_tier_for(self.kv_base, self.max_ctx, tokens.max(1));
         if want > self.kv_cap {
             // try grow
-            let _ = self.grow_kv(want);
+            if let Err(e) = self.grow_kv(want) {
+                eprintln!("ocak: qwen4exp HIP KV grow failed: {e}");
+            }
         } else if fresh && kv_shrink_enabled() && want < self.kv_cap {
-            let _ = self.shrink_kv(want);
+            if let Err(e) = self.shrink_kv(want) {
+                eprintln!("ocak: qwen4exp HIP KV shrink failed: {e}");
+            }
         }
         Ok(())
     }
@@ -9037,4 +9046,3 @@ mod tests {
         assert_eq!(kv_tier_for(base, max, 5200), 6000);
     }
 }
-
