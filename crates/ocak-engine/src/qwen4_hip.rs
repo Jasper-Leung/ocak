@@ -2838,7 +2838,10 @@ impl Qwen4HipExec {
             return r;
         }
         let mut mp = self.mtp.take().ok_or_else(|| unsupported("no MTP head"))?;
-        self.mtp_restore_host_prefix(&mut mp, pos);
+        if let Err(e) = self.mtp_restore_host_prefix(&mut mp, pos) {
+            self.mtp = Some(mp);
+            return Err(e);
+        }
         let r = (|| -> Result<u32, EngineError> {
             if token as usize >= self.tok_embd.info.ne[1] as usize {
                 return Err(EngineError::Context(format!("token id {token} out of range")));
@@ -2891,8 +2894,13 @@ impl Qwen4HipExec {
         }
         let embs: Vec<Vec<f32>> = tokens[..cnt].iter().map(|&t| self.embed_row(t)).collect();
         let mut mp = self.mtp.take().ok_or_else(|| unsupported("no MTP head"))?;
-        self.mtp_restore_host_prefix(&mut mp, pos0 + cnt);
         let device = mp.dev.is_some() && self.mtp_dev_eligible() && pos0 + cnt <= self.kv_cap;
+        if !device {
+            if let Err(e) = self.mtp_restore_host_prefix(&mut mp, pos0) {
+                self.mtp = Some(mp);
+                return Err(e);
+            }
+        }
         let r = (|| -> Result<usize, EngineError> {
             if device && cnt >= 64 {
                 self.mtp_warm_rows_dev(&mp, &hs[..cnt], &embs[..cnt], pos0)?;
@@ -5258,22 +5266,22 @@ impl Qwen4HipExec {
     }
 
     /// Restore the MTP host prefix from its device KV/indexer buffers when host fallback starts.
-    fn mtp_restore_host_prefix(&mut self, mp: &mut MtpHip, need_pos: usize) {
+    fn mtp_restore_host_prefix(&mut self, mp: &mut MtpHip, need_pos: usize) -> Result<(), EngineError> {
         if mp.dev.is_none() {
-            return;
+            return Ok(());
         }
         let prefix = need_pos.min(self.kv_cap);
         if prefix == 0 {
-            return;
+            return Ok(());
         }
         let row = self.n_head_kv * self.head_dim;
         if mp.st.kv_k.len() < prefix * row {
-            self.sync().ok();
+            self.sync()?;
             let mut k = Vec::new();
             let mut v = Vec::new();
             {
                 let dev = mp.dev.as_ref().unwrap();
-                let _ = self.kv_download_prefix(&dev.ad, prefix, &mut k, &mut v);
+                self.kv_download_prefix(&dev.ad, prefix, &mut k, &mut v)?;
             }
             mp.st.kv_k = k;
             mp.st.kv_v = v;
@@ -5283,16 +5291,16 @@ impl Qwen4HipExec {
             if mp.st.idx_k.len() < raw_need {
                 let has_idx = mp.dev.as_ref().unwrap().ad.idx.is_some();
                 if has_idx {
-                    self.sync().ok();
+                    self.sync()?;
                     let mut raw = vec![0f32; raw_need];
                     let pool_need = (prefix / self.kpool) * self.idx_dim;
                     let mut pooled = vec![0f32; pool_need];
                     {
                         let dev = mp.dev.as_ref().unwrap();
                         let ix = dev.ad.idx.as_ref().unwrap();
-                        let _ = ix.raw.download_at(0, bytemuck::cast_slice_mut(&mut raw));
+                        ix.raw.download_at(0, bytemuck::cast_slice_mut(&mut raw)).map_err(be)?;
                         if pool_need > 0 {
-                            let _ = ix.pooled.download_at(0, bytemuck::cast_slice_mut(&mut pooled));
+                            ix.pooled.download_at(0, bytemuck::cast_slice_mut(&mut pooled)).map_err(be)?;
                         }
                     }
                     mp.st.idx_k = raw;
@@ -5300,6 +5308,15 @@ impl Qwen4HipExec {
                 }
             }
         }
+        // Reconstruct rope_pos for the restored prefix.
+        if mp.st.rope_pos.len() < prefix {
+            mp.st.rope_pos.clear();
+            for pos in 0..prefix {
+                let p = (pos as i64 + self.rope_delta) as i32;
+                mp.st.rope_pos.push([p; 3]);
+            }
+        }
+        Ok(())
     }
 
     /// Stage 3E: before the host path touches a full layer past the device KV range, rebuild the host
@@ -8504,26 +8521,101 @@ impl Qwen4HipExec {
         let idx_dim = self.idx_dim;
         let kv_q8 = self.kv_q8;
         let ctx = Arc::clone(&self.ctx);
-        let stream = &self.stream;
-        for i in 0..self.kv_dev.len() {
-            if self.kv_dev[i].is_some() {
-                let ad = self.kv_dev[i].as_mut().unwrap();
-                Self::resize_attn_dev_static(&ctx, stream, ad, target, kv_row_vals, kv_q8, kpool, idx_dim, false)?;
+
+        // Allocate all smaller buffers first; if any allocation fails, leave the old (larger) state intact.
+        let mut new_kv_dev: Vec<Option<AttnDev>> = Vec::with_capacity(self.kv_dev.len());
+        for ad_opt in &self.kv_dev {
+            if let Some(ad) = ad_opt {
+                let kv_bytes = if kv_q8 {
+                    kv_q8_buffer_bytes(target, kv_row_vals)
+                } else {
+                    target * kv_row_vals * 4
+                };
+                let new_kvk = ctx.alloc_buffer(kv_bytes).map_err(be)?;
+                let new_kvv = ctx.alloc_buffer(kv_bytes).map_err(be)?;
+                let new_idx = if let Some(ix) = &ad.idx {
+                    let raw_bytes = target * idx_dim * 4;
+                    let pooled_bytes = (target / kpool.max(1) + 1) * idx_dim * 4;
+                    let new_raw = ctx.alloc_buffer(raw_bytes).map_err(be)?;
+                    let new_pooled = ctx.alloc_buffer(pooled_bytes).map_err(be)?;
+                    Some(IdxDev {
+                        raw: new_raw,
+                        pooled: new_pooled,
+                        q_norm: ix.q_norm.clone(),
+                        k_norm: ix.k_norm.clone(),
+                    })
+                } else {
+                    None
+                };
+                new_kv_dev.push(Some(AttnDev {
+                    kvk: new_kvk,
+                    kvv: new_kvv,
+                    q_norm: ad.q_norm.clone(),
+                    k_norm: ad.k_norm.clone(),
+                    idx: new_idx,
+                    q8: ad.q8,
+                }));
+            } else {
+                new_kv_dev.push(None);
             }
         }
+
+        let mut new_mtp_ad: Option<AttnDev> = None;
+        if let Some(m) = &self.mtp {
+            if let Some(d) = &m.dev {
+                let ad = &d.ad;
+                let kv_bytes = if kv_q8 {
+                    kv_q8_buffer_bytes(target, kv_row_vals)
+                } else {
+                    target * kv_row_vals * 4
+                };
+                let new_kvk = ctx.alloc_buffer(kv_bytes).map_err(be)?;
+                let new_kvv = ctx.alloc_buffer(kv_bytes).map_err(be)?;
+                let new_idx = if let Some(ix) = &ad.idx {
+                    let raw_bytes = target * idx_dim * 4;
+                    let pooled_bytes = (target / kpool.max(1) + 1) * idx_dim * 4;
+                    let new_raw = ctx.alloc_buffer(raw_bytes).map_err(be)?;
+                    let new_pooled = ctx.alloc_buffer(pooled_bytes).map_err(be)?;
+                    Some(IdxDev {
+                        raw: new_raw,
+                        pooled: new_pooled,
+                        q_norm: ix.q_norm.clone(),
+                        k_norm: ix.k_norm.clone(),
+                    })
+                } else {
+                    None
+                };
+                new_mtp_ad = Some(AttnDev {
+                    kvk: new_kvk,
+                    kvv: new_kvv,
+                    q_norm: ad.q_norm.clone(),
+                    k_norm: ad.k_norm.clone(),
+                    idx: new_idx,
+                    q8: ad.q8,
+                });
+            }
+        }
+
+        let new_scores = if self.idx_scores.is_some() {
+            let scores_bytes = BATCH_MAX * (target / kpool.max(1) + 1) * 4;
+            Some(ctx.alloc_buffer(scores_bytes).map_err(be)?)
+        } else {
+            None
+        };
+
+        // All allocations succeeded; swap in.
+        self.kv_dev = new_kv_dev;
         if let Some(m) = self.mtp.as_mut() {
             if let Some(d) = m.dev.as_mut() {
-                Self::resize_attn_dev_static(&ctx, stream, &mut d.ad, target, kv_row_vals, kv_q8, kpool, idx_dim, false)?;
+                if let Some(nad) = new_mtp_ad.take() {
+                    d.ad = nad;
+                }
             }
         }
-        if let Some(b) = &mut self.idx_scores {
-            let scores_bytes = BATCH_MAX * (target / kpool.max(1) + 1) * 4;
-            if b.size() != scores_bytes {
-                let new_buf = ctx.alloc_buffer(scores_bytes).map_err(be)?;
-                *b = new_buf;
-            }
+        if let Some(ns) = new_scores {
+            self.idx_scores = Some(ns);
         }
-        stream.synchronize().map_err(be)?;
+        self.sync()?;
         for il in 0..self.st.kv_k.len() {
             if self.kv_dev.get(il).and_then(|x| x.as_ref()).is_some() {
                 self.st.kv_k[il].clear();
@@ -8559,7 +8651,8 @@ impl Qwen4HipExec {
         }
         if self.kv_dev.iter().all(|x| x.is_none()) && self.mtp.as_ref().map(|m| m.dev.is_none()).unwrap_or(true) {
             // no device KV at all; nothing to grow
-            // but still maybe idx_scores? skip
+            self.kv_fallback_started = true;
+            return Ok(false);
         }
         if self.kv_fallback_started {
             // set? already set
@@ -8572,16 +8665,11 @@ impl Qwen4HipExec {
         match self.grow_kv(need) {
             Ok(true) => Ok(true),
             Ok(false) => {
-                // if growth disabled or no tier fits
-                if !kv_grow_enabled() {
-                    self.kv_fallback_started = true;
-                }
-                // if grow failed due to VRAM, mark fallback? Plan: set in ensure when need>kv_cap and growth disabled/fails
-                // Mark fallback started so we don't keep trying every token.
                 self.kv_fallback_started = true;
                 Ok(false)
             }
-            Err(_) => {
+            Err(e) => {
+                eprintln!("ocak: qwen4exp HIP KV grow failed: {e}");
                 self.kv_fallback_started = true;
                 Ok(false)
             }
@@ -8612,15 +8700,15 @@ impl Executor for Qwen4HipExec {
     }
 
     fn reserve_context(&mut self, tokens: usize, fresh: bool) -> Result<(), EngineError> {
+        if fresh {
+            self.kv_fallback_started = false;
+        }
         let want = kv_tier_for(self.kv_base, self.max_ctx, tokens.max(1));
         if want > self.kv_cap {
             // try grow
             let _ = self.grow_kv(want);
         } else if fresh && kv_shrink_enabled() && want < self.kv_cap {
             let _ = self.shrink_kv(want);
-        }
-        if fresh {
-            self.kv_fallback_started = false;
         }
         Ok(())
     }
