@@ -397,6 +397,9 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         },
         None => None,
     };
+    if let Err((code, msg)) = st.check_media(&entry, &req.messages) {
+        return oai_error(code, msg);
+    }
     let (fam, multi_slot) = match st.ensure_native(&entry).await {
         Ok(m) => m,
         Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),

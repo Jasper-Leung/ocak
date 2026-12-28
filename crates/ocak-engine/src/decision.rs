@@ -97,6 +97,93 @@ fn single(tok: &Tokenizer, text: &str) -> Option<u32> {
     }
 }
 
+fn check_no_media(body: &Value, state: &Value) -> Result<(), EngineError> {
+    let given = |key: &str| body.get(key).filter(|v| !v.is_null());
+    for key in ["files", "images", "audio", "videos", "assets"] {
+        let empty = |v: &Value| v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(Map::is_empty);
+        if given(key).is_some_and(|v| !empty(v)) {
+            return Err(EngineError::Unsupported(format!(
+                "`{key}`: decisions are made about text only here"
+            )));
+        }
+    }
+    let messages = state.get("messages").unwrap_or(state).as_array();
+    for part in messages
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("content")?.as_array())
+        .flatten()
+    {
+        if matches!(
+            part.get("type").and_then(Value::as_str),
+            Some("image_url" | "input_audio" | "video_url")
+        ) {
+            return Err(EngineError::Unsupported("decisions are made about text only here".into()));
+        }
+    }
+    Ok(())
+}
+
+fn check_readout_fields(body: &Value) -> Result<(), EngineError> {
+    let given = |key: &str| body.get(key).filter(|v| !v.is_null());
+    if given("abstain_below").is_some() {
+        return Err(bad("`abstain_below` is not supported"));
+    }
+    // Accepted for clients of the reference: every question is read alone here.
+    if given("set_size").is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) {
+        return Err(bad("`set_size` is a whole number from 1"));
+    }
+    if let Some(v) = given("score_readout") {
+        if !matches!(v.as_str(), Some("mean" | "median" | "argmax")) {
+            return Err(bad("`score_readout` is mean, median or argmax"));
+        }
+    }
+    Ok(())
+}
+
+/// Family-independent validation of a `/v1/systemone` request, so malformed requests fail before loading a model.
+pub fn validate_request(body: &Value) -> Result<(), EngineError> {
+    if !body.is_object() {
+        return Err(bad("request body must be a JSON object"));
+    }
+    let state = body.get("state").ok_or_else(|| bad("`state` is missing"))?;
+    check_no_media(body, state)?;
+    check_readout_fields(body)?;
+    let list = body.get("questions").and_then(Value::as_object).filter(|q| !q.is_empty());
+    let list = list.ok_or_else(|| bad("`questions` is an object with at least one question"))?;
+    if list.len() > MAX_QUESTIONS {
+        return Err(bad(format!("at most {MAX_QUESTIONS} questions at once")));
+    }
+    for (id, q) in list {
+        let q = q.as_object().ok_or_else(|| bad(format!("questions.{id}: has to be an object")))?;
+        if !q.contains_key("instructions") {
+            return Err(bad(format!("questions.{id}: `instructions` is missing")));
+        }
+        let criteria = q.get("criteria").unwrap_or(&Value::Null);
+        match q.get("type").and_then(Value::as_str) {
+            Some("choice") => {
+                if !criteria.as_object().is_some_and(|c| (1..=MAX_LABELS).contains(&c.len())) {
+                    return Err(bad(format!(
+                        "questions.{id}: `criteria` is an object with 1 to {MAX_LABELS} option(s)"
+                    )));
+                }
+            }
+            Some("score") => {
+                if !criteria.as_array().is_some_and(|c| (2..=MAX_LABELS).contains(&c.len())) {
+                    return Err(bad(format!("questions.{id}: `criteria` is an array of 2 to {MAX_LABELS} levels")));
+                }
+            }
+            Some("noul") => {
+                if !criteria.is_null() && !criteria.is_object() {
+                    return Err(bad(format!("questions.{id}: `criteria` is an object")));
+                }
+            }
+            _ => return Err(bad(format!("questions.{id}: `type` is choice, score or noul"))),
+        }
+    }
+    Ok(())
+}
+
 impl Decision {
     /// `None` when the model is no decision model.
     pub fn from_gguf(g: &GgufFile, tok: &Tokenizer) -> Result<Option<Self>, EngineError> {
@@ -201,41 +288,14 @@ impl Decision {
         if state.is_null() && !nemotron && !matches!(self.family, Family::Lfm2D1 | Family::Lfm3D1) {
             return Err(bad("`state` is null"));
         }
+        check_no_media(body, state)?;
         let given = |key: &str| body.get(key).filter(|v| !v.is_null());
-        for key in ["files", "images", "audio", "videos", "assets"] {
-            let empty = |v: &Value| v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(Map::is_empty);
-            if given(key).is_some_and(|v| !empty(v)) {
-                return Err(EngineError::Unsupported(format!(
-                    "`{key}`: decisions are made about text only here"
-                )));
-            }
-        }
-        let messages = state.get("messages").unwrap_or(state).as_array();
-        for part in messages
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m.get("content")?.as_array())
-            .flatten()
-        {
-            if matches!(
-                part.get("type").and_then(Value::as_str),
-                Some("image_url" | "input_audio" | "video_url")
-            ) {
-                return Err(EngineError::Unsupported("decisions are made about text only here".into()));
-            }
-        }
         for key in ["score_readout", "abstain_below", "set_size"] {
             if given(key).is_some() && !lfm3 {
                 return Err(bad(format!("`{key}` is only for lfm3-d1 models")));
             }
         }
-        if given("abstain_below").is_some() {
-            return Err(bad("`abstain_below` is not supported"));
-        }
-        // Accepted for clients of the reference: every question is read alone here.
-        if given("set_size").is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) {
-            return Err(bad("`set_size` is a whole number from 1"));
-        }
+        check_readout_fields(body)?;
         let score_readout = match given("score_readout").map(|v| v.as_str()) {
             None if lfm3 => ScoreReadout::Median,
             None | Some(Some("mean")) => ScoreReadout::Mean,

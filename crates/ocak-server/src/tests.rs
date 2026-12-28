@@ -2099,3 +2099,114 @@ async fn find_model_and_routes_ignore_companion_mmproj_files() {
     assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn media_is_rejected_before_model_loading() {
+    let dir = std::env::temp_dir().join(format!("ocak-media-preload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    let (st, body) = call(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "tiny",
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+            ]}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("takes no image or audio input"), "{body}");
+    let (st, body) = call(
+        &app,
+        "POST",
+        "/v1/messages",
+        Some(json!({
+            "model": "tiny",
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+            ]}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("takes no image or audio input"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn systemone_validates_request_before_model_loading() {
+    let dir = std::env::temp_dir().join(format!("ocak-systemone-preload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_kv_str(&dir.join("decider.gguf"), "llama.decision.type", "openjev");
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    for (body, expected_status, expected_msg) in [
+        (
+            json!({ "model": 123, "state": "a", "questions": {} }),
+            StatusCode::BAD_REQUEST,
+            "`model` must be a string",
+        ),
+        (
+            json!({ "model": "decider", "questions": { "q": { "type": "noul", "instructions": "ok?" } } }),
+            StatusCode::BAD_REQUEST,
+            "`state` is missing",
+        ),
+        (
+            json!({ "model": "decider", "state": "a" }),
+            StatusCode::BAD_REQUEST,
+            "`questions` is an object",
+        ),
+        (
+            json!({ "model": "decider", "state": "a", "questions": {} }),
+            StatusCode::BAD_REQUEST,
+            "`questions` is an object",
+        ),
+        (
+            json!({ "model": "decider", "state": "a", "questions": { "q": { "type": "bool", "instructions": "ok?" } } }),
+            StatusCode::BAD_REQUEST,
+            "choice, score or noul",
+        ),
+        (
+            json!({
+                "model": "decider",
+                "state": "a",
+                "images": ["x"],
+                "questions": { "q": { "type": "noul", "instructions": "ok?" } }
+            }),
+            StatusCode::NOT_IMPLEMENTED,
+            "text only",
+        ),
+    ] {
+        let (st, reply) = call(&app, "POST", "/v1/systemone", Some(body.clone())).await;
+        assert_eq!(st, expected_status, "{body}: {reply}");
+        assert!(reply.contains(expected_msg), "{body}: {reply}");
+    }
+    // A structurally valid request passes validation and reaches model loading (failing on the fake GGUF).
+    let (st, reply) = call(
+        &app,
+        "POST",
+        "/v1/systemone",
+        Some(json!({
+            "model": "decider",
+            "state": "a",
+            "questions": { "q": { "type": "noul", "instructions": "ok?" } }
+        })),
+    )
+    .await;
+    assert_ne!(st, StatusCode::BAD_REQUEST, "{reply}");
+    assert_ne!(st, StatusCode::NOT_IMPLEMENTED, "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

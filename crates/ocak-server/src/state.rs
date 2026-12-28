@@ -423,6 +423,23 @@ impl AppState {
         Ok(Some(enc))
     }
 
+    /// Validates that `entry` accepts the media parts in `messages` and that the encoded media payloads are valid,
+    /// before loading (and possibly evicting) a model.
+    pub(crate) fn check_media(&self, entry: &CatalogEntry, messages: &[serde_json::Value]) -> Result<(), (axum::http::StatusCode, String)> {
+        use axum::http::StatusCode;
+        if !crate::routes::has_image_parts(messages) {
+            return Ok(());
+        }
+        if self.vision_mmproj(entry).is_none() {
+            return Err((StatusCode::BAD_REQUEST, crate::routes::IMAGE_UNSUPPORTED.to_string()));
+        }
+        let sources = crate::vision::extract_media(messages, false).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        if sources.iter().any(|m| matches!(m, crate::vision::Media::Audio(_))) && !self.modalities(entry).contains(&"audio") {
+            return Err((StatusCode::BAD_REQUEST, "this model takes no audio input".to_string()));
+        }
+        Ok(())
+    }
+
     /// Decodes the images and audio clips of a chat request and runs the vision / audio encoder on each. The error carries the HTTP
     /// status: 400 for something the client sent, 500 for a failing model.
     pub(crate) async fn prepare_images(

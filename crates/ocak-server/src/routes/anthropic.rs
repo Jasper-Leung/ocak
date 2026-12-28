@@ -100,6 +100,13 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
         Err(e) => return invalid_request(e),
     };
     let has_tools = !tool_defs.is_empty();
+    if let Err((code, msg)) = st.check_media(&entry, &req.messages) {
+        return (
+            code,
+            Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": msg } })),
+        )
+            .into_response();
+    }
     let (fam, _multi_slot) = match st.ensure_native(&entry).await {
         Ok(m) => m,
         Err(e) => {

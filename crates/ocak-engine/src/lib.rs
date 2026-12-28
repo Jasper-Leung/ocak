@@ -4,7 +4,7 @@ pub mod audio;
 pub mod canvas;
 pub mod config;
 pub mod cpu_exec;
-mod decision;
+pub mod decision;
 pub mod delta_mla_exec;
 #[cfg(feature = "vulkan")]
 pub mod delta_mla_vk;
