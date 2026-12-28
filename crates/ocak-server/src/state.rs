@@ -948,23 +948,25 @@ impl AppState {
             .unwrap_or_else(|| crate::tools::ToolDialect::for_model(fam, arch))
     }
 
-    /// The GPU device was lost (driver reset): drop the loaded engine so the next request reloads
-    /// the model on a fresh device instead of failing forever. Called from the batcher thread.
     /// The context length `id` was last loaded with, or 0 when it never was. Per model, unlike `active_max_ctx`, which
     /// a request for another model can change between this model's load and its use.
     pub(crate) fn max_ctx_of(&self, id: &str) -> usize {
         self.templates.read().unwrap().get(id).map_or(0, |t| t.max_ctx)
     }
 
-    pub(crate) fn forget_native_after_device_loss(&self, guard: &mut Option<ActiveNative>, id: &str) {
+    /// The GPU device was lost (driver reset): drop the loaded engine so the next request reloads
+    /// the model on a fresh device instead of failing forever. Called from the batcher thread. True when the GPU had run
+    /// out of host memory: the next load leaves more of it free.
+    pub(crate) fn forget_native_after_device_loss(&self, guard: &mut Option<ActiveNative>, id: &str) -> bool {
         tracing::error!(model = %id, "GPU device lost; unloading the model, it reloads on the next request");
-        ocak_engine::gpu_mem::note_device_lost(); // reads the memory use, so before the engine is dropped
+        let was_short = ocak_engine::gpu_mem::note_device_lost(); // reads the memory use, so before the engine is dropped
         *guard = None;
         *self.active_meta.write().unwrap() = None;
         self.active_max_ctx.store(0, Ordering::Relaxed);
         self.governor
             .blocking_lock()
             .set_state(id, 0, ModelResidencyState::ColdCatalog, Instant::now());
+        was_short
     }
 
     /// Renders `msgs` with the loaded model's chat template.

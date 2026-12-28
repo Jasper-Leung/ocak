@@ -74,11 +74,11 @@ fn extra_after_loss(extra_mb: u64, left: u64) -> u64 {
 }
 
 /// Call before the engine is dropped after a lost device: if host memory for the GPU was nearly used up, the next load
-/// leaves 1 GiB more of it free (at most 4).
-pub fn note_device_lost() {
+/// leaves 1 GiB more of it free (at most 4). True in that case: the same request has a better chance then.
+pub fn note_device_lost() -> bool {
     let tel = ocak_sysfs::amdgpu::discover_amd_gpu().map(|d| d.telemetry());
     let Some(t) = tel.filter(|t| !t.is_apu() && t.gtt_total_bytes > 0) else {
-        return;
+        return false;
     };
     let left = t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes);
     let before = EXTRA_HOST_RESERVE_MB.load(Relaxed);
@@ -90,6 +90,7 @@ pub fn note_device_lost() {
             left >> 20
         );
     }
+    extra > before
 }
 
 /// `bytes` clamped by the host's available RAM, when known.

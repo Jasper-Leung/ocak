@@ -2,6 +2,7 @@
 //! Concurrent requests targeting the same active pure-attention native model are dynamically
 //! admitted into the active slot pool and decoded together via `NativeEngine::step_slots`
 //! (`forward_multi_slot`) in a single batched Vulkan submit per decode step.
+use crate::state::ActiveNative;
 use crate::AppState;
 use ocak_engine::{ActiveSlot, GenRequest, GenResult, Generated, NativeEngine, PendingSlot, TokenLogprob};
 use std::collections::VecDeque;
@@ -55,8 +56,8 @@ fn send_logprobs(tx: &Option<mpsc::UnboundedSender<TokenLogprob>>, all: &[TokenL
     }
 }
 
-/// The GPU went away: the caller drops the engine.
-struct DeviceLost;
+/// The GPU went away: the caller drops the engine. Holds the request, whether nothing of its answer was sent yet, and the error.
+struct DeviceLost(Box<BatchJob>, bool, String);
 
 /// A request being decoded in a slot.
 struct LiveJob {
@@ -80,6 +81,8 @@ pub struct BatchCoordinator {
     /// 0 = never). Hybrid models use it to decide between the single-request path and slots.
     last_overlap_ms: AtomicU64,
     epoch: Instant,
+    /// When requests were last run again after a lost GPU (ms since `epoch`, plus one; 0 = never).
+    last_retry_ms: AtomicU64,
 }
 
 impl Default for BatchCoordinator {
@@ -97,6 +100,41 @@ impl BatchCoordinator {
             job_active: AtomicBool::new(false),
             last_overlap_ms: AtomicU64::new(0),
             epoch: Instant::now(),
+            last_retry_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// After a lost GPU, requests run again at most once in this time.
+    const RETRY_WINDOW_MS: u64 = 120_000;
+
+    /// Whether requests may run again after a lost GPU now; notes that they do.
+    fn claim_retry(&self) -> bool {
+        let (now, last) = (
+            self.epoch.elapsed().as_millis() as u64 + 1,
+            self.last_retry_ms.load(Ordering::Relaxed),
+        );
+        let ok = last == 0 || now.saturating_sub(last) >= Self::RETRY_WINDOW_MS;
+        if ok {
+            self.last_retry_ms.store(now, Ordering::Relaxed);
+        }
+        ok
+    }
+
+    /// Drops the engine after a lost GPU. When it was lost for want of memory, the next load leaves more free, and the
+    /// requests whose answer had not begun (`true`) go back to the head of the queue. The others get the error.
+    fn recover(&self, st: &AppState, guard: &mut Option<ActiveNative>, model: &str, jobs: Vec<(BatchJob, bool)>, msg: &str) {
+        let was_short = st.forget_native_after_device_loss(guard, model);
+        let retry = was_short && jobs.iter().any(|(j, fresh)| *fresh && !j.done_tx.is_closed()) && self.claim_retry();
+        let (again, failed): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|(_, fresh)| retry && *fresh);
+        for (job, _) in failed {
+            let _ = job.done_tx.send(Err(msg.to_string()));
+        }
+        if !again.is_empty() {
+            tracing::warn!(model, requests = again.len(), "running requests again after the lost GPU");
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            for (job, _) in again.into_iter().rev() {
+                q.push_front(job);
+            }
         }
     }
 
@@ -143,12 +181,15 @@ impl BatchCoordinator {
         (greq, mut token_tx, lp_tx, mut lp_sent, done_tx): JobParts,
         slot: Option<ActiveSlot>,
     ) -> Result<Option<LiveJob>, DeviceLost> {
+        // A resumed answer may have been streamed in part.
+        let mut fresh = token_tx.is_none() || slot.is_none();
         let on_chunk = |_: u32, piece: &str, lps: &[TokenLogprob]| {
             send_logprobs(&lp_tx, lps, &mut lp_sent);
             if piece.is_empty() {
                 return !token_tx.as_ref().map_or(done_tx.is_closed(), |tx| tx.is_closed());
             }
             if let Some(tx) = &mut token_tx {
+                fresh = false;
                 match tx.try_send(piece.to_string()) {
                     Ok(()) => true,
                     Err(mpsc::error::TrySendError::Full(_)) => {
@@ -188,17 +229,22 @@ impl BatchCoordinator {
             st.prompt_tokens_total
                 .fetch_add((gr.timings.prompt_n + gr.timings.cache_n) as u64, Ordering::Relaxed);
         }
-        let lost = res.as_ref().err().is_some_and(|e| e.is_device_lost());
+        if let Some(e) = res.as_ref().err().filter(|e| e.is_device_lost()) {
+            let job = BatchJob {
+                model_id: model.to_string(),
+                greq,
+                token_tx,
+                lp_tx,
+                done_tx,
+            };
+            return Err(DeviceLost(Box::new(job), fresh && lp_sent == 0, e.to_string()));
+        }
         if let Ok(gr) = &res {
             send_logprobs(&lp_tx, &gr.logprobs, &mut lp_sent);
         }
         self.job_active.store(false, Ordering::Release);
         let _ = done_tx.send(res.map_err(|e| e.to_string()));
-        if lost {
-            Err(DeviceLost)
-        } else {
-            Ok(None)
-        }
+        Ok(None)
     }
 
     const MAX_QUEUE_DEPTH: usize = 128;
@@ -427,8 +473,8 @@ impl BatchCoordinator {
                         st.governor.blocking_lock().touch(&target_model, Instant::now());
                         continue;
                     }
-                    Err(DeviceLost) => {
-                        st.forget_native_after_device_loss(&mut guard, &target_model);
+                    Err(DeviceLost(job, fresh, msg)) => {
+                        self.recover(&st, &mut guard, &target_model, vec![(*job, fresh)], &msg);
                         continue;
                     }
                 }
@@ -442,11 +488,12 @@ impl BatchCoordinator {
                         lp_sent: 0,
                         done_tx: first_job.done_tx,
                     }),
+                    Err(e) if e.is_device_lost() => {
+                        self.recover(&st, &mut guard, &target_model, vec![(first_job, true)], &e.to_string());
+                        continue;
+                    }
                     Err(e) => {
                         let _ = first_job.done_tx.send(Err(e.to_string()));
-                        if e.is_device_lost() {
-                            st.forget_native_after_device_loss(&mut guard, &target_model);
-                        }
                         continue;
                     }
                 }
@@ -588,8 +635,8 @@ impl BatchCoordinator {
                         match self.run_solo(&st, &mut active.engine, &target_model, hand_over, parts, Some(lj.slot)) {
                             Ok(Some(job)) => live.push(job),
                             Ok(None) => {}
-                            Err(DeviceLost) => {
-                                st.forget_native_after_device_loss(&mut guard, &target_model);
+                            Err(DeviceLost(job, fresh, msg)) => {
+                                self.recover(&st, &mut guard, &target_model, vec![(*job, fresh)], &msg);
                                 continue 'serve;
                             }
                         }
@@ -654,13 +701,24 @@ impl BatchCoordinator {
                                 } else {
                                     vec![pending.remove(0)]
                                 };
+                                let mut jobs = Vec::with_capacity(failed.len());
                                 for pj in failed {
                                     active.engine.abort_pending(pj.slot);
-                                    let _ = pj.done_tx.send(Err(msg.clone()));
+                                    jobs.push(BatchJob {
+                                        model_id: target_model.clone(),
+                                        greq: pj.greq,
+                                        token_tx: pj.token_tx,
+                                        lp_tx: pj.lp_tx,
+                                        done_tx: pj.done_tx,
+                                    });
                                 }
                                 if lost && live.is_empty() {
-                                    st.forget_native_after_device_loss(&mut guard, &target_model);
+                                    let jobs = jobs.into_iter().map(|j| (j, true)).collect();
+                                    self.recover(&st, &mut guard, &target_model, jobs, &msg);
                                     continue 'serve;
+                                }
+                                for job in jobs {
+                                    let _ = job.done_tx.send(Err(msg.clone()));
                                 }
                             }
                         }
@@ -730,17 +788,35 @@ impl BatchCoordinator {
                     }
                     Err(e) => {
                         let msg = e.to_string();
-                        for (slot, (_tx, done_tx, _lp, _n, _greq)) in slots_tmp.into_iter().zip(metas) {
+                        let mut jobs = Vec::with_capacity(metas.len() + pending.len());
+                        let mut add = |fresh, greq, token_tx, lp_tx, done_tx| {
+                            let model_id = target_model.clone();
+                            jobs.push((
+                                BatchJob {
+                                    model_id,
+                                    greq,
+                                    token_tx,
+                                    lp_tx,
+                                    done_tx,
+                                },
+                                fresh,
+                            ));
+                        };
+                        for (slot, (tx, done_tx, lp_tx, _n, greq)) in slots_tmp.into_iter().zip(metas) {
                             let _ = active.engine.close_slot(slot);
-                            let _ = done_tx.send(Err(msg.clone()));
+                            // A streamed answer has most likely begun.
+                            add(tx.is_none(), greq, tx, lp_tx, done_tx);
                         }
                         for pj in pending.drain(..) {
                             active.engine.abort_pending(pj.slot);
-                            let _ = pj.done_tx.send(Err(msg.clone()));
+                            add(true, pj.greq, pj.token_tx, pj.lp_tx, pj.done_tx);
                         }
                         if e.is_device_lost() {
-                            st.forget_native_after_device_loss(&mut guard, &target_model);
+                            self.recover(&st, &mut guard, &target_model, jobs, &msg);
                             continue 'serve;
+                        }
+                        for (job, _) in jobs {
+                            let _ = job.done_tx.send(Err(msg.clone()));
                         }
                         break;
                     }
@@ -779,6 +855,19 @@ mod tests {
         let mut new = c.arm_idle_timer();
         assert!(!c.claim_idle_timer(&mut old));
         assert!(c.claim_idle_timer(&mut new));
+    }
+
+    #[test]
+    fn requests_run_again_once_in_a_while() {
+        let c = BatchCoordinator::new();
+        assert!(c.claim_retry());
+        assert!(!c.claim_retry(), "a second loss right after fails the request");
+        let old = BatchCoordinator {
+            epoch: Instant::now() - std::time::Duration::from_secs(300),
+            ..BatchCoordinator::new()
+        };
+        old.last_retry_ms.store(1, Ordering::Relaxed);
+        assert!(old.claim_retry());
     }
 
     #[test]
