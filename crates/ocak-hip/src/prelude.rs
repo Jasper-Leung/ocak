@@ -446,6 +446,12 @@ pub fn compute_split_k(gx: u32, gy: u32, kblocks: u32, out_elems: usize, split_b
     }
 }
 
+/// Same as `compute_split_k` with the batch-derived grid Y capped for callers that need a fixed
+/// arithmetic order independent of the launch batch (Qwen4 prefill keeps the 256-token reference).
+pub fn compute_split_k_capped(gx: u32, gy: u32, gy_cap: u32, kblocks: u32, out_elems: usize, split_buf: Option<&HipBuffer>) -> u32 {
+    compute_split_k(gx, gy.min(gy_cap.max(1)), kblocks, out_elems, split_buf)
+}
+
 /// True for RDNA3 / RDNA4 targets, which have neither `v_dot4_i32_i8` / `__builtin_amdgcn_sdot4` (only the mixed-sign
 /// iu8 form) nor `s_waitcnt lgkmcnt` on gfx12.
 pub fn needs_portable_prelude(gfx_arch: &str) -> bool {

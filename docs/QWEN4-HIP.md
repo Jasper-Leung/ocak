@@ -31,12 +31,12 @@ tuning, and the opt-in wide BF16 matvec for Phase 2 (see commit list below).
   and grouped-Q8 dead-column skipping. The main gates are `qwen4_hip_parity` (`PARITY OK`),
   `qwen4_hip_mtp_check` (`maxdiff 0.0000`, `HIP MTP CHECK OK`) and `ab_fix.sh` staged-vs-direct
   (`AB PASS`).
-- **Current measured snapshot** on the RX 6700 XT: full bench 512/128 at **835.8-839.3 tok/s
-  prefill** (+3.4% from grouped-Q8 dead-column skipping; 807.7-812.0 tok/s with
-  `OCAK_HIP_QMMG_GATE=0`), **70.7-71.1 tok/s decode**, MTP **74/74**; decode audit 16/64:
-  **186 stream syncs**, **10,957 kernel launches**, **7.9 MiB D2H**; isolated 745-token prefill
-  profile **822.6-823.3 ms** (866.7-867.8 ms with `OCAK_HIP_QMMG_GATE=0`); graph-off decode
-  profile **2085.6 ms** (unchanged).
+- **Current measured snapshot** on the RX 6700 XT (after Phase 4, `BATCH_MAX = 512`): three default
+  512/128 runs gave **749.3 / 71.7**, **995.2 / 79.3**, and **994.1 / 79.0 tok/s**
+  (median **994.1 prefill / 79.0 decode**), MTP **74/74**; 6.2k **591.6 / 36.7**; 11.7k
+  **546.9 / 42.4**; decode audit 16/64: **186 stream syncs**, **9,747 kernel launches**,
+  **7.9 MiB D2H / 162 calls**; placement remains **26/40 VRAM (6928 MiB of 7044 MiB), 14 GTT,
+  0 CPU**.
 - **Long-context Q8 KV**: device KV and MTP KV switch to packed 9-word Q8 blocks automatically when
   `max_ctx > attention.indexer.top_k` (2048 in this model), cutting KV bytes to ~28% of f32 and
   keeping 26/40 VRAM layers in place. `OCAK_QWEN4_KV_Q8=0` forces f32; `=1` forces Q8.
@@ -283,6 +283,22 @@ tuning, and the opt-in wide BF16 matvec for Phase 2 (see commit list below).
   - Measured `HIP_AUDIT=1` 16/64: **9,747 launches** (down from 10,957), 186 syncs,
     7.9 MiB D2H / 162 calls. Default 512/128 runs after Phase 3: **759.7 / 77.2** and
     **841.2 / 79.6 tok/s**, MTP 74/74 both.
+- Phase 4 — **larger batched prefill (approved `BATCH_MAX` 256 -> 512)**:
+  - `const BATCH_MAX: usize = 512` in `crates/ocak-engine/src/qwen4_hip.rs`. Placement still fits
+    **26/40 VRAM layers (6928 MiB of 7044 MiB), 14 pinned GTT (4620 MiB), 0 CPU**; reserve
+    invariants are unchanged.
+  - Dense Split-K selection depended on `batch`, so a larger chunk changed the arithmetic order.
+    Added `compute_split_k_capped` in `crates/ocak-hip/src/prelude.rs` and
+    `qmm_with_split_capped` in `kernels.rs` / `iq_kernels.rs`; Qwen4 passes
+    `PREFILL_SPLIT_GY_CAP = 2`, matching the historical 256-token chunk geometry. This keeps the
+    4100/5200 goldens bit-identical: `327.531336` / `330.790979` / `110.995192` / `129.539296`.
+  - Three default 512/128 runs: **749.3 / 71.7**, **995.2 / 79.3**, **994.1 / 79.0 tok/s**
+    (median **994.1 / 79.0**), MTP 74/74. 6.2k: **591.6 / 36.7**; 11.7k: **546.9 / 42.4**.
+  - Flash prefill attention prototype: implemented a query-tiled 32-row/workgroup kernel with
+    8-key LDS tiles for f32/Q8 KV and a tolerance test; measured **41.2 ms vs 36.2 ms** for the
+    existing `qwen4_attn_f32` in the 745-token profile (42.8 ms with BK=16). On this card the KV fits
+    in Infinity Cache, so query tiling did not beat the existing kernel; the prototype was removed and
+    the exact kernel kept. Prefill target of 1112 tok/s is approached (994 median) but not exceeded.
 
 ## Developer note on upstream files
 The project-specific documentation lives here; `README.md` is intentionally left as the upstream Ocak

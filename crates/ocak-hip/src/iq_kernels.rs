@@ -1217,6 +1217,45 @@ impl HipIqKernels {
         m: u32,
         batch: u32,
     ) -> Result<(), HipError> {
+        self.qmm_with_split_impl(ty, stream, w, xq, xsc, y, tbl, split_buf, k, m, batch, None)
+    }
+
+    /// See `HipKernels::qmm_with_split_capped`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qmm_with_split_capped(
+        &self,
+        ty: HipWType,
+        stream: &HipStream,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        tbl: &HipBuffer,
+        split_buf: Option<&HipBuffer>,
+        k: u32,
+        m: u32,
+        batch: u32,
+        gy_cap: u32,
+    ) -> Result<(), HipError> {
+        self.qmm_with_split_impl(ty, stream, w, xq, xsc, y, tbl, split_buf, k, m, batch, Some(gy_cap))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qmm_with_split_impl(
+        &self,
+        ty: HipWType,
+        stream: &HipStream,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        tbl: &HipBuffer,
+        split_buf: Option<&HipBuffer>,
+        k: u32,
+        m: u32,
+        batch: u32,
+        gy_cap: Option<u32>,
+    ) -> Result<(), HipError> {
         ty.validate_k(k)?;
         if batch == 0 {
             return Err(HipError::InvalidArg("iq qmm batch must be > 0".into()));
@@ -1263,7 +1302,10 @@ impl HipIqKernels {
         let gy = batch.div_ceil(128);
         let kblocks = k / 32;
         let out_elems = (batch as usize) * (m as usize);
-        let n_splits = crate::prelude::compute_split_k(gx, gy, kblocks, out_elems, split_buf);
+        let n_splits = match gy_cap {
+            Some(cap) => crate::prelude::compute_split_k_capped(gx, gy, cap, kblocks, out_elems, split_buf),
+            None => crate::prelude::compute_split_k(gx, gy, kblocks, out_elems, split_buf),
+        };
         if let Some(sb) = split_buf.filter(|_| n_splits > 1) {
             self.launch_qmm_split(func, stream, w, xq, xsc, sb, tbl, k, m, ty.row_bytes(k), batch, n_splits)?;
             let mut pp = sb.as_device_ptr();

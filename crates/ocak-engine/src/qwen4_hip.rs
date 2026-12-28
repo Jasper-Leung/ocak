@@ -17,7 +17,10 @@ use rayon::prelude::*;
 use std::sync::Arc;
 
 /// Max rows per batched prefill pass (dense qmm scratch is sized for this).
-const BATCH_MAX: usize = 256;
+const BATCH_MAX: usize = 512;
+/// Keep Split-K selection at the historical 256-token chunk's geometry so larger prefill chunks
+/// preserve the exact per-token arithmetic of the 256-token goldens.
+const PREFILL_SPLIT_GY_CAP: u32 = 2;
 /// Base device KV capacity (default initial allocation and shrink target). Grows on demand up to max_ctx.
 const DEV_KV_BASE: usize = 5120;
 /// Q8 device KV block: 32 values -> 8 int8 data words + one f32 scale word.
@@ -3571,7 +3574,7 @@ impl Qwen4HipExec {
         let split = (n >= 64).then_some(&self.split_buf);
         if w.ty.is_iq() {
             self.iq_kernels
-                .qmm_with_split(
+                .qmm_with_split_capped(
                     w.ty,
                     &self.stream,
                     &w.buf,
@@ -3583,11 +3586,12 @@ impl Qwen4HipExec {
                     w.k,
                     w.m,
                     n as u32,
+                    PREFILL_SPLIT_GY_CAP,
                 )
                 .map_err(be)
         } else {
             self.kernels
-                .qmm_with_split(
+                .qmm_with_split_capped(
                     w.ty,
                     &self.stream,
                     &w.buf,
@@ -3599,6 +3603,7 @@ impl Qwen4HipExec {
                     w.k,
                     w.m,
                     n as u32,
+                    PREFILL_SPLIT_GY_CAP,
                 )
                 .map_err(be)
         }
@@ -6088,7 +6093,7 @@ impl Qwen4HipExec {
         let split = (n >= 64).then_some(&self.split_buf);
         if w.ty.is_iq() {
             self.iq_kernels
-                .qmm_with_split(
+                .qmm_with_split_capped(
                     w.ty,
                     &self.stream,
                     &w.buf,
@@ -6100,11 +6105,12 @@ impl Qwen4HipExec {
                     w.k,
                     w.m,
                     n as u32,
+                    PREFILL_SPLIT_GY_CAP,
                 )
                 .map_err(be)
         } else {
             self.kernels
-                .qmm_with_split(
+                .qmm_with_split_capped(
                     w.ty,
                     &self.stream,
                     &w.buf,
@@ -6116,6 +6122,7 @@ impl Qwen4HipExec {
                     w.k,
                     w.m,
                     n as u32,
+                    PREFILL_SPLIT_GY_CAP,
                 )
                 .map_err(be)
         }
