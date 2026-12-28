@@ -524,9 +524,8 @@ impl NemotronHVkExec {
         exec.reset_recurrent()?;
         // The CPU layers' experts are read from the mapped file: fetch them now, not during the first answer.
         let on_cpu = moe_layers.iter().zip(&tier).filter(|&(_, &t)| t == 2);
-        let experts = on_cpu.flat_map(|(&i, _)| {
-            ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].map(|s| exec.cfg.tensor_name(i, s))
-        });
+        let experts = on_cpu
+            .flat_map(|(&i, _)| ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].map(|s| exec.cfg.tensor_name(i, s)));
         exec.g.will_need(experts.filter_map(|n| exec.g.tensor(&n).cloned()).collect());
         Ok(exec)
     }
