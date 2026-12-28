@@ -107,6 +107,8 @@ pub struct ArchSpec {
     pub allows_custom_rope_scaling: bool,
     /// Global (non-sliding) attention layers use no positional encoding (NoPE): `bienenelfe1`.
     pub nope_global: bool,
+    /// Every n-th layer uses no positional encoding (`smollm3`); 0 = all layers have one.
+    pub nope_every: usize,
     /// The sigmoid router adds `exp_probs_b` to the raw logit for the selection (`bienenelfe1`) instead of to the
     /// sigmoid probability (MiniCPM5 / GLM-4 MoE).
     pub router_bias_on_logit: bool,
@@ -157,6 +159,7 @@ impl ArchSpec {
             moe_vram_reserve_mb: 0,
             allows_custom_rope_scaling: false,
             nope_global: false,
+            nope_every: 0,
             router_bias_on_logit: false,
             embd_rms_norm: false,
             post_norm_eps: 0.0,
@@ -211,6 +214,22 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         hip_spills_experts: true,
         moe_vram_reserve_mb: 2048,
         ..ArchSpec::base("qwen3moe")
+    },
+    ArchSpec {
+        // JetBrains Mellum 2 / 2.1 (12B, 2.5B active): Qwen3-MoE layers, three of four with a sliding window and plain
+        // RoPE, the fourth global with YaRN.
+        layout: LayerLayout::PeriodicSwa,
+        moe: MoeStyle::Softmax,
+        hip_supported: false,
+        moe_vram_reserve_mb: 2048,
+        ..ArchSpec::base("mellum")
+    },
+    ArchSpec {
+        // Hugging Face SmolLM3 3B: Llama layers, every fourth one without RoPE.
+        rope_mode: 0,
+        nope_every: 4,
+        hip_supported: false, // it rotates every layer
+        ..ArchSpec::base("smollm3")
     },
     ArchSpec {
         layout: LayerLayout::PeriodicSwa,

@@ -999,7 +999,8 @@ pub fn resolve_template(
     // Neutrino-2 (`suppress_thinking`): Inkling's layout with a system turn of its own, and a switch for thinking.
     // LFM3 (`<additional_tools>`): every reply after a `<think>` block, empty without thinking, and tools without
     // instructions, called in XML.
-    const OWN: [&str; 7] = [
+    // SmolLM3 (`xml_tools`): the system turn names the reasoning mode and explains how to think.
+    const OWN: [&str; 8] = [
         "Reasoning effort is set to",
         "truncate_history_thinking",
         "macro xml_enc(",
@@ -1007,6 +1008,7 @@ pub fn resolve_template(
         "<|im_sep|>",
         "suppress_thinking",
         "<additional_tools>",
+        "set reasoning_mode",
     ];
     let own_template = chat_template.is_some_and(|t| OWN.iter().any(|m| t.contains(m)));
     if !own_template && !matches!(fam, TemplateFamily::Zephyr | TemplateFamily::Llama2 | TemplateFamily::Raw) {

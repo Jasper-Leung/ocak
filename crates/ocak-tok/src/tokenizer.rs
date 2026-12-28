@@ -300,6 +300,7 @@ impl Tokenizer {
             || pre == "llama-v3"
             || pre.contains("llama-bpe")
             || pre == "dbrx"
+            || pre == "smaug-bpe"
             || pre == "glm4"
             || pre == "chatglm-bpe"
             || pre.contains("minicpm")
@@ -397,8 +398,8 @@ impl Tokenizer {
             own_pre: match pre {
                 "spark2_5" => Some(pre_tokenize_spark),
                 "flint" => Some(pre_tokenize_flint),
-                "gpt-2" | "gpt2" | "roberta-bpe" | "granite-docling" => Some(pre_tokenize_gpt2),
-                "refact" => Some(pre_tokenize_refact),
+                "gpt-2" | "gpt2" | "mellum" | "roberta-bpe" | "granite-docling" => Some(pre_tokenize_gpt2),
+                "refact" | "smollm" | "mellum2" => Some(pre_tokenize_refact),
                 "raon" => Some(pre_tokenize_raon),
                 _ => None,
             },

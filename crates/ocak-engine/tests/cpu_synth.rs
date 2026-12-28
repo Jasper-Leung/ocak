@@ -790,6 +790,109 @@ fn olmo2_cpu_vk_and_hip_match() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Four layers of Mellum (three with a sliding window and plain RoPE, then a global one with YaRN; routed experts) or of
+/// SmolLM3 (the fourth without RoPE).
+fn build_every_fourth(path: &std::path::Path, arch: &str) {
+    let moe = arch == "mellum";
+    let mut r = Rng(0x5EED_4444_1234_9876);
+    let mut mat = |name: String, dims: &[usize]| T {
+        name,
+        dims: dims.iter().map(|&d| d as u64).collect(),
+        data: (0..dims.iter().product::<usize>()).map(|_| r.next()).collect(),
+        rotate: false,
+    };
+    let norm = |name: String, n: usize| T {
+        name,
+        dims: vec![n as u64],
+        data: (0..n).map(|i| 1.0 + ((i % 7) as f32 - 3.0) * 0.05).collect(),
+        rotate: false,
+    };
+    let mut ts = vec![mat("token_embd.weight".into(), &[E, V])];
+    for l in 0..4 {
+        let p = |s: &str| format!("blk.{l}.{s}.weight");
+        ts.push(norm(p("attn_norm"), E));
+        ts.push(mat(p("attn_q"), &[E, HD * NH]));
+        ts.push(mat(p("attn_k"), &[E, HD * NKV]));
+        ts.push(mat(p("attn_v"), &[E, HD * NKV]));
+        ts.push(mat(p("attn_output"), &[HD * NH, E]));
+        ts.push(norm(p("ffn_norm"), E));
+        if moe {
+            ts.push(norm(p("attn_q_norm"), HD));
+            ts.push(norm(p("attn_k_norm"), HD));
+            ts.push(mat(p("ffn_gate_inp"), &[E, NEXP]));
+            ts.push(mat(p("ffn_gate_exps"), &[E, FF, NEXP]));
+            ts.push(mat(p("ffn_up_exps"), &[E, FF, NEXP]));
+            ts.push(mat(p("ffn_down_exps"), &[FF, E, NEXP]));
+        } else {
+            ts.push(mat(p("ffn_gate"), &[E, FF]));
+            ts.push(mat(p("ffn_up"), &[E, FF]));
+            ts.push(mat(p("ffn_down"), &[FF, E]));
+        }
+    }
+    ts.push(norm("output_norm.weight".into(), E));
+    ts.push(mat("output.weight".into(), &[E, V]));
+    let k = |s: &str| -> &'static str { Box::leak(format!("{arch}.{s}").into_boxed_str()) };
+    let mut kvs = vec![
+        Kv::Str("general.architecture", arch.into()),
+        Kv::U32(k("block_count"), 4),
+        Kv::U32(k("embedding_length"), E as u32),
+        Kv::U32(k("attention.head_count"), NH as u32),
+        Kv::U32(k("attention.head_count_kv"), NKV as u32),
+        Kv::U32(k("attention.key_length"), HD as u32),
+        Kv::U32(k("feed_forward_length"), FF as u32),
+        Kv::U32(k("context_length"), 256),
+        Kv::F32(k("rope.freq_base"), 10000.0),
+        Kv::F32(k("attention.layer_norm_rms_epsilon"), 1e-6),
+    ];
+    if moe {
+        kvs.extend([
+            Kv::U32(k("expert_count"), NEXP as u32),
+            Kv::U32(k("expert_used_count"), NUSED as u32),
+            Kv::U32(k("expert_feed_forward_length"), FF as u32),
+            Kv::U32(k("attention.sliding_window"), 4),
+            Kv::Str(k("rope.scaling.type"), "yarn".into()),
+            Kv::F32(k("rope.scaling.factor"), 16.0),
+            Kv::U32(k("rope.scaling.original_context_length"), 64),
+        ]);
+    }
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn mellum_and_smollm3_cpu_and_vk_match() {
+    use ocak_engine::config::LayerKind;
+    for arch in ["mellum", "smollm3"] {
+        let path = std::env::temp_dir().join(format!("ocak-{arch}-synth-{}.gguf", std::process::id()));
+        build_every_fourth(&path, arch);
+        let g = Arc::new(GgufFile::open(&path).unwrap());
+        let cfg = ModelConfig::from_gguf(&g).unwrap();
+        for (i, k) in cfg.layer_kinds.iter().enumerate() {
+            let LayerKind::FullAttn {
+                n_rot,
+                sliding_window,
+                use_rope_factors,
+                ..
+            } = *k
+            else {
+                panic!("layer {i}: {k:?}")
+            };
+            let fourth = i == 3;
+            let want = match arch {
+                "mellum" => (HD, if fourth { 0 } else { 4 }, fourth),
+                _ => (if fourth { 0 } else { HD }, 0, false),
+            };
+            assert_eq!((n_rot, sliding_window, use_rope_factors), want, "{arch} layer {i}");
+        }
+        let a = logits_per_token(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+        let b = logits_batched(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+        assert!(a.iter().all(|v| v.is_finite()));
+        let err = a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(err < 1e-5, "{arch} CPU batched != per-token (err={err})");
+        verify_vk_and_hip(arch, &g, &cfg, &a, 0);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 fn build_gemma2(path: &std::path::Path) {
     let mut r = Rng(0x2233445566778899);
     let mut mat = |name: String, dims: &[u64], scale: f32| {

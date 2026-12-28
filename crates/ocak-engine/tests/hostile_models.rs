@@ -708,8 +708,16 @@ fn reasoning_limit_closes_the_block() {
             max_tokens: LIMIT + close.len() + 2,
             ..req
         };
+        // `<think>` and `[THINK]` blocks end with a line break inside the limit.
+        let tagged = open == "<think>" || open == "[THINK]";
+        let line = if tagged {
+            e.tokenizer.encode("\n", false, false)
+        } else {
+            Vec::new()
+        };
         let mut want = e.generate(&free, |_, _| true).unwrap().tokens;
-        want.truncate(LIMIT);
+        want.truncate(LIMIT - line.len());
+        want.extend(line);
         want.extend(close_ids);
         // JSON starts after the block, so it changes nothing inside.
         for json_mode in [false, true] {
@@ -1156,7 +1164,7 @@ fn corrupt(rng: &mut Rng) -> Vec<u8> {
         }
     }
     if rng.below(2) == 0 {
-        const ARCHS: [&str; 30] = [
+        const ARCHS: [&str; 32] = [
             "qwen2",
             "qwen3",
             "gemma2",
@@ -1167,6 +1175,8 @@ fn corrupt(rng: &mut Rng) -> Vec<u8> {
             "mistral3",
             "dream",
             "olmo2",
+            "smollm3",
+            "mellum",
             "lfm2",
             "lfm2moe",
             "lfm3",

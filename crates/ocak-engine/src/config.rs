@@ -829,6 +829,8 @@ impl ModelConfig {
                     2
                 } else if arch == "gpt-oss" {
                     g.arch_u64("attention.sliding_window_pattern").unwrap_or(2) as usize
+                } else if arch == "mellum" {
+                    g.arch_u64("attention.sliding_window_pattern").unwrap_or(4) as usize
                 } else {
                     g.arch_u64("attention.sliding_window_pattern").unwrap_or(6) as usize
                 };
@@ -868,8 +870,9 @@ impl ModelConfig {
                         kv_layer_idx: i,
                         sliding_window: if is_swa { swa_win } else { 0 },
                         rope_base: if is_swa { base_swa } else { rope_base_main },
-                        // Gemma's linear scaling is for the global layers only; YaRN (gpt-oss) applies to all of them.
-                        use_rope_factors: rope_yarn_factors.is_some() || (!is_swa && rope_linear_factor != 1.0),
+                        // Gemma's linear scaling and Mellum's YaRN are for the global layers only; gpt-oss has YaRN in all.
+                        use_rope_factors: (rope_yarn_factors.is_some() && !(is_swa && arch == "mellum"))
+                            || (!is_swa && rope_linear_factor != 1.0),
                         head_gate: spec.attn_gate == AttnGateStyle::HeadScalar && g.tensor(&format!("blk.{i}.attn_gate.weight")).is_some(),
                         attn_gate: spec.attn_gate == AttnGateStyle::ElemProj && g.tensor(&format!("blk.{i}.attn_gate.weight")).is_some(),
                     });
@@ -887,7 +890,11 @@ impl ModelConfig {
                         n_head_kv: kv_scalar,
                         head_dim,
                         n_head,
-                        n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
+                        n_rot: if spec.nope_every > 0 && (phys + 1).is_multiple_of(spec.nope_every) {
+                            0
+                        } else {
+                            g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim)
+                        },
                         writes_kv: true,
                         gated_q: false,
                         qk_norm: g.tensor(&format!("blk.{phys}.attn_q_norm.weight")).is_some(),
