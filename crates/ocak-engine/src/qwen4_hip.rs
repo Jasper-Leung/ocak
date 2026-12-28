@@ -13,7 +13,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use ocak_gguf::{GgmlType, GgufFile, TensorInfo};
-use ocak_hip::{HipBuffer, HipContext, HipDenseOps, HipGraphExec, HipHybridOps, HipKernels, HipMoeOps, HipQwen4Ops, HipStream};
+use ocak_hip::{
+    HipBuffer, HipContext, HipDenseOps, HipError, HipGraphExec, HipHybridOps, HipIqKernels, HipKernels, HipMoeOps, HipQwen4Ops, HipStream,
+    HipWType,
+};
 
 use crate::exec::{Executor, Out};
 use crate::expert_cache::HipExpertCache;
@@ -88,14 +91,48 @@ struct MoeBufs {
     sh_scalar: HipBuffer,
 }
 
+/// Dense matvecs of every weight type: IQ types have their own kernel module.
+struct MatKernels {
+    base: HipKernels,
+    /// Compiled only when a dense weight has an IQ type.
+    iq: Option<HipIqKernels>,
+    iq_tbl: Arc<HipBuffer>,
+}
+
+impl MatKernels {
+    fn quant_q8(&self, st: &HipStream, x: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, n_blocks: u32) -> Result<(), HipError> {
+        self.base.quant_q8(st, x, xq, xsc, n_blocks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qmv(
+        &self,
+        ty: HipWType,
+        st: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        match &self.iq {
+            Some(iq) if ty.is_iq() => iq.qmv(ty, st, w, xq, xsc, y, &self.iq_tbl, k, m, batch),
+            _ => self.base.qmv(ty, st, w, x, xq, xsc, y, k, m, batch),
+        }
+    }
+}
+
 pub(crate) struct Qwen4HipBackend {
     ctx: Arc<HipContext>,
-    kernels: HipKernels,
+    kernels: MatKernels,
     dense: HipDenseOps,
     hops: HipHybridOps,
     moe: HipMoeOps,
     qops: HipQwen4Ops,
-    iq_tbl: HipBuffer,
+    iq_tbl: Arc<HipBuffer>,
     weights: Mutex<HashMap<String, Arc<HipBuffer>>>,
     /// Full expert tensors in host-pinned (device-visible) memory, used by the grouped MoE kernels.
     full_experts: Mutex<HashMap<String, Arc<HipBuffer>>>,
@@ -144,13 +181,26 @@ fn backend_err(e: impl std::fmt::Display) -> EngineError {
 impl Qwen4HipBackend {
     pub(crate) fn new(g: &Arc<GgufFile>) -> Result<Self, EngineError> {
         let ctx = HipContext::new(0).map_err(backend_err)?;
-        let kernels = HipKernels::compile(&ctx).map_err(backend_err)?;
         let dense = HipDenseOps::compile(&ctx).map_err(backend_err)?;
         let hops = HipHybridOps::compile(&ctx).map_err(backend_err)?;
         let moe = HipMoeOps::compile(&ctx).map_err(backend_err)?;
         let qops = HipQwen4Ops::compile(&ctx).map_err(backend_err)?;
         let tbl = ocak_gguf::iq_tables::packed_gpu_table();
-        let iq_tbl = ctx.buffer_from_slice(&tbl).map_err(backend_err)?;
+        let iq_tbl = Arc::new(ctx.buffer_from_slice(&tbl).map_err(backend_err)?);
+        // Experts (`*_exps`) run on the kernels of `HipMoeOps`.
+        let has_iq = g
+            .tensors
+            .iter()
+            .any(|t| !t.name.contains("_exps") && crate::hip_exec::hip_wtype(t.ty).is_ok_and(|ty| ty.is_iq()));
+        let kernels = MatKernels {
+            base: HipKernels::compile(&ctx).map_err(backend_err)?,
+            iq: if has_iq {
+                Some(HipIqKernels::compile(&ctx).map_err(backend_err)?)
+            } else {
+                None
+            },
+            iq_tbl: Arc::clone(&iq_tbl),
+        };
         let stream = ctx.create_stream().map_err(backend_err)?;
         let xq = ctx.alloc_buffer(BATCH_Q_BYTES).map_err(backend_err)?;
         let xsc = ctx.alloc_buffer(BATCH_Q_BYTES).map_err(backend_err)?;
@@ -1264,5 +1314,56 @@ impl Executor for Qwen4HipExec {
 
     fn hidden(&self) -> &[f32] {
         &self.hidden
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dense IQ weights go to the IQ kernels, other types to the base ones (skipped without a HIP device).
+    #[test]
+    fn dense_qmv_accepts_iq_weights() {
+        let Ok(ctx) = HipContext::new(0) else { return };
+        let iq_tbl = Arc::new(ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).unwrap());
+        let kernels = MatKernels {
+            base: HipKernels::compile(&ctx).unwrap(),
+            iq: Some(HipIqKernels::compile(&ctx).unwrap()),
+            iq_tbl,
+        };
+        let st = ctx.create_stream().unwrap();
+        let (k, m) = (512usize, 64usize);
+        let x: Vec<f32> = (0..k).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.01).collect();
+        let bx = ctx.buffer_from_slice(&x).unwrap();
+        let xq = ctx.alloc_buffer(k).unwrap();
+        let xsc = ctx.alloc_buffer(k / 32 * 16).unwrap();
+        let by = ctx.alloc_buffer(m * 4).unwrap();
+        kernels.quant_q8(&st, &bx, &xq, &xsc, (k / 32) as u32).unwrap();
+        // Blocks of all three types start with an f16 scale.
+        for ty in [GgmlType::IQ4XS, GgmlType::IQ3XXS, GgmlType::Q8_0] {
+            let (_, block_bytes) = ty.block().unwrap();
+            let rb = ty.row_bytes(k).unwrap();
+            let mut w: Vec<u8> = (0..m * rb).map(|i| ((i as u32).wrapping_mul(2654435761) >> 13) as u8).collect();
+            for block in w.chunks_exact_mut(block_bytes) {
+                block[..2].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
+            }
+            let bw = ctx.buffer_from_slice(&w).unwrap();
+            let hty = crate::hip_exec::hip_wtype(ty).unwrap();
+            kernels.qmv(hty, &st, &bw, &bx, &xq, &xsc, &by, k as u32, m as u32, 1).unwrap();
+            st.synchronize().unwrap();
+            let mut got = vec![0f32; m];
+            by.download(bytemuck::cast_slice_mut(&mut got)).unwrap();
+            let mut row = vec![0f32; k];
+            let want: Vec<f32> = (0..m)
+                .map(|r| {
+                    ocak_gguf::quant::dequantize_row(ty, &w[r * rb..(r + 1) * rb], &mut row, k);
+                    row.iter().zip(&x).map(|(a, b)| a * b).sum()
+                })
+                .collect();
+            let scale = want.iter().fold(1e-3f32, |a, v| a.max(v.abs()));
+            for (i, (g, c)) in got.iter().zip(&want).enumerate() {
+                assert!((g - c).abs() <= 2e-2 * scale, "{ty:?}[{i}]: hip={g} cpu={c}");
+            }
+        }
     }
 }
