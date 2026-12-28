@@ -1753,8 +1753,11 @@ void NAME( \
             acc = __fmaf_rn(d * xsc[xb].x, (float)dot, acc); \
         } \
     } \
-    _Pragma("unroll") \
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32); \
+        acc += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, acc), 0x76543210u, 0xFEDCBA98u, false, false)); \
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x168, 0xF, 0xF, false)); \
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x164, 0xF, 0xF, false)); \
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x162, 0xF, 0xF, false)); \
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x161, 0xF, 0xF, false)); \
     if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc; \
 }
 
@@ -1784,8 +1787,11 @@ void NAME( \
             if (part == 0u) acc = __fmaf_rn(-mn, sc.y + sc.z, acc); \
         } \
     } \
-    _Pragma("unroll") \
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32); \
+        acc += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, acc), 0x76543210u, 0xFEDCBA98u, false, false)); \
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x168, 0xF, 0xF, false)); \
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x164, 0xF, 0xF, false)); \
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x162, 0xF, 0xF, false)); \
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x161, 0xF, 0xF, false)); \
     if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc; \
 }
 
@@ -1842,8 +1848,11 @@ void qmvid_q8_iq3_xxs_b32(
             acc = __fmaf_rn(d * xsc[xb0 + blk].x, (float)sd, acc);
         }
     }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, acc), 0x76543210u, 0xFEDCBA98u, false, false));
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x168, 0xF, 0xF, false));
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x164, 0xF, 0xF, false));
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x162, 0xF, 0xF, false));
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x161, 0xF, 0xF, false));
     if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
 }
 
@@ -1906,8 +1915,11 @@ void qmvid_q8_iq3_s_b32(
             acc = __fmaf_rn(d * xsc[xb0 + blk].x, (float)sd, acc);
         }
     }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, acc), 0x76543210u, 0xFEDCBA98u, false, false));
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x168, 0xF, 0xF, false));
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x164, 0xF, 0xF, false));
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x162, 0xF, 0xF, false));
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, acc), 0x161, 0xF, 0xF, false));
     if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
 }
 

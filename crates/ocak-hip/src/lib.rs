@@ -211,6 +211,60 @@ mod tests {
     }
 
     #[test]
+    fn hip_qmvid_dpp_reduction_matches_shfl() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        if ctx.info.warp_size != 32 {
+            return;
+        }
+        let src = format!(
+            "{}\nextern \"C\" __global__ void shfl(const float* x, float* y) {{ float v=x[threadIdx.x]; for(int off=16;off>0;off>>=1) v+=__shfl_xor(v,off,32); y[threadIdx.x]=v; }}\nextern \"C\" __global__ void dpp(const float* x, float* y) {{ float v=x[threadIdx.x]; \
+ v += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, v), 0x76543210u, 0xFEDCBA98u, false, false)); \
+ v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x168, 0xF, 0xF, false)); \
+ v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x164, 0xF, 0xF, false)); \
+ v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x162, 0xF, 0xF, false)); \
+ v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x161, 0xF, 0xF, false)); \
+ y[threadIdx.x]=v; }}",
+            crate::prelude::HIP_PRELUDE
+        );
+        let module = std::sync::Arc::new(ctx.compile_module(&src, "qmvid_dpp", &[]).unwrap());
+        let fsh = module.function("shfl").unwrap();
+        let fdpp = module.function("dpp").unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(2024);
+        let x: Vec<f32> = (0..32).map(|_| rng.f()).collect();
+        let bx = ctx.buffer_from_slice(&x).unwrap();
+        let ys = ctx.alloc_buffer(32 * 4).unwrap();
+        let yd = ctx.alloc_buffer(32 * 4).unwrap();
+        let xp = bx.as_device_ptr();
+        let ysp = ys.as_device_ptr();
+        let ydp = yd.as_device_ptr();
+        let mut ps = [xp, ysp];
+        let mut pd = [xp, ydp];
+        let mut psp: [*mut std::ffi::c_void; 2] = [
+            &mut ps[0] as *mut _ as *mut std::ffi::c_void,
+            &mut ps[1] as *mut _ as *mut std::ffi::c_void,
+        ];
+        let mut pdp: [*mut std::ffi::c_void; 2] = [
+            &mut pd[0] as *mut _ as *mut std::ffi::c_void,
+            &mut pd[1] as *mut _ as *mut std::ffi::c_void,
+        ];
+        unsafe {
+            fsh.launch(&stream, (1, 1, 1), (32, 1, 1), 0, &mut psp).unwrap();
+        }
+        unsafe {
+            fdpp.launch(&stream, (1, 1, 1), (32, 1, 1), 0, &mut pdp).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let mut vs = vec![0f32; 32];
+        let mut vd = vec![0f32; 32];
+        ys.download(bytemuck::cast_slice_mut(&mut vs)).unwrap();
+        yd.download(bytemuck::cast_slice_mut(&mut vd)).unwrap();
+        for i in 0..32 {
+            assert_eq!(vs[i].to_bits(), vd[i].to_bits(), "lane {i}: shfl {} vs dpp {}", vs[i], vd[i]);
+        }
+    }
+
+    #[test]
     fn wave32_sum_reduces_every_lane_identically() {
         let Some((_g, ctx)) = try_ctx() else { return };
         if ctx.info.warp_size != 32 {
@@ -1610,6 +1664,84 @@ mod tests {
                     ms * 1000.0 / n as f32
                 );
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn hip_qwen4_decode_bench() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).unwrap();
+        let count = 8u32;
+        let types = [
+            (GgmlType::IQ3S, HipWType::IQ3S),
+            (GgmlType::IQ2S, HipWType::IQ2S),
+            (GgmlType::IQ3XXS, HipWType::IQ3XXS),
+            (GgmlType::IQ2XXS, HipWType::IQ2XXS),
+            (GgmlType::IQ2XS, HipWType::IQ2XS),
+            (GgmlType::IQ1M, HipWType::IQ1M),
+            (GgmlType::Q4K, HipWType::Q4K),
+        ];
+        let shapes = [(2048usize, 512usize), (512usize, 2048usize)];
+        let n = 50usize;
+        for (gty, hty) in types {
+            let mut type_total_us = 0.0f64;
+            for &(k, m) in &shapes {
+                let rb = gty.row_bytes(k).unwrap();
+                let slice_bytes = rb * m;
+                let w: Vec<u8> = (0..slice_bytes).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+                let bw = ctx.buffer_from_slice(&w).unwrap();
+                let x: Vec<f32> = (0..count as usize * k).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
+                let bx = ctx.buffer_from_slice(&x).unwrap();
+                let bxq = ctx.alloc_buffer(count as usize * k * 4).unwrap();
+                let bxsc = ctx.alloc_buffer((count as usize * k / 32) * 16).unwrap();
+                let kernels = HipKernels::compile(&ctx).unwrap();
+                kernels
+                    .quant_q8(&stream, &bx, &bxq, &bxsc, (count as usize * k / 32) as u32)
+                    .unwrap();
+                let ids: Vec<u32> = vec![0u32; count as usize];
+                let bids = ctx.buffer_from_slice(&ids).unwrap();
+                let by = ctx.alloc_buffer(count as usize * m * 4).unwrap();
+
+                let run = || {
+                    moe.qmv_id_q8_batch(
+                        &stream,
+                        hty,
+                        &bw,
+                        &bxq,
+                        &bxsc,
+                        &iq_tbl,
+                        &bids,
+                        0,
+                        count,
+                        &by,
+                        0,
+                        k as u32,
+                        m as u32,
+                        slice_bytes as u64,
+                        (k / 32) as u32,
+                    )
+                    .unwrap();
+                };
+                run();
+                stream.synchronize().unwrap();
+                let ev0 = ctx.create_event(true).unwrap();
+                let ev1 = ctx.create_event(true).unwrap();
+                ev0.record(&stream).unwrap();
+                for _ in 0..n {
+                    run();
+                }
+                ev1.record(&stream).unwrap();
+                ev1.synchronize().unwrap();
+                let ms = ev1.elapsed_ms(&ev0).unwrap();
+                let us = ms * 1000.0 / n as f32;
+                type_total_us += us as f64;
+                eprintln!("hip_qwen4_decode_bench {hty:?} k={k} m={m} count={count}: {us:.1} us/call");
+            }
+            eprintln!("hip_qwen4_decode_bench {hty:?} TOTAL gate/up+down: {type_total_us:.1} us/call");
         }
     }
 
