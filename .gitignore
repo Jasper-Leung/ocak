@@ -4,3 +4,4 @@ target/
 perf_artifacts/
 
 __pycache__/
+/result
