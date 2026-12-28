@@ -901,8 +901,10 @@ impl HipExec {
             (None, Vec::new(), None)
         };
         let ones = {
-            let b = mk_f32(512)?;
-            b.upload_at(0, bytemuck::cast_slice(&vec![1.0f32; 512]))
+            // Per-head norms (<= 512) and the embedding norm (Muse Glimmer).
+            let n = if cfg.embd_norm { cfg.n_embd.max(512) } else { 512 };
+            let b = mk_f32(n)?;
+            b.upload_at(0, bytemuck::cast_slice(&vec![1.0f32; n]))
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
             b
         };
@@ -920,6 +922,7 @@ impl HipExec {
                             wv,
                             wo,
                             head_gate_w,
+                            attn_gate_w,
                             ..
                         } => {
                             wq.ty.is_iq()
@@ -927,6 +930,7 @@ impl HipExec {
                                 || wv.ty.is_iq()
                                 || wo.ty.is_iq()
                                 || head_gate_w.as_ref().is_some_and(|w| w.ty.is_iq())
+                                || attn_gate_w.as_ref().is_some_and(|w| w.ty.is_iq())
                         }
                         HipMixer::ShortConv { in_proj, out_proj, .. } => in_proj.ty.is_iq() || out_proj.ty.is_iq(),
                         HipMixer::DeltaNet {

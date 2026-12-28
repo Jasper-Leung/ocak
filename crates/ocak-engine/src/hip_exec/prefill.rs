@@ -584,14 +584,14 @@ impl HipExec {
             }
 
             if let Some(pan) = &l.post_attn_norm {
-                self.kernels.rms_norm(s, &self.o, pan, &self.o, ne, b, eps)?;
+                self.kernels.rms_norm(s, &self.o, pan, &self.o, ne, b, self.cfg.post_eps)?;
             }
             self.add_next_norm_batch(s, l.ffn_norm.as_ref(), ne, b)?;
 
             self.record_ffn_batch(s, l, b, use_meta)?;
 
             if let Some(pfn) = &l.post_ffw_norm {
-                self.kernels.rms_norm(s, &self.o, pfn, &self.o, ne, b, eps)?;
+                self.kernels.rms_norm(s, &self.o, pfn, &self.o, ne, b, self.cfg.post_eps)?;
             }
             if let Some(n_ds) = self.image_n_ds {
                 if li < n_ds {
