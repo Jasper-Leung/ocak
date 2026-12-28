@@ -7,7 +7,6 @@ pub struct ThinkingGovernor {
     max_tokens: usize,
     in_thinking: bool,
     used: usize,
-    forced_done: bool,
 }
 
 impl ThinkingGovernor {
@@ -18,7 +17,6 @@ impl ThinkingGovernor {
             max_tokens: max_reasoning_tokens,
             in_thinking: false,
             used: 0,
-            forced_done: false,
         }
     }
 
@@ -33,7 +31,6 @@ impl ThinkingGovernor {
         if tok == self.think_open {
             self.in_thinking = true;
             self.used = 0;
-            self.forced_done = false;
         } else if tok == self.think_close {
             self.in_thinking = false;
         } else if self.in_thinking {
@@ -41,13 +38,9 @@ impl ThinkingGovernor {
         }
     }
 
-    pub fn forced_next(&mut self) -> Option<u32> {
-        if self.in_thinking && self.max_tokens > 0 && self.used >= self.max_tokens && !self.forced_done {
-            self.forced_done = true;
-            self.in_thinking = false;
-            return Some(self.think_close);
-        }
-        None
+    /// The token that must come next. Only `observe` moves on: with drafts the same position is asked for twice.
+    pub fn forced_next(&self) -> Option<u32> {
+        (self.in_thinking && self.max_tokens > 0 && self.used >= self.max_tokens).then_some(self.think_close)
     }
 
     pub fn in_thinking(&self) -> bool {

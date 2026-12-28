@@ -39,7 +39,10 @@ mod tests {
         assert_eq!(g.forced_next(), None);
         g.observe(3);
         assert_eq!(g.forced_next(), Some(11));
+        assert_eq!(g.forced_next(), Some(11), "asking again changes nothing");
+        g.observe(11);
         assert!(!g.in_thinking());
+        assert_eq!(g.forced_next(), None);
     }
 
     #[test]
