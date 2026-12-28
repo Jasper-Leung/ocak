@@ -19,7 +19,10 @@ pub fn hip_probe() -> HipProbe {
     #[cfg(not(windows))]
     let cands = ["libamdhip64.so.7", "libamdhip64.so", "/opt/rocm/lib/libamdhip64.so"];
     for cand in cands {
-        if unsafe { libloading::Library::new(cand) }.is_ok() {
+        if let Ok(lib) = unsafe { libloading::Library::new(cand) } {
+            // Stays loaded: the LLVM inside ROCm aborts the process when it is unloaded and loaded again ("Option
+            // 'ubsan-guard-checks' registered more than once"), and the server and `ocak hw` probe twice.
+            std::mem::forget(lib);
             return HipProbe {
                 available: true,
                 library_path: Some(cand.to_string()),
@@ -575,5 +578,7 @@ mod tests {
     fn hip_probe_does_not_panic() {
         let p = hip_probe();
         assert!(!p.detail.is_empty());
+        // Again: with ROCm installed the second probe used to abort the process.
+        assert_eq!(hip_probe().available, p.available);
     }
 }

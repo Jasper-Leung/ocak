@@ -136,6 +136,20 @@ tar -xzf ocak-*-x86_64-linux.tar.gz
 ./ocak hw
 ```
 
+### Nix and NixOS
+
+`nix run github:Mechres/ocak -- hw` runs Ocak without installing it. For a system service on NixOS, add the flake
+`github:Mechres/ocak` to your inputs, `ocak.nixosModules.default` to your modules, and:
+
+```nix
+services.ocak = {
+  enable = true;
+  settings.max-ctx = 32768; # any ocakd option
+};
+```
+
+Models go into `/var/lib/ocak/models`; restart `ocakd` after copying files there.
+
 ### Build from source
 
 Requirements: Rust (stable), a Vulkan 1.3 driver, and `glslc` or `glslangValidator` (see
