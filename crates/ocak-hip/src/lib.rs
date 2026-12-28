@@ -551,6 +551,78 @@ mod tests {
     }
 
     #[test]
+    fn hip_rms_norm_heads_rope_matches_unfused() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let ops = HipDenseOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(9137);
+        let eps = 1e-6f32;
+        let rope_base = 1_000_000.0f32;
+        let pos0 = 37usize;
+        let bpos = ctx.buffer_from_slice(&[0u32, pos0 as u32, 0u32]).unwrap();
+        let hd = 256usize;
+        for (nh, nrot) in [(16usize, 128usize), (2, 128), (16, 256)] {
+            for batch in 1usize..=4 {
+                for mode in [0u32, 1u32] {
+                    for use_meta in [false, true] {
+                        let n = batch * nh * hd;
+                        let x: Vec<f32> = (0..n).map(|_| rng.f()).collect();
+                        let w: Vec<f32> = (0..hd).map(|_| rng.f()).collect();
+                        let bx_ref = ctx.buffer_from_slice(&x).unwrap();
+                        let bx_fused = ctx.buffer_from_slice(&x).unwrap();
+                        let bw = ctx.buffer_from_slice(&w).unwrap();
+                        let meta = use_meta.then_some(&bpos);
+                        ops.rms_norm_heads(&stream, &bx_ref, &bw, hd as u32, (batch * nh) as u32, eps)
+                            .unwrap();
+                        ops.rope_or_meta(
+                            &stream,
+                            &bx_ref,
+                            nh as u32,
+                            hd as u32,
+                            nrot as u32,
+                            pos0 as u32,
+                            meta,
+                            rope_base,
+                            mode,
+                            batch as u32,
+                        )
+                        .unwrap();
+                        ops.rms_norm_heads_rope(
+                            &stream,
+                            &bx_fused,
+                            &bw,
+                            nh as u32,
+                            hd as u32,
+                            nrot as u32,
+                            pos0 as u32,
+                            meta,
+                            rope_base,
+                            mode,
+                            batch as u32,
+                            eps,
+                        )
+                        .unwrap();
+                        stream.synchronize().unwrap();
+                        let mut a = vec![0f32; n];
+                        let mut b = vec![0f32; n];
+                        bx_ref.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+                        bx_fused.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+                        for i in 0..n {
+                            assert_eq!(
+                                a[i].to_bits(),
+                                b[i].to_bits(),
+                                "nh={nh} nrot={nrot} batch={batch} mode={mode} meta={use_meta} at {i}: ref {} fused {}",
+                                a[i],
+                                b[i]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wave32_sum_reduces_every_lane_identically() {
         let Some((_g, ctx)) = try_ctx() else { return };
         if ctx.info.warp_size != 32 {
@@ -1133,6 +1205,67 @@ mod tests {
             .unwrap();
         stream.synchronize().unwrap();
         for (label, a, b) in [("keyn", &y0r, &y0s), ("qn", &y1r, &y1s), ("gated", &gr, &gs), ("nrm", &nr, &ns)] {
+            let (mut va, mut vb) = (vec![0f32; ch], vec![0f32; ch]);
+            a.download(bytemuck::cast_slice_mut(&mut va)).unwrap();
+            b.download(bytemuck::cast_slice_mut(&mut vb)).unwrap();
+            for i in 0..ch {
+                assert_eq!(va[i].to_bits(), vb[i].to_bits(), "{label}[{i}]: unfused {} fused {}", va[i], vb[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn hip_ple_norm_fused_matches_unfused() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let qops = HipQwen4Ops::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(4815);
+        let (n, streams) = (2048usize, 4usize);
+        let ch = n * streams;
+        let mut mk = |len: usize| -> Vec<f32> { (0..len).map(|_| rng.f()).collect() };
+        let (x0, w0, x1, w1, val, wn) = (mk(ch), mk(ch), mk(ch), mk(ch), mk(n), mk(ch));
+        let bx0 = ctx.buffer_from_slice(&x0).unwrap();
+        let bw0 = ctx.buffer_from_slice(&w0).unwrap();
+        let x1b = ctx.buffer_from_slice(&x1).unwrap();
+        let bw1 = ctx.buffer_from_slice(&w1).unwrap();
+        let bval = ctx.buffer_from_slice(&val).unwrap();
+        let bwn = ctx.buffer_from_slice(&wn).unwrap();
+        let (y0r, y1r, gr, nr) = (
+            ctx.alloc_buffer(ch * 4).unwrap(),
+            ctx.alloc_buffer(ch * 4).unwrap(),
+            ctx.alloc_buffer(ch * 4).unwrap(),
+            ctx.alloc_buffer(ch * 4).unwrap(),
+        );
+        let (y0f, y1f, gf, nf) = (
+            ctx.alloc_buffer(ch * 4).unwrap(),
+            ctx.alloc_buffer(ch * 4).unwrap(),
+            ctx.alloc_buffer(ch * 4).unwrap(),
+            ctx.alloc_buffer(ch * 4).unwrap(),
+        );
+        let eps = 1e-6f32;
+        qops.rms_norm_groups2(&stream, &bx0, &bw0, &y0r, &x1b, &bw1, &y1r, n as u32, streams as u32, eps)
+            .unwrap();
+        qops.ple_gate_norm(&stream, &y0r, &y1r, &bval, &bwn, &gr, &nr, n as u32, streams as u32, eps)
+            .unwrap();
+        qops.ple_norm_fused(
+            &stream,
+            &bx0,
+            &bw0,
+            &y0f,
+            &x1b,
+            &bw1,
+            &y1f,
+            &bval,
+            &bwn,
+            &gf,
+            &nf,
+            n as u32,
+            streams as u32,
+            eps,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        for (label, a, b) in [("keyn", &y0r, &y0f), ("qn", &y1r, &y1f), ("gated", &gr, &gf), ("nrm", &nr, &nf)] {
             let (mut va, mut vb) = (vec![0f32; ch], vec![0f32; ch]);
             a.download(bytemuck::cast_slice_mut(&mut va)).unwrap();
             b.download(bytemuck::cast_slice_mut(&mut vb)).unwrap();

@@ -360,6 +360,78 @@ void rms_norm_heads_f32(
     }
 }
 
+// Fused per-head RMSNorm + RoPE (mode 0 adjacent / 1 split halves). Grid (1, batch, 1), Block 256:
+// four 64-thread head-norm groups matching rms_norm_heads_f32, then the rope_f32/rope_f32_meta transform.
+extern "C" __global__ __launch_bounds__(256)
+void rms_norm_heads_rope_f32(
+    float* __restrict__ x,
+    const float* __restrict__ w,
+    u32 n_heads,
+    u32 head_dim,
+    u32 n_rot,
+    u32 pos0,
+    const u32* __restrict__ step_meta,
+    float rope_base,
+    u32 mode,
+    u32 batch,
+    float eps
+) {
+    __shared__ float smem[8];
+    __shared__ float s_cos[256];
+    __shared__ float s_sin[256];
+    u32 tid = threadIdx.x;
+    u32 t = blockIdx.y;
+    if (t >= batch) return;
+    u32 half_rot = n_rot >> 1;
+    if (tid < half_rot) {
+        u32 p0 = step_meta ? (step_meta[1] + step_meta[2]) : pos0;
+        float pos = (float)(p0 + t);
+        float freq = powf(rope_base, -(2.0f * (float)tid) / (float)n_rot);
+        float c, s;
+        sincosf(pos * freq, &s, &c);
+        s_cos[tid] = c;
+        s_sin[tid] = s;
+    }
+    u32 grp = tid >> 6;
+    u32 lid = tid & 63u;
+    for (u32 hb = 0; hb < n_heads; hb += 4u) {
+        u32 h = hb + grp;
+        if (h < n_heads) {
+            float* xr = x + ((u64)t * n_heads + h) * head_dim;
+            float ss = 0.0f;
+            for (u32 i = lid; i < head_dim; i += 64u) {
+                float v = xr[i];
+                ss += v * v;
+            }
+            for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off, 32);
+            if ((lid & 31u) == 0u) smem[grp * 2u + (lid >> 5)] = ss;
+        }
+        lds_barrier();
+        if (h < n_heads) {
+            float* xr = x + ((u64)t * n_heads + h) * head_dim;
+            float scale = rsqrtf((smem[grp * 2u] + smem[grp * 2u + 1u]) / (float)head_dim + eps);
+            for (u32 i = lid; i < head_dim; i += 64u) {
+                xr[i] = xr[i] * scale * w[i];
+            }
+        }
+        lds_barrier();
+    }
+    u32 total = n_heads * half_rot;
+    for (u32 idx = tid; idx < total; idx += 256u) {
+        u32 h = idx / half_rot;
+        u32 j = idx % half_rot;
+        float c = s_cos[j];
+        float s = s_sin[j];
+        float* base = x + ((u64)t * n_heads + h) * head_dim;
+        u32 i0 = (mode == 0u) ? (2u * j) : j;
+        u32 i1 = (mode == 0u) ? (2u * j + 1u) : (j + half_rot);
+        float x0 = base[i0];
+        float x1 = base[i1];
+        base[i0] = __fmaf_rn(x0, c, -(x1 * s));
+        base[i1] = __fmaf_rn(x0, s, x1 * c);
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void swiglu_f32(
     const float* __restrict__ gate,
@@ -1942,6 +2014,7 @@ pub struct HipDenseOps {
     rms_norm_q8_f32: HipFunction,
     add_rms_norm_q8_f32: HipFunction,
     rms_norm_heads_f32: HipFunction,
+    rms_norm_heads_rope_f32: HipFunction,
     swiglu_f32: HipFunction,
     swiglu_q8_f32: HipFunction,
     swiglu_oai_f32: HipFunction,
@@ -2012,6 +2085,7 @@ impl HipDenseOps {
             rms_norm_q8_f32: module.function("rms_norm_q8_f32")?,
             add_rms_norm_q8_f32: module.function("add_rms_norm_q8_f32")?,
             rms_norm_heads_f32: module.function("rms_norm_heads_f32")?,
+            rms_norm_heads_rope_f32: module.function("rms_norm_heads_rope_f32")?,
             swiglu_f32: module.function("swiglu_f32")?,
             swiglu_q8_f32: module.function("swiglu_q8_f32")?,
             swiglu_oai_f32: module.function("swiglu_oai_f32")?,
@@ -2228,6 +2302,61 @@ impl HipDenseOps {
         unsafe {
             self.rms_norm_heads_f32
                 .launch(stream, (n_heads_total, 1, 1), (64, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Fused per-head RMSNorm + RoPE (bit-identical to `rms_norm_heads` then `rope_or_meta`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_heads_rope(
+        &self,
+        stream: &HipStream,
+        x: &HipBuffer,
+        w: &HipBuffer,
+        n_heads: u32,
+        head_dim: u32,
+        n_rot: u32,
+        pos0: u32,
+        step_meta: Option<&HipBuffer>,
+        rope_base: f32,
+        mode: u32,
+        batch: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        if n_heads == 0 || head_dim == 0 || batch == 0 {
+            return Ok(());
+        }
+        if n_rot == 0 || !n_rot.is_multiple_of(2) || n_rot > head_dim || n_rot > self.max_head_dim() {
+            return Err(HipError::InvalidArg(format!(
+                "rms_norm_heads_rope invalid n_rot={n_rot} for head_dim={head_dim}"
+            )));
+        }
+        let mut xp = x.as_device_ptr();
+        let mut wp = w.as_device_ptr();
+        let mut nh = n_heads;
+        let mut hd = head_dim;
+        let mut nr = n_rot;
+        let mut p0 = pos0;
+        let mut mp = step_meta.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
+        let mut rb = rope_base;
+        let mut md = mode;
+        let mut bt = batch;
+        let mut ep = eps;
+        let mut params: [*mut c_void; 11] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut nr as *mut _ as *mut c_void,
+            &mut p0 as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut rb as *mut _ as *mut c_void,
+            &mut md as *mut _ as *mut c_void,
+            &mut bt as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.rms_norm_heads_rope_f32
+                .launch(stream, (1, batch, 1), (256, 1, 1), 0, &mut params)
         }
     }
 

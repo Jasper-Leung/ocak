@@ -265,6 +265,24 @@ tuning, and the opt-in wide BF16 matvec for Phase 2 (see commit list below).
     2e-3 relative). Measured: 5.8→4.6 µs (`k=2048,m=512,b=1`) and 13.0→6.4 µs
     (`k=8192,m=256,b=1`); one default 512/128 run gave 843.2/74.7 exact vs 834.4/76.0 wide
     (run variance dominates the end-to-end delta).
+- Phase 3 (`d7ceb2a`, `225cfe8`, `48b86f6`, `dfdd2e6`, plus the final norm+RoPE commit):
+  - **Item 1:** grouped per-stream RMSNorm+Q8 `rms_norm_hc_batch_q8_f32`; `hc_mix_batch_dev`
+    now launches once instead of four times. `hip_rms_norm_hc_batch_q8_matches_unfused` compares
+    `y`, `xq`, and `xsc` bitwise; `hc == 0` guard added.
+  - **Item 2:** `attn_gate_q8_w` uses the existing `HipHybridOps::mul_sigmoid_q8` for Q8 output
+    weights (`hip_mul_sigmoid_q8_matches_unfused`, bitwise).
+  - **Item 3:** new fused `rms_norm_heads_rope_f32` in `dense_ops.rs` (one 256-thread block per
+    token, 4-head groups of 64 threads matching `rms_norm_heads_f32`, shared RoPE cos/sin table,
+    `pos_meta`/mode-0/mode-1 support). Used for Q/K, exact verify, MTP warm, and indexer Q where
+    applicable. `hip_rms_norm_heads_rope_matches_unfused` compares against
+    `rms_norm_heads` + `rope_or_meta` bitwise for `n_heads=16/2`, `n_rot=128/256`, batch 1..4,
+    mode 0/1, and plain/`pos_meta` positions.
+  - **Item 4:** new `ple_norm_fused_f32` combines `rms_norm_groups2_f32` and `ple_gate_norm_f32`
+    per stream in one launch for `ple_batch_dev` and `ple_apply_dev_preuploaded`.
+    `hip_ple_norm_fused_matches_unfused` compares all four outputs bitwise.
+  - Measured `HIP_AUDIT=1` 16/64: **9,747 launches** (down from 10,957), 186 syncs,
+    7.9 MiB D2H / 162 calls. Default 512/128 runs after Phase 3: **759.7 / 77.2** and
+    **841.2 / 79.6 tok/s**, MTP 74/74 both.
 
 ## Developer note on upstream files
 The project-specific documentation lives here; `README.md` is intentionally left as the upstream Ocak

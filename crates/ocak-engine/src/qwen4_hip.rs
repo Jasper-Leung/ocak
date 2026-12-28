@@ -2598,12 +2598,10 @@ impl Qwen4HipExec {
         self.mv_from_dev(mixer.k.as_ref().unwrap(), &self.cur_dev, &self.lo)?;
         self.mv_from_dev(mixer.v.as_ref().unwrap(), &self.cur_dev, &self.gate)?;
         self.ops
-            .rms_norm_heads(&self.stream, &self.lo, &ad.k_norm, hd as u32, nkv as u32, self.eps)
-            .map_err(be)?;
-        self.ops
-            .rope_or_meta(
+            .rms_norm_heads_rope(
                 &self.stream,
                 &self.lo,
+                &ad.k_norm,
                 nkv as u32,
                 hd as u32,
                 self.n_rot as u32,
@@ -2612,6 +2610,7 @@ impl Qwen4HipExec {
                 self.rope_base,
                 1,
                 1,
+                self.eps,
             )
             .map_err(be)?;
         let row = (nkv * hd) as u32;
@@ -2683,19 +2682,10 @@ impl Qwen4HipExec {
             )?;
             self.gpu_mm_launch_exact(mixer.k.as_ref().unwrap(), grp, &self.cur_batch, &self.bxq, &self.bxsc, &self.by)?;
             self.ops
-                .rms_norm_heads(
+                .rms_norm_heads_rope(
                     &self.stream,
                     &self.by,
                     &ad.k_norm,
-                    self.head_dim as u32,
-                    (grp * self.n_head_kv) as u32,
-                    self.eps,
-                )
-                .map_err(be)?;
-            self.ops
-                .rope_or_meta(
-                    &self.stream,
-                    &self.by,
                     self.n_head_kv as u32,
                     self.head_dim as u32,
                     self.n_rot as u32,
@@ -2704,6 +2694,7 @@ impl Qwen4HipExec {
                     self.rope_base,
                     1,
                     grp as u32,
+                    self.eps,
                 )
                 .map_err(be)?;
             self.kv_store_one_dev(ad, &ad.kvk, &self.by, row_vals as u32, grp as u32)?;
@@ -4258,14 +4249,21 @@ impl Qwen4HipExec {
                     .as_ref()
                     .ok_or_else(|| unsupported("qwen4exp: missing indexer scratch"))?;
                 self.gpu_mm_launch(iq, batch, scratch)?;
+                let pos_buf = exact_heads.then_some(&self.pos_meta);
                 if exact_heads {
                     self.ops
-                        .rms_norm_heads(
+                        .rms_norm_heads_rope(
                             &self.stream,
                             scratch,
                             &ix.q_norm,
+                            self.idx_heads as u32,
                             idim as u32,
-                            (batch * self.idx_heads) as u32,
+                            self.n_rot as u32,
+                            pos0 as u32,
+                            Some(&self.pos_meta),
+                            self.rope_base,
+                            1,
+                            batch as u32,
                             self.eps,
                         )
                         .map_err(be)?;
@@ -4284,22 +4282,21 @@ impl Qwen4HipExec {
                         self.eps,
                     )
                     .map_err(be)?;
+                    self.ops
+                        .rope_or_meta(
+                            &self.stream,
+                            scratch,
+                            self.idx_heads as u32,
+                            idim as u32,
+                            self.n_rot as u32,
+                            pos0 as u32,
+                            pos_buf,
+                            self.rope_base,
+                            1,
+                            batch as u32,
+                        )
+                        .map_err(be)?;
                 }
-                let pos_buf = exact_heads.then_some(&self.pos_meta);
-                self.ops
-                    .rope_or_meta(
-                        &self.stream,
-                        scratch,
-                        self.idx_heads as u32,
-                        idim as u32,
-                        self.n_rot as u32,
-                        pos0 as u32,
-                        pos_buf,
-                        self.rope_base,
-                        1,
-                        batch as u32,
-                    )
-                    .map_err(be)?;
                 let scores = self
                     .idx_scores
                     .as_ref()
@@ -4357,10 +4354,36 @@ impl Qwen4HipExec {
         if exact_heads {
             // Verify must match the per-token `rms_norm_heads` arithmetic exactly.
             self.ops
-                .rms_norm_heads(&self.stream, &self.attn_q, &ad.q_norm, hd as u32, (batch * nh) as u32, self.eps)
+                .rms_norm_heads_rope(
+                    &self.stream,
+                    &self.attn_q,
+                    &ad.q_norm,
+                    nh as u32,
+                    hd as u32,
+                    self.n_rot as u32,
+                    pos0 as u32,
+                    Some(&self.pos_meta),
+                    self.rope_base,
+                    1,
+                    batch as u32,
+                    self.eps,
+                )
                 .map_err(be)?;
             self.ops
-                .rms_norm_heads(&self.stream, &kb, &ad.k_norm, hd as u32, (batch * nkv) as u32, self.eps)
+                .rms_norm_heads_rope(
+                    &self.stream,
+                    &kb,
+                    &ad.k_norm,
+                    nkv as u32,
+                    hd as u32,
+                    self.n_rot as u32,
+                    pos0 as u32,
+                    Some(&self.pos_meta),
+                    self.rope_base,
+                    1,
+                    batch as u32,
+                    self.eps,
+                )
                 .map_err(be)?;
         } else {
             moe.rms_norm_strided(
@@ -4391,36 +4414,35 @@ impl Qwen4HipExec {
                 self.eps,
             )
             .map_err(be)?;
+            self.ops
+                .rope_or_meta(
+                    &self.stream,
+                    &self.attn_q,
+                    nh as u32,
+                    hd as u32,
+                    self.n_rot as u32,
+                    pos0 as u32,
+                    None,
+                    self.rope_base,
+                    1,
+                    batch as u32,
+                )
+                .map_err(be)?;
+            self.ops
+                .rope_or_meta(
+                    &self.stream,
+                    &kb,
+                    nkv as u32,
+                    hd as u32,
+                    self.n_rot as u32,
+                    pos0 as u32,
+                    None,
+                    self.rope_base,
+                    1,
+                    batch as u32,
+                )
+                .map_err(be)?;
         }
-        let rope_pos_buf = exact_heads.then_some(&self.pos_meta);
-        self.ops
-            .rope_or_meta(
-                &self.stream,
-                &self.attn_q,
-                nh as u32,
-                hd as u32,
-                self.n_rot as u32,
-                pos0 as u32,
-                rope_pos_buf,
-                self.rope_base,
-                1,
-                batch as u32,
-            )
-            .map_err(be)?;
-        self.ops
-            .rope_or_meta(
-                &self.stream,
-                &kb,
-                nkv as u32,
-                hd as u32,
-                self.n_rot as u32,
-                pos0 as u32,
-                rope_pos_buf,
-                self.rope_base,
-                1,
-                batch as u32,
-            )
-            .map_err(be)?;
         let row = (nkv * hd) as u32;
         self.kv_store_dev(ad, &kb, &vb, row, batch as u32)?;
         if any_sparse && ad.idx.is_some() {
@@ -4711,12 +4733,10 @@ impl Qwen4HipExec {
                 // Query projection, norm, RoPE and top-k selection (all blocks while nv <= top_pool).
                 self.mv_from_dev(mixer.idx_q.as_ref().unwrap(), x_dev, &self.lo)?;
                 self.ops
-                    .rms_norm_heads(&self.stream, &self.lo, &ix.q_norm, idim, ih, self.eps)
-                    .map_err(be)?;
-                self.ops
-                    .rope_or_meta(
+                    .rms_norm_heads_rope(
                         &self.stream,
                         &self.lo,
+                        &ix.q_norm,
                         ih,
                         idim,
                         self.n_rot as u32,
@@ -4725,6 +4745,7 @@ impl Qwen4HipExec {
                         self.rope_base,
                         1,
                         1,
+                        self.eps,
                     )
                     .map_err(be)?;
                 let scores = self
@@ -4772,15 +4793,10 @@ impl Qwen4HipExec {
             .split_qg(&self.stream, &self.xn, &self.attn_q, &self.attn_g, nh as u32, hd as u32, 1)
             .map_err(be)?;
         self.ops
-            .rms_norm_heads(&self.stream, &self.attn_q, &ad.q_norm, hd as u32, nh as u32, self.eps)
-            .map_err(be)?;
-        self.ops
-            .rms_norm_heads(&self.stream, &self.lo, &ad.k_norm, hd as u32, nkv as u32, self.eps)
-            .map_err(be)?;
-        self.ops
-            .rope_or_meta(
+            .rms_norm_heads_rope(
                 &self.stream,
                 &self.attn_q,
+                &ad.q_norm,
                 nh as u32,
                 hd as u32,
                 self.n_rot as u32,
@@ -4789,12 +4805,14 @@ impl Qwen4HipExec {
                 self.rope_base,
                 1,
                 1,
+                self.eps,
             )
             .map_err(be)?;
         self.ops
-            .rope_or_meta(
+            .rms_norm_heads_rope(
                 &self.stream,
                 &self.lo,
+                &ad.k_norm,
                 nkv as u32,
                 hd as u32,
                 self.n_rot as u32,
@@ -4803,6 +4821,7 @@ impl Qwen4HipExec {
                 self.rope_base,
                 1,
                 1,
+                self.eps,
             )
             .map_err(be)?;
         let row = (nkv * hd) as u32;
@@ -5376,35 +5395,35 @@ impl Qwen4HipExec {
                     .split_qg(&self.stream, &self.xn, &self.attn_q, &self.attn_g, nh as u32, hd as u32, 1)
                     .map_err(be)?;
                 self.ops
-                    .rms_norm_heads(&self.stream, &self.attn_q, &ad.q_norm, hd as u32, nh as u32, self.eps)
-                    .map_err(be)?;
-                self.ops
-                    .rms_norm_heads(&self.stream, &self.lo, &ad.k_norm, hd as u32, nkv as u32, self.eps)
-                    .map_err(be)?;
-                self.ops
-                    .rope(
+                    .rms_norm_heads_rope(
                         &self.stream,
                         &self.attn_q,
+                        &ad.q_norm,
                         nh as u32,
                         hd as u32,
                         self.n_rot as u32,
                         pos as u32,
+                        None,
                         self.rope_base,
                         1,
                         1,
+                        self.eps,
                     )
                     .map_err(be)?;
                 self.ops
-                    .rope(
+                    .rms_norm_heads_rope(
                         &self.stream,
                         &self.lo,
+                        &ad.k_norm,
                         nkv as u32,
                         hd as u32,
                         self.n_rot as u32,
                         pos as u32,
+                        None,
                         self.rope_base,
                         1,
                         1,
+                        self.eps,
                     )
                     .map_err(be)?;
                 let row = nkv * hd * 4;
