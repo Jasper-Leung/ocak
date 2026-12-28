@@ -5080,7 +5080,9 @@ impl HipMoeOps {
         batch: u32,
         eps: f32,
     ) -> Result<(), HipError> {
-        if hc == 0 || batch == 0 { return Ok(()); }
+        if hc == 0 || batch == 0 {
+            return Ok(());
+        }
         let mut xp = x.as_device_ptr();
         let mut wp = w.as_device_ptr();
         let mut yp = y.as_device_ptr();
