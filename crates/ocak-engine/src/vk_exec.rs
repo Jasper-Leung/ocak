@@ -2069,7 +2069,7 @@ impl VkExec {
             let first = chunk.len() - rows;
             let mut batch_h = vec![0f32; rows * c.n_embd];
             self.ctx
-                .download(&self.xn, (first * c.n_embd) as u64, bytemuck::cast_slice_mut(&mut batch_h))
+                .download(&self.xn, (first * c.n_embd * 4) as u64, bytemuck::cast_slice_mut(&mut batch_h))
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
             if first > 0 {
                 h_out.resize_with(h_out.len() + first, Vec::new);
