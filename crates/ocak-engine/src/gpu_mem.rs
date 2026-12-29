@@ -36,14 +36,30 @@ pub fn is_uma(ctx: &VkContext) -> bool {
     amd_telemetry(ctx).map_or_else(|| ctx.is_integrated(), |t| t.is_apu())
 }
 
+/// Windows WDDM caps shared GPU memory at ~50% of physical RAM (capped at 16 GiB; falls back to 8 GiB if total RAM is unknown).
+#[cfg(any(windows, test))]
+fn windows_wddm_gtt_cap(total_bytes: u64) -> u64 {
+    if total_bytes > 0 {
+        (total_bytes / 2).min(16u64 << 30)
+    } else {
+        8u64 << 30
+    }
+}
+
 /// Host memory the driver still lets the GPU use, on a discrete card: amdgpu's free GTT, not clamped by the available
 /// RAM. The kernel keeps freed GTT pages in a pool that it does not count as available, so right after a model was
 /// unloaded that figure is many GiB too low.
 pub fn free_gtt(ctx: &VkContext) -> u64 {
     match amd_telemetry(ctx) {
         Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes),
-        // Elsewhere it is system RAM: what is available, at most 16 GiB.
-        _ => clamp_to_host(16u64 << 30),
+        // Elsewhere it is system RAM: what is available, at most 16 GiB (and at most half of physical RAM under Windows WDDM).
+        _ => {
+            #[cfg(windows)]
+            let cap = windows_wddm_gtt_cap(ocak_sysfs::amdgpu::host_memory().total_bytes);
+            #[cfg(not(windows))]
+            let cap = 16u64 << 30;
+            clamp_to_host(cap)
+        }
     }
 }
 
@@ -114,7 +130,7 @@ pub(crate) fn host_has_room(bytes: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::extra_after_loss;
+    use super::{extra_after_loss, windows_wddm_gtt_cap};
 
     #[test]
     fn device_loss_grows_the_reserve_only_when_host_memory_was_short() {
@@ -122,5 +138,15 @@ mod tests {
         assert_eq!(extra_after_loss(1024, 0), 2048);
         assert_eq!(extra_after_loss(4096, 0), 4096);
         assert_eq!(extra_after_loss(1024, 3 << 30), 1024);
+    }
+
+    #[test]
+    fn windows_wddm_gtt_cap_halves_physical_ram_and_caps_at_16_gib() {
+        let gib = 1u64 << 30;
+        assert_eq!(windows_wddm_gtt_cap(0), 8 * gib);
+        assert_eq!(windows_wddm_gtt_cap(8 * gib), 4 * gib);
+        assert_eq!(windows_wddm_gtt_cap(16 * gib), 8 * gib);
+        assert_eq!(windows_wddm_gtt_cap(32 * gib), 16 * gib);
+        assert_eq!(windows_wddm_gtt_cap(64 * gib), 16 * gib);
     }
 }
