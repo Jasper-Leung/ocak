@@ -2329,9 +2329,18 @@ impl Qwen4VkExec {
         self.rec_mtp_block(&mut rec, m, (&m.emb, 0), pos);
         self.rec_hc_mix(&mut rec, &m.head, &self.b.inj_a, 1);
         let o = &self.output;
-        rec.qmv(o.ty, &o.buf, 0, &self.b.mixed, 0, &self.b.logits, 0, o.k, o.m);
+        static MTP_HEAD_K: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let head_m = (*MTP_HEAD_K.get_or_init(|| {
+            std::env::var("OCAK_MTP_LMHEAD_K")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        }))
+        .min(o.m);
+        let head_m = if head_m > 0 { head_m } else { o.m };
+        rec.qmv(o.ty, &o.buf, 0, &self.b.mixed, 0, &self.b.logits, 0, o.k, head_m);
         rec.barrier();
-        rec.argmax(&self.b.logits, 0, &m.amax, self.n_vocab as u32);
+        rec.argmax(&self.b.logits, 0, &m.amax, head_m);
         rec.barrier();
         let mut out = [0u32; 1];
         rec.finish_and_read(&mut [(&m.amax, 0, bytemuck::cast_slice_mut(&mut out))])
@@ -3302,8 +3311,16 @@ impl Qwen4VkExec {
                         if matches!(e.gate.ty, WType::Q4K | WType::Q5K | WType::Q6K | WType::IQ4XS | WType::Q8_0)
                             || matches!(e.up.ty, WType::Q4K | WType::Q5K | WType::Q6K | WType::IQ4XS | WType::Q8_0)
                         {
-                            for t in 0..bt {
-                                rec.prequantize_q8_deferred(&b.mixed, (t * ne) as u64, ne, 1);
+                            static DEDUP_PRE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                            let dp = *DEDUP_PRE.get_or_init(|| {
+                                matches!(std::env::var("OCAK_MOE_DEDUP").as_deref(), Ok("1") | Ok("gu"))
+                            });
+                            if dp && bt >= 2 && bt <= 8 {
+                                rec.prequantize_q8_deferred(&b.mixed, 0, ne, bt);
+                            } else {
+                                for t in 0..bt {
+                                    rec.prequantize_q8_deferred(&b.mixed, (t * ne) as u64, ne, 1);
+                                }
                             }
                         }
                     },
@@ -3316,39 +3333,51 @@ impl Qwen4VkExec {
                 None => (&b.top_ids, &e.gate.buf, &e.up.buf, &e.down.buf),
             };
             let n_run = if k_active > 0 { k_active } else { n_used };
-            for t in 0..bt {
-                let y_off = (t * n_used * n_ffe) as u64;
-                let x_off = (t * ne) as u64;
-                rec.qmv_id_batch(
-                    e.gate.ty,
-                    wg,
-                    ids,
-                    t * n_used,
-                    n_run,
-                    &b.mixed,
-                    x_off,
-                    0,
-                    &b.e_gate,
-                    y_off,
-                    e.gate.k,
-                    e.gate.m,
-                    e.g_slice,
-                );
-                rec.qmv_id_batch(
-                    e.up.ty,
-                    wu,
-                    ids,
-                    t * n_used,
-                    n_run,
-                    &b.mixed,
-                    x_off,
-                    0,
-                    &b.e_up,
-                    y_off,
-                    e.up.k,
-                    e.up.m,
-                    e.u_slice,
-                );
+            let g_dedup = rec.qmv_id_dedup_batch(
+                e.gate.ty, wg, ids, 0, bt, n_run, n_used, &b.mixed, 0, false, &b.e_gate, 0, e.gate.k, e.gate.m, e.g_slice,
+            );
+            let u_dedup = rec.qmv_id_dedup_batch(
+                e.up.ty, wu, ids, 0, bt, n_run, n_used, &b.mixed, 0, false, &b.e_up, 0, e.up.k, e.up.m, e.u_slice,
+            );
+            if !g_dedup || !u_dedup {
+                for t in 0..bt {
+                    let y_off = (t * n_used * n_ffe) as u64;
+                    let x_off = (t * ne) as u64;
+                    if !g_dedup {
+                        rec.qmv_id_batch(
+                            e.gate.ty,
+                            wg,
+                            ids,
+                            t * n_used,
+                            n_run,
+                            &b.mixed,
+                            x_off,
+                            0,
+                            &b.e_gate,
+                            y_off,
+                            e.gate.k,
+                            e.gate.m,
+                            e.g_slice,
+                        );
+                    }
+                    if !u_dedup {
+                        rec.qmv_id_batch(
+                            e.up.ty,
+                            wu,
+                            ids,
+                            t * n_used,
+                            n_run,
+                            &b.mixed,
+                            x_off,
+                            0,
+                            &b.e_up,
+                            y_off,
+                            e.up.k,
+                            e.up.m,
+                            e.u_slice,
+                        );
+                    }
+                }
             }
             rec.barrier();
             if let (Some(l), false) = (sh, sh_done) {

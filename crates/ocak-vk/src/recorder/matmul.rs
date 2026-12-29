@@ -293,10 +293,17 @@ impl<'a> Recorder<'a> {
         // For Q8_0, narrow matrices (k < 4096, e.g. Inkling's dense layers) stay on the float
         // kernel; wide large Q8_0 matrices (k >= 4096 and >= 2M weights, e.g. Qwen4 hc_down
         // 260x8192) use int8 dot4 for both batch=1 and batch=2..8 (keeping decode/verify identical).
+        // Opt-in `OCAK_Q8_INT8_ALL=1`: allow large Q8_0 matrices (>= 1M weights, e.g. attn_q, shexp)
+        // onto the int8 dot4 path instead of falling back to float `qmvm_q8_0`.
+        static Q8_INT8_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let q8_all = *Q8_INT8_ALL.get_or_init(|| std::env::var("OCAK_Q8_INT8_ALL").as_deref() == Ok("1"));
         if !qmv_int8_enabled() || (k as u64) * (m as u64) < (1 << 20) {
             return false;
         }
-        if ty == WType::Q8_0 && ((k as u64) * (m as u64) < (2 << 20) || (k < 4096 && (k as u64) * (m as u64) < (32 << 20))) {
+        if ty == WType::Q8_0
+            && !q8_all
+            && ((k as u64) * (m as u64) < (2 << 20) || (k < 4096 && (k as u64) * (m as u64) < (32 << 20)))
+        {
             return false;
         }
         // Q5_1 stays on float decode matvec (qmmq_q5_1 / qmmqg_q5_1 still run in prefill):
@@ -370,15 +377,19 @@ impl<'a> Recorder<'a> {
             4
         };
         let several = qmvqr_index(ty).filter(|_| batch > 1 && self.row_tiles);
+        static QMVQR5: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let qr5 = *QMVQR5.get_or_init(|| matches!(std::env::var("OCAK_QMVQR5").as_deref(), Ok("1") | Ok("3")));
+        let (pipe, rpw_eff) = match several {
+            Some(i) if batch > 8 => (&self.ctx.pipelines.qmvqr16[i], rpw),
+            Some(i) if batch <= 5 && i < 4 && qr5 => (&self.ctx.pipelines.qmvqr5r2c[i], 2),
+            Some(i) => (&self.ctx.pipelines.qmvqr[i], rpw),
+            None => (&self.ctx.pipelines.qmvq[qi], rpw),
+        };
         self.dispatch_raw(
-            match several {
-                Some(i) if batch > 8 => &self.ctx.pipelines.qmvqr16[i],
-                Some(i) => &self.ctx.pipelines.qmvqr[i],
-                None => &self.ctx.pipelines.qmvq[qi],
-            },
+            pipe,
             &[w.buf, q8, q8, y.buf, self.ctx.iq_buf],
             bytemuck::cast_slice(&pc),
-            m.div_ceil(rpw),
+            m.div_ceil(rpw_eff),
             1,
             1,
         );

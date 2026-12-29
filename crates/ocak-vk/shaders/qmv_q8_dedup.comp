@@ -1,0 +1,157 @@
+#version 460
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_GOOGLE_include_directive : require
+// Batched routed-expert integer-dot matvec with zero-buffer expert deduplication:
+// Replaces `bt` separate qmv_id_batch dispatches with one dispatch(gx, bt * n_run, 1).
+// Each workgroup owns one (token, active_slot) item. If an earlier item in the batch selected the
+// same expert id, this workgroup exits immediately before loading any table or weight bytes.
+// Otherwise it reads the expert's weights ONCE and dots them against every token/slot in the batch
+// sharing that expert id (up to MAXH = 8 hits; lossless, identical math to qmv_q8.comp).
+#if defined(Q4_K) || defined(Q5_K) || defined(Q2_K) || defined(Q5_1)
+#define HAS_MIN
+#endif
+#define MAXH 8u
+#if defined(IQ4_NL) || defined(IQ4_XS)
+#define TBL_LO 1920u
+#define TBL_HI 1936u
+#define RPW 16u
+#define TBL(i) stab[(i) - TBL_LO]
+#else
+#define RPW 4u
+#endif
+layout(local_size_x = 32, local_size_y = RPW) in;
+layout(set = 0, binding = 0) readonly buffer W { uint8_t w[]; };
+layout(set = 0, binding = 0) readonly buffer W32 { uint w32[]; };
+layout(set = 0, binding = 1) readonly buffer XQ { uvec2 xq2[]; };
+layout(set = 0, binding = 1) readonly buffer XQ4 { uvec4 xq4[]; };
+layout(set = 0, binding = 2) readonly buffer XS { vec4 xsc[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
+layout(set = 0, binding = 4) readonly buffer T { uint tbl[]; };
+layout(set = 0, binding = 5) readonly buffer Ids { uint ids[]; };
+layout(push_constant) uniform PC {
+    uint w_off;
+    uint q_off2;
+    uint s_off;
+    uint y_off;
+    uint k;
+    uint m;
+    uint row_bytes;
+    uint bt;
+    uint slot;
+    uint slice_bytes;
+    uint xs;
+    uint n_run;
+    uint id_stride;
+} pc;
+
+#ifdef TBL_LO
+shared uint stab[TBL_HI - TBL_LO];
+#endif
+#include "dequant_i8.glsl"
+
+void main() {
+    uint my_item = gl_WorkGroupID.y;
+    uint my_t = my_item / pc.n_run;
+    uint my_s = my_item % pc.n_run;
+    uint my_id = ids[pc.slot + my_t * pc.id_stride + my_s];
+
+    // Deduplicate across all (t, s) pairs using a single uniform bitmask (zero VGPR arrays).
+    uint n_items = pc.bt * pc.n_run;
+    uint mask = 0u;
+    uint nh = 0u;
+    for (uint j = 0u; j < n_items; j++) {
+        uint jt = j / pc.n_run;
+        uint js = j % pc.n_run;
+        uint jid = ids[pc.slot + jt * pc.id_stride + js];
+        if (jid == my_id) {
+            if (j < my_item) {
+                return;
+            }
+            if (nh < MAXH) {
+                mask |= (1u << j);
+                nh++;
+            }
+        }
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * RPW + gl_LocalInvocationID.y;
+#ifdef TBL_LO
+    for (uint i = gl_LocalInvocationIndex; i < TBL_HI - TBL_LO; i += 32u * RPW) stab[i] = tbl[TBL_LO + i];
+    barrier();
+#endif
+    float acc[MAXH];
+    for (uint h = 0u; h < MAXH; h++) acc[h] = 0.0;
+    if (row < pc.m) {
+        uint rb = pc.w_off + my_id * pc.slice_bytes + row * pc.row_bytes;
+        uint kblocks = pc.k >> 5;
+#ifdef HAS_DQI32
+        for (uint blk = tid; blk < kblocks; blk += 32u) {
+            uint q[8];
+            vec4 dm;
+            dqi32(rb, blk, q, dm);
+            uint msk = mask;
+            for (uint h = 0u; h < nh; h++) {
+                uint j = uint(findLSB(msk));
+                msk &= (msk - 1u);
+                uint jt = j / pc.n_run;
+                uint js = j % pc.n_run;
+                uint hx = pc.xs != 0u ? (jt * pc.id_stride + js) : jt;
+                uint xb = hx * kblocks + blk;
+                uvec4 xa = xq4[pc.q_off2 / 2u + xb * 2u];
+                uvec4 xc = xq4[pc.q_off2 / 2u + xb * 2u + 1u];
+                int i0 = dotPacked4x8EXT(int(q[0]), int(xa.x)) + dotPacked4x8EXT(int(q[1]), int(xa.y))
+                       + dotPacked4x8EXT(int(q[2]), int(xa.z)) + dotPacked4x8EXT(int(q[3]), int(xa.w));
+                int i1 = dotPacked4x8EXT(int(q[4]), int(xc.x)) + dotPacked4x8EXT(int(q[5]), int(xc.y))
+                       + dotPacked4x8EXT(int(q[6]), int(xc.z)) + dotPacked4x8EXT(int(q[7]), int(xc.w));
+                vec4 xs = xsc[pc.s_off + xb];
+#ifdef HAS_MIN
+                acc[h] += xs.x * (dm.x * float(i0) + dm.y * float(i1)) - (dm.z * xs.y + dm.w * xs.z);
+#else
+                acc[h] += xs.x * (dm.x * float(i0) + dm.y * float(i1));
+#endif
+            }
+        }
+#else
+        for (uint k0 = tid * 8u; k0 < pc.k; k0 += 256u) {
+            uint q0, q1;
+            float d, mn;
+            dqi8(rb, k0, q0, q1, d, mn);
+            uint blk = k0 >> 5;
+            uint sub = (k0 & 31u) >> 3;
+            uint msk = mask;
+            for (uint h = 0u; h < nh; h++) {
+                uint j = uint(findLSB(msk));
+                msk &= (msk - 1u);
+                uint jt = j / pc.n_run;
+                uint js = j % pc.n_run;
+                uint hx = pc.xs != 0u ? (jt * pc.id_stride + js) : jt;
+                uint xb = hx * kblocks + blk;
+                uvec2 xw = xq2[pc.q_off2 + xb * 4u + sub];
+                int ia = dotPacked4x8EXT(int(q0), int(xw.x)) + dotPacked4x8EXT(int(q1), int(xw.y));
+                float dx = xsc[pc.s_off + xb].x;
+#ifdef HAS_MIN
+                int is = dotPacked4x8EXT(0x01010101, int(xw.x)) + dotPacked4x8EXT(0x01010101, int(xw.y));
+                acc[h] += dx * (d * float(ia) - mn * float(is));
+#else
+                acc[h] += dx * d * float(ia);
+#endif
+            }
+        }
+#endif
+    }
+    uint msk_out = mask;
+    for (uint h = 0u; h < nh; h++) {
+        uint j = uint(findLSB(msk_out));
+        msk_out &= (msk_out - 1u);
+        uint jt = j / pc.n_run;
+        uint js = j % pc.n_run;
+        float r = subgroupClusteredAdd(acc[h], 32u);
+        if (tid == 0u && row < pc.m) {
+            y[pc.y_off + (jt * pc.id_stride + js) * pc.m + row] = r;
+        }
+    }
+}

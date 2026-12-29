@@ -16,7 +16,9 @@
 #ifndef MAXB
 #define MAXB 8
 #endif
+#ifndef RT
 #define RT 4
+#endif
 layout(local_size_x = 32) in;
 layout(set = 0, binding = 0) readonly buffer W { uint8_t w[]; };
 layout(set = 0, binding = 0) readonly buffer W32 { uint w32[]; };
