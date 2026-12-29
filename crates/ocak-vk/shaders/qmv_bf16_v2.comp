@@ -1,0 +1,78 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+// High-bandwidth BF16 Wave32 multi-token matvec (batch 1..5, RT=2).
+// Coalesced 16B uvec4 loads (8 BF16 weights/lane), branchless shift-to-FP32 unpack,
+// single-pass weight reuse across batch, external subgroup reduction.
+// Requires w_off and row_bytes multiples of 16 bytes, k multiple of 8.
+#ifndef MAXB
+#define MAXB 5
+#endif
+#define RT 2
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer X4 { vec4 x4[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(set = 0, binding = 3) readonly buffer T { uint tbl[]; };
+layout(push_constant) uniform PC {
+    uint w_off;
+    uint x_off;
+    uint y_off;
+    uint k;
+    uint m;
+    uint row_bytes;
+    uint batch;
+} pc;
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint row0 = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * RT;
+    if (row0 >= pc.m) return;
+    bool second = (row0 + 1u) < pc.m;
+    uint n_pack = pc.k >> 3;        // 8 BF16 (16B) per pack
+    uint row_v4 = pc.row_bytes >> 4;
+    uint w_base4 = pc.w_off >> 4;
+    uint x_base4 = pc.x_off >> 2;
+    uint x_stride4 = pc.k >> 2;
+
+    vec2 acc[MAXB];
+    [[unroll]] for (int t = 0; t < MAXB; t++) acc[t] = vec2(0.0);
+
+    for (uint p = lane; p < n_pack; p += 32u) {
+        uvec4 r0 = w4[w_base4 + row0 * row_v4 + p];
+        vec4 a0 = vec4(uintBitsToFloat(r0.x << 16u), uintBitsToFloat(r0.x & 0xFFFF0000u),
+                       uintBitsToFloat(r0.y << 16u), uintBitsToFloat(r0.y & 0xFFFF0000u));
+        vec4 b0 = vec4(uintBitsToFloat(r0.z << 16u), uintBitsToFloat(r0.z & 0xFFFF0000u),
+                       uintBitsToFloat(r0.w << 16u), uintBitsToFloat(r0.w & 0xFFFF0000u));
+        vec4 a1 = vec4(0.0), b1 = vec4(0.0);
+        if (second) {
+            uvec4 r1 = w4[w_base4 + (row0 + 1u) * row_v4 + p];
+            a1 = vec4(uintBitsToFloat(r1.x << 16u), uintBitsToFloat(r1.x & 0xFFFF0000u),
+                      uintBitsToFloat(r1.y << 16u), uintBitsToFloat(r1.y & 0xFFFF0000u));
+            b1 = vec4(uintBitsToFloat(r1.z << 16u), uintBitsToFloat(r1.z & 0xFFFF0000u),
+                      uintBitsToFloat(r1.w << 16u), uintBitsToFloat(r1.w & 0xFFFF0000u));
+        }
+        [[unroll]] for (int t = 0; t < MAXB; t++) {
+            if (uint(t) >= pc.batch) break;
+            uint xi = x_base4 + uint(t) * x_stride4 + p * 2u;
+            vec4 xlo = x4[xi];
+            vec4 xhi = x4[xi + 1u];
+            acc[t].x = fma(a0.x, xlo.x, fma(a0.y, xlo.y, fma(a0.z, xlo.z, fma(a0.w, xlo.w,
+                       fma(b0.x, xhi.x, fma(b0.y, xhi.y, fma(b0.z, xhi.z, fma(b0.w, xhi.w, acc[t].x))))))));
+            if (second) {
+                acc[t].y = fma(a1.x, xlo.x, fma(a1.y, xlo.y, fma(a1.z, xlo.z, fma(a1.w, xlo.w,
+                           fma(b1.x, xhi.x, fma(b1.y, xhi.y, fma(b1.z, xhi.z, fma(b1.w, xhi.w, acc[t].y))))))));
+            }
+        }
+    }
+
+    [[unroll]] for (int t = 0; t < MAXB; t++) {
+        if (uint(t) >= pc.batch) break;
+        vec2 tot = subgroupAdd(acc[t]);
+        if (lane == 0u) {
+            y[pc.y_off + uint(t) * pc.m + row0] = tot.x;
+            if (second) y[pc.y_off + uint(t) * pc.m + row0 + 1u] = tot.y;
+        }
+    }
+}
