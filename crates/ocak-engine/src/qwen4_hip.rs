@@ -760,6 +760,7 @@ fn ex_q8_type(ty: HipWType) -> bool {
         HipWType::NVFP4
             | HipWType::IQ3XXS
             | HipWType::IQ3S
+            | HipWType::IQ4XS
             | HipWType::IQ2XXS
             | HipWType::IQ2XS
             | HipWType::IQ2S
@@ -767,6 +768,7 @@ fn ex_q8_type(ty: HipWType) -> bool {
             | HipWType::Q8_0
             | HipWType::Q6K
             | HipWType::Q4K
+            | HipWType::Q5K
     )
 }
 

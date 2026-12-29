@@ -545,3 +545,33 @@ cargo build --release -p ocak-cli
 ./target/release/ocak bench --models-dir <models-dir> --filter qwen4 \
   --backend hip --gpu 0 --prompt-tokens 512 --decode-tokens 128
 ```
+
+
+## IQ4_XS and Q5_K expert kernels
+
+`Qwen4-35B-A3B-UD-IQ4_XS` stores gate/up routed experts as IQ4_XS (40 layers), down experts as
+Q4_K, and the MTP block's experts as Q5_K. The expert module had no IQ4_XS or Q5_K `q8` kernels,
+so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (~300 tok/s prefill,
+30 tok/s decode on the RX 6700 XT).
+
+- Added `qmmg_iq4_xs` (grouped prefill), `qmvid_q8_iq4_xs` (generic indexed Q8 decode),
+  `qmvid_q8_iq4_xs_b32` (32-weight block decode with row-packed 16-lane rows at `k <= 512`), and
+  float fallback `qmv_id_iq4_xs` in `crates/ocak-hip/src/moe_ops.rs`. The IQ4_NL codebook is
+  unpacked in registers with two `v_perm_b32` lookups and a per-byte bit-3 blend instead of table
+  loads.
+- Added `qmmg_q5_k`, `qmvid_q8_q5_k`, and `qmvid_q8_q5_k_b32` for the MTP experts.
+- Wired `IQ4XS` and `Q5K` into `ex_q8_type` and the `qmm_grouped_q8` / `qmv_id_q8_batch` dispatch.
+- Tests extended in `crates/ocak-hip/src/lib.rs`: `hip_moe_ops_match_cpu` covers IQ4_XS and Q5_K,
+  `hip_qmmg_skips_dead_columns_bitwise` covers IQ4_XS and Q5_K, and
+  `hip_qmvid_row_packed_matches_legacy_bitwise` covers IQ4_XS row-packed vs legacy geometry
+  bitwise. The decode microbenchmark covers IQ4_XS and Q5_K (IQ4_XS `k=2048,m=512`: 9.3 us/call;
+  `k=512,m=2048`: 11.8 us/call).
+- Measured on `UD-IQ4_XS` (RX 6700 XT, 15/40 VRAM + 25 GTT, 640 MiB cache, MTP 74/74):
+  - `qwen4_hip_parity`: `PARITY OK (text match)` against Vulkan.
+  - default 512/128 warm: **592-620 prefill / 51-52 decode tok/s** (median ~592 / 51.7;
+    Vulkan same run 1036.7 / 107.1).
+  - isolated 745-token prefill profile: total ~785 ms; `qmmg_iq4_xs` 121.2 ms / 160 calls,
+    `qmmg_q4_k` 98.7 ms / 80 calls, `qmm_q8_0` 90.3 ms / 604 calls.
+  - 16/64 eager decode profile: total ~2384 ms; `moe_cache_fill` 397 ms, `qmv1_q8_0` 300 ms,
+    `qmv1_q6_k` 214 ms, `qmv1_q5_k` 143 ms, `qmvid_q8_iq4_xs_b32` 124 ms / 5040 calls,
+    `qmvid_q8_q4_k_b32` 92 ms / 2520 calls.

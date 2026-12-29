@@ -295,7 +295,11 @@ mod tests {
         let stream = ctx.create_stream().unwrap();
         let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).unwrap();
         let count = 4u32;
-        for (gty, hty) in [(GgmlType::IQ3S, HipWType::IQ3S), (GgmlType::IQ3XXS, HipWType::IQ3XXS)] {
+        for (gty, hty) in [
+            (GgmlType::IQ3S, HipWType::IQ3S),
+            (GgmlType::IQ3XXS, HipWType::IQ3XXS),
+            (GgmlType::IQ4XS, HipWType::IQ4XS),
+        ] {
             for (k, m) in [(512usize, 40usize), (2048usize, 40usize)] {
                 let mut rng = Lcg(0x51ed + k as u64 + m as u64);
                 let w = rand_weights(gty, k, m, &mut rng);
@@ -1683,6 +1687,7 @@ mod tests {
         for (ty, hty) in [
             (GgmlType::Q2_0, HipWType::Q2_0),
             (GgmlType::Q4K, HipWType::Q4K),
+            (GgmlType::Q5K, HipWType::Q5K),
             (GgmlType::Q6K, HipWType::Q6K),
             (GgmlType::IQ3S, HipWType::IQ3S),
             (GgmlType::IQ4NL, HipWType::IQ4NL),
@@ -2849,12 +2854,14 @@ mod tests {
         let count = 8u32;
         let types = [
             (GgmlType::IQ3S, HipWType::IQ3S),
+            (GgmlType::IQ4XS, HipWType::IQ4XS),
             (GgmlType::IQ2S, HipWType::IQ2S),
             (GgmlType::IQ3XXS, HipWType::IQ3XXS),
             (GgmlType::IQ2XXS, HipWType::IQ2XXS),
             (GgmlType::IQ2XS, HipWType::IQ2XS),
             (GgmlType::IQ1M, HipWType::IQ1M),
             (GgmlType::Q4K, HipWType::Q4K),
+            (GgmlType::Q5K, HipWType::Q5K),
         ];
         let shapes = [(2048usize, 512usize), (512usize, 2048usize)];
         let warmup = 10usize;
@@ -4820,6 +4827,7 @@ mod tests {
             (GgmlType::IQ2S, HipWType::IQ2S),
             (GgmlType::IQ1M, HipWType::IQ1M),
             (GgmlType::IQ3S, HipWType::IQ3S),
+            (GgmlType::IQ4XS, HipWType::IQ4XS),
             (GgmlType::NVFP4, HipWType::NVFP4),
             (GgmlType::Q4K, HipWType::Q4K),
             (GgmlType::Q6K, HipWType::Q6K),
@@ -4991,9 +4999,11 @@ mod tests {
             (GgmlType::IQ2XS, HipWType::IQ2XS),
             (GgmlType::IQ2S, HipWType::IQ2S),
             (GgmlType::IQ1M, HipWType::IQ1M),
+            (GgmlType::IQ4XS, HipWType::IQ4XS),
             (GgmlType::Q8_0, HipWType::Q8_0),
             (GgmlType::Q6K, HipWType::Q6K),
             (GgmlType::Q4K, HipWType::Q4K),
+            (GgmlType::Q5K, HipWType::Q5K),
             (GgmlType::NVFP4, HipWType::NVFP4),
         ] {
             let rb = ty.row_bytes(k).unwrap();

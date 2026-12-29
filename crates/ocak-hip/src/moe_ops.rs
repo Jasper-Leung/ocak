@@ -24,6 +24,17 @@ __device__ __forceinline__ u32 load_u32_u8(const u8* p) {
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
 }
 
+// Four IQ4 codes (low nibble of each byte) -> four signed bytes via two `v_perm_b32` lookups
+// (KVALUES_IQ4NL first/second 8 entries) and a per-byte bit-3 blend.
+__device__ __forceinline__ u32 pack4_iq4(u32 nibs) {
+    u32 x = nibs & 0x0F0F0F0Fu;
+    u32 idx = x & 0x07070707u;
+    u32 a = __builtin_amdgcn_perm(0xF6EADDCFu, 0xBFAD9881u, idx);
+    u32 b = __builtin_amdgcn_perm(0x71594535u, 0x26190D01u, idx);
+    u32 m = ((x >> 3) & 0x01010101u) * 0xFFu;
+    return (a & ~m) | (b & m);
+}
+
 // ---------------------------------------------------------------------------
 // 1. Shared MoE kernels
 // ---------------------------------------------------------------------------
@@ -1063,6 +1074,48 @@ void qmv_id_iq4_nl(
     if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
 }
 
+// IQ4_XS counterpart of `qmv_id_iq4_nl`: one 6-bit scale per 32-weight subblock.
+extern "C" __global__ __launch_bounds__(128)
+void qmv_id_iq4_xs(
+    const u8* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, const u32* __restrict__ ids,
+    u32 slot_base, u32 x_off, u32 y_off, u32 k, u32 m, u32 row_bytes, u64 slice_bytes, u32 x_stride
+) {
+    static const float K_IQ4XS[16] = {
+        -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+           1.0f,   13.0f,  25.0f,  38.0f,  53.0f,  69.0f,  89.0f, 113.0f
+    };
+    u32 tid = threadIdx.x;
+    u32 row = blockIdx.x * 4u + threadIdx.y;
+    u32 s = blockIdx.y;
+    float acc = 0.0f;
+    if (row < m) {
+        const u8* wr = w + (u64)ids[slot_base + s] * slice_bytes + (u64)row * row_bytes;
+        const float* xr = x + (u64)x_off + (u64)s * x_stride;
+        for (u32 k0 = tid * 8u; k0 < k; k0 += 256u) {
+            const u8* bp = wr + (k0 >> 8) * 136u;
+            u32 ib = (k0 >> 5) & 7u;
+            u32 shb = (u32)bp[2u] | ((u32)bp[3u] << 8u);
+            u32 sl = bp[4u + (ib >> 1)];
+            i32 ls = (i32)((sl >> (4u * (ib & 1u))) & 0xFu) | (i32)(((shb >> (2u * ib)) & 3u) << 4u);
+            float d = f16at_u8(bp, 0u) * (float)(ls - 32);
+            u32 p = k0 & 31u;
+            const u8* qp = bp + 8u + ib * 16u + (p & 15u);
+            u32 nsh = (p >> 4) * 4u;
+            const float* xp = xr + k0;
+            float s_q = 0.0f;
+            #pragma unroll
+            for (u32 l = 0u; l < 8u; l++) {
+                u32 q = ((u32)qp[l] >> nsh) & 0xFu;
+                s_q = __fmaf_rn(K_IQ4XS[q], xp[l], s_q);
+            }
+            acc = __fmaf_rn(d, s_q, acc);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
+}
+
 // Wide F16 matvec (1..4 tokens): one 256-thread block per output row, 128-bit loads (8 f16 / 4 f32).
 // For matrices with long k and few rows (e.g. Xing hc_*_fn 24 x 14336).
 extern "C" __global__ __launch_bounds__(256)
@@ -1413,6 +1466,53 @@ __device__ __forceinline__ void dqi8_moe_q4_k(
     const u8* qp = bp + 16u + (j >> 1) * 32u + l;
     q0 = (load_u32_u8(qp) >> sh) & 0x0F0F0F0Fu;
     q1 = (load_u32_u8(qp + 4u) >> sh) & 0x0F0F0F0Fu;
+}
+
+__device__ __forceinline__ void dqi8_moe_q5_k(
+    const u8* __restrict__ wr, const u32* __restrict__ tbl, u32 k0, u32& q0, u32& q1, float& d, float& mn
+) {
+    (void)tbl;
+    const u8* bp = wr + (k0 >> 8) * 176u;
+    u32 j = (k0 >> 5) & 7u;
+    u32 l = k0 & 31u;
+    u32 sc, m;
+    if (j < 4u) { sc = bp[4u + j] & 63u; m = bp[8u + j] & 63u; }
+    else {
+        u32 b2 = bp[12u + (j - 4u)];
+        sc = (b2 & 0xFu) | (((bp[4u + (j - 4u)] >> 6) & 3u) << 4);
+        m  = (b2 >> 4)   | (((bp[8u + (j - 4u)] >> 6) & 3u) << 4);
+    }
+    d = f16at_u8(bp, 0u) * (float)sc;
+    mn = f16at_u8(bp, 2u) * (float)m;
+    u32 sh = (j & 1u) * 4u;
+    const u8* qp = bp + 48u + (j >> 1) * 32u + l;
+    u32 h0 = load_u32_u8(bp + 16u + l);
+    u32 h1 = load_u32_u8(bp + 20u + l);
+    u32 hi0 = (((h0 >> j) & 0x01010101u) << 4);
+    u32 hi1 = (((h1 >> j) & 0x01010101u) << 4);
+    q0 = ((load_u32_u8(qp) >> sh) & 0x0F0F0F0Fu) | hi0;
+    q1 = ((load_u32_u8(qp + 4u) >> sh) & 0x0F0F0F0Fu) | hi1;
+}
+
+// IQ4_XS 8-weight unpacker (Q8 dot4): 136-byte block / 256, one 6-bit scale per 32 weights,
+// 16-value IQ4_NL codebook at tbl[1920..1936].
+__device__ __forceinline__ void dqi8_moe_iq4_xs(
+    const u8* __restrict__ wr, const u32* __restrict__ tbl, u32 k0, u32& q0, u32& q1, float& d
+) {
+    const u8* bp = wr + (k0 >> 8) * 136u;
+    u32 ib = (k0 >> 5) & 7u;
+    u32 shb = (u32)bp[2u] | ((u32)bp[3u] << 8u);
+    u32 sl = bp[4u + (ib >> 1)];
+    i32 ls = (i32)((sl >> (4u * (ib & 1u))) & 0xFu) | (i32)(((shb >> (2u * ib)) & 3u) << 4u);
+    d = f16at_u8(bp, 0u) * (float)(ls - 32);
+    u32 p = k0 & 31u;
+    const u8* qp = bp + 8u + ib * 16u + (p & 15u);
+    u32 nsh = (p >> 4) * 4u;
+    (void)tbl;
+    u32 w0 = load_u32_u8(qp);
+    u32 w1 = load_u32_u8(qp + 4u);
+    q0 = pack4_iq4(w0 >> nsh);
+    q1 = pack4_iq4(w1 >> nsh);
 }
 
 // Tiled sdot4 grouped prefill matmul: BM=64, BN=32, BK=32, TM=4, TN=2, 256 threads (<4 KB LDS).
@@ -1788,11 +1888,13 @@ DEFINE_QMMG_S16(qmmg_nvfp4, dqi8_moe_nvfp4)
 DEFINE_QMMG_S16X2(qmmg_nvfp4_x2, dqi8_moe_nvfp4)
 DEFINE_QMMG_NOMIN(qmmg_iq3_xxs, dqi8_moe_iq3_xxs)
 DEFINE_QMMG_NOMIN(qmmg_iq3_s, dqi8_moe_iq3_s)
+DEFINE_QMMG_NOMIN(qmmg_iq4_xs, dqi8_moe_iq4_xs)
 DEFINE_QMMG_NOMIN(qmmg_q8_0, dqi8_moe_q8_0)
 DEFINE_QMMG_NOMIN(qmmg_mxfp4, dqi8_moe_mxfp4)
 DEFINE_QMMG_NOMIN(qmmg_q2_0, dqi8_moe_q2_0)
 DEFINE_QMMG_S16(qmmg_q6_k, dqi8_moe_q6_k)
 DEFINE_QMMG_MIN(qmmg_q4_k, dqi8_moe_q4_k)
+DEFINE_QMMG_MIN(qmmg_q5_k, dqi8_moe_q5_k)
 
 // Fast sdot4 indexed expert matvec (x_stride_blk == 0 -> broadcast Q8 x; x_stride_blk == k/32 -> per-slot Q8 x).
 #define DEFINE_QMVID_Q8_NOMIN(NAME, UNPACK) \
@@ -2019,6 +2121,84 @@ void qmvid_q8_iq3_s_b32(
             for (u32 blk = tid; blk < kblocks; blk += 32u) {
                 u32 q[8]; float d;
                 dqi32_moe_iq3_s(w32, stab, rb, blk, q, d);
+                u32x4 xa = xq4[(xb0 + blk) * 2u];
+                u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+                i32 sd = sdot4_zero(q[0], xa.x);
+                sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+                sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+                acc = __fmaf_rn(d * xsc[xb0 + blk].x, (float)sd, acc);
+            }
+        }
+        acc = wave32_sum_f32_shfl_order(acc);
+        if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
+    }
+}
+
+// IQ4_XS counterpart of `qmvid_q8_iq3_s_b32`; codebook lives in registers via `pack4_iq4`.
+__device__ __forceinline__ void dqi32_moe_iq4_xs(
+    const u32* __restrict__ w32, u32 rb, u32 blk, u32 q[8], float& d
+) {
+    u32 ib = blk & 7u;
+    u32 b = rb + (blk >> 3) * 136u;
+    u32 shb = w32[b >> 2] >> 16;
+    u32 sl = (w32[(b >> 2) + 1u] >> (8u * (ib >> 1))) & 0xFFu;
+    i32 ls = (i32)((sl >> (4u * (ib & 1u))) & 0xFu) | (i32)(((shb >> (2u * ib)) & 3u) << 4u);
+    d = f16at(w32, b) * (float)(ls - 32);
+    u32 qo = (b + 8u + ib * 16u) >> 2;
+    #pragma unroll
+    for (u32 wv = 0u; wv < 4u; wv++) {
+        u32 ww = w32[qo + wv];
+        q[wv] = pack4_iq4(ww);
+        q[wv + 4u] = pack4_iq4(ww >> 4);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(512)
+void qmvid_q8_iq4_xs_b32(
+    const u8* __restrict__ w, const u32x4* __restrict__ xq4, const f32x4* __restrict__ xsc,
+    float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ ids,
+    u32 slot_base, u32 y_off, u32 k, u32 m, u32 row_bytes, u64 slice_bytes, u32 x_stride_blk, u32 legacy_rows
+) {
+    (void)tbl;
+    u32 tid = threadIdx.x;
+    u32 s = blockIdx.y;
+    u32 kblocks = k >> 5;
+    float acc = 0.0f;
+    u32 row;
+    if (kblocks <= 16u && legacy_rows == 0u) {
+        u32 half = tid >> 4;
+        u32 slane = tid & 15u;
+        row = (blockIdx.x * 16u + threadIdx.y) * 2u + half;
+        if (row < m) {
+            const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
+            u32 rb = row * row_bytes;
+            u32 xb0 = s * x_stride_blk;
+            for (u32 blk = slane; blk < kblocks; blk += 16u) {
+                u32 q[8]; float d;
+                dqi32_moe_iq4_xs(w32, rb, blk, q, d);
+                u32x4 xa = xq4[(xb0 + blk) * 2u];
+                u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+                i32 sd = sdot4_zero(q[0], xa.x);
+                sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+                sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+                acc = __fmaf_rn(d * xsc[xb0 + blk].x, (float)sd, acc);
+            }
+        }
+        if (half == 0u) {
+            if (tid < 16u) for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 16);
+        } else {
+            if (tid >= 16u) for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 16);
+        }
+        if ((tid == 0u || tid == 16u) && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
+    } else {
+        row = blockIdx.x * 16u + threadIdx.y;
+        if (row < m) {
+            const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
+            u32 rb = row * row_bytes;
+            u32 xb0 = s * x_stride_blk;
+            for (u32 blk = tid; blk < kblocks; blk += 32u) {
+                u32 q[8]; float d;
+                dqi32_moe_iq4_xs(w32, rb, blk, q, d);
                 u32x4 xa = xq4[(xb0 + blk) * 2u];
                 u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
                 i32 sd = sdot4_zero(q[0], xa.x);
@@ -2446,6 +2626,74 @@ void qmvid_q8_q4_k_b32(
     if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
 }
 
+__device__ __forceinline__ void dqi32_moe_q5_k(
+    const u32* __restrict__ w32, u32 rb, u32 blk, u32 q[8], float& d, float& mn
+) {
+    u32 b = rb + (blk >> 3) * 176u;
+    u32 j = blk & 7u;
+    u32 dd = w32[b >> 2];
+    float d0 = f16_bits_to_f32((u16)(dd & 0xFFFFu));
+    float dm = f16_bits_to_f32((u16)(dd >> 16));
+    u32 s0 = w32[(b >> 2) + 1u];
+    u32 s1 = w32[(b >> 2) + 2u];
+    u32 s2 = w32[(b >> 2) + 3u];
+    u32 sc, m;
+    if (j < 4u) {
+        u32 sh = j * 8u;
+        sc = (s0 >> sh) & 63u;
+        m  = (s1 >> sh) & 63u;
+    } else {
+        u32 sh = (j - 4u) * 8u;
+        u32 b2 = (s2 >> sh) & 0xFFu;
+        sc = (b2 & 0xFu) | (((s0 >> (sh + 6u)) & 3u) << 4);
+        m  = (b2 >> 4)   | (((s1 >> (sh + 6u)) & 3u) << 4);
+    }
+    d = d0 * (float)sc;
+    mn = dm * (float)m;
+    u32 sh = (j & 1u) * 4u;
+    u32 qo = (b + 48u + (j >> 1) * 32u) >> 2;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        u32 qh = bytes4(w32, b + 16u + (u32)i * 4u);
+        u32 hi = (((qh >> j) & 0x01010101u) << 4);
+        q[i] = ((w32[qo + i] >> sh) & 0x0F0F0F0Fu) | hi;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void qmvid_q8_q5_k_b32(
+    const u8* __restrict__ w, const u32x4* __restrict__ xq4, const f32x4* __restrict__ xsc,
+    float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ ids,
+    u32 slot_base, u32 y_off, u32 k, u32 m, u32 row_bytes, u64 slice_bytes, u32 x_stride_blk
+) {
+    (void)tbl;
+    u32 tid = threadIdx.x;
+    u32 row = blockIdx.x * 4u + threadIdx.y;
+    u32 s = blockIdx.y;
+    float acc = 0.0f;
+    if (row < m) {
+        const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
+        u32 rb = row * row_bytes;
+        u32 kblocks = k >> 5;
+        u32 xb0 = s * x_stride_blk;
+        for (u32 blk = tid; blk < kblocks; blk += 32u) {
+            u32 q[8]; float d, mn;
+            dqi32_moe_q5_k(w32, rb, blk, q, d, mn);
+            u32x4 xa = xq4[(xb0 + blk) * 2u];
+            u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+            i32 sd = sdot4_zero(q[0], xa.x);
+            sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+            sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+            f32x4 xs = xsc[xb0 + blk];
+            acc = __fmaf_rn(d * xs.x, (float)sd, acc);
+            acc = __fmaf_rn(-mn, xs.y + xs.z, acc);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
+}
+
 extern "C" __global__ __launch_bounds__(128)
 void qmvid_q8_q6_k_b32(
     const u8* __restrict__ w, const u32x4* __restrict__ xq4, const f32x4* __restrict__ xsc,
@@ -2561,6 +2809,7 @@ DEFINE_QMMG_S16(qmmg_iq1_m, dqi8_moe_iq1_m)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_nvfp4, dqi8_moe_nvfp4)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq3_xxs, dqi8_moe_iq3_xxs)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq3_s, dqi8_moe_iq3_s)
+DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq4_xs, dqi8_moe_iq4_xs)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq2_xxs, dqi8_moe_iq2_xxs)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq2_xs, dqi8_moe_iq2_xs)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq2_s, dqi8_moe_iq2_s)
@@ -2570,6 +2819,7 @@ DEFINE_QMVID_Q8_NOMIN(qmvid_q8_mxfp4, dqi8_moe_mxfp4)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_q2_0, dqi8_moe_q2_0)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_q6_k, dqi8_moe_q6_k)
 DEFINE_QMVID_Q8_MIN(qmvid_q8_q4_k, dqi8_moe_q4_k)
+DEFINE_QMVID_Q8_MIN(qmvid_q8_q5_k, dqi8_moe_q5_k)
 
 // Long-row variant of `rms_norm_f32` (Xing's 4 x n_embd hyper-connection streams): four independent loads in flight
 // per step, with the squares accumulated in the same per-thread order, so the result is bit-identical. Lives in the
@@ -4660,6 +4910,7 @@ pub struct HipMoeOps {
     qmv_id_q6_k: HipFunction,
     qmv_id_q8_0: HipFunction,
     qmv_id_iq4_nl: HipFunction,
+    qmv_id_iq4_xs: HipFunction,
     qmv_f16_wg: HipFunction,
     qmv_f32_wg: HipFunction,
     qmm_grouped_any: HipFunction,
@@ -4667,6 +4918,7 @@ pub struct HipMoeOps {
     qmmg_nvfp4_x2: HipFunction,
     qmmg_iq3_xxs: HipFunction,
     qmmg_iq3_s: HipFunction,
+    qmmg_iq4_xs: HipFunction,
     qmmg_iq2_xxs: HipFunction,
     qmmg_iq2_xs: HipFunction,
     qmmg_iq2_s: HipFunction,
@@ -4676,6 +4928,7 @@ pub struct HipMoeOps {
     qmmg_q2_0: HipFunction,
     qmmg_q6_k: HipFunction,
     qmmg_q4_k: HipFunction,
+    qmmg_q5_k: HipFunction,
     qmvid_q8_nvfp4: HipFunction,
     qmvid_q8_nvfp4_b32: HipFunction,
     qmvid_q8_q8_0_b32: HipFunction,
@@ -4689,6 +4942,8 @@ pub struct HipMoeOps {
     qmvid_q8_iq3_xxs_b32: HipFunction,
     qmvid_q8_iq3_s_b32: HipFunction,
     qmvid_q8_iq3_s: HipFunction,
+    qmvid_q8_iq4_xs: HipFunction,
+    qmvid_q8_iq4_xs_b32: HipFunction,
     qmvid_q8_q8_0: HipFunction,
     qmvid_q8_mxfp4: HipFunction,
     qmvid_q8_q2_0: HipFunction,
@@ -4696,6 +4951,8 @@ pub struct HipMoeOps {
     qmvid_q8_q6_k_b32: HipFunction,
     qmvid_q8_q4_k: HipFunction,
     qmvid_q8_q4_k_b32: HipFunction,
+    qmvid_q8_q5_k: HipFunction,
+    qmvid_q8_q5_k_b32: HipFunction,
     hc_sinkhorn_f32: HipFunction,
     hc_mix_f32: HipFunction,
     rope_yarn_mla_f32: HipFunction,
@@ -4759,6 +5016,7 @@ impl HipMoeOps {
             qmv_id_q6_k: module.function("qmv_id_q6_k")?,
             qmv_id_q8_0: module.function("qmv_id_q8_0")?,
             qmv_id_iq4_nl: module.function("qmv_id_iq4_nl")?,
+            qmv_id_iq4_xs: module.function("qmv_id_iq4_xs")?,
             qmv_f16_wg: module.function("qmv_f16_wg")?,
             qmv_f32_wg: module.function("qmv_f32_wg")?,
             qmm_grouped_any: module.function("qmm_grouped_any")?,
@@ -4766,6 +5024,7 @@ impl HipMoeOps {
             qmmg_nvfp4_x2: module.function("qmmg_nvfp4_x2")?,
             qmmg_iq3_xxs: module.function("qmmg_iq3_xxs")?,
             qmmg_iq3_s: module.function("qmmg_iq3_s")?,
+            qmmg_iq4_xs: module.function("qmmg_iq4_xs")?,
             qmmg_iq2_xxs: module.function("qmmg_iq2_xxs")?,
             qmmg_iq2_xs: module.function("qmmg_iq2_xs")?,
             qmmg_iq2_s: module.function("qmmg_iq2_s")?,
@@ -4775,6 +5034,7 @@ impl HipMoeOps {
             qmmg_q2_0: module.function("qmmg_q2_0")?,
             qmmg_q6_k: module.function("qmmg_q6_k")?,
             qmmg_q4_k: module.function("qmmg_q4_k")?,
+            qmmg_q5_k: module.function("qmmg_q5_k")?,
             qmvid_q8_nvfp4: module.function("qmvid_q8_nvfp4")?,
             qmvid_q8_nvfp4_b32: module.function("qmvid_q8_nvfp4_b32")?,
             qmvid_q8_q8_0_b32: module.function("qmvid_q8_q8_0_b32")?,
@@ -4788,6 +5048,8 @@ impl HipMoeOps {
             qmvid_q8_iq3_xxs_b32: module.function("qmvid_q8_iq3_xxs_b32")?,
             qmvid_q8_iq3_s_b32: module.function("qmvid_q8_iq3_s_b32")?,
             qmvid_q8_iq3_s: module.function("qmvid_q8_iq3_s")?,
+            qmvid_q8_iq4_xs: module.function("qmvid_q8_iq4_xs")?,
+            qmvid_q8_iq4_xs_b32: module.function("qmvid_q8_iq4_xs_b32")?,
             qmvid_q8_q8_0: module.function("qmvid_q8_q8_0")?,
             qmvid_q8_mxfp4: module.function("qmvid_q8_mxfp4")?,
             qmvid_q8_q2_0: module.function("qmvid_q8_q2_0")?,
@@ -4795,6 +5057,8 @@ impl HipMoeOps {
             qmvid_q8_q6_k_b32: module.function("qmvid_q8_q6_k_b32")?,
             qmvid_q8_q4_k: module.function("qmvid_q8_q4_k")?,
             qmvid_q8_q4_k_b32: module.function("qmvid_q8_q4_k_b32")?,
+            qmvid_q8_q5_k: module.function("qmvid_q8_q5_k")?,
+            qmvid_q8_q5_k_b32: module.function("qmvid_q8_q5_k_b32")?,
             hc_sinkhorn_f32: module.function("hc_sinkhorn_f32")?,
             hc_mix_f32: module.function("hc_mix_f32")?,
             rope_yarn_mla_f32: module.function("rope_yarn_mla_f32")?,
@@ -6176,12 +6440,13 @@ impl HipMoeOps {
         let mut sb = slice_bytes;
         let mut xs = x_stride;
         match ty {
-            HipWType::NVFP4 | HipWType::Q4K | HipWType::Q6K | HipWType::Q8_0 | HipWType::IQ4NL => {
+            HipWType::NVFP4 | HipWType::Q4K | HipWType::Q6K | HipWType::Q8_0 | HipWType::IQ4NL | HipWType::IQ4XS => {
                 let func = match ty {
                     HipWType::NVFP4 => &self.qmv_id_nvfp4,
                     HipWType::Q4K => &self.qmv_id_q4_k,
                     HipWType::Q6K => &self.qmv_id_q6_k,
                     HipWType::IQ4NL => &self.qmv_id_iq4_nl,
+                    HipWType::IQ4XS => &self.qmv_id_iq4_xs,
                     _ => &self.qmv_id_q8_0,
                 };
                 let mut params: [*mut c_void; 12] = [
@@ -6443,6 +6708,7 @@ impl HipMoeOps {
             HipWType::NVFP4 => &self.qmmg_nvfp4,
             HipWType::IQ3XXS => &self.qmmg_iq3_xxs,
             HipWType::IQ3S => &self.qmmg_iq3_s,
+            HipWType::IQ4XS => &self.qmmg_iq4_xs,
             HipWType::IQ2XXS => &self.qmmg_iq2_xxs,
             HipWType::IQ2XS => &self.qmmg_iq2_xs,
             HipWType::IQ2S => &self.qmmg_iq2_s,
@@ -6452,6 +6718,7 @@ impl HipMoeOps {
             HipWType::Q2_0 => &self.qmmg_q2_0,
             HipWType::Q6K => &self.qmmg_q6_k,
             HipWType::Q4K => &self.qmmg_q4_k,
+            HipWType::Q5K => &self.qmmg_q5_k,
             _ => return Ok(false),
         };
         let mut wp = w.as_device_ptr();
@@ -6605,11 +6872,13 @@ impl HipMoeOps {
             HipWType::IQ2S => &self.qmvid_q8_iq2_s,
             HipWType::IQ1M => &self.qmvid_q8_iq1_m,
             HipWType::IQ3S => &self.qmvid_q8_iq3_s,
+            HipWType::IQ4XS => &self.qmvid_q8_iq4_xs,
             HipWType::Q8_0 => &self.qmvid_q8_q8_0,
             HipWType::MXFP4 => &self.qmvid_q8_mxfp4,
             HipWType::Q2_0 => &self.qmvid_q8_q2_0,
             HipWType::Q6K => &self.qmvid_q8_q6_k,
             HipWType::Q4K => &self.qmvid_q8_q4_k,
+            HipWType::Q5K => &self.qmvid_q8_q5_k,
             _ => return Ok(false),
         };
         let mut wp = w.as_device_ptr();
@@ -6646,6 +6915,32 @@ impl HipMoeOps {
             ];
             return unsafe {
                 self.qmvid_q8_iq3_s_b32
+                    .launch(stream, (grid_x, count, 1), (32, 16, 1), 0, &mut params)
+            }
+            .map(|_| true);
+        }
+        if ty == HipWType::IQ4XS && k.is_multiple_of(256) && slice_bytes.is_multiple_of(4) {
+            // 32-weight block decoder with the codebook in registers; row-packed at k <= 512.
+            let grid_x = if k <= 512 && !legacy_rows { m.div_ceil(32) } else { m.div_ceil(16) };
+            let mut legacy = u32::from(legacy_rows);
+            let mut params: [*mut c_void; 14] = [
+                &mut wp as *mut _ as *mut c_void,
+                &mut xqp as *mut _ as *mut c_void,
+                &mut xsp as *mut _ as *mut c_void,
+                &mut yp as *mut _ as *mut c_void,
+                &mut tp as *mut _ as *mut c_void,
+                &mut ip as *mut _ as *mut c_void,
+                &mut sl as *mut _ as *mut c_void,
+                &mut yo as *mut _ as *mut c_void,
+                &mut km as *mut _ as *mut c_void,
+                &mut mm as *mut _ as *mut c_void,
+                &mut rb as *mut _ as *mut c_void,
+                &mut sb as *mut _ as *mut c_void,
+                &mut xsb as *mut _ as *mut c_void,
+                &mut legacy as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.qmvid_q8_iq4_xs_b32
                     .launch(stream, (grid_x, count, 1), (32, 16, 1), 0, &mut params)
             }
             .map(|_| true);
@@ -6710,6 +7005,13 @@ impl HipMoeOps {
         if ty == HipWType::Q4K && k.is_multiple_of(256) && slice_bytes.is_multiple_of(4) {
             return unsafe {
                 self.qmvid_q8_q4_k_b32
+                    .launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params)
+            }
+            .map(|_| true);
+        }
+        if ty == HipWType::Q5K && k.is_multiple_of(256) && slice_bytes.is_multiple_of(4) {
+            return unsafe {
+                self.qmvid_q8_q5_k_b32
                     .launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params)
             }
             .map(|_| true);
