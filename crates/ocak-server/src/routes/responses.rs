@@ -85,6 +85,26 @@ impl Messages {
         self.list.push(m);
     }
 
+    /// `instructions` and the system messages after it become one: many chat templates take a single system message.
+    fn system(&mut self, role: &str, content: Value) {
+        let text = match &content {
+            Value::Array(parts) if parts.iter().all(|p| p["type"] == "text") => Some(part_texts(Some(&content)).join("\n")),
+            v => v.as_str().map(str::to_string),
+        };
+        if let (Some(t), Some(Value::String(before))) = (
+            &text,
+            self.list.last_mut().filter(|m| m["role"] == "system").map(|m| &mut m["content"]),
+        ) {
+            before.push_str("\n\n");
+            before.push_str(t);
+            return;
+        }
+        match text {
+            Some(t) => self.push(json!({ "role": "system", "content": t })),
+            None => self.push(json!({ "role": role, "content": content })),
+        }
+    }
+
     fn item(&mut self, it: &Value) -> Result<(), String> {
         match str_at(it, "type") {
             "" | "message" => {
@@ -98,7 +118,8 @@ impl Messages {
                         let m = self.answer();
                         m["content"] = json!(format!("{}{text}", str_at(m, "content")));
                     }
-                    role @ ("user" | "system" | "developer") => self.push(json!({ "role": role, "content": content })),
+                    "user" => self.push(json!({ "role": "user", "content": content })),
+                    role @ ("system" | "developer") => self.system(role, content),
                     role => return Err(format!("a message with the role '{role}' is not supported")),
                 }
             }
@@ -467,6 +488,16 @@ mod tests {
         ] }));
         assert_eq!(m.len(), 2);
         assert_eq!(m[1]["content"], "Rain. Take a coat.");
+    }
+
+    #[test]
+    fn instructions_and_a_developer_message_are_one_system_message() {
+        let m = messages(json!({ "instructions": "Be brief.", "input": [
+            { "role": "developer", "content": [{ "type": "input_text", "text": "Rules." }] },
+            { "role": "user", "content": "Hi" }
+        ] }));
+        assert_eq!(m[0], json!({ "role": "system", "content": "Be brief.\n\nRules." }));
+        assert_eq!(m[1]["role"], "user");
     }
 
     #[test]
