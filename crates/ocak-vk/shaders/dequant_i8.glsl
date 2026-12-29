@@ -441,20 +441,16 @@ void dqi8(uint rb, uint k0, out uint q0, out uint q1, out float d, out float m) 
 // 1 -> 4 bytes expansion helpers
 uint byte_of(uint w4, uint i) { return (w4 >> (8u * i)) & 0xFFu; }
 #if defined(NVFP4) || defined(MXFP4)
+// Four E2M1 nibbles, one per byte of `ww >> sh`, to int8 {0, 1, 2, 3, 4, 6, 8, 12} with sign, all four at once.
 uint nvfp4_pack4(uint ww, uint sh) {
-    uint n0 = (ww >> sh) & 0xFu;
-    int m0 = int((0xC8643210u >> (4u * (n0 & 7u))) & 0xFu);
-    int v0 = (n0 >= 8u) ? -m0 : m0;
-    uint n1 = (ww >> (8u + sh)) & 0xFu;
-    int m1 = int((0xC8643210u >> (4u * (n1 & 7u))) & 0xFu);
-    int v1 = (n1 >= 8u) ? -m1 : m1;
-    uint n2 = (ww >> (16u + sh)) & 0xFu;
-    int m2 = int((0xC8643210u >> (4u * (n2 & 7u))) & 0xFu);
-    int v2 = (n2 >= 8u) ? -m2 : m2;
-    uint n3 = (ww >> (24u + sh)) & 0xFu;
-    int m3 = int((0xC8643210u >> (4u * (n3 & 7u))) & 0xFu);
-    int v3 = (n3 >= 8u) ? -m3 : m3;
-    return pack4(v0, v1, v2, v3);
+    uint n = ww >> sh;
+    uint b0 = n & 0x01010101u, b1 = (n >> 1) & 0x01010101u, b2 = (n >> 2) & 0x01010101u;
+    uint hi = b2 * 255u, x2 = b1 * 255u;
+    uint big = 0x04040404u + (b0 << 1);           // 4, 6
+    big = (x2 & (big << 1)) | (~x2 & big);      // 8, 12
+    uint mag = (hi & big) | (~hi & n & 0x03030303u);
+    uint s = (n >> 3) & (b0 | b1 | b2);           // no sign for -0: the +1 would carry into the next byte
+    return (mag ^ (s * 255u)) + s;
 }
 #endif
 void dqi32(uint rb, uint blk, out uint q[8], out vec4 dm) {
