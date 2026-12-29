@@ -235,6 +235,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
             .collect(),
         json_mode: strict_schema.is_some(),
         json_schema: strict_schema,
+        forced_call: None,
         logprobs: None,
         thinking: think_budget
             .filter(|_| tools::reasoning_limit_applies(dialect, has_tools))

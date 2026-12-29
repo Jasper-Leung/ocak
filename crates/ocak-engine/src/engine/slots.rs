@@ -65,7 +65,7 @@ pub struct ActiveSlot {
     pub(super) logits: Vec<f32>,
     pub(super) sampler: Sampler,
     pub(super) detok: IncrementalDetokenizer,
-    pub(super) json_g: Option<JsonGate>,
+    pub(super) json_g: Option<Gate>,
     pub(super) think_gov: Option<ThinkingGovernor>,
     pub(super) gen_tokens: Vec<u32>,
     pub(super) full_text: String,
@@ -576,15 +576,7 @@ impl NativeEngine {
             sampler.accept(t);
         }
         let in_think = self.prompt_in_think(&tokens);
-        let json_g = req.json_mode.then(|| {
-            JsonGate::new(
-                &self.tokenizer,
-                &tokens,
-                in_think,
-                self.think_tokens().and_then(|(_, close)| close.last().copied()),
-                req.json_schema.as_deref(),
-            )
-        });
+        let json_g = self.reply_gate(req, &tokens, in_think);
         let think_gov = req.thinking.as_ref().and_then(|tc| self.think_governor(tc, in_think));
         Ok(ActiveSlot {
             max_tokens: req.max_tokens,

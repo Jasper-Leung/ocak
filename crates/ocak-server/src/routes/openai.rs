@@ -524,6 +524,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         },
         json_mode,
         json_schema,
+        forced_call: None,
         logprobs,
         thinking: req
             .reasoning_max_tokens
@@ -884,6 +885,7 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
         stop: req.stop,
         json_mode: false,
         json_schema: None,
+        forced_call: None,
         logprobs: None,
         thinking: None,
         images: Vec::new(),

@@ -1,6 +1,46 @@
-//! JSON mode: masks the tokens that would break the grammar.
+//! JSON mode and forced tool calls: mask the tokens that would break the grammar.
 
 use super::*;
+
+/// What a reply is held to.
+pub(super) enum Gate {
+    Json(JsonGate),
+    Call(ocak_tok::CallGrammar),
+}
+
+impl Gate {
+    pub(super) fn mask_logits(&mut self, tok: &Tokenizer, logits: &mut [f32]) {
+        match self {
+            Gate::Json(g) => g.mask_logits(tok, logits),
+            Gate::Call(g) => g.mask_logits(tok, argmax_f32(logits), logits),
+        }
+    }
+
+    pub(super) fn observe(&mut self, id: u32, bytes: &[u8]) {
+        match self {
+            Gate::Json(g) => g.observe(id, bytes),
+            Gate::Call(g) => g.observe(id, bytes),
+        }
+    }
+}
+
+impl NativeEngine {
+    pub(super) fn reply_gate(&self, req: &GenRequest, prompt: &[u32], in_think: bool) -> Option<Gate> {
+        let think = self.think_tokens();
+        if let Some(call) = &req.forced_call {
+            return Some(Gate::Call(ocak_tok::CallGrammar::new(&self.tokenizer, call, think, in_think)));
+        }
+        req.json_mode.then(|| {
+            Gate::Json(JsonGate::new(
+                &self.tokenizer,
+                prompt,
+                in_think,
+                think.and_then(|(_, close)| close.last().copied()),
+                req.json_schema.as_deref(),
+            ))
+        })
+    }
+}
 
 /// JSON-mode grammar that only starts after the reasoning block: when the prompt ends inside an
 /// open `<think>` (templates that open it for the model), the model must be free to think and
