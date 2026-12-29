@@ -5,6 +5,7 @@ Every image has a known pixel pattern so the tests can compare exact output pixe
 text-layer.pdf come from ImageMagick / LibreOffice and are not produced here.
 Run: python3 make_fixtures.py
 """
+import base64
 import zlib
 
 W, H = 500, 400  # 200k pixels: above the 160k pixels a page image must have
@@ -81,6 +82,49 @@ for y in range(H):
     rows.append(1)  # Sub
     rows += bytes((raw[i] - (raw[i - 3] if i >= 3 else 0)) & 0xFF for i in range(len(raw)))
 write("rgb8-predictor.pdf", single_page(image(W, H, b"/DeviceRGB", 8, bytes(rows), b"/DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns %d >>" % W)))
+
+
+
+def lzw(data):
+    """LZW as PDF writes it by default: codes of 9 to 12 bits, high bit first, the width grows one code early."""
+    acc = n = 0
+    out = bytearray()
+
+    def put(code, width):
+        nonlocal acc, n
+        acc = (acc << width) | code
+        n += width
+        while n >= 8:
+            out.append((acc >> (n - 8)) & 0xFF)
+            n -= 8
+        acc &= (1 << n) - 1
+
+    fresh = {bytes([i]): i for i in range(256)}
+    table, width, cur = dict(fresh), 9, b""
+    put(256, width)
+    for b in data:
+        nxt = cur + bytes([b])
+        if nxt in table:
+            cur = nxt
+            continue
+        put(table[cur], width)
+        table[nxt] = len(table) + 2
+        cur = bytes([b])
+        if len(table) + 2 >= 4095:
+            put(256, width)
+            table, width = dict(fresh), 9
+        elif len(table) + 2 >= (1 << width):
+            width += 1
+    put(table[cur], width)
+    put(257, width)
+    if n:
+        out.append((acc << (8 - n)) & 0xFF)
+    return bytes(out)
+
+
+# Gray 8-bit gradient in LZW, and the predictor picture above in LZW + ASCII85 with a list of parameters
+write("lzw-gray8.pdf", single_page(image(W, H, b"/DeviceGray", 8, lzw(bytes(x * 255 // (W - 1) for y in range(H) for x in range(W))), filt=b"/Filter /LZWDecode", compress=False)))
+write("a85-lzw-predictor.pdf", single_page(image(W, H, b"/DeviceRGB", 8, base64.a85encode(lzw(bytes(rows)), wrapcol=76) + b"~>\n", b"/DecodeParms [null << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns %d >>]" % W, filt=b"/Filter [/ASCII85Decode /LZWDecode]", compress=False)))
 
 # Indexed (RGB palette of 16), 4 bits per pixel
 palette = bytes(v for i in range(16) for v in (i * 16, 255 - i * 16, (i * 37) % 256))

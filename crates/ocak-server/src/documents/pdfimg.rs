@@ -117,18 +117,40 @@ fn inflated_len(st: &Stream, limit: u64) -> u64 {
 }
 
 /// `Stream::decompressed_content` (which has no output limit: a few KB of Flate can inflate to gigabytes) after a
-/// bounded dry run. Only unfiltered and single-FlateDecode streams are decoded; chains are refused.
+/// bounded dry run. A chain is undone one filter at a time, each with its own `DecodeParms`: lopdf reads those only
+/// from a single dictionary, and without its predictor a picture comes out scrambled.
 fn decoded(st: &Stream, limit: u64) -> Result<Vec<u8>, String> {
-    match st.filters() {
-        Err(_) => Ok(st.content.clone()),
-        Ok(f) if f.len() == 1 && f[0] == b"FlateDecode" => {
-            if flate_len(&st.content, limit) > limit {
-                return Err(format!("a stream inflates to more than {} MiB", limit >> 20));
-            }
-            st.decompressed_content().map_err(|e| e.to_string())
-        }
-        Ok(_) => Err("the stream uses a filter chain that is not supported".into()),
+    let Ok(filters) = st.filters() else {
+        return Ok(st.content.clone());
+    };
+    let known: [&[u8]; 3] = [b"FlateDecode", b"LZWDecode", b"ASCII85Decode"];
+    if filters.len() > 4 || !filters.iter().all(|f| known.contains(f)) {
+        return Err("the stream uses a filter chain that is not supported".into());
     }
+    let parms = st.dict.get(b"DecodeParms").ok();
+    let mut data = st.content.clone();
+    for (i, f) in filters.iter().enumerate() {
+        let mut d = Dictionary::new();
+        d.set("Filter", Object::Name(f.to_vec()));
+        let own = match parms {
+            Some(Object::Array(a)) => a.get(i),
+            Some(p) if filters.len() == 1 => Some(p),
+            _ => None,
+        };
+        if let Some(Object::Dictionary(p)) = own {
+            d.set("DecodeParms", Object::Dictionary(p.clone()));
+        }
+        if *f == b"ASCII85Decode" {
+            // lopdf wants the end marker to be the very end.
+            data.truncate(data.trim_ascii_end().len());
+        }
+        let step = Stream::new(d, data);
+        if inflated_len(&step, limit) > limit {
+            return Err(format!("a stream inflates to more than {} MiB", limit >> 20));
+        }
+        data = step.decompressed_content().map_err(|e| e.to_string())?;
+    }
+    Ok(data)
 }
 
 fn find(b: &[u8], what: &[u8]) -> Option<usize> {
@@ -831,6 +853,12 @@ mod tests {
         let c = first("rgb8-predictor.pdf").to_rgb8();
         assert_eq!(c.get_pixel(100, 50).0, [100, 50, 150]);
         assert_eq!(c.get_pixel(300, 200).0, [44, 200, 244]);
+        // LZW, and the "Sub" predictor again behind ASCII85 + LZW with a list of parameters.
+        let c = first("lzw-gray8.pdf").to_luma8();
+        assert_eq!((c.get_pixel(0, 9).0, c.get_pixel(499, 399).0), ([0], [255]));
+        let c = first("a85-lzw-predictor.pdf").to_rgb8();
+        assert_eq!(c.get_pixel(100, 50).0, [100, 50, 150]);
+        assert_eq!(c.get_pixel(300, 200).0, [44, 200, 244]);
         // 4-bit indexed colour: index (x / 25 + y / 25) % 16 into a palette of (16 i, 255 - 16 i, 37 i mod 256).
         let c = first("indexed4.pdf").to_rgb8();
         assert_eq!(c.get_pixel(30, 60).0, [48, 207, 111]);
@@ -890,7 +918,13 @@ mod tests {
     /// Damaged PDFs give an error or fewer pages, never a panic.
     #[test]
     fn damaged_pdfs_do_not_panic() {
-        for name in ["scan-jpeg.pdf", "indexed4.pdf", "inherited.pdf", "rgb8-predictor.pdf"] {
+        for name in [
+            "scan-jpeg.pdf",
+            "indexed4.pdf",
+            "inherited.pdf",
+            "rgb8-predictor.pdf",
+            "a85-lzw-predictor.pdf",
+        ] {
             let good = fixture(name);
             let mut seed = 0x9E3779B9u32;
             for round in 0..80 {
