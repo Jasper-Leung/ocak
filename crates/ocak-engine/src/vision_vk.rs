@@ -11,8 +11,6 @@ use std::sync::Arc;
 
 /// Longest patch sequence the GPU encoder accepts (the attention streams keys, so this only bounds memory).
 pub const MAX_PATCHES: usize = 16384;
-/// Above this many patches each transformer block is its own GPU submit.
-const SPLIT_PATCHES: usize = 2048;
 
 fn be(e: impl ToString) -> EngineError {
     EngineError::Backend(e.to_string())
@@ -260,9 +258,9 @@ impl Qwen3VlVkEncoder {
             rec.barrier();
             rec.add(&hid, 0, &o, 0, nn * dd);
             rec.barrier();
-            // Attention cost grows with the square of the patch count; one submit for all blocks of a big image runs past
-            // the driver's job timeout and the GPU is reset mid-flight, so large images submit block by block.
-            if n > SPLIT_PATCHES && bi + 1 < n_blocks {
+            // One submit per block, see `vision_muse_vk`: also a picture of 2048 patches outlasts the driver's job timeout
+            // when a big model has pushed the encoder out of VRAM.
+            if bi + 1 < n_blocks {
                 rec.finish_and_wait().map_err(be)?;
                 rec = ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                 rec.set_defer_barriers(true);
