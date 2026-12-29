@@ -528,7 +528,7 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         swiglu_oai: true,
         hip_supported: true,
         hip_spills_experts: true,
-        moe_vram_reserve_mb: 1536,
+        moe_vram_reserve_mb: 1024,
         ..ArchSpec::base("gpt-oss")
     },
 ];

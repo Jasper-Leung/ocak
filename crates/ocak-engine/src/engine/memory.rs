@@ -406,7 +406,13 @@ pub(super) fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, f
     if spec.moe_vram_reserve_mb == 0 {
         return fixed;
     }
-    let reserve = spec.moe_vram_reserve_mb << 20;
+    // gpt-oss leaves about 500 MiB free with 1 GiB on Vulkan. HIP needs more next to the weights (FP16 KV) and cannot spill.
+    let hip_extra = if arch == "gpt-oss" && matches!(backend, BackendKind::Hip) {
+        512
+    } else {
+        0
+    };
+    let reserve = (spec.moe_vram_reserve_mb + hip_extra) << 20;
     let n_layers = moe_layer_count(g, arch);
     // Only HIP and Vulkan place experts on the device.
     if n_layers == 0 || matches!(backend, BackendKind::CpuAvx2) {
