@@ -4428,6 +4428,137 @@ void qwen4_attn_sparse_f32(
         lds_barrier();
     }
 }
+
+// Block-level Split-K of qwen4_attn_sparse_f32 with bitwise-identical arithmetic. The original
+// kernel splits a token's n_pos positions over 8 warps of one workgroup and merges those 8 warp
+// states in warp order 0..7. Here the 8 original warp slices become 8 workgroups (split =
+// blockIdx.z & 7), and within a workgroup the 8 warps take the 8 query heads of the GQA group so
+// each head keeps the exact same per-slice online-softmax sequence. The 8 split partials are
+// written to `scratch` and merged by qwen4_attn_merge_f32 in the same 0..7 order, reproducing the
+// single-block kernel bit for bit while giving 8x more workgroups.
+extern "C" __global__ __launch_bounds__(256)
+void qwen4_attn_sparse_split_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ kvk,
+    const float* __restrict__ kvv,
+    float* __restrict__ scratch,
+    const u32* __restrict__ ids,
+    const u32* __restrict__ cnt,
+    const u32* __restrict__ pos_buf,
+    u32 n_heads,
+    u32 n_kv,
+    u32 hd,
+    u32 pos0,
+    u32 n_tokens,
+    u32 kpool,
+    u32 top,
+    float scale,
+    u32 kv_q8
+) {
+    __shared__ float sk[2][256];
+    __shared__ float sv[2][256];
+    u32 kvh = blockIdx.x;
+    u32 t = blockIdx.y;
+    u32 split = blockIdx.z & 7u;
+    u32 gbase = (blockIdx.z >> 3u) * Q4_SPARSE_GQA_G;
+    u32 warp = threadIdx.x >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u32 base = (pos_buf ? pos_buf[1] : pos0) + t;
+    u32 nb = cnt[t];
+    u32 nsel = nb * kpool;
+    u32 n_tail = (base + 1u) % kpool;
+    u32 n_pos = nsel + n_tail;
+    u32 per = (n_pos + 7u) / 8u;
+    u32 lo = split * per;
+    u32 hi = min(n_pos, lo + per);
+    u32 group = n_heads / n_kv;
+    u32 head_lo = kvh * group + gbase;
+    u32 head_hi = min(head_lo + Q4_SPARSE_GQA_G, (kvh + 1u) * group);
+    u32 h = head_lo + warp;
+    bool live = h < head_hi;
+    float qv[8];
+    if (live) {
+        const float* qp = q + ((u64)t * n_heads + h) * hd;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 d = lane + 32u * j;
+            qv[j] = (d < hd) ? qp[d] * scale : 0.0f;
+        }
+    } else {
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) qv[j] = 0.0f;
+    }
+    float m = -3.402823466e38f;
+    float l = 0.0f;
+    float acc[8];
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; j++) acc[j] = 0.0f;
+    u32 d0 = kvh * hd;
+    // Warp w cooperatively decodes the w-th 32-value block of the current K/V row.
+    u32 ld_d = warp * 32u + lane;
+    bool ld_live = (warp < 8u) && (ld_d < hd);
+    u64 row_words = (u64)(n_kv * hd / 32u);
+    u32 buf = 0u;
+    for (u32 i = lo; i < hi; i++) {
+        u32 p = (i < nsel)
+            ? (ids[(u64)t * top + i / kpool] * kpool + (i % kpool))
+            : (base + 1u - n_tail + (i - nsel));
+        u64 qbase = (u64)p * row_words * 9u;
+        const float* kp = kvk + ((u64)p * n_kv + kvh) * hd;
+        const float* vp = kvv + ((u64)p * n_kv + kvh) * hd;
+        if (ld_live) {
+            if (kv_q8 != 0u) {
+                sk[buf][ld_d] = moe_kv_q8_load_warp((const u32*)kvk, qbase, (d0 >> 5u) + warp, lane);
+                sv[buf][ld_d] = moe_kv_q8_load_warp((const u32*)kvv, qbase, (d0 >> 5u) + warp, lane);
+            } else {
+                sk[buf][ld_d] = kp[ld_d];
+                sv[buf][ld_d] = vp[ld_d];
+            }
+        }
+        lds_barrier();
+        float kvals[8];
+        float vvals[8];
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 d = lane + 32u * j;
+            kvals[j] = (d < hd) ? sk[buf][d] : 0.0f;
+            vvals[j] = (d < hd) ? sv[buf][d] : 0.0f;
+        }
+        if (live) {
+            float part = 0.0f;
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; j++) {
+                u32 d = lane + 32u * j;
+                if (d < hd) part = __fmaf_rn(qv[j], kvals[j], part);
+            }
+            float s = wave32_sum_f32(part);
+            float m_new = fmaxf(m, s);
+            float alpha = __expf(m - m_new);
+            float pe = __expf(s - m_new);
+            l = l * alpha + pe;
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; j++) {
+                u32 d = lane + 32u * j;
+                if (d < hd) acc[j] = __fmaf_rn(acc[j], alpha, pe * vvals[j]);
+            }
+            m = m_new;
+        }
+        buf ^= 1u;
+    }
+    if (live) {
+        u64 stride = (u64)hd + 2u;
+        float* dst = scratch + (((u64)t * n_heads + h) * 8u + split) * stride;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 d = lane + 32u * j;
+            if (d < hd) dst[d] = acc[j];
+        }
+        if (lane == 0u) {
+            dst[hd] = m;
+            dst[hd + 1u] = l;
+        }
+    }
+}
 "#;
 
 /// Query tokens per wave in the MLA prefill kernel; must equal `#define MLA_QPW` in the kernel source.
@@ -4468,6 +4599,7 @@ pub struct HipMoeOps {
     idx_score_f32: HipFunction,
     idx_topk_f32: HipFunction,
     qwen4_attn_sparse_f32: HipFunction,
+    qwen4_attn_sparse_split_f32: HipFunction,
     rms_norm_long_f32: HipFunction,
     qmv_id_any: HipFunction,
     qmv_id_nvfp4: HipFunction,
@@ -4564,6 +4696,7 @@ impl HipMoeOps {
             idx_score_f32: module.function("idx_score_f32")?,
             idx_topk_f32: module.function("idx_topk_f32")?,
             qwen4_attn_sparse_f32: module.function("qwen4_attn_sparse_f32")?,
+            qwen4_attn_sparse_split_f32: module.function("qwen4_attn_sparse_split_f32")?,
             rms_norm_long_f32: module.function("rms_norm_long_f32")?,
             qmv_id_any: module.function("qmv_id_any")?,
             qmv_id_nvfp4: module.function("qmv_id_nvfp4")?,
@@ -5558,6 +5691,10 @@ impl HipMoeOps {
         unsafe { self.idx_topk_f32.launch(stream, (n_tokens, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
+    /// Fixed split count of `qwen4_attn_sparse_split`: matches the 8 warp slices of the
+    /// single-block sparse kernel so the split result is bitwise identical to it.
+    pub const QWEN4_SPARSE_SPLITS: u32 = 8;
+
     /// Sparse attention: like `HipHybridOps::qwen4_attn` but attends only the pooled blocks selected in
     /// `ids`/`cnt` plus the current token's incomplete tail block.
     #[allow(clippy::too_many_arguments)]
@@ -5630,6 +5767,105 @@ impl HipMoeOps {
         unsafe {
             self.qwen4_attn_sparse_f32
                 .launch(stream, (n_kv, n_tokens, groups_per_kv), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Sparse attention with lossless block-level Split-K (`n_splits ==
+    /// Self::QWEN4_SPARSE_SPLITS`): the 8 original warp position slices run as 8 workgroups whose
+    /// partial states are written to `scratch` (`n_tokens * n_heads * 8 * (head_dim + 2)` floats)
+    /// and merged by `HipHybridOps::qwen4_attn_merge` in the same order as the single-block kernel,
+    /// so output is bitwise identical to `qwen4_attn_sparse`. The caller must run the merge after
+    /// this launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_attn_sparse_split(
+        &self,
+        stream: &HipStream,
+        q: &HipBuffer,
+        kvk: &HipBuffer,
+        kvv: &HipBuffer,
+        o: &HipBuffer,
+        ids: &HipBuffer,
+        cnt: &HipBuffer,
+        pos_buf: Option<&HipBuffer>,
+        n_heads: u32,
+        n_kv: u32,
+        head_dim: u32,
+        pos0: u32,
+        n_tokens: u32,
+        kpool: u32,
+        top: u32,
+        scale: f32,
+        kv_q8: bool,
+        scratch: &HipBuffer,
+        n_splits: u32,
+    ) -> Result<(), HipError> {
+        if n_splits <= 1 {
+            return self.qwen4_attn_sparse(
+                stream, q, kvk, kvv, o, ids, cnt, pos_buf, n_heads, n_kv, head_dim, pos0, n_tokens, kpool, top, scale, kv_q8,
+            );
+        }
+        if n_splits != Self::QWEN4_SPARSE_SPLITS {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn_sparse_split only supports n_splits={} (got {n_splits})",
+                Self::QWEN4_SPARSE_SPLITS
+            )));
+        }
+        if n_heads == 0 || n_kv == 0 || !n_heads.is_multiple_of(n_kv) || head_dim == 0 || head_dim > 256 {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn_sparse invalid geometry heads={n_heads}/{n_kv} head_dim={head_dim} (1..=256)"
+            )));
+        }
+        if kpool == 0 || top == 0 {
+            return Err(HipError::InvalidArg("qwen4_attn_sparse invalid indexer geometry".into()));
+        }
+        if n_tokens == 0 {
+            return Ok(());
+        }
+        let need = n_tokens as usize * n_heads as usize * n_splits as usize * (head_dim as usize + 2) * 4;
+        if scratch.size() < need {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn_sparse_split scratch {} bytes < required {need}",
+                scratch.size()
+            )));
+        }
+        let mut qp = q.as_device_ptr();
+        let mut kp = kvk.as_device_ptr();
+        let mut vp = kvv.as_device_ptr();
+        let mut sp = scratch.as_device_ptr();
+        let mut ip = ids.as_device_ptr();
+        let mut cp = cnt.as_device_ptr();
+        let mut pb = pos_buf.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
+        let mut nh = n_heads;
+        let mut nk = n_kv;
+        let mut hd = head_dim;
+        let mut p0 = pos0;
+        let mut nt = n_tokens;
+        let mut kr = kpool;
+        let mut tp = top;
+        let mut sc = scale;
+        let mut q8 = u32::from(kv_q8);
+        let mut params: [*mut c_void; 16] = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut pb as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut nk as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut p0 as *mut _ as *mut c_void,
+            &mut nt as *mut _ as *mut c_void,
+            &mut kr as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+            &mut q8 as *mut _ as *mut c_void,
+        ];
+        let groups_per_kv = (n_heads / n_kv).div_ceil(8);
+        unsafe {
+            self.qwen4_attn_sparse_split_f32
+                .launch(stream, (n_kv, n_tokens, groups_per_kv * n_splits), (256, 1, 1), 0, &mut params)
         }
     }
 

@@ -2156,24 +2156,56 @@ impl HipHybridOps {
         };
         if n_splits > 1 {
             let sp = scratch.expect("split attention without scratch");
-            let mut sp_ptr = sp.as_device_ptr();
-            let mut op = o.as_device_ptr();
-            let mut nh = n_heads;
-            let mut hd = head_dim;
-            let mut ns = n_splits;
-            let mut merge_params: [*mut c_void; 5] = [
-                &mut sp_ptr as *mut _ as *mut c_void,
-                &mut op as *mut _ as *mut c_void,
-                &mut nh as *mut _ as *mut c_void,
-                &mut hd as *mut _ as *mut c_void,
-                &mut ns as *mut _ as *mut c_void,
-            ];
-            unsafe {
-                self.qwen4_attn_merge_f32
-                    .launch(stream, (n_heads, n_tokens, 1), (256, 1, 1), 0, &mut merge_params)?
-            };
+            self.qwen4_attn_merge(stream, sp, o, n_heads, head_dim, n_tokens, n_splits)?;
         }
         Ok(())
+    }
+
+    /// Merges `n_splits` partial softmax states in `scratch` (`[n_tokens][n_heads][n_splits][hd+2]`)
+    /// into `o` (`[n_tokens][n_heads][hd]`). Shared by dense and sparse block-split attention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_attn_merge(
+        &self,
+        stream: &HipStream,
+        scratch: &HipBuffer,
+        o: &HipBuffer,
+        n_heads: u32,
+        head_dim: u32,
+        n_tokens: u32,
+        n_splits: u32,
+    ) -> Result<(), HipError> {
+        if n_splits <= 1 || n_tokens == 0 {
+            return Ok(());
+        }
+        if n_splits > Self::QWEN4_ATTN_MAX_SPLITS {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn_merge n_splits={n_splits} > {}",
+                Self::QWEN4_ATTN_MAX_SPLITS
+            )));
+        }
+        let need = n_tokens as usize * n_heads as usize * n_splits as usize * (head_dim as usize + 2) * 4;
+        if scratch.size() < need {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn_merge scratch {} bytes < required {need}",
+                scratch.size()
+            )));
+        }
+        let mut sp_ptr = scratch.as_device_ptr();
+        let mut op = o.as_device_ptr();
+        let mut nh = n_heads;
+        let mut hd = head_dim;
+        let mut ns = n_splits;
+        let mut merge_params: [*mut c_void; 5] = [
+            &mut sp_ptr as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut ns as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.qwen4_attn_merge_f32
+                .launch(stream, (n_heads, n_tokens, 1), (256, 1, 1), 0, &mut merge_params)
+        }
     }
 
     /// Q8 KV store for `batch` rows at `pos_buf[1] + t`.

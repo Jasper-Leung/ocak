@@ -3739,10 +3739,10 @@ impl Qwen4HipExec {
     /// Runs dense Qwen4 attention over a device KV cache into `attn_o`. Decode/verify/MTP-sized
     /// launches (`n_tokens <= 4`) use block-level Split-K when `OCAK_QWEN4_ATTN_SPLIT` is not `0`
     /// (`<= 16` can pick the split count); larger prefill batches use the single-block kernel.
-    fn qwen4_attn_dev(&self, ad: &AttnDev, pos_buf: Option<&HipBuffer>, pos0: u32, n_tokens: u32) -> Result<(), EngineError> {
-        let (nh, nkv, hd) = (self.n_head as u32, self.n_head_kv as u32, self.head_dim as u32);
-        let scale = 1.0 / (hd as f32).sqrt();
-        let n_splits = if n_tokens <= 4 {
+    /// Block-split count for decode/verify-sized launches (`n_tokens <= 4`): default 8,
+    /// `OCAK_QWEN4_ATTN_SPLIT=0` disables, `2..=16` overrides; prefill-sized batches use 1.
+    fn attn_split_count(n_tokens: u32) -> u32 {
+        if n_tokens <= 4 {
             match std::env::var("OCAK_QWEN4_ATTN_SPLIT") {
                 Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => 1u32,
                 Ok(v) => v
@@ -3754,7 +3754,13 @@ impl Qwen4HipExec {
             }
         } else {
             1u32
-        };
+        }
+    }
+
+    fn qwen4_attn_dev(&self, ad: &AttnDev, pos_buf: Option<&HipBuffer>, pos0: u32, n_tokens: u32) -> Result<(), EngineError> {
+        let (nh, nkv, hd) = (self.n_head as u32, self.n_head_kv as u32, self.head_dim as u32);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let n_splits = Self::attn_split_count(n_tokens);
         if n_splits > 1 {
             return self
                 .hops
@@ -3794,6 +3800,77 @@ impl Qwen4HipExec {
                 ad.q8,
             )
             .map_err(be)
+    }
+
+    /// Sparse indexed attention over the device KV cache into `attn_o` (indexer `ids`/`cnt` held by
+    /// the executor). Decode/verify-sized launches (`n_tokens <= 4`) use block-level Split-K with the
+    /// same split count/scratch as dense attention and merge through `qwen4_attn_merge`; larger
+    /// prefill batches use the single-block GQA-grouped kernel.
+    fn qwen4_attn_sparse_dev(&self, ad: &AttnDev, pos_buf: Option<&HipBuffer>, pos0: u32, n_tokens: u32) -> Result<(), EngineError> {
+        let (nh, nkv, hd) = (self.n_head as u32, self.n_head_kv as u32, self.head_dim as u32);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let top_pool = (self.idx_top_k / self.kpool.max(1)) as u32;
+        let moe = self
+            .moe_ops
+            .as_ref()
+            .ok_or_else(|| unsupported("qwen4exp: sparse attention needs the MoE kernels"))?;
+        let ids = self.idx_ids.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer ids"))?;
+        let cnt = self.idx_cnt.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer cnt"))?;
+        // Lossless sparse split is fixed at 8 workgroups (the original kernel's 8 warp slices);
+        // the same on/off env switch as dense attention controls it.
+        let n_splits = if n_tokens <= 4 && Self::attn_split_count(n_tokens) > 1 {
+            HipMoeOps::QWEN4_SPARSE_SPLITS
+        } else {
+            1
+        };
+        if n_splits > 1 {
+            moe.qwen4_attn_sparse_split(
+                &self.stream,
+                &self.attn_q,
+                &ad.kvk,
+                &ad.kvv,
+                &self.attn_o,
+                ids,
+                cnt,
+                pos_buf,
+                nh,
+                nkv,
+                hd,
+                pos0,
+                n_tokens,
+                self.kpool as u32,
+                top_pool,
+                scale,
+                ad.q8,
+                &self.attn_split,
+                n_splits,
+            )
+            .map_err(be)?;
+            return self
+                .hops
+                .qwen4_attn_merge(&self.stream, &self.attn_split, &self.attn_o, nh, hd, n_tokens, n_splits)
+                .map_err(be);
+        }
+        moe.qwen4_attn_sparse(
+            &self.stream,
+            &self.attn_q,
+            &ad.kvk,
+            &ad.kvv,
+            &self.attn_o,
+            ids,
+            cnt,
+            pos_buf,
+            nh,
+            nkv,
+            hd,
+            pos0,
+            n_tokens,
+            self.kpool as u32,
+            top_pool,
+            scale,
+            ad.q8,
+        )
+        .map_err(be)
     }
 
     /// Launches 8-warp Split-K attention for `n_tokens` consecutive tokens starting at `pos0` over the
@@ -4878,28 +4955,7 @@ impl Qwen4HipExec {
         let row = (nkv * hd) as u32;
         self.kv_store_dev(ad, &kb, &vb, row, batch as u32)?;
         if any_sparse && ad.idx.is_some() {
-            let ids = self.idx_ids.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer ids"))?;
-            let cnt = self.idx_cnt.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer cnt"))?;
-            moe.qwen4_attn_sparse(
-                &self.stream,
-                &self.attn_q,
-                &ad.kvk,
-                &ad.kvv,
-                &self.attn_o,
-                ids,
-                cnt,
-                Some(&self.pos_meta),
-                nh as u32,
-                nkv as u32,
-                hd as u32,
-                pos0 as u32,
-                batch as u32,
-                self.kpool as u32,
-                top_pool,
-                1.0f32 / (hd as f32).sqrt(),
-                ad.q8,
-            )
-            .map_err(be)?;
+            self.qwen4_attn_sparse_dev(ad, Some(&self.pos_meta), pos0 as u32, batch as u32)?;
         } else {
             self.qwen4_attn_dev(ad, Some(&self.pos_meta), pos0 as u32, batch as u32)?;
         }
@@ -5259,28 +5315,7 @@ impl Qwen4HipExec {
         let row = (nkv * hd) as u32;
         self.kv_store_dev(ad, &self.lo, &self.gate, row, 1)?;
         if use_idx {
-            let ids = self.idx_ids.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer ids"))?;
-            let cnt = self.idx_cnt.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer cnt"))?;
-            moe.qwen4_attn_sparse(
-                &self.stream,
-                &self.attn_q,
-                &ad.kvk,
-                &ad.kvv,
-                &self.attn_o,
-                ids,
-                cnt,
-                Some(&self.pos_meta),
-                nh as u32,
-                nkv as u32,
-                hd as u32,
-                pos as u32,
-                1,
-                self.kpool as u32,
-                top_pool,
-                1.0 / (hd as f32).sqrt(),
-                ad.q8,
-            )
-            .map_err(be)?;
+            self.qwen4_attn_sparse_dev(ad, Some(&self.pos_meta), pos as u32, 1)?;
         } else {
             self.qwen4_attn_dev(ad, Some(&self.pos_meta), pos as u32, 1)?;
         }

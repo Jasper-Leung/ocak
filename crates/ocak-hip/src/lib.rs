@@ -3391,6 +3391,41 @@ mod tests {
             for i in 0..oa.len() {
                 assert_eq!(oa[i].to_bits(), ob[i].to_bits(), "sparse gqa f32 ntok={ntok} i={i}");
             }
+            if ntok <= 4 {
+                let splits = HipMoeOps::QWEN4_SPARSE_SPLITS;
+                let scratch = ctx.alloc_buffer(ntok * nh * splits as usize * (hd + 2) * 4).unwrap();
+                let bos = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+                moe.qwen4_attn_sparse_split(
+                    &stream,
+                    &bqa,
+                    &bka,
+                    &bva,
+                    &bos,
+                    &bida,
+                    &bcna,
+                    Some(&bpos),
+                    nh as u32,
+                    nkv as u32,
+                    hd as u32,
+                    0,
+                    ntok as u32,
+                    kpool as u32,
+                    top as u32,
+                    scale,
+                    false,
+                    &scratch,
+                    splits,
+                )
+                .unwrap();
+                hops.qwen4_attn_merge(&stream, &scratch, &bos, nh as u32, hd as u32, ntok as u32, splits)
+                    .unwrap();
+                stream.synchronize().unwrap();
+                let mut os = vec![0f32; ntok * nh * hd];
+                bos.download(bytemuck::cast_slice_mut(&mut os)).unwrap();
+                for i in 0..oa.len() {
+                    assert_eq!(oa[i].to_bits(), os[i].to_bits(), "sparse split f32 ntok={ntok} i={i}");
+                }
+            }
             // Q8 KV path.
             let row_vals = nkv * hd;
             let row_words = (row_vals / 32) * 9;
@@ -3450,6 +3485,230 @@ mod tests {
             boqb.download(bytemuck::cast_slice_mut(&mut oqb)).unwrap();
             for i in 0..oq.len() {
                 assert_eq!(oq[i].to_bits(), oqb[i].to_bits(), "sparse gqa q8 ntok={ntok} i={i}");
+            }
+            if ntok <= 4 {
+                let splits = HipMoeOps::QWEN4_SPARSE_SPLITS;
+                let scratch = ctx.alloc_buffer(ntok * nh * splits as usize * (hd + 2) * 4).unwrap();
+                let bos = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+                moe.qwen4_attn_sparse_split(
+                    &stream,
+                    &bqa,
+                    &bkq8,
+                    &bvq8,
+                    &bos,
+                    &bida,
+                    &bcna,
+                    Some(&bpos),
+                    nh as u32,
+                    nkv as u32,
+                    hd as u32,
+                    0,
+                    ntok as u32,
+                    kpool as u32,
+                    top as u32,
+                    scale,
+                    true,
+                    &scratch,
+                    splits,
+                )
+                .unwrap();
+                hops.qwen4_attn_merge(&stream, &scratch, &bos, nh as u32, hd as u32, ntok as u32, splits)
+                    .unwrap();
+                stream.synchronize().unwrap();
+                let mut os = vec![0f32; ntok * nh * hd];
+                bos.download(bytemuck::cast_slice_mut(&mut os)).unwrap();
+                for i in 0..oq.len() {
+                    assert_eq!(oq[i].to_bits(), os[i].to_bits(), "sparse split q8 ntok={ntok} i={i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hip_qwen4_attn_sparse_split_bitwise() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(5150);
+        let (nh, nkv, hd) = (16usize, 2usize, 256usize);
+        let (kpool, top) = (4usize, 8usize);
+        let npos = 260usize;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let q: Vec<f32> = (0..4 * nh * hd).map(|_| rng.f()).collect();
+        let k: Vec<f32> = (0..npos * nkv * hd).map(|_| rng.f()).collect();
+        let v: Vec<f32> = (0..npos * nkv * hd).map(|_| rng.f()).collect();
+        let bq = ctx.buffer_from_slice(&q).unwrap();
+        let bk = ctx.buffer_from_slice(&k).unwrap();
+        let bv = ctx.buffer_from_slice(&v).unwrap();
+        let row_vals = nkv * hd;
+        let row_words = (row_vals / 32) * 9;
+        let bkq8 = ctx.alloc_buffer(npos * row_words * 4).unwrap();
+        let bvq8 = ctx.alloc_buffer(npos * row_words * 4).unwrap();
+        let bzero = ctx.buffer_from_slice(&[0u32, 0u32, 0u32]).unwrap();
+        hops.kv_store_q8(&stream, &bkq8, &bk, &bzero, row_vals as u32, npos as u32).unwrap();
+        hops.kv_store_q8(&stream, &bvq8, &bv, &bzero, row_vals as u32, npos as u32).unwrap();
+        let splits = HipMoeOps::QWEN4_SPARSE_SPLITS;
+        let scratch = ctx.alloc_buffer(4 * nh * splits as usize * (hd + 2) * 4).unwrap();
+        for &q8 in &[false, true] {
+            let (bkvk, bkvv) = if q8 { (&bkq8, &bvq8) } else { (&bk, &bv) };
+            for &ntok in &[1usize, 2, 3, 4] {
+                let pos0b = npos - ntok;
+                let mut sids = vec![0u32; ntok * top];
+                let mut scnt = vec![0u32; ntok];
+                for t in 0..ntok {
+                    let nb = 2 + t;
+                    scnt[t] = nb as u32;
+                    for i in 0..nb {
+                        sids[t * top + i] = (1 + i * 3 + t) as u32;
+                    }
+                }
+                let bids = ctx.buffer_from_slice(&sids).unwrap();
+                let bcnt = ctx.buffer_from_slice(&scnt).unwrap();
+                let bpos = ctx.buffer_from_slice(&[0u32, pos0b as u32, 0u32]).unwrap();
+                // Single-block reference (no splits).
+                let boref = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+                moe.qwen4_attn_sparse(
+                    &stream,
+                    &bq,
+                    bkvk,
+                    bkvv,
+                    &boref,
+                    &bids,
+                    &bcnt,
+                    None,
+                    nh as u32,
+                    nkv as u32,
+                    hd as u32,
+                    pos0b as u32,
+                    ntok as u32,
+                    kpool as u32,
+                    top as u32,
+                    scale,
+                    q8,
+                )
+                .unwrap();
+                {
+                    // Lossless block split: bitwise identical to the single-block kernel.
+                    // pos0 path vs pos_buf path must also be bitwise identical.
+                    let bo = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+                    moe.qwen4_attn_sparse_split(
+                        &stream,
+                        &bq,
+                        bkvk,
+                        bkvv,
+                        &bo,
+                        &bids,
+                        &bcnt,
+                        None,
+                        nh as u32,
+                        nkv as u32,
+                        hd as u32,
+                        pos0b as u32,
+                        ntok as u32,
+                        kpool as u32,
+                        top as u32,
+                        scale,
+                        q8,
+                        &scratch,
+                        splits,
+                    )
+                    .unwrap();
+                    hops.qwen4_attn_merge(&stream, &scratch, &bo, nh as u32, hd as u32, ntok as u32, splits)
+                        .unwrap();
+                    let bob = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+                    moe.qwen4_attn_sparse_split(
+                        &stream,
+                        &bq,
+                        bkvk,
+                        bkvv,
+                        &bob,
+                        &bids,
+                        &bcnt,
+                        Some(&bpos),
+                        nh as u32,
+                        nkv as u32,
+                        hd as u32,
+                        0,
+                        ntok as u32,
+                        kpool as u32,
+                        top as u32,
+                        scale,
+                        q8,
+                        &scratch,
+                        splits,
+                    )
+                    .unwrap();
+                    hops.qwen4_attn_merge(&stream, &scratch, &bob, nh as u32, hd as u32, ntok as u32, splits)
+                        .unwrap();
+                    stream.synchronize().unwrap();
+                    let mut o = vec![0f32; ntok * nh * hd];
+                    let mut ob = vec![0f32; ntok * nh * hd];
+                    let mut oref = vec![0f32; ntok * nh * hd];
+                    bo.download(bytemuck::cast_slice_mut(&mut o)).unwrap();
+                    bob.download(bytemuck::cast_slice_mut(&mut ob)).unwrap();
+                    boref.download(bytemuck::cast_slice_mut(&mut oref)).unwrap();
+                    for i in 0..o.len() {
+                        assert_eq!(
+                            o[i].to_bits(),
+                            ob[i].to_bits(),
+                            "sparse split q8={q8} ntok={ntok} splits={splits} i={i}: pos0 vs pos_buf"
+                        );
+                        assert_eq!(
+                            o[i].to_bits(),
+                            oref[i].to_bits(),
+                            "sparse split q8={q8} ntok={ntok} splits={splits} i={i}: {} vs single-block {}",
+                            o[i],
+                            oref[i]
+                        );
+                    }
+                    // Single-token split launches must be bit-identical to the batched launch
+                    // (split boundaries depend only on the token's own selected positions).
+                    for t in 0..ntok {
+                        let bqt = bq.sub_buffer(t * nh * hd * 4, nh * hd * 4).unwrap();
+                        let bidt = bids.sub_buffer(t * top * 4, top * 4).unwrap();
+                        let bcntt = bcnt.sub_buffer(t * 4, 4).unwrap();
+                        let bpost = ctx.buffer_from_slice(&[0u32, (pos0b + t) as u32, 0u32]).unwrap();
+                        let bot = ctx.alloc_buffer(nh * hd * 4).unwrap();
+                        moe.qwen4_attn_sparse_split(
+                            &stream,
+                            &bqt,
+                            bkvk,
+                            bkvv,
+                            &bot,
+                            &bidt,
+                            &bcntt,
+                            Some(&bpost),
+                            nh as u32,
+                            nkv as u32,
+                            hd as u32,
+                            0,
+                            1,
+                            kpool as u32,
+                            top as u32,
+                            scale,
+                            q8,
+                            &scratch,
+                            splits,
+                        )
+                        .unwrap();
+                        hops.qwen4_attn_merge(&stream, &scratch, &bot, nh as u32, hd as u32, 1, splits)
+                            .unwrap();
+                        stream.synchronize().unwrap();
+                        let mut ot = vec![0f32; nh * hd];
+                        bot.download(bytemuck::cast_slice_mut(&mut ot)).unwrap();
+                        for i in 0..nh * hd {
+                            assert_eq!(
+                                ot[i].to_bits(),
+                                o[t * nh * hd + i].to_bits(),
+                                "sparse split q8={q8} ntok={ntok} splits={splits} t={t} i={i}: single {} vs batch {}",
+                                ot[i],
+                                o[t * nh * hd + i]
+                            );
+                        }
+                    }
+                }
             }
         }
     }

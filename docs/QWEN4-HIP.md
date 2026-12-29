@@ -31,9 +31,9 @@ tuning, and the opt-in wide BF16 matvec for Phase 2 (see commit list below).
   and grouped-Q8 dead-column skipping. The main gates are `qwen4_hip_parity` (`PARITY OK`),
   `qwen4_hip_mtp_check` (`maxdiff 0.0000`, `HIP MTP CHECK OK`) and `ab_fix.sh` staged-vs-direct
   (`AB PASS`).
-- **Current measured snapshot** on the RX 6700 XT (Phase 5A, `BATCH_MAX = 512`): default 512/128
-  around **994 prefill / 82 decode tok/s**, MTP **74/74**; 6.2k **799.8 / 49.9**; 11.7k
-  **756.8 / 47.7**; decode audit 16/64: **186 stream syncs**, **9,747 kernel launches**,
+- **Current measured snapshot** on the RX 6700 XT (Phase 5C, `BATCH_MAX = 512`): default 512/128
+  median **992.2 prefill / 79.2 decode tok/s**, MTP **74/74**; 6.2k **799.5 / 59.2**; 11.7k
+  **751.8 / 56.8**; decode audit 16/64: **186 stream syncs**, **9,747 kernel launches**,
   **7.9 MiB D2H / 162 calls**; placement remains **26/40 VRAM (6928 MiB of 7044 MiB), 14 GTT,
   0 CPU**. Opt-in `OCAK_HIP_PREFILL_BLAS=1` adds rocBLAS dense prefill for F32/F16/BF16
   (~3–4% warm gain, non-bitwise, off by default).
@@ -454,6 +454,42 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
 - Profile (745-token prefill): total 722.4 ms; `qwen4_attn_f32` 36.0 ms / 20 calls.
 - Benches: default 512/128 three runs prefill 995.3 / 993.5 / 992.4 tok/s, decode final 82.0 / 82.1 / 82.2;
   6.2k 800.7 prefill / 49.5 decode; 11.7k 756.8 / 47.7.
+
+## Phase 5C results (lossless sparse block Split-K)
+
+- New kernel `qwen4_attn_sparse_split_f32` (`crates/ocak-hip/src/moe_ops.rs`) adds block-level
+  Split-K to sparse indexed attention for decode/verify-sized launches (`n_tokens <= 4`).
+  The original `qwen4_attn_sparse_f32` splits a token's selected positions over the 8 warps of
+  one workgroup and merges those warp states in order 0..7. The split kernel turns those 8
+  original warp slices into 8 workgroups (`blockIdx.z & 7`), with the 8 warps of a workgroup
+  handling the 8 query heads of the GQA group and cooperatively decoding K/V rows into
+  double-buffered LDS. Partial states go to the existing `attn_split` scratch layout
+  (`[n_tokens][n_heads][8][head_dim+2]`) and merge through the shared
+  `HipHybridOps::qwen4_attn_merge` kernel in the same order, so results are **bitwise identical**
+  to the single-block kernel (lossless policy), while decode gets 16 workgroups per layer instead
+  of 2 on the 40-CU GPU. Prefill batches (`n_tokens > 4`) keep `qwen4_attn_sparse_f32`.
+  The split uses the same `OCAK_QWEN4_ATTN_SPLIT` on/off switch as dense attention (`0` disables;
+  sparse block split is fixed at 8, matching the original warp slicing).
+- Wrappers/helpers: `HipMoeOps::qwen4_attn_sparse_split` (`QWEN4_SPARSE_SPLITS = 8`),
+  `HipHybridOps::qwen4_attn_merge`, and `Qwen4HipExec::qwen4_attn_sparse_dev` (shared by batched
+  attention and single-token `full_attn_dev_parts`, including MTP).
+- Tests: `hip_qwen4_attn_sparse_split_bitwise` covers f32 and Q8 KV, `n_tokens = 1..4`,
+  `pos0` vs `pos_buf`, single-token vs batched bitwise, and split vs single-block bitwise.
+  `hip_qwen4_attn_sparse_gqa_posbuf_bitwise` also checks split bitwise equality for small
+  `head_dim = 32` (ocak-hip suite 52 passed / 6 ignored).
+- Correctness gates all green: parity `PARITY OK`; MTP check variants `maxdiff 0.0000`,
+  `HIP MTP CHECK OK` (34/60, fallback 43/60); KV grow/shrink 600 `cmp` OK; goldens unchanged
+  (`4100`: `327.531336`; `4100 AB_DECODE=1`: `330.790979`; `5200` growth:
+  `110.995192`, ref cmp OK; `5200 KV_GROW=0`: `129.539296`).
+- Measured on the RX 6700 XT:
+  - default 512/128: median **992.2 prefill / 79.2 decode**, MTP 74/74 (runs 724.6/71.4 cold,
+    994.0/79.2, 992.2/79.4);
+  - 6.2k prompt: **799.5 prefill / 59.2 decode** vs `OCAK_QWEN4_ATTN_SPLIT=0`
+    **800.0 / 49.7** (decode +19%);
+  - 11.7k prompt: **751.8 / 56.8** vs `ATTN_SPLIT=0` **756.9 / 46.4** (decode +22%);
+  - audit at 2060 prompt / 32 decode (sparse active): 16,063 launches vs 16,042 (+21 merge
+    launches), stream syncs 80 unchanged, H2D/D2H identical, decode 65.7 vs 54.0 tok/s;
+  - 6.2k profile: `qwen4_attn_sparse_split_f32` 36.0 ms / 150 calls on the decode path.
 
 Typical build and gate commands:
 
