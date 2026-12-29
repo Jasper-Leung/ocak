@@ -16,6 +16,7 @@
 | `--vision-max-tokens N` | 512 | Most decoder tokens one image may take (Gemma 4: at least 70; Gemma 3 and Gemma 4 12B+ at most 256). Also `OCAK_VISION_MAX_TOKENS`. |
 | `--kv-pages N` | twice the context (`1× + 16` on `<= 16 GiB` APUs) | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). On AMD APUs with `<= 16 GiB` of RAM, `ocakd` defaults to one context window plus 16 pages instead of two. Also `OCAK_KV_PAGES`. |
 | `--gpu GPU` | the first discrete GPU | Which GPU to use: its number in `ocak hw`, or a part of its name (`RTX 5060`). Also `OCAK_GPU`. |
+| `--draft-gpu GPU` | the model's GPU | With two or more GPUs: run the DFlash drafter on this one (Vulkan). It needs room there for the drafter and a copy of the model's token table and output matrix; what does not fit stays in host memory. Helps when the model leaves no VRAM for the drafter on its own card. For models with a [DFlash drafter](MODELS.md) only. Also `OCAK_DRAFT_GPU`, and `ocak` takes the same option. |
 | `--backend vk\|hip\|cpu` | `vk` | GPU backend: Vulkan, HIP (needs the ROCm runtime at run time), or the CPU fallback. |
 | `--api-key KEY` | — | Require this key on every route except the web page (`/`, `/ui`) and `/health`. Also `OCAK_API_KEY`. |
 
@@ -134,6 +135,8 @@ passed to `llama-server`.
 | `OCAK_MODELS_DIR` | Models directory (default `~/models`). |
 | `OCAK_API_KEY` | API key (same as `--api-key`). |
 | `OCAK_GPU` | Which GPU to use (same as `--gpu`, for `ocak` and `ocakd`). |
+| `OCAK_DRAFT_GPU` | GPU for the DFlash drafter (same as `--draft-gpu`). |
+| `OCAK_DRAFT_GPU_FORCE` | For tests on a machine with one GPU: `1` gives the drafter its own context and copies even when `OCAK_DRAFT_GPU` is the model's own GPU. |
 | `OCAK_ALLOW_REMOTE_HOST=1` | Accept non-loopback `Host` headers while bound to loopback (e.g. behind a reverse proxy). |
 | `OCAK_KV_PAGES` | KV page count (same as `--kv-pages`). |
 | `OCAK_KV_GROW=0\|1` | Per-layer growable KV pool in `VkExec` (default on for UMA / integrated GPUs, off on discrete GPUs). Starts non-SWA KV pools at 256 pages (4096 tokens) and doubles layer-by-layer on demand so short chats do not reserve gigabytes upfront. `1` forces on, `0` disables. |

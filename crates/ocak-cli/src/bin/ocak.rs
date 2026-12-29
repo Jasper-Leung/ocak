@@ -15,6 +15,9 @@ struct Cli {
     /// Select GPU by 0-based index (from `ocak hw`) or case-insensitive name substring (e.g. `1` or `RTX 5060`)
     #[arg(long, global = true, env = "OCAK_GPU")]
     gpu: Option<String>,
+    /// Run the DFlash drafter on this GPU (index or name) instead of the model's
+    #[arg(long, global = true, env = "OCAK_DRAFT_GPU")]
+    draft_gpu: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -381,6 +384,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Some(gpu) = cli.gpu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         std::env::set_var("OCAK_GPU", gpu);
+    }
+    if let Some(gpu) = &cli.draft_gpu {
+        std::env::set_var("OCAK_DRAFT_GPU", gpu);
     }
     ocak_engine::configure_apu_defaults();
     tokio::runtime::Builder::new_multi_thread()

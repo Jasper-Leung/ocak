@@ -413,6 +413,8 @@ impl NativeEngine {
         };
         // The executor sizes its verify buffers at construction: give it room for the drafts.
         #[cfg(feature = "vulkan")]
+        let draft_gpu = crate::draft_gpu().map_err(EngineError::Backend)?;
+        #[cfg(feature = "vulkan")]
         let has_dflash = draft.is_none() && crate::drafter::supported(&cfg, opts.backend) && crate::dflash::has_dflash_for(&model_path);
         #[cfg(not(feature = "vulkan"))]
         let has_dflash = false;
@@ -722,7 +724,8 @@ impl NativeEngine {
         #[cfg(feature = "vulkan")]
         let dflash = if mtp.is_none() && !native_mtp && draft.is_none() && has_dflash {
             exec.dflash_gpu_shared().and_then(|shared| {
-                let mut df = crate::dflash::DFlashDrafter::try_load(&model_path, cfg.n_embd, cfg.n_vocab, cfg.n_layer, shared)?;
+                let mut df =
+                    crate::dflash::DFlashDrafter::try_load(&model_path, cfg.n_embd, cfg.n_vocab, cfg.n_layer, shared, draft_gpu.as_ref())?;
                 if cfg.is_hybrid || (n_cpu_moe == 0 && !exec.cpu_share()) {
                     df.short_drafts(SHORT_DFLASH_DRAFTS);
                 }

@@ -3,6 +3,8 @@
 //! Shares the target model's `VkContext`, `token_embd`, and `output` (LM head) weights so no large
 //! embedding or vocabulary tables are duplicated. When free VRAM is tight (e.g. a 14.6 GiB target on a
 //! 12 GB card), DFlash weights are placed in host-visible GTT so zero target layers are evicted from VRAM.
+//! With `--draft-gpu` it runs on another card, with a context and copies of those two tables of its own. The layer
+//! inputs it follows and its drafts go through host memory either way.
 //!
 //! References: `llama.cpp/src/models/dflash.cpp` and `dflash2.cpp`.
 
@@ -23,6 +25,9 @@ struct Wt {
     k: u32,
     m: u32,
 }
+
+/// What the drafter uses of the target model: context, token table and output matrix (buffer, type, columns, rows).
+type Shared = (Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32);
 
 struct DFlashLayer {
     attn_norm: Buffer,
@@ -169,15 +174,49 @@ fn upload_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, gtt: bool) -> Resul
     })
 }
 
+fn free_vram_now(ctx: &VkContext) -> u64 {
+    crate::gpu_mem::amd_telemetry(ctx)
+        .map(|t| t.vram_total_bytes.saturating_sub(t.vram_used_bytes))
+        .or_else(|| crate::gpu_mem::free_vram(ctx))
+        .unwrap_or(0)
+}
+
+/// A context on `gpu` with its own copies of the target's token table and output matrix (one copy if they are the same).
+fn own_tables(gpu: &crate::GpuDeviceInfo, target: &Shared) -> Result<Shared, EngineError> {
+    let (from, eb, ety, ek, em, ob, oty, ok, om) = target;
+    let ctx = VkContext::new_on(gpu.index).map_err(be)?;
+    let copy = |src: &Buffer| -> Result<Arc<Buffer>, EngineError> {
+        let in_vram = src.size() + VRAM_MARGIN <= free_vram_now(&ctx);
+        let dst = in_vram.then(|| ctx.create_device_buffer(src.size()).ok()).flatten();
+        let dst = match dst {
+            Some(b) => b,
+            None => ctx.create_gtt_buffer(src.size()).map_err(be)?,
+        };
+        let mut part = vec![0u8; src.size().min(32 << 20) as usize];
+        let mut off = 0;
+        while off < src.size() {
+            let n = (src.size() - off).min(part.len() as u64) as usize;
+            from.download(src, off, &mut part[..n]).map_err(be)?;
+            ctx.upload(&dst, off, &part[..n]).map_err(be)?;
+            off += n as u64;
+        }
+        Ok(Arc::new(dst))
+    };
+    let embd = copy(eb)?;
+    let output = if Arc::ptr_eq(eb, ob) { Arc::clone(&embd) } else { copy(ob)? };
+    Ok((ctx, embd, *ety, *ek, *em, output, *oty, *ok, *om))
+}
+
 impl DFlashDrafter {
     /// Try to discover a `dflash-*.gguf` sibling next to `model_path` (or via `OCAK_DFLASH_MODEL`),
-    /// and load it if it matches the target model's embedding dimension and vocabulary.
+    /// and load it if it matches the target model's embedding dimension and vocabulary. `gpu`: another card to run it on.
     pub fn try_load(
         model_path: &Path,
         target_n_embd: usize,
         target_n_vocab: usize,
         target_n_layer: usize,
-        shared: (Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32),
+        shared: Shared,
+        gpu: Option<&crate::GpuDeviceInfo>,
     ) -> Option<Self> {
         if std::env::var("OCAK_DFLASH").is_ok_and(|v| v == "0") {
             return None;
@@ -202,6 +241,22 @@ impl DFlashDrafter {
         if g.architecture() != Some("dflash") {
             return None;
         }
+        let shared = match gpu {
+            Some(gpu) => match own_tables(gpu, &shared) {
+                Ok(own) => {
+                    eprintln!("ocak: the drafter runs on GPU {} ({})", gpu.index, gpu.name);
+                    own
+                }
+                Err(e) => {
+                    eprintln!(
+                        "ocak: the drafter stays on the model's GPU, GPU {} ({}) failed: {e}",
+                        gpu.index, gpu.name
+                    );
+                    shared
+                }
+            },
+            None => shared,
+        };
         match Self::from_gguf(g, target_n_embd, target_n_vocab, target_n_layer, shared) {
             Ok(d) => {
                 eprintln!(
@@ -226,7 +281,7 @@ impl DFlashDrafter {
         target_n_embd: usize,
         target_n_vocab: usize,
         target_n_layer: usize,
-        shared: (Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32),
+        shared: Shared,
     ) -> Result<Self, EngineError> {
         let (ctx, eb, ety, ek, em, ob, oty, ok, om) = shared;
         let req_u = |k: &str| {
@@ -278,10 +333,7 @@ impl DFlashDrafter {
             .filter(|t| !t.name.starts_with("selector_predecessor") && !t.name.starts_with("selector_successor"))
             .map(|t| t.n_bytes)
             .sum();
-        let free_vram = crate::gpu_mem::amd_telemetry(&ctx)
-            .map(|t| t.vram_total_bytes.saturating_sub(t.vram_used_bytes))
-            .or_else(|| crate::gpu_mem::free_vram(&ctx))
-            .unwrap_or(0);
+        let free_vram = free_vram_now(&ctx);
         let mut room = if std::env::var("OCAK_DFLASH_GTT").is_ok_and(|v| v != "0") {
             0
         } else {
@@ -1053,5 +1105,59 @@ mod window_tests {
         assert_eq!(window_left(5000, 5000, 2080, 2048), 2048);
         assert_eq!(window_left(4500, 5000, 2080, 2048), 1580);
         assert_eq!(window_left(1000, 5000, 2080, 2048), 0);
+    }
+}
+
+#[cfg(test)]
+mod own_gpu_tests {
+    use super::*;
+
+    /// The drafter with its own context and tables (`--draft-gpu`) gives the same drafts as with the model's.
+    /// `OCAK_TEST_DFLASH_TARGET` is the model, its drafter lies next to it. Prints the time per draft; `OCAK_DFLASH_GTT=1`
+    /// shows it with the drafter in host memory.
+    #[test]
+    #[ignore = "needs a GPU and a model with a DFlash drafter"]
+    fn own_tables_draft_the_same() {
+        let _lock = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = std::env::var("OCAK_TEST_DFLASH_TARGET").expect("OCAK_TEST_DFLASH_TARGET");
+        let model = GgufFile::open(&path).unwrap();
+        let cfg = crate::config::ModelConfig::from_gguf(&model).unwrap();
+        let file = crate::drafter::find(Path::new(&path)).expect("no drafter next to the model");
+        let ctx = VkContext::new().unwrap();
+        let table = |name: &str| upload_wt(&ctx, &model, name, false).unwrap();
+        let e = table("token_embd.weight");
+        let o = model.tensor("output.weight").map(|_| table("output.weight"));
+        let e_buf = Arc::new(e.buf);
+        let (o_buf, oty, ok, om) = match o {
+            Some(o) => (Arc::new(o.buf), o.ty, o.k, o.m),
+            None => (Arc::clone(&e_buf), e.ty, e.k, e.m),
+        };
+        let shared: Shared = (Arc::clone(&ctx), e_buf, e.ty, e.k, e.m, o_buf, oty, ok, om);
+        let gpu = crate::selected_gpu().unwrap();
+        let own = own_tables(&gpu, &shared).unwrap();
+        assert!(!Arc::ptr_eq(&own.0, &ctx));
+        let mut drafts = Vec::new();
+        for (name, tables) in [("shared", shared), ("own", own)] {
+            let g = Arc::new(GgufFile::open(&file).unwrap());
+            let mut d = DFlashDrafter::from_gguf(g, cfg.n_embd, cfg.n_vocab, cfg.n_layer, tables).unwrap();
+            let n = 200;
+            let mut seed = 7u64;
+            let feats: Vec<f32> = (0..n * d.fc.k as usize)
+                .map(|_| DFlashDrafter::splitmix_f32(&mut seed) * 2.0 - 1.0)
+                .collect();
+            let toks: Vec<u32> = (0..n as u32).collect();
+            d.inject(&feats, &toks, 0, n).unwrap();
+            let full = d.max_drafts();
+            let sampled = d.draft_sampled(1234, n, full, 0.8).unwrap();
+            for want in [full, 7] {
+                let t = std::time::Instant::now();
+                for _ in 0..20 {
+                    d.draft(1234, n, want).unwrap();
+                }
+                eprintln!("{name}: {:.2} ms per draft of {want}", t.elapsed().as_secs_f64() * 50.0);
+            }
+            drafts.push((sampled, d.draft(77, n, full).unwrap()));
+        }
+        assert_eq!(drafts[0], drafts[1]);
     }
 }

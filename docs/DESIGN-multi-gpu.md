@@ -1,6 +1,6 @@
 # Design: one model on several GPUs
 
-Status: accepted 2026-12-29. Step 0 is done, the rest is not implemented.
+Status: accepted 2026-12-29. Steps 0 and 1 are done (step 1 is untested on two real cards), the rest is not implemented.
 
 ## Goal
 
@@ -103,6 +103,8 @@ the cards work longer per step, so they lose less to idling, and one hand-over s
 
 - **Drafter alone on the second card** (`--draft-gpu`): the model stays on one card and gets the drafter's memory (about
   2 GB for Muse Glimmer 30B). Also useful with a small old second card. Much smaller than the split, so it comes first.
+  Measured on the RX 6700 XT with the drafter of Muse Glimmer 30B: a draft of 15 tokens takes 69 ms with its weights in
+  host memory (where they are next to the Q4 model on 12 GB) and 16 ms with them in VRAM.
 - **Split model with a drafter:** by default the drafter runs on the last card.
 
 The drafter reads the model's token table and output matrix, and the inputs of several layers. The two tables are shared

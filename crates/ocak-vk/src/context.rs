@@ -600,7 +600,12 @@ impl VkContext {
 
 impl VkContext {
     pub fn new() -> Result<Arc<Self>, VkError> {
-        Self::create(false)
+        Self::create(false, None)
+    }
+
+    /// A context on device `index` of [`Self::list_devices`], whatever GPU is preferred.
+    pub fn new_on(index: usize) -> Result<Arc<Self>, VkError> {
+        Self::create(false, Some(index))
     }
 
     /// A context for work that needs neither the large staging buffer nor the attention scratch (the vision encoder,
@@ -608,10 +613,10 @@ impl VkContext {
     /// and an 8 MiB split-K scratch (every split-K site checks its partials against `attn_scratch_bytes` and runs
     /// unsplit when they do not fit). Saves 24 MiB of VRAM over `new`; the 64 MiB int8 activation scratch stays.
     pub fn new_light() -> Result<Arc<Self>, VkError> {
-        Self::create(true)
+        Self::create(true, None)
     }
 
-    fn create(light: bool) -> Result<Arc<Self>, VkError> {
+    fn create(light: bool, device: Option<usize>) -> Result<Arc<Self>, VkError> {
         unsafe {
             let entry = Entry::load().map_err(|e| VkError::Load(e.to_string()))?;
             let app_name = CString::new("ocak").unwrap();
@@ -634,7 +639,7 @@ impl VkContext {
                 return Err(VkError::NoDevice(rejected.join("; ")));
             }
             let infos: Vec<VkDeviceInfo> = eligible.iter().map(|e| e.info.clone()).collect();
-            let sel_env = preferred_gpu();
+            let sel_env = device.map(|i| i.to_string()).or_else(preferred_gpu);
             let chosen_idx = match select_device_index(&infos, sel_env.as_deref()) {
                 Ok(i) => i,
                 Err(e) => {

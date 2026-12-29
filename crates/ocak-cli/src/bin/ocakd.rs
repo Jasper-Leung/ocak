@@ -33,6 +33,9 @@ struct Args {
     /// Select GPU by 0-based index (from `ocak hw`) or case-insensitive name substring (e.g. `1` or `RTX 5060`)
     #[arg(long, env = "OCAK_GPU")]
     gpu: Option<String>,
+    /// Run the DFlash drafter on this GPU (index or name) instead of the model's
+    #[arg(long, env = "OCAK_DRAFT_GPU")]
+    draft_gpu: Option<String>,
     #[arg(long, env = "OCAK_API_KEY")]
     api_key: Option<String>,
     /// Serve vision models (Qwen2.5-VL, Qwen3-VL, the Qwen3.5 family, Qwen4, Gemma 3, Gemma 4, Muse Glimmer, Inkling-2-Mini, Neutrino-2: decoder + vision mmproj) with the native engine and image input; `false` keeps them on the llama-server bridge
@@ -55,6 +58,9 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if let Some(gpu) = args.gpu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         std::env::set_var("OCAK_GPU", gpu);
+    }
+    if let Some(gpu) = &args.draft_gpu {
+        std::env::set_var("OCAK_DRAFT_GPU", gpu);
     }
     ocak_engine::configure_apu_defaults();
     tokio::runtime::Builder::new_multi_thread()

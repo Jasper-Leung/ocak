@@ -189,6 +189,24 @@ pub fn selected_gpu() -> Option<GpuDeviceInfo> {
     r
 }
 
+/// `OCAK_DRAFT_GPU` / `--draft-gpu`: the card for the DFlash drafter, if it is another one than the model's.
+/// An error when it names no card here.
+pub(crate) fn draft_gpu() -> Result<Option<GpuDeviceInfo>, String> {
+    let sel = std::env::var("OCAK_DRAFT_GPU").unwrap_or_default();
+    let sel = sel.trim();
+    if sel.is_empty() || sel.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let mut devs = list_gpu_devices();
+    let index = resolve_gpu_index(&devs, Some(sel)).map_err(|e| format!("--draft-gpu: {}", e.replace("OCAK_GPU", "OCAK_DRAFT_GPU")))?;
+    // For tests on a machine with one card: a second context with its own copies on the same card.
+    let force = std::env::var("OCAK_DRAFT_GPU_FORCE").is_ok_and(|v| v == "1");
+    if !force && selected_gpu().is_some_and(|d| d.index == index) {
+        return Ok(None);
+    }
+    Ok(devs.iter().position(|d| d.index == index).map(|p| devs.swap_remove(p)))
+}
+
 /// The AMD card that `backend` runs on, for its memory figures. With several AMD cards it is found by its PCI address.
 /// `None` when the selected GPU is not an AMD one.
 pub fn amd_gpu_in_use(backend: BackendKind) -> Option<ocak_sysfs::amdgpu::GpuDevice> {
