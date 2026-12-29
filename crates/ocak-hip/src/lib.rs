@@ -2009,6 +2009,69 @@ mod tests {
 
     #[test]
     #[ignore = "benchmark"]
+    fn hip_qwen4_prefill_blas_bench() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let stream = ctx.create_stream().unwrap();
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let shapes = [
+            (2048usize, 512usize),
+            (8192usize, 256usize),
+            (512usize, 2048usize),
+            (256usize, 8192usize),
+            (2048usize, 4096usize), // Q/O-ish
+            (2048usize, 512usize),  // K/V-ish
+            (4096usize, 2048usize),
+        ];
+        let batches = [64usize, 128, 256, 512, 1024, 2048];
+        for &ty in &[HipWType::F32, HipWType::F16, HipWType::BF16] {
+            for &(k, m) in &shapes {
+                for &batch in &batches {
+                    let elem_bytes = match ty {
+                        HipWType::F32 => 4usize,
+                        HipWType::F16 | HipWType::BF16 => 2usize,
+                        _ => 4usize,
+                    };
+                    let w_bytes = elem_bytes * k * m;
+                    let w: Vec<u8> = vec![0u8; w_bytes];
+                    let bw = ctx.buffer_from_slice(&w).unwrap();
+                    let x: Vec<f32> = (0..batch * k).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
+                    let bx = ctx.buffer_from_slice(&x).unwrap();
+                    let bxq = ctx.alloc_buffer(batch * k * 4).unwrap();
+                    let bxsc = ctx.alloc_buffer((batch * k / 32).max(1) * 4).unwrap();
+                    let by = ctx.alloc_buffer(batch * m * 4).unwrap();
+                    let run = || {
+                        kernels
+                            .qmm(ty, &stream, &bw, &bx, &bxq, &bxsc, &by, k as u32, m as u32, batch as u32)
+                            .unwrap();
+                    };
+                    run();
+                    stream.synchronize().unwrap();
+                    let n = 20usize;
+                    let e0 = ctx.create_event(true).unwrap();
+                    let e1 = ctx.create_event(true).unwrap();
+                    e0.record(&stream).unwrap();
+                    for _ in 0..n {
+                        run();
+                    }
+                    e1.record(&stream).unwrap();
+                    e1.synchronize().unwrap();
+                    let ms = e1.elapsed_ms(&e0).unwrap();
+                    eprintln!(
+                        "ocak qmm ty={:?} k={} m={} batch={}: {:.1} us/call",
+                        ty,
+                        k,
+                        m,
+                        batch,
+                        ms * 1000.0 / n as f32
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
     fn hip_qwen4_attn_bench() {
         let Some((_g, ctx)) = try_ctx() else { return };
         ctx.synchronize().ok();

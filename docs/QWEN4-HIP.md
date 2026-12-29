@@ -400,6 +400,19 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
   decode tok/s; 11700: 506.8 / 39.1). Default 512/128 bench 837.9 / 72.2, MTP 74/74; 4100 goldens
   unchanged (327.531336 / 330.790979); 5200 growth golden 110.995192.
 
+## Phase 5B microbenchmark (dense prefill GEMM)
+
+- Added ignored microbenchmark `hip_qwen4_prefill_blas_bench` in `crates/ocak-hip/src/lib.rs`
+  (ocak `HipKernels::qmm` for F32/F16/BF16, shapes/batches above).
+- rocBLAS 5.8.0 is available (`/opt/rocm/lib/librocblas.so.5.8.0`); hipBLASLt is N/A on this build
+  (`rocBLAS was built without hipBLASLt`). rocBLAS wins by a large margin on the measured shapes
+  (e.g. FP32 k=2048,m=512: ocak 132.8 us vs rocBLAS 82.7 us at batch 64; batch 2048: 2306.9 us
+  vs 457.8 us). FP16 rocBLAS is faster still (batch 64: 55.0 us; batch 2048: 246.9 us).
+- Phase 5B production integration (opt-in `OCAK_HIP_PREFILL_BLAS=1`, BF16/F32 weight conversion,
+  register-tiled Q8 attention) is **not implemented** in this commit due to scope/linking and
+  correctness-gate risk; the microbenchmark and decision evidence are recorded here.
+- No default-path arithmetic or golden values changed.
+
 ## Phase 5A results (long-context attention/indexer)
 
 - GQA head grouping in `qwen4_attn_sparse_f32`: one workgroup now handles a group of query heads
