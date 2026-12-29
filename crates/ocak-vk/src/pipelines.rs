@@ -1740,7 +1740,12 @@ impl Pipelines {
             ],
             qmvqid: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqid_q4_k.spv")), "qmvqid_q4_k", 6, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqid_iq4_xs.spv")), "qmvqid_iq4_xs", 6, 52)?,
+                bp(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/qmvqid_iq4_xs.spv")),
+                    "qmvqid_iq4_xs",
+                    6,
+                    52,
+                )?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqid_q6_k.spv")), "qmvqid_q6_k", 6, 52)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqid_q8_0.spv")), "qmvqid_q8_0", 6, 52)?,
             ],
@@ -1764,10 +1769,30 @@ impl Pipelines {
             },
             qmvqr5r2c: if row_tiles {
                 vec![
-                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr5r2c_q4_k.spv")), "qmvqr5r2c_q4_k", 5, 32)?,
-                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr5r2c_q5_k.spv")), "qmvqr5r2c_q5_k", 5, 32)?,
-                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr5r2c_q6_k.spv")), "qmvqr5r2c_q6_k", 5, 32)?,
-                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr5r2c_q8_0.spv")), "qmvqr5r2c_q8_0", 5, 32)?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr5r2c_q4_k.spv")),
+                        "qmvqr5r2c_q4_k",
+                        5,
+                        32,
+                    )?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr5r2c_q5_k.spv")),
+                        "qmvqr5r2c_q5_k",
+                        5,
+                        32,
+                    )?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr5r2c_q6_k.spv")),
+                        "qmvqr5r2c_q6_k",
+                        5,
+                        32,
+                    )?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr5r2c_q8_0.spv")),
+                        "qmvqr5r2c_q8_0",
+                        5,
+                        32,
+                    )?,
                 ]
             } else {
                 Vec::new()

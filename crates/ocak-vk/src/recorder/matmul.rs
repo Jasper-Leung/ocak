@@ -300,10 +300,7 @@ impl<'a> Recorder<'a> {
         if !qmv_int8_enabled() || (k as u64) * (m as u64) < (1 << 20) {
             return false;
         }
-        if ty == WType::Q8_0
-            && !q8_all
-            && ((k as u64) * (m as u64) < (2 << 20) || (k < 4096 && (k as u64) * (m as u64) < (32 << 20)))
-        {
+        if ty == WType::Q8_0 && !q8_all && ((k as u64) * (m as u64) < (2 << 20) || (k < 4096 && (k as u64) * (m as u64) < (32 << 20))) {
             return false;
         }
         // Q5_1 stays on float decode matvec (qmmq_q5_1 / qmmqg_q5_1 still run in prefill):
@@ -377,6 +374,8 @@ impl<'a> Recorder<'a> {
             4
         };
         let several = qmvqr_index(ty).filter(|_| batch > 1 && self.row_tiles);
+        // Opt-in `OCAK_QMVQR5=1` (also accepts `3` for benchmark compatibility):
+        // lower-register MAXB=5, RT=2 variant of qmv_q8r.comp for Q4_K/Q5_K/Q6_K/Q8_0.
         static QMVQR5: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let qr5 = *QMVQR5.get_or_init(|| matches!(std::env::var("OCAK_QMVQR5").as_deref(), Ok("1") | Ok("3")));
         let (pipe, rpw_eff) = match several {

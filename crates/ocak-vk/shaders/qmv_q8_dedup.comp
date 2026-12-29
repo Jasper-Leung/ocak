@@ -10,6 +10,7 @@
 // same expert id, this workgroup exits immediately before loading any table or weight bytes.
 // Otherwise it reads the expert's weights ONCE and dots them against every token/slot in the batch
 // sharing that expert id (up to MAXH = 8 hits; lossless, identical math to qmv_q8.comp).
+// Assumes each token's top-k expert ids are distinct so any expert appears at most bt <= MAXH times.
 #if defined(Q4_K) || defined(Q5_K) || defined(Q2_K) || defined(Q5_1)
 #define HAS_MIN
 #endif

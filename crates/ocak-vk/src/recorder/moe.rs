@@ -142,8 +142,16 @@ impl<'a> Recorder<'a> {
         self.qmv_id_batch(ty, w, ids, slot, 1, x, x_off, 0, y, y_off, k, m, slice_bytes);
     }
 
-    /// Batched routed-expert integer-dot matvec with in-shader expert deduplication (`OCAK_MOE_DEDUP=1`).
-    /// Returns false when unsupported so the caller falls back to per-token `qmv_id_batch`.
+    /// Returns whether batched routed-expert deduplication (`OCAK_MOE_DEDUP=gu|1`) is enabled.
+    pub fn moe_dedup_enabled() -> bool {
+        static DEDUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *DEDUP.get_or_init(|| matches!(std::env::var("OCAK_MOE_DEDUP").as_deref(), Ok("gu") | Ok("1")))
+    }
+
+    /// Batched routed-expert integer-dot matvec with in-shader expert deduplication (`OCAK_MOE_DEDUP=gu|1`).
+    /// Only applies to shared-input `gate`/`up` (`!per_slot`); `down` keeps per-token `qmv_id_batch` because
+    /// quantizing unused `k_active` holes hurts occupancy. Assumes distinct expert ids per token so any expert
+    /// appears at most `bt <= 8` times. Returns false when unsupported so the caller falls back cleanly.
     #[allow(clippy::too_many_arguments)]
     pub fn qmv_id_dedup_batch(
         &mut self,
@@ -163,14 +171,10 @@ impl<'a> Recorder<'a> {
         m: u32,
         slice_bytes: u64,
     ) -> bool {
-        static DEDUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *DEDUP.get_or_init(|| matches!(std::env::var("OCAK_MOE_DEDUP").as_deref(), Ok("gu") | Ok("1")));
-        // Deduplication pays off on gate/up (shared per-token input row); down stays on per-token qmv_id_batch
-        // because quantizing unused k_active holes hurts occupancy.
-        if !enabled || per_slot {
+        if !Self::moe_dedup_enabled() || per_slot {
             return false;
         }
-        if !qmv_int8_enabled() || bt < 2 || bt > 8 || n_run == 0 || n_run > id_stride || bt * n_run > 32 {
+        if !qmv_int8_enabled() || !(2..=8).contains(&bt) || n_run == 0 || n_run > id_stride || bt * n_run > 32 {
             return false;
         }
         let (qi, gx_qi) = match ty {
@@ -183,11 +187,14 @@ impl<'a> Recorder<'a> {
         if !off_u32(slice_bytes).is_multiple_of(4) {
             return false;
         }
-        let rows = if per_slot { bt * id_stride } else { bt };
-        let Some(q_off) = self.quantize_q8(x, x_off, k, rows) else {
+        assert!(
+            ty.row_bytes(k) as u64 * m as u64 <= slice_bytes && slice_bytes <= w.size,
+            "an expert of {k} x {m} {ty:?} weights does not fit its {slice_bytes}-byte slice: the model file's shapes and metadata disagree"
+        );
+        let Some(q_off) = self.quantize_q8(x, x_off, k, bt) else {
             return false;
         };
-        let n = rows as u64 * k as u64;
+        let n = bt as u64 * k as u64;
         let pc = [
             0u32,
             off_u32(q_off / 8),
@@ -199,7 +206,7 @@ impl<'a> Recorder<'a> {
             bt,
             slot_base,
             off_u32(slice_bytes),
-            per_slot as u32,
+            0u32,
             n_run,
             id_stride,
         ];
@@ -215,7 +222,7 @@ impl<'a> Recorder<'a> {
             1,
         );
         self.q8_cache = saved;
-        self.q8_cache_put((x.buf, x_off, k, rows, q_off));
+        self.q8_cache_put((x.buf, x_off, k, bt, q_off));
         true
     }
 

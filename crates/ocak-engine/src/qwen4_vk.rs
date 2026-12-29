@@ -2330,13 +2330,8 @@ impl Qwen4VkExec {
         self.rec_hc_mix(&mut rec, &m.head, &self.b.inj_a, 1);
         let o = &self.output;
         static MTP_HEAD_K: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        let head_m = (*MTP_HEAD_K.get_or_init(|| {
-            std::env::var("OCAK_MTP_LMHEAD_K")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0)
-        }))
-        .min(o.m);
+        let head_m =
+            (*MTP_HEAD_K.get_or_init(|| std::env::var("OCAK_MTP_LMHEAD_K").ok().and_then(|v| v.parse().ok()).unwrap_or(0))).min(o.m);
         let head_m = if head_m > 0 { head_m } else { o.m };
         rec.qmv(o.ty, &o.buf, 0, &self.b.mixed, 0, &self.b.logits, 0, o.k, head_m);
         rec.barrier();
@@ -3311,11 +3306,7 @@ impl Qwen4VkExec {
                         if matches!(e.gate.ty, WType::Q4K | WType::Q5K | WType::Q6K | WType::IQ4XS | WType::Q8_0)
                             || matches!(e.up.ty, WType::Q4K | WType::Q5K | WType::Q6K | WType::IQ4XS | WType::Q8_0)
                         {
-                            static DEDUP_PRE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                            let dp = *DEDUP_PRE.get_or_init(|| {
-                                matches!(std::env::var("OCAK_MOE_DEDUP").as_deref(), Ok("1") | Ok("gu"))
-                            });
-                            if dp && bt >= 2 && bt <= 8 {
+                            if ocak_vk::Recorder::moe_dedup_enabled() && (2..=8).contains(&bt) {
                                 rec.prequantize_q8_deferred(&b.mixed, 0, ne, bt);
                             } else {
                                 for t in 0..bt {
