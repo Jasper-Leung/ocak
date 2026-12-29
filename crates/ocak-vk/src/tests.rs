@@ -4895,3 +4895,54 @@ fn tiled_float_matmul_takes_large_activations() {
         }
     }
 }
+
+#[test]
+fn vk_prepared_step_runs_and_goes_stale() {
+    // Its own context: other tests free buffers of the shared one.
+    let ctx = VkContext::new().unwrap();
+    let f = |v: &[f32]| ctx.create_device_buffer_from_slice(bytemuck::cast_slice(v)).unwrap();
+    let (x, one, ten) = (f(&[0.0; 64]), f(&[1.0; 64]), f(&[10.0; 64]));
+    let reads: [(&Buffer, u64, u64); 1] = [(&x, 0, 256)];
+    let mut out = [0f32; 64];
+    let mut rec = ctx.try_begin().unwrap();
+    if !rec.can_split() {
+        return;
+    }
+    // x += 1 now, x += 10 prepared.
+    rec.add(&x, 0, &one, 0, 64);
+    rec.record_reads(&reads);
+    rec.submit(None).unwrap();
+    rec.begin_ahead().unwrap();
+    rec.add(&x, 0, &ten, 0, 64);
+    rec.record_reads(&reads);
+    let a = rec.end_ahead().unwrap();
+    rec.wait_and_read(&mut [bytemuck::cast_slice_mut(&mut out)]).unwrap();
+    assert_eq!(out, [1.0; 64]);
+    // x += 1, then the prepared part in the same submission; another one is prepared meanwhile.
+    let mut rec = ctx.try_begin().unwrap();
+    assert!(rec.ahead_valid(a));
+    rec.add(&x, 0, &one, 0, 64);
+    rec.barrier();
+    rec.submit(Some(a)).unwrap();
+    assert!(!rec.ahead_valid(a), "submitted twice");
+    rec.begin_ahead().unwrap();
+    rec.add(&x, 0, &ten, 0, 64);
+    rec.record_reads(&reads);
+    let b = rec.end_ahead().unwrap();
+    rec.wait_and_read(&mut [bytemuck::cast_slice_mut(&mut out)]).unwrap();
+    assert_eq!(out, [12.0; 64]);
+    // Freeing a buffer makes it stale.
+    drop(one);
+    let mut rec = ctx.try_begin().unwrap();
+    assert!(!rec.ahead_valid(b));
+    // A recording given up half-way leaves the context usable.
+    rec.add(&x, 0, &ten, 0, 64);
+    rec.submit(None).unwrap();
+    rec.begin_ahead().unwrap();
+    rec.add(&x, 0, &ten, 0, 64);
+    drop(rec);
+    let mut rec = ctx.try_begin().unwrap();
+    rec.add(&x, 0, &ten, 0, 64);
+    rec.finish_and_read(&mut [(&x, 0, bytemuck::cast_slice_mut(&mut out))]).unwrap();
+    assert_eq!(out, [32.0; 64]);
+}

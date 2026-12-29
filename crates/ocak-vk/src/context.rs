@@ -1520,6 +1520,7 @@ impl VkContext {
             attn_split: true,
             held_merges: None,
             q8_cursor: 0,
+            q8_wraps: 0,
             q8_cache: Vec::new(),
             mmq: mmq_enabled(),
             mmq_prefill: self.use_mmq_prefill,

@@ -24,32 +24,33 @@ say so. Ocak's own current speeds, with its default settings, are in [BENCHMARKS
 
 | Model (file) | Size | pp512 llama.cpp | pp512 ocak | tg128 llama.cpp, empty context | tg128 llama.cpp, after 512 tokens | tg128 ocak, after 512 tokens |
 |---|---:|---:|---:|---:|---:|---:|
-| Qwen3-1.7B-Q4_K_M | 1.03 GiB | 5167 | 4722 (-9%) | 260.2 | 243.1 | 241.0 (-1%) |
-| minicpm5-2b-abliterated-Q4_K_M | 1.45 GiB | 3598 | 3387 (-6%) | 200.0 | 194.3 | 184.9 (-5%) |
-| LFM3-1.7B-AD-Q6_K | 1.48 GiB | 4166 | 4914 (+18%) | 197.1 | 195.5 | 193.8 (-1%) |
-| LFM2.5-2.6B-Q4_K_M | 1.56 GiB | 3175 | 3289 (+4%) | 186.6 | 186.1 | 183.9 (-1%) |
+| Qwen3-1.7B-Q4_K_M | 1.03 GiB | 5167 | 4704 (-9%) | 260.2 | 243.1 | 246.0 (+1%) |
+| minicpm5-2b-abliterated-Q4_K_M | 1.45 GiB | 3598 | 3356 (-7%) | 200.0 | 194.3 | 188.6 (-3%) |
+| LFM3-1.7B-AD-Q6_K | 1.48 GiB | 4166 | 4912 (+18%) | 197.1 | 195.5 | 196.9 (+1%) |
+| LFM2.5-2.6B-Q4_K_M | 1.56 GiB | 3175 | 3294 (+4%) | 186.6 | 186.1 | 186.6 (+0%) |
 | SmolLM3-Q4_K_M | 1.78 GiB | 2613 | 2782 (+6%) | 162.3 | 157.1 | 153.4 (-2%) |
-| gemma-3-4b-it-Q4_K_M | 2.32 GiB | 2327 | 2513 (+8%) | 124.3 | 119.9 | 118.0 (-2%) |
-| Phi-4-mini-instruct-Q4_K_M | 2.32 GiB | 2185 | 2442 (+12%) | 128.5 | 124.3 | 119.3 (-4%) |
-| Qwen3.5-4B-Q4_K_M | 2.55 GiB | 1895 | 2275 (+20%) | 109.4 | 108.3 | 108.3 (+0%) |
-| Nanbeige4.3-3B-Q4_K_M | 2.60 GiB | 1164 | 1261 (+8%) | 76.8 | 74.6 | 70.4 (-6%) |
-| gemma-4-E4B-it-Q4_K_M | 4.64 GiB | 2917 | 3139 (+8%) | 98.7 | 96.3 | 91.2 (-5%) |
+| gemma-3-4b-it-Q4_K_M | 2.32 GiB | 2327 | 2508 (+8%) | 124.3 | 119.9 | 119.3 (-1%) |
+| Phi-4-mini-instruct-Q4_K_M | 2.32 GiB | 2185 | 2433 (+11%) | 128.5 | 124.3 | 120.6 (-3%) |
+| Qwen3.5-4B-Q4_K_M | 2.55 GiB | 1895 | 2273 (+20%) | 109.4 | 108.3 | 109.5 (+1%) |
+| Nanbeige4.3-3B-Q4_K_M | 2.60 GiB | 1164 | 1256 (+8%) | 76.8 | 74.6 | 70.9 (-5%) |
+| gemma-4-E4B-it-Q4_K_M | 4.64 GiB | 2917 | 3121 (+7%) | 98.7 | 96.3 | 91.3 (-5%) |
 | Qwopus3.5-9B-coder-Exp-Q4_K_M | 5.24 GiB | 1034 | 1187 (+15%) | 64.9 | - | 63.9 (-2%) |
 | gemma-4-12b-it-Q4_K_M | 6.63 GiB | 700 | 764 (+9%) | 44.7 | 43.4 | 43.5 (+0%) |
 | RVN-IQ2_S-mtp (27B) | 9.14 GiB | 278 | 351 (+26%) | 30.3 | - | 35.2 (+16%) |
-| LFM2.5-8B-A1B-Q4_K_M (MoE) | 4.80 GiB | 3649 | 4183 (+15%) | 265.1 | 265.1 | 265.6 (+0%) |
+| LFM2.5-8B-A1B-Q4_K_M (MoE) | 4.80 GiB | 3649 | 4174 (+14%) | 265.1 | 265.1 | 272.5 (+3%) |
 | Mellum-2.1-Q4_K_M (MoE) | 7.52 GiB | 2361 | 3266 (+38%) | 174.4 | 169.3 | 176.6 (+4%) |
-| Bienenelfe-Mini-Q4_K_M (MoE) | 7.45 GiB | 5467 | 6405 (+17%) | 283.5 | 268.9 | 230.0 (-14%) |
-| MiniCPM5-15B-A2.5B-Q4_K_M (MoE) | 8.49 GiB | 2042 | 2459 (+20%) | 175.6 | 171.5 | 158.8 (-7%) |
-| gpt-oss-20b-Q4_K_M (MoE) | 10.83 GiB | 1737 | 1969 (+13%) | 134.9 | 133.0 | 117.6 (-12%) |
+| Bienenelfe-Mini-Q4_K_M (MoE) | 7.45 GiB | 5467 | 6384 (+17%) | 283.5 | 268.9 | 257.0 (-4%) |
+| MiniCPM5-15B-A2.5B-Q4_K_M (MoE) | 8.49 GiB | 2042 | 2451 (+20%) | 175.6 | 171.5 | 166.8 (-3%) |
+| gpt-oss-20b-Q4_K_M (MoE) | 10.83 GiB | 1737 | 2213 (+27%) | 134.9 | 133.0 | 126.7 (-5%) |
 
 Percentages are ocak relative to llama.cpp; for decode, relative to its number after 512 tokens (from an empty context
 where that was not measured: Qwopus and RVN).
 
 - **Prompts:** ocak is faster on 16 of 18 models (+4% to +38%). It is behind on the two small dense ones, Qwen3-1.7B (-9%)
   and minicpm5 (-6%).
-- **Decode:** level (within 5%) on most models and ahead on RVN (+16%). llama.cpp is faster on Bienenelfe (-14%),
-  gpt-oss (-12%), MiniCPM5 15B (-7%), Nanbeige (-6%), minicpm5 and Gemma 4 E4B (-5% each).
+- **Decode:** within about 5% of llama.cpp on every model, and ahead on RVN (+16%). On the evening of 2026-12-29 the slower ones were
+  worked on (Bienenelfe was at -14%, gpt-oss at -12%, MiniCPM5 15B at -7%, see [PERFORMANCE.md](PERFORMANCE.md)). All but
+  SmolLM3, Qwopus, Gemma 4 12B, RVN and Mellum were measured again after that; the llama.cpp numbers are from the morning.
 
 ### Models larger than the VRAM
 

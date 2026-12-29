@@ -43,7 +43,7 @@ differences under ~5% as run-to-run clock/thermal noise.
 | Qwen3-4B Q4_K_M (2026-12-14) | `qwen3` | 2.33 GiB | 2250 | 113 | |
 | Sharp-Spark-X2.5-4B Q4_K_XL | `spark2_5` | 2.49 GiB | 2065 | 109 | |
 | Gemma 4 E4B Q4_K_M | `gemma4` | 4.64 GiB | 3138 | 90 | |
-| gpt-oss-20b Q4_K_M | `gpt-oss` (MoE) | 10.83 GiB | 1966 | 116 | |
+| gpt-oss-20b Q4_K_M | `gpt-oss` (MoE) | 10.83 GiB | 2213 | 127 | |
 | Gemma 4 26B-A4B QAT UD-Q4_K_XL (experts in VRAM + host) | `gemma4` (MoE) | 13.27 GiB | 1469 | 82 | |
 | Nanbeige4.3-3B Q4_K_M | `nanbeige` (22x2 looped) | 2.60 GiB | 1260 | 70 | |
 | LFM2.5-24B-A2B Q4_K_M (experts in VRAM + host; 112-142 in chat answers) | `lfm2moe` (MoE) | 13.53 GiB | 1245 | 150 | |

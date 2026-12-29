@@ -173,7 +173,7 @@ impl<'a> Recorder<'a> {
             }
             if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
                 self.barrier();
-                self.q8_cursor = 0;
+                self.q8_restart();
             }
             let q_off = self.q8_cursor;
             self.q8_cursor += bytes;
@@ -273,7 +273,7 @@ impl<'a> Recorder<'a> {
         {
             if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
                 self.barrier();
-                self.q8_cursor = 0;
+                self.q8_restart();
             }
             let q_off = self.q8_cursor;
             self.q8_cursor += bytes;
@@ -1499,7 +1499,7 @@ impl<'a> Recorder<'a> {
         }
         if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
             self.barrier();
-            self.q8_cursor = 0;
+            self.q8_restart();
         }
         let q_off = self.q8_cursor;
         self.q8_cursor += bytes;

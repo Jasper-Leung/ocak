@@ -24,6 +24,8 @@ pub struct Recorder<'a> {
     /// Merges of split attention put off by `hold_attn_merges` (`None`: each follows its own split pass).
     pub(crate) held_merges: Option<Vec<AttnMerge>>,
     pub(crate) q8_cursor: u64,
+    /// How often `q8_cursor` started over: what was quantized before may be overwritten since.
+    pub(crate) q8_wraps: u32,
     /// Recently int8-quantized activation blocks (up to 4 entries), reusable by back-to-back
     /// integer-dot matmuls on the same input: (x buffer, x_off, k, batch, q8 scratch byte offset).
     /// Any dispatch other than such a matmul (or any copy / fill) clears it, since it might rewrite x.
@@ -52,6 +54,12 @@ pub struct Recorder<'a> {
 /// A step recorded in advance (`Recorder::end_ahead`), to be submitted with `Recorder::submit`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ahead(u64);
+
+/// A quantized input remembered across other dispatches (`Recorder::q8_keep`).
+pub struct Q8Kept {
+    entry: (vk::Buffer, u64, u32, u32, u64),
+    wraps: u32,
+}
 
 /// The second pass of split attention: buffers (partials, output, sinks), push constants and heads.
 pub(crate) struct AttnMerge {
@@ -165,6 +173,26 @@ impl<'a> Recorder<'a> {
             .iter()
             .find(|&&(b, o, kk, rr, _)| (b, o, kk, rr) == key)
             .map(|&(_, _, _, _, q_off)| q_off)
+    }
+
+    pub(crate) fn q8_restart(&mut self) {
+        self.q8_cursor = 0;
+        self.q8_wraps += 1;
+    }
+
+    /// Remembers the quantized form of `x` (if there is one) over dispatches that do not write to `x`.
+    pub fn q8_keep(&self, x: &Buffer, x_off: u64, k: u32, rows: u32) -> Option<Q8Kept> {
+        let q_off = self.q8_cache_get((x.buf, x_off, k, rows))?;
+        Some(Q8Kept {
+            entry: (x.buf, x_off, k, rows, q_off),
+            wraps: self.q8_wraps,
+        })
+    }
+
+    pub fn q8_restore(&mut self, kept: Option<Q8Kept>) {
+        if let Some(k) = kept.filter(|k| k.wraps == self.q8_wraps) {
+            self.q8_cache_put(k.entry);
+        }
     }
 
     #[inline]
@@ -520,7 +548,8 @@ impl<'a> Recorder<'a> {
         exec.ahead_frees = self.ctx.frees.load(std::sync::atomic::Ordering::Acquire);
         std::mem::swap(&mut exec.cmd_buf, &mut exec.ahead_cmds[exec.ahead_last]);
         self.in_ahead = true;
-        (self.scratch_cursor, self.q8_cursor) = (0, 0);
+        self.scratch_cursor = 0;
+        self.q8_restart();
         self.q8_cache.clear();
         unsafe {
             self.ctx

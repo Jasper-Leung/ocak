@@ -172,6 +172,8 @@ impl VkExec {
         rec.barrier();
         if c.act_gelu {
             rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * gate.m, c.gelu_erf);
+        } else if batch == 1 && !multi && !down.hadamard {
+            rec.swiglu_for_matvec(&self.gate, &self.up, &self.act, 0, 1, (down.ty, down.k, down.m), None);
         } else {
             rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * gate.m);
         }
