@@ -1,8 +1,8 @@
-//! Audio transcription (native Whisper and Qwen3-ASR, or a llama-server bridge).
+//! Audio transcription (native Whisper and Qwen3-ASR).
 use crate::*;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ocak_engine::audio::asr::{AsrSegment, Transcript};
@@ -143,7 +143,7 @@ fn transcript_response(t: &Transcript, format: &str) -> Response {
     }
 }
 
-pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     // The multipart `model` field picks the model; otherwise any speech model in the catalog. OpenAI's own names
     // (`whisper-1`, `gpt-4o-transcribe`) mean "the speech model" too.
@@ -176,106 +176,58 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
     let standalone = ocak_gguf::catalog::is_speech_arch(&entry.arch);
     let mmproj_path = ocak_engine::audio::asr::find_mmproj(&entry.path).filter(|_| !standalone);
     // Decode the audio before loading an ASR model: a damaged upload must be a 400 without
-    // loading (and evicting) a model. A bridge still gets the original bytes.
-    let mut native_audio = None;
-    if standalone || mmproj_path.is_some() {
-        if let Some((range, ext_hint)) = uploaded_audio(&body) {
-            let audio_bytes = body[range].to_vec();
-            let decoded = tokio::task::spawn_blocking(move || {
-                ocak_engine::audio::decode::decode_audio_mono_16k_hinted(&audio_bytes, ext_hint.as_deref())
-            })
-            .await;
-            match decoded {
-                Ok(Ok(samples)) => native_audio = Some(samples),
-                Ok(Err(e)) if standalone => return oai_error(StatusCode::BAD_REQUEST, e.to_string()),
-                Ok(Err(e)) => tracing::warn!(error = %e, "native ASR decode failed, falling back to bridge"),
-                Err(e) => {
-                    if standalone {
-                        return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-                    }
-                    tracing::warn!(error = %e, "native ASR decode failed, falling back to bridge");
-                }
-            }
-        }
-    }
-    // Native path: the decoded audio, then the projector alongside the model.
-    if let Some(samples) = native_audio {
-        if let Err(e) = st.ensure_asr(&entry, mmproj_path.as_deref()).await {
-            if standalone {
-                return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
-            }
-            tracing::warn!(error = %e, "native ASR load failed, falling back to bridge");
-        } else {
-            let st_c = Arc::clone(&st);
-            let model_id = entry.id.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                let mut guard = st_c.asr.blocking_lock();
-                let Some((aid, eng)) = guard.as_mut() else {
-                    return Err("ASR engine unloaded".to_string());
-                };
-                if aid != &model_id {
-                    return Err("ASR model swapped".to_string());
-                }
-                let out = eng.transcribe(&samples, language.as_deref());
-                match out {
-                    Ok(text) => {
-                        st_c.governor.blocking_lock().touch(&model_id, Instant::now());
-                        Ok(text)
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        if e.is_device_lost() {
-                            // Dead device: drop the ASR engine so the next request reloads it.
-                            tracing::error!(model = %model_id, "GPU device lost in ASR; it reloads on the next request");
-                            *guard = None;
-                            st_c.governor.blocking_lock().set_state(
-                                &model_id,
-                                0,
-                                ocak_sysfs::ModelResidencyState::ColdCatalog,
-                                Instant::now(),
-                            );
-                        }
-                        Err(msg)
-                    }
-                }
-            })
-            .await;
-            match res {
-                Ok(Ok(t)) => return transcript_response(&t, &format),
-                // Nothing else can run these models.
-                Ok(Err(e)) if standalone => return oai_error(StatusCode::BAD_REQUEST, e),
-                Err(e) if standalone => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-                _ => {}
-            }
-        }
-    }
-    if standalone {
+    // loading (and evicting) a model.
+    let Some((range, ext_hint)) = uploaded_audio(&body) else {
         return oai_error(StatusCode::BAD_REQUEST, "no audio file in the request");
+    };
+    let audio_bytes = body[range].to_vec();
+    let samples = match tokio::task::spawn_blocking(move || {
+        ocak_engine::audio::decode::decode_audio_mono_16k_hinted(&audio_bytes, ext_hint.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(samples)) => samples,
+        Ok(Err(e)) => return oai_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = st.ensure_asr(&entry, mmproj_path.as_deref()).await {
+        return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
-    let ct = headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("multipart/form-data");
-    match st.ensure_bridge(&entry).await {
-        Ok(addr) => match ocak_federation::bridges::http_request(&addr, "POST", "/v1/audio/transcriptions", ct, &body).await {
-            Ok((code, b)) => {
-                // The bridge's reply is JSON (default) or plain text (response_format=text);
-                // say which instead of sending application/octet-stream.
-                let ct = if b.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{') {
-                    "application/json"
-                } else {
-                    "text/plain; charset=utf-8"
-                };
-                (
-                    StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
-                    [(axum::http::header::CONTENT_TYPE, ct)],
-                    b,
-                )
-                    .into_response()
+    let st_c = Arc::clone(&st);
+    let model_id = entry.id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut guard = st_c.asr.blocking_lock();
+        let Some((aid, eng)) = guard.as_mut() else {
+            return Err("ASR engine unloaded".to_string());
+        };
+        if aid != &model_id {
+            return Err("ASR model swapped".to_string());
+        }
+        let out = eng.transcribe(&samples, language.as_deref());
+        match out {
+            Ok(text) => {
+                st_c.governor.blocking_lock().touch(&model_id, Instant::now());
+                Ok(text)
             }
-            Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
-        },
-        Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+            Err(e) => {
+                let msg = e.to_string();
+                if e.is_device_lost() {
+                    // Dead device: drop the ASR engine so the next request reloads it.
+                    tracing::error!(model = %model_id, "GPU device lost in ASR; it reloads on the next request");
+                    *guard = None;
+                    st_c.governor
+                        .blocking_lock()
+                        .set_state(&model_id, 0, ocak_sysfs::ModelResidencyState::ColdCatalog, Instant::now());
+                }
+                Err(msg)
+            }
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok(t)) => transcript_response(&t, &format),
+        Ok(Err(e)) => oai_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 

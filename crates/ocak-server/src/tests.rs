@@ -2216,3 +2216,46 @@ async fn systemone_validates_request_before_model_loading() {
     assert_ne!(st, StatusCode::NOT_IMPLEMENTED, "{reply}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn transcription_rejects_missing_or_bad_audio_for_asr_decoder_models() {
+    let dir = std::env::temp_dir().join(format!("ocak-bad-audio-decoder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_arch(&dir.join("Qwen3-ASR-1.7B.gguf"), "qwen3vl");
+    tiny_gguf_arch(&dir.join("mmproj-audio.gguf"), "clip");
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    let boundary = "----ocak-bad-audio-decoder";
+    let send = |body: String| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/audio/transcriptions")
+                .header("host", "127.0.0.1")
+                .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+            (status, body)
+        }
+    };
+    let model_part = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nQwen3-ASR-1.7B\r\n");
+    let (status, body) = send(format!("{model_part}--{boundary}--\r\n")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("no audio file"), "{body}");
+    let bad_file = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"bad.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\nnot audio\r\n--{boundary}--\r\n"
+    );
+    let (status, body) = send(format!("{model_part}{bad_file}")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("unreadable audio"), "{body}");
+    assert!(!body.contains("cannot chat"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
