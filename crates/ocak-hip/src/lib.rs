@@ -1,6 +1,7 @@
 //! Dynamic `dlopen` AMD HIP runtime (`libamdhip64.so`) + `libhiprtc.so` JIT compiler.
 //! Builds cleanly with zero ROCm SDK installed; lights up automatically when ROCm is present.
 pub mod audit;
+pub mod blas;
 pub mod dense_ops;
 pub mod ffi;
 pub mod hybrid_ops;
@@ -2014,40 +2015,57 @@ mod tests {
         ctx.synchronize().ok();
         let stream = ctx.create_stream().unwrap();
         let kernels = HipKernels::compile(&ctx).unwrap();
+        let split_buf = ctx.alloc_buffer(2 * 1024 * 1024 * 4).unwrap();
         let shapes = [
             (2048usize, 512usize),
             (8192usize, 256usize),
             (512usize, 2048usize),
             (256usize, 8192usize),
-            (2048usize, 4096usize), // Q/O-ish
-            (2048usize, 512usize),  // K/V-ish
+            (2048usize, 4096usize),
             (4096usize, 2048usize),
         ];
         let batches = [64usize, 128, 256, 512, 1024, 2048];
-        for &ty in &[HipWType::F32, HipWType::F16, HipWType::BF16] {
-            for &(k, m) in &shapes {
-                for &batch in &batches {
-                    let elem_bytes = match ty {
-                        HipWType::F32 => 4usize,
-                        HipWType::F16 | HipWType::BF16 => 2usize,
-                        _ => 4usize,
-                    };
-                    let w_bytes = elem_bytes * k * m;
-                    let w: Vec<u8> = vec![0u8; w_bytes];
-                    let bw = ctx.buffer_from_slice(&w).unwrap();
-                    let x: Vec<f32> = (0..batch * k).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
-                    let bx = ctx.buffer_from_slice(&x).unwrap();
-                    let bxq = ctx.alloc_buffer(batch * k * 4).unwrap();
-                    let bxsc = ctx.alloc_buffer((batch * k / 32).max(1) * 4).unwrap();
-                    let by = ctx.alloc_buffer(batch * m * 4).unwrap();
-                    let run = || {
-                        kernels
-                            .qmm(ty, &stream, &bw, &bx, &bxq, &bxsc, &by, k as u32, m as u32, batch as u32)
-                            .unwrap();
-                    };
+        // Valid finite-ish weights/activations: use simple nonzero byte patterns.
+        for &(k, m) in &shapes {
+            for &batch in &batches {
+                let bx: Vec<f32> = (0..batch * k).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
+                let bx_buf = ctx.buffer_from_slice(&bx).unwrap();
+                let bxq = ctx.alloc_buffer((batch * k / 32).max(1) * 16).unwrap();
+                let bxsc = ctx.alloc_buffer((batch * k / 32).max(1) * 16).unwrap();
+                let by = ctx.alloc_buffer(batch * m * 4).unwrap();
+                // F32 weights.
+                let w32: Vec<f32> = (0..m * k).map(|i| ((i % 17) as f32 - 8.0) * 0.01 + 0.5).collect();
+                let bw32 = ctx.buffer_from_slice(&w32).unwrap();
+                // Non-split Ocak path.
+                let run_nonsplit = || {
+                    kernels
+                        .qmm(HipWType::F32, &stream, &bw32, &bx_buf, &bxq, &bxsc, &by, k as u32, m as u32, batch as u32)
+                        .unwrap();
+                };
+                // Split path (matches Qwen4 prefill for n >= 64).
+                let run_split = || {
+                    kernels
+                        .qmm_with_split_capped(
+                            HipWType::F32,
+                            &stream,
+                            &bw32,
+                            &bx_buf,
+                            &bxq,
+                            &bxsc,
+                            &by,
+                            Some(&split_buf),
+                            k as u32,
+                            m as u32,
+                            batch as u32,
+                            2,
+                        )
+                        .unwrap();
+                };
+                for (label, run) in [(0u8, &run_nonsplit as &dyn Fn()), (1u8, &run_split as &dyn Fn())] {
+                    let name = if label == 0 { "ocak_f32_nonsplit" } else { "ocak_f32_split" };
                     run();
                     stream.synchronize().unwrap();
-                    let n = 20usize;
+                    let n = 10usize;
                     let e0 = ctx.create_event(true).unwrap();
                     let e1 = ctx.create_event(true).unwrap();
                     e0.record(&stream).unwrap();
@@ -2058,13 +2076,144 @@ mod tests {
                     e1.synchronize().unwrap();
                     let ms = e1.elapsed_ms(&e0).unwrap();
                     eprintln!(
-                        "ocak qmm ty={:?} k={} m={} batch={}: {:.1} us/call",
-                        ty,
+                        "{} k={} m={} batch={}: {:.1} us/call",
+                        name,
                         k,
                         m,
                         batch,
                         ms * 1000.0 / n as f32
                     );
+                }
+                // rocBLAS in-process (FP32).
+                if let Ok(blas) = crate::blas::RocBlas::load() {
+                    if let Ok(handle) = blas.create_handle() {
+                        let _ = blas.set_stream(handle, stream.raw);
+                        let a_bytes = m * k * 4;
+                        let b_bytes = k * batch * 4;
+                        let c_bytes = m * batch * 4;
+                        let a_buf = ctx.alloc_buffer(a_bytes).unwrap();
+                        let b_buf = ctx.alloc_buffer(b_bytes).unwrap();
+                        let c_buf = ctx.alloc_buffer(c_bytes).unwrap();
+                        // Fill with finite values.
+                        let mut a: Vec<f32> = (0..m * k).map(|i| ((i % 17) as f32 - 8.0) * 0.01 + 0.5).collect();
+                        let mut b: Vec<f32> = (0..k * batch).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
+                        a_buf.upload(bytemuck::cast_slice(&a)).unwrap();
+                        b_buf.upload(bytemuck::cast_slice(&b)).unwrap();
+                        let alpha: f32 = 1.0;
+                        let beta: f32 = 0.0;
+                        let run_blas = || {
+                            let st = blas.gemm_ex(
+                                handle,
+                                crate::blas::ROCBLAS_OPERATION_TRANSPOSE,
+                                crate::blas::ROCBLAS_OPERATION_NONE,
+                                m as i32,
+                                batch as i32,
+                                k as i32,
+                                &alpha as *const f32 as *const _,
+                                a_buf.as_device_ptr(),
+                                crate::blas::ROCBLAS_DATATYPE_F32_R,
+                                k as i32,
+                                b_buf.as_device_ptr(),
+                                crate::blas::ROCBLAS_DATATYPE_F32_R,
+                                k as i32,
+                                &beta as *const f32 as *const _,
+                                c_buf.as_device_ptr(),
+                                crate::blas::ROCBLAS_DATATYPE_F32_R,
+                                m as i32,
+                                c_buf.as_device_ptr(),
+                                crate::blas::ROCBLAS_DATATYPE_F32_R,
+                                m as i32,
+                                crate::blas::ROCBLAS_DATATYPE_F32_R,
+                            );
+                            assert_eq!(st, 0, "rocblas status {}", st);
+                        };
+                        run_blas();
+                        stream.synchronize().unwrap();
+                        let n = 10usize;
+                        let e0 = ctx.create_event(true).unwrap();
+                        let e1 = ctx.create_event(true).unwrap();
+                        e0.record(&stream).unwrap();
+                        for _ in 0..n {
+                            run_blas();
+                        }
+                        e1.record(&stream).unwrap();
+                        e1.synchronize().unwrap();
+                        let ms = e1.elapsed_ms(&e0).unwrap();
+                        eprintln!(
+                            "rocblas_f32 k={} m={} batch={}: {:.1} us/call",
+                            k,
+                            m,
+                            batch,
+                            ms * 1000.0 / n as f32
+                        );
+                        // FP16 rocBLAS: use byte-filled 1.0 half weights/activations.
+                        let a16_bytes = m * k * 2;
+                        let b16_bytes = k * batch * 2;
+                        let c16_bytes = m * batch * 2;
+                        let a16_buf = ctx.alloc_buffer(a16_bytes).unwrap();
+                        let b16_buf = ctx.alloc_buffer(b16_bytes).unwrap();
+                        let c16_buf = ctx.alloc_buffer(c16_bytes).unwrap();
+                        // Fill with 1.0 in FP16 (0x3C00).
+                        let mut a16 = vec![0u8; a16_bytes];
+                        let mut b16 = vec![0u8; b16_bytes];
+                        for i in (0..a16_bytes).step_by(2) {
+                            a16[i] = 0x00;
+                            a16[i + 1] = 0x3C;
+                        }
+                        for i in (0..b16_bytes).step_by(2) {
+                            b16[i] = 0x00;
+                            b16[i + 1] = 0x3C;
+                        }
+                        a16_buf.upload(&a16).unwrap();
+                        b16_buf.upload(&b16).unwrap();
+                        let alpha16: u16 = 0x3C00;
+                        let beta16: u16 = 0x0000;
+                        let run_blas16 = || {
+                            let st = blas.gemm_ex(
+                                handle,
+                                crate::blas::ROCBLAS_OPERATION_TRANSPOSE,
+                                crate::blas::ROCBLAS_OPERATION_NONE,
+                                m as i32,
+                                batch as i32,
+                                k as i32,
+                                &alpha16 as *const u16 as *const _,
+                                a16_buf.as_device_ptr(),
+                                crate::blas::ROCBLAS_DATATYPE_F16_R,
+                                k as i32,
+                                b16_buf.as_device_ptr(),
+                                crate::blas::ROCBLAS_DATATYPE_F16_R,
+                                k as i32,
+                                &beta16 as *const u16 as *const _,
+                                c16_buf.as_device_ptr(),
+                                crate::blas::ROCBLAS_DATATYPE_F16_R,
+                                m as i32,
+                                c16_buf.as_device_ptr(),
+                                crate::blas::ROCBLAS_DATATYPE_F16_R,
+                                m as i32,
+                                crate::blas::ROCBLAS_DATATYPE_F16_R,
+                            );
+                            assert_eq!(st, 0, "rocblas f16 status {}", st);
+                        };
+                        run_blas16();
+                        stream.synchronize().unwrap();
+                        let e0 = ctx.create_event(true).unwrap();
+                        let e1 = ctx.create_event(true).unwrap();
+                        e0.record(&stream).unwrap();
+                        for _ in 0..n {
+                            run_blas16();
+                        }
+                        e1.record(&stream).unwrap();
+                        e1.synchronize().unwrap();
+                        let ms = e1.elapsed_ms(&e0).unwrap();
+                        eprintln!(
+                            "rocblas_f16 k={} m={} batch={}: {:.1} us/call",
+                            k,
+                            m,
+                            batch,
+                            ms * 1000.0 / n as f32
+                        );
+                        blas.destroy_handle(handle);
+                    }
                 }
             }
         }
