@@ -651,7 +651,7 @@ fn file_sha256(path: &Path) -> Option<String> {
         }
         h.update(&buf[..n]);
     }
-    Some(format!("{:x}", h.finalize()))
+    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Downloads one file to `<dest>.part` (resuming a partial one), checks size and SHA-256, renames it into place.
@@ -796,7 +796,7 @@ fn fetch(job: &Job, f: &JobFile, base: u64) -> Result<(), String> {
     }
     *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Verifying;
     if let Some(want) = &f.sha256 {
-        let got = format!("{:x}", hasher.finalize());
+        let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
         if &got != want {
             let _ = std::fs::remove_file(&part);
             return Err(format!("{}: checksum mismatch, the file was discarded", f.name));

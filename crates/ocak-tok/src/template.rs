@@ -659,10 +659,15 @@ impl JinjaTemplate {
         let source = &*strip_generation_tags(source);
         let mut env = minijinja::Environment::new();
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        env.set_trim_blocks(true);
+        env.set_syntax(
+            minijinja::syntax::SyntaxConfig::builder()
+                .trim_blocks(true)
+                .lstrip_blocks(true)
+                .build()
+                .map_err(|e| e.to_string())?,
+        );
         // Chat templates come from untrusted GGUF metadata: bound their execution.
         env.set_fuel(Some(5_000_000));
-        env.set_lstrip_blocks(true);
         env.add_function("raise_exception", |msg: String| -> Result<String, minijinja::Error> {
             Err(minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, msg))
         });
@@ -729,7 +734,7 @@ impl JinjaTemplate {
     /// The template with the members of `values` as its variables, for prompts that are no chat.
     pub fn render_values(&self, values: &serde_json::Value) -> Result<String, String> {
         let tpl = self.env.get_template("chat").map_err(|e| e.to_string())?;
-        on_deep_stack(|| tpl.render(values).map_err(|e| format!("{e:#}")))
+        on_deep_stack(|| tpl.render(minijinja::value::Serde(values)).map_err(|e| format!("{e:#}")))
     }
 
     /// Whether the model reasons when a request does not say.
@@ -794,13 +799,13 @@ impl JinjaTemplate {
                 if let Some(n) = &m.tool_name {
                     o.insert("name".into(), sanitize_content("tool", n).into());
                 }
-                minijinja::Value::from_serialize(serde_json::Value::Object(o))
+                minijinja::Value::from(minijinja::value::Serde(serde_json::Value::Object(o)))
             })
             .collect();
         let tools_val = if tools.is_empty() {
             minijinja::Value::from(())
         } else {
-            minijinja::Value::from_serialize(&tools)
+            minijinja::Value::from(minijinja::value::Serde(&tools))
         };
         let tpl = self.env.get_template("chat").map_err(|e| e.to_string())?;
         let base = minijinja::context! {
@@ -1416,7 +1421,11 @@ mod jinja_tests {
             ),
         ] {
             let t = JinjaTemplate::new(&format!("{{{{ x | tojson({args}) }}}}"), "", "").unwrap();
-            let got = t.env.get_template("chat").unwrap().render(minijinja::context! { x => x });
+            let got = t
+                .env
+                .get_template("chat")
+                .unwrap()
+                .render(minijinja::context! { x => minijinja::value::Serde(&x) });
             assert_eq!(got.unwrap(), want, "{args}");
         }
         let t = JinjaTemplate::new("{{ 1 | tojson(separators=(',',)) }}", "", "").unwrap();
@@ -1429,7 +1438,9 @@ mod jinja_tests {
         let env = &t.env;
         let tmpl = env.get_template("chat").unwrap();
         let x = serde_json::json!({"a": "it's <b> & \"q\" \u{e9}\n", "n": [1, 2.5, true, null], "o": {}});
-        let out = tmpl.render(minijinja::context! { x => x, e => serde_json::json!([]) }).unwrap();
+        let out = tmpl
+            .render(minijinja::context! { x => minijinja::value::Serde(&x), e => minijinja::value::Serde(serde_json::json!([])) })
+            .unwrap();
         let parts: Vec<&str> = out.split('|').collect();
         assert_eq!(
             parts[0],

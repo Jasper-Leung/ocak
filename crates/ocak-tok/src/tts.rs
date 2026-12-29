@@ -668,7 +668,7 @@ impl Object for List {
         Enumerator::Seq(self.items().len())
     }
 
-    fn call_method(self: &Arc<Self>, _: &minijinja::State, name: &str, args: &[Value]) -> Result<Value, Error> {
+    fn call_method(self: &Arc<Self>, _: &mut minijinja::State<'_, '_>, name: &str, args: &[Value]) -> Result<Value, Error> {
         match (name, args) {
             ("append", [v]) => {
                 self.items().push(v.clone());
@@ -720,8 +720,13 @@ impl TtsTemplate {
     pub fn new(source: &str, dicts: HashMap<String, TtsDict>) -> Result<Self, String> {
         let mut env = minijinja::Environment::new();
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        env.set_trim_blocks(true);
-        env.set_lstrip_blocks(true);
+        env.set_syntax(
+            minijinja::syntax::SyntaxConfig::builder()
+                .trim_blocks(true)
+                .lstrip_blocks(true)
+                .build()
+                .map_err(|e| e.to_string())?,
+        );
         env.set_recursion_limit(200);
         let patterns = Arc::new(Patterns::default());
         let p = Arc::clone(&patterns);
@@ -737,7 +742,7 @@ impl TtsTemplate {
                 return Ok(Value::from(()));
             };
             let v: serde_json::Value = serde_json::from_str(doc).map_err(|e| bad(format!("tts_dict: {e}")))?;
-            Ok(Value::from_serialize(v))
+            Ok(Value::from(minijinja::value::Serde(v)))
         });
         // minijinja's own `sum` has no `attribute`.
         env.add_filter(
