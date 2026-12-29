@@ -1,6 +1,6 @@
 //! Optional in-process rocBLAS FFI for benchmarking/comparison.
 //! Loaded dynamically from `librocblas.so*`; no build-time ROCm dependency.
-use libloading::{Library, Symbol};
+use libloading::Library;
 use std::ffi::c_void;
 
 pub const ROCBLAS_STATUS_SUCCESS: i32 = 0;
@@ -15,30 +15,30 @@ type CreateHandleFn = unsafe extern "C" fn(*mut *mut c_void) -> i32;
 type DestroyHandleFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type SetStreamFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 type GemmExFn = unsafe extern "C" fn(
-    *mut c_void, // handle
-    i32,         // transA
-    i32,         // transB
-    i32,         // m
-    i32,         // n
-    i32,         // k
+    *mut c_void,   // handle
+    i32,           // transA
+    i32,           // transB
+    i32,           // m
+    i32,           // n
+    i32,           // k
     *const c_void, // alpha
     *const c_void, // a
-    i32,          // a_type
-    i32,          // lda
+    i32,           // a_type
+    i32,           // lda
     *const c_void, // b
-    i32,          // b_type
-    i32,          // ldb
+    i32,           // b_type
+    i32,           // ldb
     *const c_void, // beta
     *const c_void, // c
-    i32,          // c_type
-    i32,          // ldc
-    *mut c_void,  // d
-    i32,          // d_type
-    i32,          // ldd
-    i32,          // compute_type
-    i32,          // algo
-    i32,          // solution_index
-    u32,          // flags
+    i32,           // c_type
+    i32,           // ldc
+    *mut c_void,   // d
+    i32,           // d_type
+    i32,           // ldd
+    i32,           // compute_type
+    i32,           // algo
+    i32,           // solution_index
+    u32,           // flags
 ) -> i32;
 
 pub struct RocBlas {
@@ -51,10 +51,8 @@ pub struct RocBlas {
 
 impl RocBlas {
     pub fn load() -> Result<Self, String> {
-        let lib = unsafe {
-            Library::new("librocblas.so.5").or_else(|_| Library::new("librocblas.so"))
-        }
-        .map_err(|e| format!("librocblas load failed: {e}"))?;
+        let lib = unsafe { Library::new("librocblas.so.5").or_else(|_| Library::new("librocblas.so")) }
+            .map_err(|e| format!("librocblas load failed: {e}"))?;
         unsafe {
             let create_handle = *lib
                 .get::<CreateHandleFn>(b"rocblas_create_handle")
@@ -88,12 +86,14 @@ impl RocBlas {
         }
     }
 
-    pub fn set_stream(&self, handle: *mut c_void, stream: *mut c_void) -> i32 {
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn set_stream(&self, handle: *mut c_void, stream: *mut c_void) -> i32 {
         unsafe { (self.set_stream)(handle, stream) }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn gemm_ex(
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn gemm_ex(
         &self,
         handle: *mut c_void,
         transa: i32,
@@ -147,7 +147,8 @@ impl RocBlas {
         }
     }
 
-    pub fn destroy_handle(&self, handle: *mut c_void) {
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn destroy_handle(&self, handle: *mut c_void) {
         unsafe {
             let _ = (self.destroy_handle)(handle);
         }

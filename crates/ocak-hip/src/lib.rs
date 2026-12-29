@@ -2039,7 +2039,18 @@ mod tests {
                 // Non-split Ocak path.
                 let run_nonsplit = || {
                     kernels
-                        .qmm(HipWType::F32, &stream, &bw32, &bx_buf, &bxq, &bxsc, &by, k as u32, m as u32, batch as u32)
+                        .qmm(
+                            HipWType::F32,
+                            &stream,
+                            &bw32,
+                            &bx_buf,
+                            &bxq,
+                            &bxsc,
+                            &by,
+                            k as u32,
+                            m as u32,
+                            batch as u32,
+                        )
                         .unwrap();
                 };
                 // Split path (matches Qwen4 prefill for n >= 64).
@@ -2075,19 +2086,12 @@ mod tests {
                     e1.record(&stream).unwrap();
                     e1.synchronize().unwrap();
                     let ms = e1.elapsed_ms(&e0).unwrap();
-                    eprintln!(
-                        "{} k={} m={} batch={}: {:.1} us/call",
-                        name,
-                        k,
-                        m,
-                        batch,
-                        ms * 1000.0 / n as f32
-                    );
+                    eprintln!("{} k={} m={} batch={}: {:.1} us/call", name, k, m, batch, ms * 1000.0 / n as f32);
                 }
                 // rocBLAS in-process (FP32).
                 if let Ok(blas) = crate::blas::RocBlas::load() {
                     if let Ok(handle) = blas.create_handle() {
-                        let _ = blas.set_stream(handle, stream.raw);
+                        let _ = unsafe { blas.set_stream(handle, stream.raw) };
                         let a_bytes = m * k * 4;
                         let b_bytes = k * batch * 4;
                         let c_bytes = m * batch * 4;
@@ -2095,36 +2099,38 @@ mod tests {
                         let b_buf = ctx.alloc_buffer(b_bytes).unwrap();
                         let c_buf = ctx.alloc_buffer(c_bytes).unwrap();
                         // Fill with finite values.
-                        let mut a: Vec<f32> = (0..m * k).map(|i| ((i % 17) as f32 - 8.0) * 0.01 + 0.5).collect();
-                        let mut b: Vec<f32> = (0..k * batch).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
+                        let a: Vec<f32> = (0..m * k).map(|i| ((i % 17) as f32 - 8.0) * 0.01 + 0.5).collect();
+                        let b: Vec<f32> = (0..k * batch).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
                         a_buf.upload(bytemuck::cast_slice(&a)).unwrap();
                         b_buf.upload(bytemuck::cast_slice(&b)).unwrap();
                         let alpha: f32 = 1.0;
                         let beta: f32 = 0.0;
                         let run_blas = || {
-                            let st = blas.gemm_ex(
-                                handle,
-                                crate::blas::ROCBLAS_OPERATION_TRANSPOSE,
-                                crate::blas::ROCBLAS_OPERATION_NONE,
-                                m as i32,
-                                batch as i32,
-                                k as i32,
-                                &alpha as *const f32 as *const _,
-                                a_buf.as_device_ptr(),
-                                crate::blas::ROCBLAS_DATATYPE_F32_R,
-                                k as i32,
-                                b_buf.as_device_ptr(),
-                                crate::blas::ROCBLAS_DATATYPE_F32_R,
-                                k as i32,
-                                &beta as *const f32 as *const _,
-                                c_buf.as_device_ptr(),
-                                crate::blas::ROCBLAS_DATATYPE_F32_R,
-                                m as i32,
-                                c_buf.as_device_ptr(),
-                                crate::blas::ROCBLAS_DATATYPE_F32_R,
-                                m as i32,
-                                crate::blas::ROCBLAS_DATATYPE_F32_R,
-                            );
+                            let st = unsafe {
+                                blas.gemm_ex(
+                                    handle,
+                                    crate::blas::ROCBLAS_OPERATION_TRANSPOSE,
+                                    crate::blas::ROCBLAS_OPERATION_NONE,
+                                    m as i32,
+                                    batch as i32,
+                                    k as i32,
+                                    &alpha as *const f32 as *const _,
+                                    a_buf.as_device_ptr(),
+                                    crate::blas::ROCBLAS_DATATYPE_F32_R,
+                                    k as i32,
+                                    b_buf.as_device_ptr(),
+                                    crate::blas::ROCBLAS_DATATYPE_F32_R,
+                                    k as i32,
+                                    &beta as *const f32 as *const _,
+                                    c_buf.as_device_ptr(),
+                                    crate::blas::ROCBLAS_DATATYPE_F32_R,
+                                    m as i32,
+                                    c_buf.as_device_ptr(),
+                                    crate::blas::ROCBLAS_DATATYPE_F32_R,
+                                    m as i32,
+                                    crate::blas::ROCBLAS_DATATYPE_F32_R,
+                                )
+                            };
                             assert_eq!(st, 0, "rocblas status {}", st);
                         };
                         run_blas();
@@ -2139,13 +2145,7 @@ mod tests {
                         e1.record(&stream).unwrap();
                         e1.synchronize().unwrap();
                         let ms = e1.elapsed_ms(&e0).unwrap();
-                        eprintln!(
-                            "rocblas_f32 k={} m={} batch={}: {:.1} us/call",
-                            k,
-                            m,
-                            batch,
-                            ms * 1000.0 / n as f32
-                        );
+                        eprintln!("rocblas_f32 k={} m={} batch={}: {:.1} us/call", k, m, batch, ms * 1000.0 / n as f32);
                         // FP16 rocBLAS: use byte-filled 1.0 half weights/activations.
                         let a16_bytes = m * k * 2;
                         let b16_bytes = k * batch * 2;
@@ -2169,29 +2169,31 @@ mod tests {
                         let alpha16: u16 = 0x3C00;
                         let beta16: u16 = 0x0000;
                         let run_blas16 = || {
-                            let st = blas.gemm_ex(
-                                handle,
-                                crate::blas::ROCBLAS_OPERATION_TRANSPOSE,
-                                crate::blas::ROCBLAS_OPERATION_NONE,
-                                m as i32,
-                                batch as i32,
-                                k as i32,
-                                &alpha16 as *const u16 as *const _,
-                                a16_buf.as_device_ptr(),
-                                crate::blas::ROCBLAS_DATATYPE_F16_R,
-                                k as i32,
-                                b16_buf.as_device_ptr(),
-                                crate::blas::ROCBLAS_DATATYPE_F16_R,
-                                k as i32,
-                                &beta16 as *const u16 as *const _,
-                                c16_buf.as_device_ptr(),
-                                crate::blas::ROCBLAS_DATATYPE_F16_R,
-                                m as i32,
-                                c16_buf.as_device_ptr(),
-                                crate::blas::ROCBLAS_DATATYPE_F16_R,
-                                m as i32,
-                                crate::blas::ROCBLAS_DATATYPE_F16_R,
-                            );
+                            let st = unsafe {
+                                blas.gemm_ex(
+                                    handle,
+                                    crate::blas::ROCBLAS_OPERATION_TRANSPOSE,
+                                    crate::blas::ROCBLAS_OPERATION_NONE,
+                                    m as i32,
+                                    batch as i32,
+                                    k as i32,
+                                    &alpha16 as *const u16 as *const _,
+                                    a16_buf.as_device_ptr(),
+                                    crate::blas::ROCBLAS_DATATYPE_F16_R,
+                                    k as i32,
+                                    b16_buf.as_device_ptr(),
+                                    crate::blas::ROCBLAS_DATATYPE_F16_R,
+                                    k as i32,
+                                    &beta16 as *const u16 as *const _,
+                                    c16_buf.as_device_ptr(),
+                                    crate::blas::ROCBLAS_DATATYPE_F16_R,
+                                    m as i32,
+                                    c16_buf.as_device_ptr(),
+                                    crate::blas::ROCBLAS_DATATYPE_F16_R,
+                                    m as i32,
+                                    crate::blas::ROCBLAS_DATATYPE_F16_R,
+                                )
+                            };
                             assert_eq!(st, 0, "rocblas f16 status {}", st);
                         };
                         run_blas16();
@@ -2205,14 +2207,8 @@ mod tests {
                         e1.record(&stream).unwrap();
                         e1.synchronize().unwrap();
                         let ms = e1.elapsed_ms(&e0).unwrap();
-                        eprintln!(
-                            "rocblas_f16 k={} m={} batch={}: {:.1} us/call",
-                            k,
-                            m,
-                            batch,
-                            ms * 1000.0 / n as f32
-                        );
-                        blas.destroy_handle(handle);
+                        eprintln!("rocblas_f16 k={} m={} batch={}: {:.1} us/call", k, m, batch, ms * 1000.0 / n as f32);
+                        unsafe { blas.destroy_handle(handle) };
                     }
                 }
             }
