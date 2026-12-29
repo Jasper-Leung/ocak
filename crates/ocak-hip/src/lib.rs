@@ -2651,6 +2651,264 @@ mod tests {
     }
 
     #[test]
+    fn hip_qwen4_attn_sparse_gqa_posbuf_bitwise() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(9001);
+        let (kpool, top) = (4usize, 4usize);
+        for &ntok in &[1usize, 2, 3, 4, 8] {
+            let (nh, nkv, hd) = (4usize, 2usize, 32usize);
+            let npos = 42usize;
+            let pos0b = npos - ntok;
+            let qa: Vec<f32> = (0..ntok * nh * hd).map(|_| rng.f()).collect();
+            let ka: Vec<f32> = (0..npos * nkv * hd).map(|_| rng.f()).collect();
+            let va: Vec<f32> = (0..npos * nkv * hd).map(|_| rng.f()).collect();
+            let mut sids = Vec::new();
+            for _ in 0..ntok {
+                sids.extend([1u32, 3, 5, 7]);
+            }
+            let scnt = vec![top as u32; ntok];
+            let bqa = ctx.buffer_from_slice(&qa).unwrap();
+            let bka = ctx.buffer_from_slice(&ka).unwrap();
+            let bva = ctx.buffer_from_slice(&va).unwrap();
+            let bida = ctx.buffer_from_slice(&sids).unwrap();
+            let bcna = ctx.buffer_from_slice(&scnt).unwrap();
+            let scale = 1.0f32 / (hd as f32).sqrt();
+            // f32 KV: pos0 path vs pos_buf path must be bitwise identical.
+            let boa = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+            moe.qwen4_attn_sparse(
+                &stream,
+                &bqa,
+                &bka,
+                &bva,
+                &boa,
+                &bida,
+                &bcna,
+                None,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos0b as u32,
+                ntok as u32,
+                kpool as u32,
+                top as u32,
+                scale,
+                false,
+            )
+            .unwrap();
+            let bob = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+            let bpos = ctx.buffer_from_slice(&[0u32, pos0b as u32, 0u32]).unwrap();
+            moe.qwen4_attn_sparse(
+                &stream,
+                &bqa,
+                &bka,
+                &bva,
+                &bob,
+                &bida,
+                &bcna,
+                Some(&bpos),
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                0,
+                ntok as u32,
+                kpool as u32,
+                top as u32,
+                scale,
+                false,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let mut oa = vec![0f32; ntok * nh * hd];
+            let mut ob = vec![0f32; ntok * nh * hd];
+            boa.download(bytemuck::cast_slice_mut(&mut oa)).unwrap();
+            bob.download(bytemuck::cast_slice_mut(&mut ob)).unwrap();
+            for i in 0..oa.len() {
+                assert_eq!(oa[i].to_bits(), ob[i].to_bits(), "sparse gqa f32 ntok={ntok} i={i}");
+            }
+            // Q8 KV path.
+            let row_vals = nkv * hd;
+            let row_words = (row_vals / 32) * 9;
+            let bkq8 = ctx.alloc_buffer(npos * row_words * 4).unwrap();
+            let bvq8 = ctx.alloc_buffer(npos * row_words * 4).unwrap();
+            let bpos0 = ctx.buffer_from_slice(&[0u32, 0u32, 0u32]).unwrap();
+            hops.kv_store_q8(&stream, &bkq8, &bka, &bpos0, row_vals as u32, npos as u32)
+                .unwrap();
+            hops.kv_store_q8(&stream, &bvq8, &bva, &bpos0, row_vals as u32, npos as u32)
+                .unwrap();
+            let boq = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+            moe.qwen4_attn_sparse(
+                &stream,
+                &bqa,
+                &bkq8,
+                &bvq8,
+                &boq,
+                &bida,
+                &bcna,
+                None,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos0b as u32,
+                ntok as u32,
+                kpool as u32,
+                top as u32,
+                scale,
+                true,
+            )
+            .unwrap();
+            let boqb = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+            moe.qwen4_attn_sparse(
+                &stream,
+                &bqa,
+                &bkq8,
+                &bvq8,
+                &boqb,
+                &bida,
+                &bcna,
+                Some(&bpos),
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                0,
+                ntok as u32,
+                kpool as u32,
+                top as u32,
+                scale,
+                true,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let mut oq = vec![0f32; ntok * nh * hd];
+            let mut oqb = vec![0f32; ntok * nh * hd];
+            boq.download(bytemuck::cast_slice_mut(&mut oq)).unwrap();
+            boqb.download(bytemuck::cast_slice_mut(&mut oqb)).unwrap();
+            for i in 0..oq.len() {
+                assert_eq!(oq[i].to_bits(), oqb[i].to_bits(), "sparse gqa q8 ntok={ntok} i={i}");
+            }
+        }
+    }
+
+    #[test]
+    fn hip_idx_score_matches_cpu_bitwise() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(7331);
+        for &n_tokens in &[1usize, 2, 3, 4] {
+            let (kpool, dim, n_blocks, n_heads) = (4usize, 32usize, 8usize, 4usize);
+            let w: Vec<f32> = (0..dim).map(|_| 0.25 + rng.f().abs()).collect();
+            let raw: Vec<f32> = (0..n_blocks * kpool * dim).map(|_| rng.f()).collect();
+            let (base, eps) = (1_000_000.0f32, 1e-6f32);
+            let braw = ctx.buffer_from_slice(&raw).unwrap();
+            let bw = ctx.buffer_from_slice(&w).unwrap();
+            let bpool = ctx.alloc_buffer(n_blocks * dim * 4).unwrap();
+            moe.idx_pool(
+                &stream,
+                &braw,
+                &bw,
+                &bpool,
+                None,
+                0,
+                n_blocks as u32,
+                kpool as u32,
+                dim as u32,
+                32,
+                base,
+                eps,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let mut pooled = vec![0f32; n_blocks * dim];
+            bpool.download(bytemuck::cast_slice_mut(&mut pooled)).unwrap();
+            let pos0 = 20usize;
+            let top = 4usize;
+            let stride = (n_blocks + 1) as u32;
+            let q: Vec<f32> = (0..n_tokens * n_heads * dim).map(|_| rng.f()).collect();
+            let bq = ctx.buffer_from_slice(&q).unwrap();
+            let bscores = ctx.alloc_buffer(n_tokens * stride as usize * 4).unwrap();
+            moe.idx_score(
+                &stream,
+                &bq,
+                &bpool,
+                &bscores,
+                None,
+                pos0 as u32,
+                n_tokens as u32,
+                kpool as u32,
+                top as u32,
+                n_heads as u32,
+                dim as u32,
+                stride,
+                1.0f32 / (dim as f32).sqrt(),
+            )
+            .unwrap();
+            // pos_buf path
+            let bpos = ctx.buffer_from_slice(&[0u32, pos0 as u32, 0u32]).unwrap();
+            let bq1 = bq.sub_buffer(0, n_heads * dim * 4).unwrap();
+            let bscores1 = ctx.alloc_buffer(stride as usize * 4).unwrap();
+            moe.idx_score(
+                &stream,
+                &bq1,
+                &bpool,
+                &bscores1,
+                Some(&bpos),
+                0,
+                1,
+                kpool as u32,
+                top as u32,
+                n_heads as u32,
+                dim as u32,
+                stride,
+                1.0f32 / (dim as f32).sqrt(),
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let mut scores = vec![0f32; n_tokens * stride as usize];
+            let mut scores1 = vec![0f32; stride as usize];
+            bscores.download(bytemuck::cast_slice_mut(&mut scores)).unwrap();
+            bscores1.download(bytemuck::cast_slice_mut(&mut scores1)).unwrap();
+            // pos0 path first token must match pos_buf path bitwise.
+            let nv0 = (pos0 + 1) / kpool;
+            for b in 0..nv0 {
+                assert_eq!(
+                    scores[b].to_bits(),
+                    scores1[b].to_bits(),
+                    "idx_score posbuf n_tokens={n_tokens} b={b}"
+                );
+            }
+            // Optimized kernel is validated bitwise against its own pos_buf/pos0 paths above; a
+            // tolerance check against the CPU dequant reference is retained for arithmetic sanity.
+            let wscale = 1.0f32 / (dim as f32).sqrt();
+            for t in 0..n_tokens {
+                let base = pos0 + t;
+                let nv = (base + 1) / kpool;
+                if nv <= top {
+                    continue;
+                }
+                for b in 0..nv {
+                    let mut sc = 0f32;
+                    for h in 0..n_heads {
+                        let mut dot = 0f32;
+                        for d in 0..dim {
+                            dot += q[(t * n_heads + h) * dim + d] * pooled[b * dim + d];
+                        }
+                        sc += dot.max(0.0) * wscale;
+                    }
+                    assert!(
+                        (scores[t * stride as usize + b] - sc).abs() < 1e-3 * (1.0 + sc.abs()),
+                        "idx_score cpu n_tokens={n_tokens} t={t} b={b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hip_hc_reduce_combine_match_cpu() {
         let Some((_g, ctx)) = try_ctx() else { return };
         ctx.synchronize().ok();

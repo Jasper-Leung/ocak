@@ -4124,6 +4124,8 @@ void idx_pool_posrows_f32(
 }
 
 // score[t][b] = sum_h max(q[t,h] . pooled[b], 0) * wscale. One 256-thread block per token.
+// Each pooled key value is loaded once and feeds all indexer heads in the same d order; the
+// per-head dot sums and the outer head accumulation keep their original order.
 extern "C" __global__ __launch_bounds__(256)
 void idx_score_f32(
     const float* __restrict__ idx_q,
@@ -4144,13 +4146,20 @@ void idx_score_f32(
     u32 nv = (base + 1u) / kpool;
     if (nv <= top) return;
     for (u32 b = tid; b < nv; b += 256u) {
+        float dots[16];
+        #pragma unroll
+        for (u32 h = 0u; h < 16u; h++) dots[h] = 0.0f;
+        const float* kp = pooled + (u64)b * dim;
+        for (u32 d = 0u; d < dim; d++) {
+            float pv = kp[d];
+            for (u32 h = 0u; h < n_heads; h++) {
+                const float* qp = idx_q + ((u64)t * n_heads + h) * dim;
+                dots[h] += qp[d] * pv;
+            }
+        }
         float sc = 0.0f;
         for (u32 h = 0u; h < n_heads; h++) {
-            const float* qp = idx_q + ((u64)t * n_heads + h) * dim;
-            const float* kp = pooled + (u64)b * dim;
-            float dot = 0.0f;
-            for (u32 d = 0u; d < dim; d++) dot += qp[d] * kp[d];
-            sc += fmaxf(dot, 0.0f) * wscale;
+            sc += fmaxf(dots[h], 0.0f) * wscale;
         }
         scores[(u64)t * stride + b] = sc;
     }
@@ -4270,6 +4279,8 @@ __device__ __forceinline__ float moe_kv_q8_load_warp(const u32* __restrict__ kv,
     return (float)q * scale;
 }
 
+#define Q4_SPARSE_GQA_G 8u
+
 extern "C" __global__ __launch_bounds__(256)
 void qwen4_attn_sparse_f32(
     const float* __restrict__ q,
@@ -4292,8 +4303,9 @@ void qwen4_attn_sparse_f32(
     __shared__ float sm_m[8];
     __shared__ float sm_l[8];
     __shared__ float sm_acc[8][256];
-    u32 h = blockIdx.x;
+    u32 kvh = blockIdx.x;
     u32 t = blockIdx.y;
+    u32 gbase = blockIdx.z * Q4_SPARSE_GQA_G;
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
     u32 base = (pos_buf ? pos_buf[1] : pos0) + t;
@@ -4302,22 +4314,39 @@ void qwen4_attn_sparse_f32(
     u32 n_tail = (base + 1u) % kpool;
     u32 n_pos = nsel + n_tail;
     u32 group = n_heads / n_kv;
-    u32 kvh = h / group;
-    const float* qp = q + ((u64)t * n_heads + h) * hd;
-    float qv[8];
+    u32 head_lo = kvh * group + gbase;
+    u32 head_hi = min(head_lo + Q4_SPARSE_GQA_G, (kvh + 1u) * group);
+    // Per-query-head scaled Q vectors. Inactive heads are zeroed and skipped.
+    float qv[Q4_SPARSE_GQA_G][8];
     #pragma unroll
-    for (u32 j = 0u; j < 8u; j++) {
-        u32 d = lane + 32u * j;
-        qv[j] = (d < hd) ? qp[d] * scale : 0.0f;
+    for (u32 g = 0u; g < Q4_SPARSE_GQA_G; g++) {
+        u32 h = head_lo + g;
+        if (h < head_hi) {
+            const float* qp = q + ((u64)t * n_heads + h) * hd;
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; j++) {
+                u32 d = lane + 32u * j;
+                qv[g][j] = (d < hd) ? qp[d] * scale : 0.0f;
+            }
+        } else {
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; j++) qv[g][j] = 0.0f;
+        }
     }
     u32 per = (n_pos + 7u) / 8u;
     u32 lo = warp * per;
     u32 hi = min(n_pos, lo + per);
-    float m = -3.402823466e38f;
-    float l = 0.0f;
-    float acc[8];
+    // One independent online-softmax state per query head in this group.
+    float m[Q4_SPARSE_GQA_G];
+    float l[Q4_SPARSE_GQA_G];
+    float acc[Q4_SPARSE_GQA_G][8];
     #pragma unroll
-    for (u32 j = 0u; j < 8u; j++) acc[j] = 0.0f;
+    for (u32 g = 0u; g < Q4_SPARSE_GQA_G; g++) {
+        m[g] = -3.402823466e38f;
+        l[g] = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) acc[g][j] = 0.0f;
+    }
     for (u32 i = lo; i < hi; i++) {
         u32 p = (i < nsel)
             ? (ids[(u64)t * top + i / kpool] * kpool + (i % kpool))
@@ -4325,54 +4354,78 @@ void qwen4_attn_sparse_f32(
         u64 qbase = (u64)p * (u64)(n_kv * hd / 32u) * 9u;
         u32 d0 = kvh * hd;
         const float* kp = kvk + ((u64)p * n_kv + kvh) * hd;
-        float part = 0.0f;
-        #pragma unroll
-        for (u32 j = 0u; j < 8u; j++) {
-            u32 d = lane + 32u * j;
-            float kv = (kv_q8 != 0u) ? moe_kv_q8_load_warp((const u32*)kvk, qbase, (d0 >> 5u) + j, lane) : ((d < hd) ? kp[d] : 0.0f);
-            if (d < hd) part = __fmaf_rn(qv[j], kv, part);
-        }
-        float s = wave32_sum_f32(part);
-        float m_new = fmaxf(m, s);
-        float alpha = __expf(m - m_new);
-        float pe = __expf(s - m_new);
-        l = l * alpha + pe;
         const float* vp = kvv + ((u64)p * n_kv + kvh) * hd;
+        // Load this KV row once, then apply it to every query head in the group.
+        float kvals[8];
+        float vvals[8];
         #pragma unroll
         for (u32 j = 0u; j < 8u; j++) {
             u32 d = lane + 32u * j;
-            float vv = (kv_q8 != 0u) ? moe_kv_q8_load_warp((const u32*)kvv, qbase, (d0 >> 5u) + j, lane) : ((d < hd) ? vp[d] : 0.0f);
-            if (d < hd) acc[j] = __fmaf_rn(acc[j], alpha, pe * vv);
+            if (kv_q8 != 0u) {
+                kvals[j] = (d < hd) ? moe_kv_q8_load_warp((const u32*)kvk, qbase, (d0 >> 5u) + j, lane) : 0.0f;
+                vvals[j] = (d < hd) ? moe_kv_q8_load_warp((const u32*)kvv, qbase, (d0 >> 5u) + j, lane) : 0.0f;
+            } else {
+                kvals[j] = (d < hd) ? kp[d] : 0.0f;
+                vvals[j] = (d < hd) ? vp[d] : 0.0f;
+            }
         }
-        m = m_new;
-    }
-    if (lane == 0u) {
-        sm_m[warp] = m;
-        sm_l[warp] = l;
-    }
-    #pragma unroll
-    for (u32 j = 0u; j < 8u; j++) {
-        u32 d = lane + 32u * j;
-        if (d < hd) sm_acc[warp][d] = acc[j];
-    }
-    lds_barrier();
-    float gm = -3.402823466e38f;
-    for (u32 w = 0u; w < 8u; w++) gm = fmaxf(gm, sm_m[w]);
-    float wk[8];
-    float L = 0.0f;
-    for (u32 w = 0u; w < 8u; w++) {
-        wk[w] = (sm_l[w] > 0.0f) ? __expf(sm_m[w] - gm) : 0.0f;
-        L += sm_l[w] * wk[w];
-    }
-    float* op = o + ((u64)t * n_heads + h) * hd;
-    #pragma unroll
-    for (u32 j = 0u; j < 8u; j++) {
-        u32 d = lane + 32u * j;
-        if (d < hd) {
-            float sum = 0.0f;
-            for (u32 w = 0u; w < 8u; w++) sum = __fmaf_rn(sm_acc[w][d], wk[w], sum);
-            op[d] = sum / L;
+        #pragma unroll
+        for (u32 g = 0u; g < Q4_SPARSE_GQA_G; g++) {
+            u32 h = head_lo + g;
+            if (h >= head_hi) continue;
+            float part = 0.0f;
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; j++) {
+                u32 d = lane + 32u * j;
+                if (d < hd) part = __fmaf_rn(qv[g][j], kvals[j], part);
+            }
+            float s = wave32_sum_f32(part);
+            float m_new = fmaxf(m[g], s);
+            float alpha = __expf(m[g] - m_new);
+            float pe = __expf(s - m_new);
+            l[g] = l[g] * alpha + pe;
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; j++) {
+                u32 d = lane + 32u * j;
+                if (d < hd) acc[g][j] = __fmaf_rn(acc[g][j], alpha, pe * vvals[j]);
+            }
+            m[g] = m_new;
         }
+    }
+    // Reuse the same merge shared memory sequentially for each query head.
+    #pragma unroll
+    for (u32 g = 0u; g < Q4_SPARSE_GQA_G; g++) {
+        u32 h = head_lo + g;
+        if (h >= head_hi) continue;
+        if (lane == 0u) {
+            sm_m[warp] = m[g];
+            sm_l[warp] = l[g];
+        }
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 d = lane + 32u * j;
+            if (d < hd) sm_acc[warp][d] = acc[g][j];
+        }
+        lds_barrier();
+        float gm = -3.402823466e38f;
+        for (u32 w = 0u; w < 8u; w++) gm = fmaxf(gm, sm_m[w]);
+        float wk[8];
+        float L = 0.0f;
+        for (u32 w = 0u; w < 8u; w++) {
+            wk[w] = (sm_l[w] > 0.0f) ? __expf(sm_m[w] - gm) : 0.0f;
+            L += sm_l[w] * wk[w];
+        }
+        float* op = o + ((u64)t * n_heads + h) * hd;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 d = lane + 32u * j;
+            if (d < hd) {
+                float sum = 0.0f;
+                for (u32 w = 0u; w < 8u; w++) sum = __fmaf_rn(sm_acc[w][d], wk[w], sum);
+                op[d] = sum / L;
+            }
+        }
+        lds_barrier();
     }
 }
 "#;
@@ -5573,9 +5626,10 @@ impl HipMoeOps {
             &mut sc as *mut _ as *mut c_void,
             &mut q8 as *mut _ as *mut c_void,
         ];
+        let groups_per_kv = (n_heads / n_kv).div_ceil(8);
         unsafe {
             self.qwen4_attn_sparse_f32
-                .launch(stream, (n_heads, n_tokens, 1), (256, 1, 1), 0, &mut params)
+                .launch(stream, (n_kv, n_tokens, groups_per_kv), (256, 1, 1), 0, &mut params)
         }
     }
 

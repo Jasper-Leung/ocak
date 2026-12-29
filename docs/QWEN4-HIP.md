@@ -400,6 +400,25 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
   decode tok/s; 11700: 506.8 / 39.1). Default 512/128 bench 837.9 / 72.2, MTP 74/74; 4100 goldens
   unchanged (327.531336 / 330.790979); 5200 growth golden 110.995192.
 
+## Phase 5A results (long-context attention/indexer)
+
+- GQA head grouping in `qwen4_attn_sparse_f32`: one workgroup now handles a group of query heads
+  sharing one KV head, loading/dequantizing each KV row once and reusing `sm_acc` per head.
+  Grid changed from `(n_heads, n_tokens)` to `(n_kv, n_tokens, groups_per_kv)`.
+- `idx_score_f32` now loads each pooled key value once and accumulates all indexer heads in the
+  same `d` order.
+- No changes to dense `qwen4_attn_f32` / `qwen4_attn_split` (left as-is; sparse path was the
+  measured hot spot).
+- New tests: `hip_qwen4_attn_sparse_gqa_posbuf_bitwise`, `hip_idx_score_matches_cpu_bitwise`
+  (ocak-hip suite now 49 passed / 5 ignored).
+- Correctness: parity `PARITY OK`; MTP check `HIP MTP CHECK OK` (34/60) and all KV variants;
+  long-context goldens unchanged (`327.531336`, `330.790979`, `110.995192`, `129.539296`);
+  KV grow/shrink `cmp` OK.
+- Audit 16/64 unchanged: 9,747 launches, 186 syncs, 7.9 MiB D2H / 162 calls.
+- Profile (745-token prefill): total 722.4 ms; `qwen4_attn_f32` 36.0 ms / 20 calls.
+- Benches: default 512/128 three runs prefill 995.3 / 993.5 / 992.4 tok/s, decode final 82.0 / 82.1 / 82.2;
+  6.2k 800.7 prefill / 49.5 decode; 11.7k 756.8 / 47.7.
+
 Typical build and gate commands:
 
 ```bash
