@@ -32,8 +32,8 @@ tuning, and the opt-in wide BF16 matvec for Phase 2 (see commit list below).
   `qwen4_hip_mtp_check` (`maxdiff 0.0000`, `HIP MTP CHECK OK`) and `ab_fix.sh` staged-vs-direct
   (`AB PASS`).
 - **Current measured snapshot** on the RX 6700 XT (Phase 5C, `BATCH_MAX = 512`): default 512/128
-  median **992.2 prefill / 79.2 decode tok/s**, MTP **74/74**; 6.2k **799.5 / 59.2**; 11.7k
-  **751.8 / 56.8**; decode audit 16/64: **186 stream syncs**, **9,747 kernel launches**,
+  median **992.2 prefill / 79.2 decode tok/s**, MTP **74/74**; 6.2k warm **822 / 61.6**; 11.7k
+  warm **800.6 / 60.2**; decode audit 16/64: **186 stream syncs**, **9,747 kernel launches**,
   **7.9 MiB D2H / 162 calls**; placement remains **26/40 VRAM (6928 MiB of 7044 MiB), 14 GTT,
   0 CPU**. Opt-in `OCAK_HIP_PREFILL_BLAS=1` adds rocBLAS dense prefill for F32/F16/BF16
   (~3–4% warm gain, non-bitwise, off by default).
@@ -485,11 +485,22 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
   - default 512/128: median **992.2 prefill / 79.2 decode**, MTP 74/74 (runs 724.6/71.4 cold,
     994.0/79.2, 992.2/79.4);
   - 6.2k prompt: **799.5 prefill / 59.2 decode** vs `OCAK_QWEN4_ATTN_SPLIT=0`
-    **800.0 / 49.7** (decode +19%);
+    **800.0 / 49.7** (decode +19%); after the `idx_score` float4 follow-up: warm runs
+    **822.2 / 61.9** and **821.8 / 61.3**;
   - 11.7k prompt: **751.8 / 56.8** vs `ATTN_SPLIT=0` **756.9 / 46.4** (decode +22%);
+    after the `idx_score` follow-up: warm run **800.6 / 60.2**;
   - audit at 2060 prompt / 32 decode (sparse active): 16,063 launches vs 16,042 (+21 merge
     launches), stream syncs 80 unchanged, H2D/D2H identical, decode 65.7 vs 54.0 tok/s;
   - 6.2k profile: `qwen4_attn_sparse_split_f32` 36.0 ms / 150 calls on the decode path.
+- Follow-up (next-step item 2): `idx_score_f32` now uses `float4` loads for pooled keys and
+  indexer queries (`dim % 4 == 0`) with four `__fmaf_rn` updates per head in the same `d` order;
+  the scalar path remains selectable via `HipMoeOps::idx_score_scalar` as the bitwise reference.
+  `hip_idx_score_matches_cpu_bitwise` compares vec4 vs scalar outputs bit for bit.
+  In the 6.2k profile `idx_score_f32` drops **325.6 ms -> 89.8 ms** (240 calls, 3.6x faster) and
+  total profile time drops 8570.4 -> 8331.1 ms; end-to-end warm 6.2k prefill rises ~799 -> ~822
+  tok/s and decode ~59 -> ~62 tok/s. `idx_topk_f32` does not appear in the top-30 kernel profile
+  and was left unchanged. `Q4_SPARSE_GQA_G` stays 8 (both prefill and split kernels rely on the
+  8-query-head GQA group/8-warp layout).
 
 Typical build and gate commands:
 

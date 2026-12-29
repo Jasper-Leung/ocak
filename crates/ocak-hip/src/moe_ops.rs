@@ -4138,30 +4138,56 @@ void idx_score_f32(
     u32 n_heads,
     u32 dim,
     u32 stride,
-    float wscale
+    float wscale,
+    u32 vec4
 ) {
     u32 t = blockIdx.x;
     u32 tid = threadIdx.x;
     u32 base = (pos_buf ? pos_buf[1] : pos0) + t;
     u32 nv = (base + 1u) / kpool;
     if (nv <= top) return;
-    for (u32 b = tid; b < nv; b += 256u) {
-        float dots[16];
-        #pragma unroll
-        for (u32 h = 0u; h < 16u; h++) dots[h] = 0.0f;
-        const float* kp = pooled + (u64)b * dim;
-        for (u32 d = 0u; d < dim; d++) {
-            float pv = kp[d];
-            for (u32 h = 0u; h < n_heads; h++) {
-                const float* qp = idx_q + ((u64)t * n_heads + h) * dim;
-                dots[h] += qp[d] * pv;
+    if (vec4 != 0u && (dim & 3u) == 0u) {
+        for (u32 b = tid; b < nv; b += 256u) {
+            float dots[16];
+            #pragma unroll
+            for (u32 h = 0u; h < 16u; h++) dots[h] = 0.0f;
+            const float* kp = pooled + (u64)b * dim;
+            for (u32 d = 0u; d < dim; d += 4u) {
+                const float4 pv = *(const float4*)(kp + d);
+                for (u32 h = 0u; h < n_heads; h++) {
+                    const float* qp = idx_q + ((u64)t * n_heads + h) * dim;
+                    const float4 qv = *(const float4*)(qp + d);
+                    dots[h] = __fmaf_rn(qv.x, pv.x, dots[h]);
+                    dots[h] = __fmaf_rn(qv.y, pv.y, dots[h]);
+                    dots[h] = __fmaf_rn(qv.z, pv.z, dots[h]);
+                    dots[h] = __fmaf_rn(qv.w, pv.w, dots[h]);
+                }
             }
+            float sc = 0.0f;
+            for (u32 h = 0u; h < n_heads; h++) {
+                sc += fmaxf(dots[h], 0.0f) * wscale;
+            }
+            scores[(u64)t * stride + b] = sc;
         }
-        float sc = 0.0f;
-        for (u32 h = 0u; h < n_heads; h++) {
-            sc += fmaxf(dots[h], 0.0f) * wscale;
+    } else {
+        for (u32 b = tid; b < nv; b += 256u) {
+            float dots[16];
+            #pragma unroll
+            for (u32 h = 0u; h < 16u; h++) dots[h] = 0.0f;
+            const float* kp = pooled + (u64)b * dim;
+            for (u32 d = 0u; d < dim; d++) {
+                float pv = kp[d];
+                for (u32 h = 0u; h < n_heads; h++) {
+                    const float* qp = idx_q + ((u64)t * n_heads + h) * dim;
+                    dots[h] += qp[d] * pv;
+                }
+            }
+            float sc = 0.0f;
+            for (u32 h = 0u; h < n_heads; h++) {
+                sc += fmaxf(dots[h], 0.0f) * wscale;
+            }
+            scores[(u64)t * stride + b] = sc;
         }
-        scores[(u64)t * stride + b] = sc;
     }
 }
 
@@ -5622,6 +5648,52 @@ impl HipMoeOps {
         stride: u32,
         wscale: f32,
     ) -> Result<(), HipError> {
+        self.idx_score_impl(
+            stream, idx_q, pooled, scores, pos_buf, pos0, n_tokens, kpool, top, n_heads, dim, stride, wscale, 1,
+        )
+    }
+
+    /// Scalar (pre-float4) `idx_score_f32` path, retained as the bitwise reference for tests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn idx_score_scalar(
+        &self,
+        stream: &HipStream,
+        idx_q: &HipBuffer,
+        pooled: &HipBuffer,
+        scores: &HipBuffer,
+        pos_buf: Option<&HipBuffer>,
+        pos0: u32,
+        n_tokens: u32,
+        kpool: u32,
+        top: u32,
+        n_heads: u32,
+        dim: u32,
+        stride: u32,
+        wscale: f32,
+    ) -> Result<(), HipError> {
+        self.idx_score_impl(
+            stream, idx_q, pooled, scores, pos_buf, pos0, n_tokens, kpool, top, n_heads, dim, stride, wscale, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn idx_score_impl(
+        &self,
+        stream: &HipStream,
+        idx_q: &HipBuffer,
+        pooled: &HipBuffer,
+        scores: &HipBuffer,
+        pos_buf: Option<&HipBuffer>,
+        pos0: u32,
+        n_tokens: u32,
+        kpool: u32,
+        top: u32,
+        n_heads: u32,
+        dim: u32,
+        stride: u32,
+        wscale: f32,
+        vec4: u32,
+    ) -> Result<(), HipError> {
         if kpool == 0 || n_heads == 0 || dim == 0 || n_tokens == 0 {
             return Err(HipError::InvalidArg("idx_score invalid geometry".into()));
         }
@@ -5636,7 +5708,8 @@ impl HipMoeOps {
         let mut dm = dim;
         let mut st = stride;
         let mut ws = wscale;
-        let mut params: [*mut c_void; 11] = [
+        let mut v4 = vec4;
+        let mut params: [*mut c_void; 12] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kp as *mut _ as *mut c_void,
             &mut sp as *mut _ as *mut c_void,
@@ -5648,6 +5721,7 @@ impl HipMoeOps {
             &mut dm as *mut _ as *mut c_void,
             &mut st as *mut _ as *mut c_void,
             &mut ws as *mut _ as *mut c_void,
+            &mut v4 as *mut _ as *mut c_void,
         ];
         unsafe { self.idx_score_f32.launch(stream, (n_tokens, 1, 1), (256, 1, 1), 0, &mut params) }
     }

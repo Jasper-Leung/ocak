@@ -3788,11 +3788,42 @@ mod tests {
                 1.0f32 / (dim as f32).sqrt(),
             )
             .unwrap();
+            let bscores_scalar = ctx.alloc_buffer(n_tokens * stride as usize * 4).unwrap();
+            moe.idx_score_scalar(
+                &stream,
+                &bq,
+                &bpool,
+                &bscores_scalar,
+                None,
+                pos0 as u32,
+                n_tokens as u32,
+                kpool as u32,
+                top as u32,
+                n_heads as u32,
+                dim as u32,
+                stride,
+                1.0f32 / (dim as f32).sqrt(),
+            )
+            .unwrap();
             stream.synchronize().unwrap();
             let mut scores = vec![0f32; n_tokens * stride as usize];
             let mut scores1 = vec![0f32; stride as usize];
+            let mut scores_scalar = vec![0f32; n_tokens * stride as usize];
             bscores.download(bytemuck::cast_slice_mut(&mut scores)).unwrap();
             bscores1.download(bytemuck::cast_slice_mut(&mut scores1)).unwrap();
+            bscores_scalar.download(bytemuck::cast_slice_mut(&mut scores_scalar)).unwrap();
+            // float4 score kernel must match the scalar kernel bit for bit.
+            for t in 0..n_tokens {
+                let nv = (pos0 + t + 1) / kpool;
+                for b in 0..nv {
+                    let idx = t * stride as usize + b;
+                    assert_eq!(
+                        scores[idx].to_bits(),
+                        scores_scalar[idx].to_bits(),
+                        "idx_score vec4 vs scalar n_tokens={n_tokens} t={t} b={b}"
+                    );
+                }
+            }
             // pos0 path first token must match pos_buf path bitwise.
             let nv0 = (pos0 + 1) / kpool;
             for b in 0..nv0 {
