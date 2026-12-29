@@ -710,6 +710,10 @@ pub struct Qwen4HipExec {
     blas: Option<(BlasOps, RocBlasGemm)>,
     /// Reusable f32 weight-conversion scratch for the opt-in BLAS prefill path.
     blas_scratch: std::cell::RefCell<Option<HipBuffer>>,
+    /// Reusable F16 activation scratch for the opt-in FP16 BLAS prefill path.
+    blas_act_f16: std::cell::RefCell<Option<HipBuffer>>,
+    /// Reusable F16 output scratch for the opt-in FP16 BLAS prefill path.
+    blas_out_f16: std::cell::RefCell<Option<HipBuffer>>,
     layers: Vec<HipLayer>,
     tok_embd: Mat,
     output: Mat,
@@ -1366,6 +1370,52 @@ impl Qwen4HipExec {
         let blas = if prefill_blas_enabled() {
             match (BlasOps::compile(&ctx), RocBlasGemm::new(&stream)) {
                 (Ok(bops), Ok(bgemm)) => {
+                    // Warm rocBLAS kernels to avoid first-use latency.
+                    let (wm, wn, wk) = (8i32, 8i32, 8i32);
+                    if let (Ok(a32), Ok(b32), Ok(c32)) = (
+                        ctx.alloc_buffer((wm * wk * 4) as usize),
+                        ctx.alloc_buffer((wk * wn * 4) as usize),
+                        ctx.alloc_buffer((wm * wn * 4) as usize),
+                    ) {
+                        let _ = unsafe {
+                            bgemm.gemm_f32(
+                                ROCBLAS_OPERATION_TRANSPOSE,
+                                ROCBLAS_OPERATION_NONE,
+                                wm,
+                                wn,
+                                wk,
+                                a32.as_device_ptr(),
+                                wk,
+                                b32.as_device_ptr(),
+                                wk,
+                                c32.as_device_ptr(),
+                                wm,
+                            )
+                        };
+                        let _ = stream.synchronize();
+                    }
+                    if let (Ok(a16), Ok(b16), Ok(c16)) = (
+                        ctx.alloc_buffer((wm * wk * 2) as usize),
+                        ctx.alloc_buffer((wk * wn * 2) as usize),
+                        ctx.alloc_buffer((wm * wn * 2) as usize),
+                    ) {
+                        let _ = unsafe {
+                            bgemm.gemm_f16(
+                                ROCBLAS_OPERATION_TRANSPOSE,
+                                ROCBLAS_OPERATION_NONE,
+                                wm,
+                                wn,
+                                wk,
+                                a16.as_device_ptr(),
+                                wk,
+                                b16.as_device_ptr(),
+                                wk,
+                                c16.as_device_ptr(),
+                                wm,
+                            )
+                        };
+                        let _ = stream.synchronize();
+                    }
                     eprintln!("ocak: qwen4exp HIP prefill BLAS enabled (rocBLAS)");
                     Some((bops, bgemm))
                 }
@@ -2223,6 +2273,8 @@ impl Qwen4HipExec {
             qops,
             blas,
             blas_scratch: std::cell::RefCell::new(None),
+            blas_act_f16: std::cell::RefCell::new(None),
+            blas_out_f16: std::cell::RefCell::new(None),
             layers,
             tok_embd,
             output,
@@ -3623,6 +3675,47 @@ impl Qwen4HipExec {
         let (k, m) = (w.k as usize, w.m as usize);
         if k == 0 || m == 0 {
             return Ok(false);
+        }
+        // FP16-native path for native F16 weights where measurement showed a win
+        // (batch <= 128, or m >= 1024). Non-bitwise; falls through to the F32 path otherwise.
+        if w.ty == HipWType::F16 && (n <= 128 || m >= 1024) {
+            let act_bytes = n * k * 2;
+            let out_bytes = n * m * 2;
+            let mut act_scratch = self.blas_act_f16.borrow_mut();
+            if act_scratch.as_ref().is_none_or(|b| b.size() < act_bytes) {
+                if let Ok(b) = self.ctx.alloc_buffer(act_bytes) {
+                    *act_scratch = Some(b);
+                }
+            }
+            let mut out_scratch = self.blas_out_f16.borrow_mut();
+            if out_scratch.as_ref().is_none_or(|b| b.size() < out_bytes) {
+                if let Ok(b) = self.ctx.alloc_buffer(out_bytes) {
+                    *out_scratch = Some(b);
+                }
+            }
+            if let (Some(abuf), Some(obuf)) = (act_scratch.as_ref(), out_scratch.as_ref()) {
+                if bops.f32_to_f16_rows(&self.stream, x_dev, abuf, (n * k) as u32).is_ok() {
+                    let ok = unsafe {
+                        bgemm.gemm_f16(
+                            ROCBLAS_OPERATION_TRANSPOSE,
+                            ROCBLAS_OPERATION_NONE,
+                            m as i32,
+                            n as i32,
+                            k as i32,
+                            w.buf.as_device_ptr(),
+                            k as i32,
+                            abuf.as_device_ptr(),
+                            k as i32,
+                            obuf.as_device_ptr(),
+                            m as i32,
+                        )
+                    }
+                    .is_ok();
+                    if ok && bops.f16_to_f32_rows(&self.stream, obuf, y, (n * m) as u32).is_ok() {
+                        return Ok(true);
+                    }
+                }
+            }
         }
         let weight_ptr = if w.ty == HipWType::F32 {
             w.buf.as_device_ptr()

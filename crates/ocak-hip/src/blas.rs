@@ -234,6 +234,57 @@ impl RocBlasGemm {
             Err(format!("rocblas_gemm_ex failed with status {st}"))
         }
     }
+
+    /// FP16-native GEMM: A/B/C/D = f16, compute_type = f32. Same layout as `gemm_f32`.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn gemm_f16(
+        &self,
+        transa: i32,
+        transb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        a: *const c_void,
+        lda: i32,
+        b: *const c_void,
+        ldb: i32,
+        c: *mut c_void,
+        ldc: i32,
+    ) -> Result<(), String> {
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let st = unsafe {
+            self.api.gemm_ex(
+                self.handle,
+                transa,
+                transb,
+                m,
+                n,
+                k,
+                &alpha as *const f32 as *const c_void,
+                a,
+                ROCBLAS_DATATYPE_F16_R,
+                lda,
+                b,
+                ROCBLAS_DATATYPE_F16_R,
+                ldb,
+                &beta as *const f32 as *const c_void,
+                c,
+                ROCBLAS_DATATYPE_F16_R,
+                ldc,
+                c,
+                ROCBLAS_DATATYPE_F16_R,
+                ldc,
+                ROCBLAS_DATATYPE_F32_R,
+            )
+        };
+        if st == ROCBLAS_STATUS_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("rocblas_gemm_ex f16 failed with status {st}"))
+        }
+    }
 }
 
 impl Drop for RocBlasGemm {
@@ -258,12 +309,45 @@ void dequant_rows_f32(
     if (col >= cols) return;
     out[(u64)row * cols + col] = dequant_elem(w + (u64)row * row_bytes, tbl, col, wtype);
 }
+
+// Dequantize rows of a GGUF weight matrix into a contiguous FP16 scratch buffer.
+extern "C" __global__ __launch_bounds__(256)
+void dequant_rows_f16(
+    const u8* __restrict__ w,
+    const u32* __restrict__ tbl,
+    u16* __restrict__ out,
+    u32 cols,
+    u32 row_bytes,
+    u32 wtype
+) {
+    u32 col = blockIdx.x * 256u + threadIdx.x;
+    u32 row = blockIdx.y;
+    if (col >= cols) return;
+    out[(u64)row * cols + col] = f32_to_f16(dequant_elem(w + (u64)row * row_bytes, tbl, col, wtype));
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void f32_to_f16_rows(const float* __restrict__ in, u16* __restrict__ out, u32 n) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= n) return;
+    out[i] = f32_to_f16(in[i]);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void f16_to_f32_rows(const u16* __restrict__ in, float* __restrict__ out, u32 n) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= n) return;
+    out[i] = f16_to_f32(in[i]);
+}
 "#;
 
 /// Small kernel bundle that converts native/quantized dense weights into f32 scratch for rocBLAS.
 pub struct BlasOps {
     _module: Arc<HipModule>,
     dequant_rows_f32: HipFunction,
+    dequant_rows_f16: HipFunction,
+    f32_to_f16_rows: HipFunction,
+    f16_to_f32_rows: HipFunction,
 }
 
 impl BlasOps {
@@ -273,6 +357,9 @@ impl BlasOps {
         Ok(Self {
             _module: module.clone(),
             dequant_rows_f32: module.function("dequant_rows_f32")?,
+            dequant_rows_f16: module.function("dequant_rows_f16")?,
+            f32_to_f16_rows: module.function("f32_to_f16_rows")?,
+            f16_to_f32_rows: module.function("f16_to_f32_rows")?,
         })
     }
 
@@ -306,6 +393,68 @@ impl BlasOps {
         unsafe {
             self.dequant_rows_f32
                 .launch(stream, (cols.div_ceil(256), rows, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dequant_rows_f16(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        tbl: &HipBuffer,
+        out: &HipBuffer,
+        rows: u32,
+        cols: u32,
+        row_bytes: u32,
+        wtype: u32,
+    ) -> Result<(), crate::ffi::HipError> {
+        let mut wp = w.as_device_ptr();
+        let mut tp = tbl.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut cs = cols;
+        let mut rb = row_bytes;
+        let mut wt = wtype;
+        let mut params: [*mut c_void; 6] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut cs as *mut _ as *mut c_void,
+            &mut rb as *mut _ as *mut c_void,
+            &mut wt as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.dequant_rows_f16
+                .launch(stream, (cols.div_ceil(256), rows, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    pub fn f32_to_f16_rows(&self, stream: &HipStream, inp: &HipBuffer, out: &HipBuffer, n: u32) -> Result<(), crate::ffi::HipError> {
+        let mut ip = inp.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut nn = n;
+        let mut params: [*mut c_void; 3] = [
+            &mut ip as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.f32_to_f16_rows
+                .launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    pub fn f16_to_f32_rows(&self, stream: &HipStream, inp: &HipBuffer, out: &HipBuffer, n: u32) -> Result<(), crate::ffi::HipError> {
+        let mut ip = inp.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut nn = n;
+        let mut params: [*mut c_void; 3] = [
+            &mut ip as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.f16_to_f32_rows
+                .launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
         }
     }
 }
