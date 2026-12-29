@@ -591,3 +591,24 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   25 VRAM layers. Cache fill bandwidth is ~25 GiB/s (PCIe-limited); larger cache cuts missed bytes.
 - **Q5_K `k=512` path**: aligned `w32` qh loads and 16-lane row-packed decode. Microbench
   `k=512,m=2048`: 62.2 -> 10.9 us/call; `k=2048,m=512`: 10.4 -> 8.4 us/call.
+
+
+## rocBLAS solution-index tuning
+
+- `RocBlasGemm::gemm_f16_solution` passes `algo = rocblas_gemm_algo_solution_index` and a tuned
+  solution index. `blas::tuned_f16_solution(m, k, bucket)` holds 39 rows for gfx1030 / rocBLAS
+  5.8.0 at prompt buckets 64..512, generated with a copy of PolyStrata's `tune_rocblas` using
+  Ocak's exact `ldc = m` layout (the original tuner used padded `ldc = 2*ldy`; some solutions are
+  rejected with the unpadded layout). The path is guarded by `gfx_arch == "gfx1030"` and the
+  rocBLAS version string; if a solution call fails, it falls back to the default rocBLAS kernel.
+- Tuned FP16 GEMMs are much faster than rocBLAS's default picks: e.g. m=8192,k=256,T=512
+  0.898 -> 0.118 ms (7.6x), m=256,k=2048,T=512 0.178 -> 0.063 ms (2.8x), m=128,k=2048,T=512
+  0.172 -> 0.034 ms (5.0x), m=8192,k=2048,T=512 0.973 -> 0.840 ms.
+- `FP16_WINS` now covers 152 entries: all measured F32/BF16/F16 shapes in prompt buckets 64..512
+  (104 of 108 cases beat both default-FP32 BLAS and exact qmm after tuning) plus the actual IQ4
+  PLE/indexer/router shapes. `FP32_WINS` is unchanged as the fallback.
+- Microbenchmark `hip_qwen4_prefill_blas_bench` applies the tuned solution when available and
+  checks the output against exact qmm (`hip_blas_f16_dense_matches_qmm` also checks the solution
+  path). Remains opt-in (`OCAK_HIP_PREFILL_BLAS=1`) because it is non-bitwise; only F32/BF16/F16
+  dense weights use it, so end-to-end prefill gain is bounded by those layers (~5% of IQ4 kernels).
+  Quantized dense/expert weights still use the exact HIP kernels; decode is unchanged.

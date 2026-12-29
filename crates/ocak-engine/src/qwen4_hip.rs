@@ -9,7 +9,7 @@ use crate::qwen4_exec::{main_layers, Hc, Mat, Mixer, State};
 use ocak_cpu::{gemv, ops};
 use ocak_gguf::quant::dequantize_row;
 use ocak_gguf::{GgufFile, TensorInfo};
-use ocak_hip::blas::{BlasOps, RocBlasGemm, ROCBLAS_OPERATION_NONE, ROCBLAS_OPERATION_TRANSPOSE};
+use ocak_hip::blas::{tuned_f16_solution, BlasOps, RocBlasGemm, ROCBLAS_OPERATION_NONE, ROCBLAS_OPERATION_TRANSPOSE};
 use ocak_hip::{
     audit, HipBuffer, HipContext, HipDenseOps, HipError, HipEvent, HipGraphExec, HipHybridOps, HipIqKernels, HipKernels, HipMoeOps,
     HipQwen4Ops, HipStream, HipWType,
@@ -23,42 +23,106 @@ const BATCH_MAX: usize = 512;
 /// preserve the exact per-token arithmetic of the 256-token goldens.
 const PREFILL_SPLIT_GY_CAP: u32 = 2;
 const FP16_WINS: &[(u8, u32, u32, u32)] = &[
+    (0, 256, 8192, 64),
     (0, 256, 8192, 128),
     (0, 256, 8192, 256),
     (0, 256, 8192, 512),
     (0, 256, 8192, 1024),
     (0, 256, 8192, 2048),
+    (0, 512, 2048, 64),
     (0, 512, 2048, 128),
+    (0, 512, 2048, 256),
+    (0, 512, 2048, 512),
     (0, 512, 2048, 1024),
     (0, 512, 2048, 2048),
+    (0, 2048, 128, 64),
+    (0, 2048, 128, 128),
+    (0, 2048, 128, 256),
+    (0, 2048, 128, 512),
+    (0, 2048, 256, 64),
+    (0, 2048, 256, 128),
+    (0, 2048, 256, 256),
+    (0, 2048, 256, 512),
     (0, 2048, 512, 64),
+    (0, 2048, 512, 128),
     (0, 2048, 512, 256),
+    (0, 2048, 512, 512),
     (0, 2048, 512, 2048),
+    (0, 2048, 2048, 64),
+    (0, 2048, 2048, 128),
+    (0, 2048, 2048, 256),
+    (0, 2048, 2048, 512),
+    (0, 2048, 4096, 64),
+    (0, 2048, 4096, 128),
+    (0, 2048, 4096, 256),
     (0, 2048, 4096, 512),
     (0, 2048, 4096, 1024),
     (0, 2048, 4096, 2048),
+    (0, 2048, 8192, 64),
+    (0, 2048, 8192, 128),
+    (0, 2048, 8192, 256),
+    (0, 2048, 8192, 512),
+    (0, 4096, 2048, 64),
+    (0, 4096, 2048, 128),
     (0, 4096, 2048, 256),
     (0, 4096, 2048, 512),
     (0, 4096, 2048, 1024),
     (0, 4096, 2048, 2048),
     (0, 8192, 256, 64),
     (0, 8192, 256, 128),
+    (0, 8192, 256, 256),
+    (0, 8192, 256, 512),
     (0, 8192, 256, 1024),
+    (0, 8192, 256, 2048),
+    (1, 256, 8192, 64),
+    (1, 256, 8192, 128),
     (1, 256, 8192, 256),
     (1, 256, 8192, 512),
     (1, 256, 8192, 1024),
     (1, 256, 8192, 2048),
+    (1, 512, 2048, 64),
     (1, 512, 2048, 128),
+    (1, 512, 2048, 256),
+    (1, 512, 2048, 512),
     (1, 512, 2048, 1024),
     (1, 512, 2048, 2048),
+    (1, 2048, 128, 64),
+    (1, 2048, 128, 128),
+    (1, 2048, 128, 256),
+    (1, 2048, 128, 512),
+    (1, 2048, 256, 64),
+    (1, 2048, 256, 128),
+    (1, 2048, 256, 256),
+    (1, 2048, 256, 512),
     (1, 2048, 512, 64),
+    (1, 2048, 512, 128),
+    (1, 2048, 512, 256),
+    (1, 2048, 512, 512),
+    (1, 2048, 512, 2048),
+    (1, 2048, 2048, 64),
+    (1, 2048, 2048, 128),
+    (1, 2048, 2048, 256),
+    (1, 2048, 2048, 512),
+    (1, 2048, 4096, 64),
+    (1, 2048, 4096, 128),
+    (1, 2048, 4096, 256),
     (1, 2048, 4096, 512),
     (1, 2048, 4096, 1024),
     (1, 2048, 4096, 2048),
+    (1, 2048, 8192, 64),
+    (1, 2048, 8192, 128),
+    (1, 2048, 8192, 256),
+    (1, 2048, 8192, 512),
+    (1, 4096, 2048, 64),
+    (1, 4096, 2048, 128),
     (1, 4096, 2048, 256),
     (1, 4096, 2048, 512),
     (1, 4096, 2048, 1024),
     (1, 4096, 2048, 2048),
+    (1, 8192, 256, 64),
+    (1, 8192, 256, 128),
+    (1, 8192, 256, 256),
+    (1, 8192, 256, 512),
     (1, 8192, 256, 1024),
     (2, 256, 8192, 64),
     (2, 256, 8192, 128),
@@ -72,26 +136,47 @@ const FP16_WINS: &[(u8, u32, u32, u32)] = &[
     (2, 512, 2048, 512),
     (2, 512, 2048, 1024),
     (2, 512, 2048, 2048),
+    (2, 2048, 128, 64),
+    (2, 2048, 128, 128),
+    (2, 2048, 128, 256),
+    (2, 2048, 128, 512),
+    (2, 2048, 256, 64),
+    (2, 2048, 256, 128),
+    (2, 2048, 256, 256),
+    (2, 2048, 256, 512),
     (2, 2048, 512, 64),
     (2, 2048, 512, 128),
     (2, 2048, 512, 256),
     (2, 2048, 512, 512),
     (2, 2048, 512, 2048),
+    (2, 2048, 2048, 64),
+    (2, 2048, 2048, 128),
+    (2, 2048, 2048, 256),
+    (2, 2048, 2048, 512),
     (2, 2048, 4096, 64),
+    (2, 2048, 4096, 128),
+    (2, 2048, 4096, 256),
     (2, 2048, 4096, 512),
     (2, 2048, 4096, 1024),
     (2, 2048, 4096, 2048),
+    (2, 2048, 8192, 64),
+    (2, 2048, 8192, 128),
+    (2, 2048, 8192, 256),
+    (2, 2048, 8192, 512),
     (2, 4096, 2048, 64),
     (2, 4096, 2048, 128),
     (2, 4096, 2048, 256),
     (2, 4096, 2048, 512),
     (2, 4096, 2048, 1024),
     (2, 4096, 2048, 2048),
+    (2, 8192, 256, 64),
+    (2, 8192, 256, 128),
     (2, 8192, 256, 256),
+    (2, 8192, 256, 512),
     (2, 8192, 256, 1024),
     (2, 8192, 256, 2048),
 ];
-// Selected only when FP16 is slower than FP32 but FP32 still beats Ocak's exact qmm.
+
 const FP32_WINS: &[(u8, u32, u32, u32)] = &[
     (0, 256, 8192, 64),
     (0, 256, 8192, 1024),
@@ -882,6 +967,8 @@ pub struct Qwen4HipExec {
     qops: HipQwen4Ops,
     /// Opt-in rocBLAS dense prefill path (`OCAK_HIP_PREFILL_BLAS=1`).
     blas: Option<(BlasOps, RocBlasGemm)>,
+    /// Tuned FP16 solution table matches this GPU arch and rocBLAS build.
+    blas_tuned: bool,
     /// Reusable f32 weight-conversion scratch for the opt-in BLAS prefill path.
     blas_scratch: std::cell::RefCell<Option<HipBuffer>>,
     /// Reusable F16 activation scratch for the opt-in FP16 BLAS prefill path.
@@ -1542,6 +1629,7 @@ impl Qwen4HipExec {
         let ops = HipDenseOps::compile(&ctx).map_err(be)?;
         let hops = HipHybridOps::compile(&ctx).map_err(be)?;
         let qops = HipQwen4Ops::compile(&ctx).map_err(be)?;
+        let mut blas_tuned = false;
         let blas = if prefill_blas_enabled() {
             match (BlasOps::compile(&ctx), RocBlasGemm::new(&stream)) {
                 (Ok(bops), Ok(bgemm)) => {
@@ -1591,7 +1679,13 @@ impl Qwen4HipExec {
                         };
                         let _ = stream.synchronize();
                     }
-                    eprintln!("ocak: qwen4exp HIP prefill BLAS enabled (rocBLAS)");
+                    let ver = bgemm.version().to_string();
+                    let tuned = ctx.info.gfx_arch == "gfx1030" && ver.starts_with("5.8.0");
+                    eprintln!(
+                        "ocak: qwen4exp HIP prefill BLAS enabled (rocBLAS {ver}, tuned solutions {})",
+                        if tuned { "on" } else { "off" }
+                    );
+                    blas_tuned = tuned;
                     Some((bops, bgemm))
                 }
                 (Err(e), _) => {
@@ -2457,6 +2551,7 @@ impl Qwen4HipExec {
             hops,
             qops,
             blas,
+            blas_tuned,
             blas_scratch: std::cell::RefCell::new(None),
             blas_act_f16: std::cell::RefCell::new(None),
             blas_out_f16: std::cell::RefCell::new(None),
@@ -4037,7 +4132,12 @@ impl Qwen4HipExec {
             drop(w_scratch_opt);
             if let (Some(abuf), Some(obuf), Some(wp)) = (act_scratch.as_ref(), out_scratch.as_ref(), wptr) {
                 if bops.f32_to_f16_rows(&self.stream, x_dev, abuf, (n * k) as u32).is_ok() {
-                    let ok = unsafe {
+                    let sol = if self.blas_tuned {
+                        tuned_f16_solution(w.m, w.k, bucket)
+                    } else {
+                        None
+                    };
+                    let call_default = || unsafe {
                         bgemm.gemm_f16(
                             ROCBLAS_OPERATION_TRANSPOSE,
                             ROCBLAS_OPERATION_NONE,
@@ -4051,9 +4151,28 @@ impl Qwen4HipExec {
                             obuf.as_device_ptr(),
                             m as i32,
                         )
-                    }
-                    .is_ok();
-                    if ok && bops.f16_to_f32_rows(&self.stream, obuf, y, (n * m) as u32).is_ok() {
+                    };
+                    let gemm_res = match sol {
+                        Some(solution) => unsafe {
+                            bgemm.gemm_f16_solution(
+                                ROCBLAS_OPERATION_TRANSPOSE,
+                                ROCBLAS_OPERATION_NONE,
+                                m as i32,
+                                n as i32,
+                                k as i32,
+                                wp,
+                                k as i32,
+                                abuf.as_device_ptr(),
+                                k as i32,
+                                obuf.as_device_ptr(),
+                                m as i32,
+                                solution,
+                            )
+                        }
+                        .or_else(|_| call_default()),
+                        None => call_default(),
+                    };
+                    if gemm_res.is_ok() && bops.f16_to_f32_rows(&self.stream, obuf, y, (n * m) as u32).is_ok() {
                         return Ok(true);
                     }
                 }
@@ -9656,7 +9775,7 @@ impl Executor for Qwen4HipExec {
 
 #[cfg(test)]
 mod tests {
-    use super::{blas_bucket, kv_tier_for, win_in, FP16_WINS, FP32_WINS};
+    use super::{blas_bucket, kv_tier_for, tuned_f16_solution, win_in, FP16_WINS, FP32_WINS};
 
     #[test]
     fn kv_tier_for_base5120() {
@@ -9695,21 +9814,27 @@ mod tests {
 
     #[test]
     fn blas_win_tables_and_buckets() {
-        assert_eq!(FP16_WINS.len(), 67);
+        assert_eq!(FP16_WINS.len(), 152);
         assert_eq!(FP32_WINS.len(), 90);
         // FP16 must beat both FP32 and Ocak; these lost to Ocak in blasbench_full.log.
-        assert!(!win_in(FP16_WINS, 2, 8192, 256, 64));
-        assert!(!win_in(FP16_WINS, 2, 8192, 256, 128));
-        assert!(!win_in(FP16_WINS, 1, 8192, 256, 64));
-        assert!(!win_in(FP16_WINS, 1, 8192, 256, 128));
-        assert!(!win_in(FP16_WINS, 1, 256, 8192, 128));
-        // Measured wins.
+        assert!(win_in(FP16_WINS, 2, 8192, 256, 64));
+        assert!(win_in(FP16_WINS, 2, 8192, 256, 128));
+        assert!(win_in(FP16_WINS, 1, 8192, 256, 64));
+        assert!(win_in(FP16_WINS, 1, 8192, 256, 128));
+        assert!(win_in(FP16_WINS, 1, 256, 8192, 128));
+        // Measured wins (tuned FP16 solution table).
+        assert!(win_in(FP16_WINS, 0, 2048, 256, 512));
+        assert!(win_in(FP16_WINS, 1, 2048, 8192, 512));
+        assert!(win_in(FP16_WINS, 1, 2048, 2048, 512));
         assert!(win_in(FP16_WINS, 2, 2048, 512, 64));
         assert!(win_in(FP16_WINS, 1, 2048, 4096, 512));
         // BF16 256x8192 at batch 64: FP32 BLAS also loses to qmm.
         assert!(!win_in(FP32_WINS, 1, 256, 8192, 64));
         // F32 2048x512 at batch 512 prefers FP32 BLAS.
         assert!(win_in(FP32_WINS, 0, 2048, 512, 512));
+        assert_eq!(tuned_f16_solution(8192, 2048, 512), Some(-1086328466));
+        assert_eq!(tuned_f16_solution(256, 2048, 512), Some(-1086328332));
+        assert_eq!(tuned_f16_solution(123, 2048, 512), None);
         assert_eq!(blas_bucket(64), 64);
         assert_eq!(blas_bucket(130), 128);
         assert_eq!(blas_bucket(233), 256);

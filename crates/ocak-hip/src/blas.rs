@@ -12,10 +12,12 @@ pub const ROCBLAS_DATATYPE_F16_R: i32 = 150;
 pub const ROCBLAS_DATATYPE_F32_R: i32 = 151;
 pub const ROCBLAS_DATATYPE_BF16_R: i32 = 168;
 pub const ROCBLAS_GEMM_ALGO_STANDARD: i32 = 0;
+pub const ROCBLAS_GEMM_ALGO_SOLUTION_INDEX: i32 = 1;
 
 type CreateHandleFn = unsafe extern "C" fn(*mut *mut c_void) -> i32;
 type DestroyHandleFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type SetStreamFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+type GetVersionStringFn = unsafe extern "C" fn(*mut std::ffi::c_char, i32) -> i32;
 type GemmExFn = unsafe extern "C" fn(
     *mut c_void,   // handle
     i32,           // transA
@@ -48,6 +50,7 @@ pub struct RocBlas {
     create_handle: CreateHandleFn,
     destroy_handle: DestroyHandleFn,
     set_stream: SetStreamFn,
+    get_version_string: GetVersionStringFn,
     gemm_ex: GemmExFn,
 }
 
@@ -65,6 +68,9 @@ impl RocBlas {
             let set_stream = *lib
                 .get::<SetStreamFn>(b"rocblas_set_stream")
                 .map_err(|e| format!("rocblas_set_stream: {e}"))?;
+            let get_version_string = *lib
+                .get::<GetVersionStringFn>(b"rocblas_get_version_string")
+                .map_err(|e| format!("rocblas_get_version_string: {e}"))?;
             let gemm_ex = *lib
                 .get::<GemmExFn>(b"rocblas_gemm_ex")
                 .map_err(|e| format!("rocblas_gemm_ex: {e}"))?;
@@ -73,9 +79,19 @@ impl RocBlas {
                 create_handle,
                 destroy_handle,
                 set_stream,
+                get_version_string,
                 gemm_ex,
             })
         }
+    }
+
+    pub fn version_string(&self) -> String {
+        let mut buf = [0 as std::ffi::c_char; 128];
+        let st = unsafe { (self.get_version_string)(buf.as_mut_ptr(), buf.len() as i32) };
+        if st != ROCBLAS_STATUS_SUCCESS {
+            return String::new();
+        }
+        unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
     }
 
     pub fn create_handle(&self) -> Result<*mut c_void, i32> {
@@ -91,6 +107,65 @@ impl RocBlas {
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn set_stream(&self, handle: *mut c_void, stream: *mut c_void) -> i32 {
         unsafe { (self.set_stream)(handle, stream) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::missing_safety_doc)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_ex_algo(
+        &self,
+        handle: *mut c_void,
+        transa: i32,
+        transb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: *const c_void,
+        a: *const c_void,
+        a_type: i32,
+        lda: i32,
+        b: *const c_void,
+        b_type: i32,
+        ldb: i32,
+        beta: *const c_void,
+        c: *mut c_void,
+        c_type: i32,
+        ldc: i32,
+        d: *mut c_void,
+        d_type: i32,
+        ldd: i32,
+        compute_type: i32,
+        algo: i32,
+        solution_index: i32,
+    ) -> i32 {
+        unsafe {
+            (self.gemm_ex)(
+                handle,
+                transa,
+                transb,
+                m,
+                n,
+                k,
+                alpha,
+                a,
+                a_type,
+                lda,
+                b,
+                b_type,
+                ldb,
+                beta,
+                c,
+                c_type,
+                ldc,
+                d,
+                d_type,
+                ldd,
+                compute_type,
+                algo,
+                solution_index,
+                0,
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -120,7 +195,7 @@ impl RocBlas {
         compute_type: i32,
     ) -> i32 {
         unsafe {
-            (self.gemm_ex)(
+            self.gemm_ex_algo(
                 handle,
                 transa,
                 transb,
@@ -144,7 +219,6 @@ impl RocBlas {
                 compute_type,
                 ROCBLAS_GEMM_ALGO_STANDARD,
                 0,
-                0,
             )
         }
     }
@@ -161,6 +235,7 @@ impl RocBlas {
 pub struct RocBlasGemm {
     api: RocBlas,
     handle: *mut c_void,
+    version: String,
 }
 
 // The handle is only used through the rocBLAS C API, serialized by the owning executor's stream.
@@ -177,7 +252,12 @@ impl RocBlasGemm {
             unsafe { api.destroy_handle(handle) };
             return Err(format!("rocblas_set_stream failed with status {st}"));
         }
-        Ok(Self { api, handle })
+        let version = api.version_string();
+        Ok(Self { api, handle, version })
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
     }
 
     /// Y[m, n] = alpha * A[k, m]^T * B[k, n] + beta * Y[m, n] in column-major rocBLAS layout,
@@ -285,6 +365,60 @@ impl RocBlasGemm {
             Err(format!("rocblas_gemm_ex f16 failed with status {st}"))
         }
     }
+
+    /// FP16-native GEMM with an explicit rocBLAS solution index (`algo = solution_index`).
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn gemm_f16_solution(
+        &self,
+        transa: i32,
+        transb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        a: *const c_void,
+        lda: i32,
+        b: *const c_void,
+        ldb: i32,
+        c: *mut c_void,
+        ldc: i32,
+        solution_index: i32,
+    ) -> Result<(), String> {
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let st = unsafe {
+            self.api.gemm_ex_algo(
+                self.handle,
+                transa,
+                transb,
+                m,
+                n,
+                k,
+                &alpha as *const f32 as *const c_void,
+                a,
+                ROCBLAS_DATATYPE_F16_R,
+                lda,
+                b,
+                ROCBLAS_DATATYPE_F16_R,
+                ldb,
+                &beta as *const f32 as *const c_void,
+                c,
+                ROCBLAS_DATATYPE_F16_R,
+                ldc,
+                c,
+                ROCBLAS_DATATYPE_F16_R,
+                ldc,
+                ROCBLAS_DATATYPE_F32_R,
+                ROCBLAS_GEMM_ALGO_SOLUTION_INDEX,
+                solution_index,
+            )
+        };
+        if st == ROCBLAS_STATUS_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("rocblas_gemm_ex solution {solution_index} failed with status {st}"))
+        }
+    }
 }
 
 impl Drop for RocBlasGemm {
@@ -292,6 +426,58 @@ impl Drop for RocBlasGemm {
         unsafe { self.api.destroy_handle(self.handle) };
     }
 }
+
+// Tuned rocBLAS FP16 GEMM solution indices (gfx1030 / rocBLAS 5.8.0), keyed by (m, k, bucket).
+// Measured with rocBLAS's own solution list on this card; default rocBLAS picks can be 1.3-7.7x slower.
+const F16_SOLUTIONS: &[(u32, u32, u32, i32)] = &[
+    (8192, 2048, 64, -1086328321),
+    (8192, 2048, 128, -1086328243),
+    (8192, 2048, 256, -1086328243),
+    (8192, 2048, 512, -1086328466),
+    (2048, 2048, 64, -1086328327),
+    (2048, 2048, 128, -1086328276),
+    (2048, 2048, 256, -1086328277),
+    (2048, 2048, 512, -1086328277),
+    (512, 2048, 64, -1086328332),
+    (512, 2048, 128, -1086328327),
+    (512, 2048, 256, -1086328332),
+    (512, 2048, 512, -1086328242),
+    (128, 2048, 64, -1086328408),
+    (128, 2048, 128, -1086328400),
+    (128, 2048, 256, -1086328332),
+    (128, 2048, 512, -1086328332),
+    (256, 2048, 64, -1086328337),
+    (256, 2048, 128, -1086328338),
+    (256, 2048, 256, -1086328338),
+    (256, 2048, 512, -1086328332),
+    (256, 8192, 64, -1086328328),
+    (256, 8192, 128, -1086328333),
+    (256, 8192, 256, -1086328334),
+    (256, 8192, 512, -1086328330),
+    (2048, 512, 64, -1086328258),
+    (2048, 512, 128, -1086328276),
+    (2048, 512, 256, -1086328243),
+    (2048, 512, 512, -1086328245),
+    (8192, 256, 64, -1086328258),
+    (8192, 256, 128, -1086328475),
+    (8192, 256, 256, -1086328275),
+    (8192, 256, 512, -1086328243),
+    (4096, 2048, 64, -1086328471),
+    (4096, 2048, 128, -1086328466),
+    (4096, 2048, 256, -1086328261),
+    (4096, 2048, 512, -1086328466),
+    (2048, 4096, 64, -1086328338),
+    (2048, 4096, 128, -1086328296),
+    (2048, 4096, 256, -1086328466),
+];
+
+pub fn tuned_f16_solution(m: u32, k: u32, bucket: u32) -> Option<i32> {
+    F16_SOLUTIONS
+        .iter()
+        .find(|&&(mm, kk, bb, _)| mm == m && kk == k && bb == bucket)
+        .map(|&(_, _, _, sol)| sol)
+}
+// Selected only when FP16 is slower than FP32 but FP32 still beats Ocak's exact qmm.
 
 const BLAS_SRC: &str = r#"
 // Dequantize rows of a GGUF weight matrix into a contiguous f32 scratch buffer.
