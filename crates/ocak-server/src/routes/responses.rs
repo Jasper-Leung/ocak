@@ -233,6 +233,16 @@ fn to_chat(b: &Value) -> Result<Value, String> {
             t.clone()
         };
     }
+    if let Some(f) = b.get("text").and_then(|t| given(t, "format")) {
+        c["response_format"] = match str_at(f, "type") {
+            "json_schema" => {
+                let schema = given(f, "schema").ok_or("text.format json_schema needs a schema")?;
+                json!({ "type": "json_schema", "json_schema": { "name": str_at(f, "name"), "schema": schema } })
+            }
+            t @ ("text" | "json_object") => json!({ "type": t }),
+            t => return Err(format!("text.format type '{t}' is not supported")),
+        };
+    }
     Ok(c)
 }
 
@@ -647,16 +657,18 @@ mod tests {
     }
 
     #[test]
-    fn tools_take_the_chat_form() {
+    fn tools_and_formats_take_the_chat_form() {
         let c = to_chat(&json!({
             "input": "a",
             "tools": [{ "type": "function", "name": "f", "parameters": { "type": "object" }, "strict": true }, { "type": "web_search" }],
-            "tool_choice": { "type": "function", "name": "f" }
+            "tool_choice": { "type": "function", "name": "f" },
+            "text": { "format": { "type": "json_schema", "name": "x", "schema": { "type": "object" } } }
         }))
         .unwrap();
         let f = json!({ "name": "f", "parameters": { "type": "object" }, "strict": true });
         assert_eq!(c["tools"], json!([{ "type": "function", "function": f }]));
         assert_eq!(c["tool_choice"]["function"]["name"], "f");
+        assert_eq!(c["response_format"]["json_schema"]["schema"]["type"], "object");
         // Not read as "auto": the chat route answers 400.
         let c = to_chat(&json!({ "input": "a", "tool_choice": { "type": "web_search" } })).unwrap();
         assert_eq!(c["tool_choice"]["type"], "web_search");
@@ -670,6 +682,7 @@ mod tests {
             json!({ "input": "a", "prompt": { "id": "pmpt_1" } }),
             json!({ "input": "a", "background": true }),
             json!({ "input": "a", "tools": [{ "type": "function", "function": { "name": "f" } }] }),
+            json!({ "input": "a", "text": { "format": { "type": "grammar" } } }),
             json!({ "input": [{ "type": "item_reference", "id": "x" }] }),
             json!({ "input": [{ "role": "tool", "content": "x" }] }),
             json!({ "input": [{ "type": "function_call", "arguments": "{}" }] }),
