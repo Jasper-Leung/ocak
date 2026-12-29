@@ -424,6 +424,13 @@ impl ModelConfig {
         self.arch == "gemma3" || (self.arch == "gemma4" && !matches!(self.n_embd, 1536 | 2560))
     }
 
+    /// First layer from which on every layer only reads the KV cache of earlier ones (Gemma 4 E2B / E4B), `n_layer` when
+    /// there is none. While a prompt is read, these layers matter only for its last token.
+    pub fn first_kv_reader(&self) -> usize {
+        let reads = |l: &LayerKind| matches!(l, LayerKind::FullAttn { writes_kv: false, .. });
+        self.n_layer - self.layer_kinds.iter().rev().take_while(|l| reads(l)).count()
+    }
+
     /// `(n_head_kv, head_dim)` of every KV-writing attention layer, indexed by `kv_layer_idx`. Gemma 4 mixes
     /// 8 x 256 sliding-window layers with 1 x 512 global ones; every other model has one geometry throughout.
     pub fn kv_layer_dims(&self) -> Vec<(usize, usize)> {

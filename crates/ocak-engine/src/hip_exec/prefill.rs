@@ -31,6 +31,44 @@ impl HipExec {
         batch: usize,
         snap_after: bool,
     ) -> Result<(), ocak_hip::HipError> {
+        self.run_layer_range(s, pos0, use_meta, batch, snap_after, 0..self.layers.len())
+    }
+
+    /// Runs a prompt chunk of `batch` tokens and returns the row of `self.xn` that holds the last token's output (nothing
+    /// useful when `read` is false). Gemma 4 E2B / E4B: the last layers only read the KV cache of earlier ones, so they run
+    /// for the last token alone, and not at all when nothing reads the output.
+    pub(super) fn run_prompt_chunk(&self, pos0: usize, batch: usize, read: bool) -> Result<usize, ocak_hip::HipError> {
+        let (s, n_layer, readers) = (&self.stream, self.layers.len(), self.cfg.first_kv_reader());
+        if batch < 2 || readers == n_layer {
+            self.run_layers_prefill(s, pos0, false, batch, false)?;
+            return Ok(batch - 1);
+        }
+        self.run_layer_range(s, pos0, false, batch, false, 0..readers)?;
+        if read {
+            let last = batch - 1;
+            let (row, d) = (self.cfg.n_embd * 4, self.cfg.per_layer_dim * 4);
+            self.x.copy_from_at_async(0, &self.x, last * row, row, s)?;
+            if self.ple_tok.is_some() {
+                for l in readers..n_layer {
+                    let at = l * self.prefill_batch * d;
+                    self.ple_buf.copy_from_at_async(at, &self.ple_buf, at + last * d, d, s)?;
+                }
+            }
+            self.run_layer_range(s, pos0 + last, false, 1, false, readers..n_layer)?;
+        }
+        Ok(0)
+    }
+
+    /// `run_layers_prefill` for some of the layers; a range that does not start at layer 0 goes on from `self.x`.
+    fn run_layer_range(
+        &self,
+        s: &HipStream,
+        pos0: usize,
+        use_meta: bool,
+        batch: usize,
+        snap_after: bool,
+        layers: std::ops::Range<usize>,
+    ) -> Result<(), ocak_hip::HipError> {
         let b = batch as u32;
         let ne = self.cfg.n_embd as u32;
         let eps = self.cfg.eps;
@@ -40,7 +78,7 @@ impl HipExec {
         let rpos0 = (pos0 as i64 + self.rope_delta as i64) as u32;
         let mut rec_snap_idx = 0usize;
 
-        if let Some(ple_tok) = &self.ple_tok {
+        if let Some(ple_tok) = self.ple_tok.as_ref().filter(|_| layers.start == 0) {
             // Gemma 4 per-layer inputs for every layer at once (see `ple_combine_f32`); `toks_buf` holds the tokens.
             let d = self.cfg.per_layer_dim;
             let total = (d * self.cfg.n_layer) as u32;
@@ -76,12 +114,12 @@ impl HipExec {
                 1.0 / (self.cfg.n_embd as f32).sqrt(),
             )?;
         }
-        if let Some(first) = self.layers.first() {
+        if let Some(first) = self.layers.get(layers.start) {
             self.pre_norm(s, first.attn_norm.as_ref(), ne, b, false)?;
         }
 
         let trace = std::env::var_os("OCAK_HIP_TRACE_LAYERS").is_some();
-        for (li, l) in self.layers.iter().enumerate() {
+        for (li, l) in self.layers.iter().enumerate().take(layers.end).skip(layers.start) {
             match &l.mixer {
                 HipMixer::FullAttn {
                     wq,

@@ -1903,20 +1903,19 @@ impl VkExec {
         Ok(all.chunks_exact(c.n_vocab).map(|ch| ch.to_vec()).collect())
     }
 
-    /// Runs the layers of a batch from `l0` on in submits that stay short, up to the last ones that fit in one, which the
+    /// Runs the layers `l0..end` of a batch in submits that stay short, up to the last ones that fit in one, which the
     /// caller records with what follows them; returns the first of those.
-    fn submit_layers(&mut self, chunk: &[u32], pos0: usize, mut l0: usize) -> Result<usize, EngineError> {
+    fn submit_layers(&mut self, chunk: &[u32], pos0: usize, mut l0: usize, end: usize) -> Result<usize, EngineError> {
         // Small batches (decode-time verify / commit) stay in one submit unless the context makes them slow: each extra
         // submit costs a CPU-GPU round trip.
         let split = chunk.len() > 1;
-        let n_layer = self.layers.len();
         // A batch costs about 64 rows' worth of attention on top of its own rows.
         let (rows, most) = match chunk.len() {
-            n @ 0..=63 => (n + 64, n_layer),
+            n @ 0..=63 => (n + 64, self.layers.len()),
             n => (n + 64, LAYERS_PER_SUBMIT),
         };
         let keys = pos0 + chunk.len();
-        while split && n_layer - l0 > self.pacer.layers_up_to(rows, keys, most) {
+        while split && end - l0 > self.pacer.layers_up_to(rows, keys, most) {
             let n = self.pacer.layers_up_to(rows, keys, most);
             let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.set_attn_softcap(self.cfg.attn_softcap);
@@ -1930,6 +1929,19 @@ impl VkExec {
             l0 += n;
         }
         Ok(l0)
+    }
+
+    /// Moves row `row` of a batch to row 0, with its per-layer inputs for `layers`, to go on with that row alone.
+    fn record_keep_row(&self, rec: &mut ocak_vk::Recorder<'_>, row: usize, layers: std::ops::Range<usize>) {
+        let (ne, d) = (self.cfg.n_embd, self.cfg.per_layer_dim);
+        rec.copy(&self.x, (row * ne) as u64, &self.x, 0, ne as u32);
+        if self.ple_tok.is_some() {
+            for l in layers {
+                let at = l * self.prefill_max * d;
+                rec.copy(&self.ple_buf, (at + row * d) as u64, &self.ple_buf, at as u64, d as u32);
+            }
+        }
+        rec.barrier();
     }
 
     fn forward_batch_chunk(
@@ -1967,7 +1979,16 @@ impl VkExec {
             }
             l0 = n_layer;
         }
-        l0 = self.submit_layers(chunk, pos0, l0)?;
+        // Gemma 4 E2B / E4B: the last layers only read the KV cache of earlier ones, so they run for the prompt's last token
+        // alone, and not at all when nothing reads this chunk's output.
+        let readers = self.cfg.first_kv_reader();
+        let last_alone = l0 == 0
+            && readers < n_layer
+            && chunk.len() > 1
+            && collect_hiddens.is_none()
+            && self.tap_buf.is_none()
+            && self.image_batch.is_none();
+        l0 = self.submit_layers(chunk, pos0, l0, if last_alone { readers } else { n_layer })?;
         let c = &self.cfg;
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
@@ -1989,10 +2010,19 @@ impl VkExec {
                 rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
                 self.record_batch_layers(&mut rec, chunk, pos0, false, sp..n_layer, last_ffn)?;
             }
+            None if last_alone => {
+                self.record_batch_layers(&mut rec, chunk, pos0, false, l0..readers, LastFfn::All)?;
+                if out.logits || out.hidden {
+                    let last = chunk.len() - 1;
+                    self.record_keep_row(&mut rec, last, readers..n_layer);
+                    rec.set_attn_split(true);
+                    self.record_batch_layers(&mut rec, &chunk[last..], pos0 + last, false, readers..n_layer, LastFfn::All)?;
+                }
+            }
             None => self.record_batch_layers(&mut rec, chunk, pos0, false, l0..n_layer, last_ffn)?,
         }
 
-        let last_off = ((chunk.len() - 1) * c.n_embd) as u64;
+        let last_off = if last_alone { 0 } else { ((chunk.len() - 1) * c.n_embd) as u64 };
         if collect_hiddens.is_some() {
             rec.rms_norm_batch(&self.x, 0, &self.out_norm, 0, &self.xn, 0, ne, c.eps, chunk.len() as u32);
             rec.barrier();
@@ -2051,7 +2081,7 @@ impl VkExec {
         f: &mut dyn FnMut(usize, &[f32]),
     ) -> Result<(), EngineError> {
         let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
-        let l0 = self.submit_layers(chunk, pos0, 0)?;
+        let l0 = self.submit_layers(chunk, pos0, 0, self.layers.len())?;
         let (ne, nv) = (self.cfg.n_embd, self.cfg.n_vocab);
         let (cap, buf) = self.batch_logits_buf.as_ref().expect("made by forward_batch_logits");
         host.resize(chunk.len().min(*cap) * nv, 0.0);

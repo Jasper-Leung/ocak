@@ -42,7 +42,7 @@ differences under ~5% as run-to-run clock/thermal noise.
 | Qwen3-VL-4B Q4_K_M (2026-12-14) | `qwen3vl` | 2.33 GiB | 2265 | 113 | |
 | Qwen3-4B Q4_K_M (2026-12-14) | `qwen3` | 2.33 GiB | 2250 | 113 | |
 | Sharp-Spark-X2.5-4B Q4_K_XL | `spark2_5` | 2.49 GiB | 2065 | 109 | |
-| Gemma 4 E4B Q4_K_M | `gemma4` | 4.64 GiB | 1897 | 90 | |
+| Gemma 4 E4B Q4_K_M | `gemma4` | 4.64 GiB | 3138 | 90 | |
 | gpt-oss-20b Q4_K_M | `gpt-oss` (MoE) | 10.83 GiB | 1966 | 116 | |
 | Gemma 4 26B-A4B QAT UD-Q4_K_XL (experts in VRAM + host) | `gemma4` (MoE) | 13.27 GiB | 1469 | 82 | |
 | Nanbeige4.3-3B Q4_K_M | `nanbeige` (22x2 looped) | 2.60 GiB | 1260 | 70 | |
@@ -122,7 +122,7 @@ block; a step takes 290 to 340 ms, 450 ms after an 11,400-token prompt, which wa
 | Qwen3.5-4B Q4_K_M | 1861 | 91 | |
 | Qwen3-VL-4B Q4_K_M (2026-12-14) | 1428 | 85 | |
 | Qwen3-4B Q4_K_M (2026-12-14) | 1428 | 85 | |
-| Gemma 4 E4B Q4_K_M | 1320 | 58 | |
+| Gemma 4 E4B Q4_K_M | 2154 | 58 | |
 | MiniCPM5-15B-A2.5B Q4_K_M | 1191 | 127 | |
 | Qwopus3.5-9B Q4_K_M | 1028 | 57 | |
 | Qwen3-VL-8B Q4_K_M (2026-12-14) | 877 | 55 | |

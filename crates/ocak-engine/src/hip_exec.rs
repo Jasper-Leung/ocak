@@ -583,11 +583,11 @@ impl Executor for HipExec {
                 )
                 .map_err(map_e)?;
             self.maybe_inv_hadamard_embd(&self.stream, chunk.len() as u32).map_err(map_e)?;
-            self.run_layers_prefill(&self.stream, pos0 + offset, false, chunk.len(), false)
-                .map_err(map_e)?;
+            let read = is_last && (out.logits || out.hidden);
+            let row = self.run_prompt_chunk(pos0 + offset, chunk.len(), read).map_err(map_e)?;
 
-            if is_last && (out.logits || out.hidden) {
-                let last_off = (chunk.len() - 1) * self.cfg.n_embd * 4;
+            if read {
+                let last_off = row * self.cfg.n_embd * 4;
                 self.hidden_buf
                     .copy_from_at_async(0, &self.xn, last_off, self.cfg.n_embd * 4, &self.stream)
                     .map_err(map_e)?;

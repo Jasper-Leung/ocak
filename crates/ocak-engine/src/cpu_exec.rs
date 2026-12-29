@@ -2234,6 +2234,8 @@ impl Executor for CpuExec {
             }
         }
         let ple_in = self.ple_inputs(&x, token);
+        // Layers that only read the KV cache of earlier ones do nothing for a token whose output is not read.
+        let n_run = if out.logits || out.hidden { c.n_layer } else { c.first_kv_reader() };
         self.run_layers(
             &mut x,
             &ple_in,
@@ -2242,7 +2244,7 @@ impl Executor for CpuExec {
             rope4,
             image.as_ref(),
             page_table,
-            0..c.n_layer,
+            0..n_run,
             0,
             false,
         )?;

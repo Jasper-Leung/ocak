@@ -1568,7 +1568,14 @@ fn all_logits_match_single_steps(model: &str) {
         eng.eval_all_logits(&tokens[..len], 0, &mut |_, l| last = l.to_vec()).unwrap();
         let diff = prefill.iter().zip(&last).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
         eprintln!("{len} tokens: max logit diff to the prefill {diff}");
-        assert!(diff < 1e-2);
+        if eng.cfg.first_kv_reader() == eng.cfg.n_layer {
+            assert!(diff < 1e-2);
+        } else {
+            // The prefill ran the layers that only read KV for its last token alone, with the single-token kernels.
+            let t = top(&prefill) as u32;
+            assert_eq!(t as usize, top(&last));
+            assert!((nll(&prefill, t) - nll(&last, t)).abs() < 0.05);
+        }
     }
     eng.eval_all_logits(&tokens[..20], 20, &mut |_, _| panic!("nothing to score"))
         .unwrap();

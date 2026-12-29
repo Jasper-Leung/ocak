@@ -72,7 +72,7 @@ impl VkExec {
         rec.rms_norm_batch(&self.x, 0, &self.ones, 0, &self.x, 0, ne, self.cfg.eps, rows);
         rec.finish_and_wait().map_err(be)?;
 
-        let l0 = self.submit_layers(step.tokens, step.pos, 0)?;
+        let l0 = self.submit_layers(step.tokens, step.pos, 0, self.layers.len())?;
         let c = &self.cfg;
         let cv = self.canvas.as_ref().expect("checked by denoise");
         let mut rec = ctx.try_begin().map_err(be)?;

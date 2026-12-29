@@ -1147,6 +1147,126 @@ fn gemma4_moe_cpu_vk_and_hip_match() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Gemma 4 E2B / E4B in small: per-layer inputs, and two last layers that read the KV cache of earlier ones.
+fn build_gemma4_e(path: &std::path::Path) {
+    let mut r = Rng(0x1122334455667788);
+    let mut mat = |name: String, dims: &[u64]| T {
+        name,
+        dims: dims.to_vec(),
+        data: (0..dims.iter().product()).map(|_| r.next()).collect(),
+        rotate: false,
+    };
+    let norm = |name: String, n: usize, bias: f32| T {
+        name,
+        dims: vec![n as u64],
+        data: (0..n).map(|i| 1.0 + bias * ((i % 7) as f32 - 3.0) * 0.05).collect(),
+        rotate: false,
+    };
+    let (hd_swa, hd_full, d, e) = (16usize, 32usize, 32u64, E as u64);
+    let pat = [1i32, 0, 1, 0, 1, 0];
+    let nl = pat.len() as u64;
+    let mut ts = vec![
+        mat("token_embd.weight".into(), &[e, V as u64]),
+        mat("per_layer_token_embd.weight".into(), &[d * nl, V as u64]),
+        mat("per_layer_model_proj.weight".into(), &[e, d * nl]),
+        norm("per_layer_proj_norm.weight".into(), d as usize, 1.0),
+    ];
+    for (l, &is_swa) in pat.iter().enumerate() {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        let hd = if is_swa != 0 { hd_swa } else { hd_full };
+        ts.push(norm(p("attn_norm.weight"), E, 1.0));
+        ts.push(mat(p("attn_q.weight"), &[e, (hd * NH) as u64]));
+        ts.push(mat(p("attn_k.weight"), &[e, (hd * NKV) as u64]));
+        ts.push(mat(p("attn_v.weight"), &[e, (hd * NKV) as u64]));
+        ts.push(mat(p("attn_output.weight"), &[(hd * NH) as u64, e]));
+        // Small queries: with sharp attention the rounding of the 8-bit KV cache grows from layer to layer.
+        let mut q_norm = norm(p("attn_q_norm.weight"), hd, 1.0);
+        q_norm.data.iter_mut().for_each(|v| *v *= 0.1);
+        ts.push(q_norm);
+        ts.push(norm(p("attn_k_norm.weight"), hd, 1.0));
+        ts.push(norm(p("post_attention_norm.weight"), E, 1.0));
+        ts.push(norm(p("ffn_norm.weight"), E, 1.0));
+        ts.push(mat(p("ffn_gate.weight"), &[e, FF as u64]));
+        ts.push(mat(p("ffn_up.weight"), &[e, FF as u64]));
+        ts.push(mat(p("ffn_down.weight"), &[FF as u64, e]));
+        ts.push(norm(p("post_ffw_norm.weight"), E, 1.0));
+        ts.push(mat(p("inp_gate.weight"), &[e, d]));
+        ts.push(mat(p("proj.weight"), &[d, e]));
+        ts.push(norm(p("post_norm.weight"), E, 1.0));
+        ts.push(T {
+            name: p("layer_output_scale.weight"),
+            dims: vec![1],
+            data: vec![0.5],
+            rotate: false,
+        });
+    }
+    ts.push(norm("output_norm.weight".into(), E, 1.5));
+    let kvs = [
+        Kv::Str("general.architecture", "gemma4".into()),
+        Kv::U32("gemma4.block_count", nl as u32),
+        Kv::U32("gemma4.embedding_length", E as u32),
+        Kv::U32("gemma4.embedding_length_per_layer_input", d as u32),
+        Kv::U32("gemma4.attention.head_count", NH as u32),
+        Kv::U32("gemma4.attention.head_count_kv", NKV as u32),
+        Kv::U32("gemma4.attention.key_length", hd_full as u32),
+        Kv::U32("gemma4.attention.key_length_swa", hd_swa as u32),
+        Kv::U32("gemma4.attention.sliding_window", 4),
+        Kv::Ints("gemma4.attention.sliding_window_pattern", pat.to_vec()),
+        Kv::U32("gemma4.attention.shared_kv_layers", 2),
+        Kv::U32("gemma4.feed_forward_length", FF as u32),
+        Kv::F32("gemma4.final_logit_softcapping", 30.0),
+        Kv::U32("gemma4.context_length", 256),
+        Kv::F32("gemma4.rope.freq_base", 1_000_000.0),
+        Kv::F32("gemma4.rope.freq_base_swa", 10_000.0),
+        Kv::F32("gemma4.attention.layer_norm_rms_epsilon", 1e-6),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+/// The layers that only read KV run for the last token of a prompt alone; the results stay those of the whole model.
+#[test]
+fn gemma4_e_kv_readers_run_for_the_last_token_only() {
+    let path = std::env::temp_dir().join(format!("ocak-gemma4-e-synth-{}.gguf", std::process::id()));
+    build_gemma4_e(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    assert_eq!((cfg.first_kv_reader(), cfg.n_layer, cfg.per_layer_dim), (4, 6, 32));
+    let (toks, read) = (tokens(), |logits| Out { logits, hidden: false });
+
+    // Every layer for every token, as the output of each one is read.
+    let mut whole = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    for (i, &t) in toks.iter().enumerate() {
+        whole.forward(t, i, &PT, read(true)).unwrap();
+    }
+    let want = whole.logits().to_vec();
+    assert!(want.iter().all(|v| v.is_finite()));
+    assert_eq!(want, logits_per_token(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap()));
+    verify_vk_and_hip("gemma4_e", &g, &cfg, &want, 0);
+
+    // A prompt in two calls, the first one's output unread, and a step after it.
+    whole.forward(9, toks.len(), &PT, read(true)).unwrap();
+    let next = whole.logits().to_vec();
+    let two_calls = |ex: &mut dyn Executor, tag: &str| {
+        ex.forward_batch(&toks[..9], 0, &PT, read(false)).unwrap();
+        ex.forward_batch(&toks[9..], 9, &PT, read(true)).unwrap();
+        assert_logits_match(tag, &want, ex.logits());
+        ex.forward(9, toks.len(), &PT, read(true)).unwrap();
+        assert_logits_match(tag, &next, ex.logits());
+    };
+    two_calls(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap(), "gemma4_e CPU in two calls");
+    let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "vulkan")]
+    if let Ok(mut vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+        two_calls(&mut vk, "gemma4_e VK in two calls");
+    }
+    #[cfg(feature = "hip")]
+    if ocak_hip::HipContext::new(0).is_ok() {
+        let mut hip = ocak_engine::hip_exec::HipExec::new(g.clone(), cfg.clone(), 6, 0, None, 0).unwrap();
+        two_calls(&mut hip, "gemma4_e HIP in two calls");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A prompt and three steps of a canvas after it, then the text that takes its place; the logits after that. The second
 /// step is so hot that the third one is conditioned on almost the same mixture whatever the rounding.
 fn run_canvas(ex: &mut dyn Executor) -> (Vec<ocak_engine::canvas::CanvasGuess>, Vec<f32>) {
