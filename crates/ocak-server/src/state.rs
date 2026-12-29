@@ -82,6 +82,8 @@ pub(crate) struct ModelTemplate {
     pub(crate) opens_think: bool,
     /// The template has a switch that closes the block before the reply.
     pub(crate) can_skip_think: bool,
+    /// See `ocak_tok::template::empty_think_block`.
+    pub(crate) empty_think_block: bool,
     pub(crate) tool_dialect: Option<crate::tools::ToolDialect>,
     /// The context length the model was last loaded with (the engine clamps it to the free VRAM).
     pub(crate) max_ctx: usize,
@@ -989,7 +991,11 @@ impl AppState {
         enable_thinking: bool,
         effort: Option<&str>,
     ) -> String {
-        let jinja = self.templates.read().unwrap().get(model_id).and_then(|t| t.jinja.clone());
+        let (jinja, block) = match self.templates.read().unwrap().get(model_id) {
+            Some(t) => (t.jinja.clone(), t.empty_think_block),
+            None => (None, true),
+        };
+        let enable_thinking = enable_thinking || fam == ocak_tok::TemplateFamily::ChatMl && !block;
         ocak_tok::template::render_resolved_effort(fam, jinja.as_deref(), msgs, true, enable_thinking, effort)
     }
 
@@ -1090,6 +1096,7 @@ impl AppState {
                     let multi = a.engine.supports_multi_slot();
                     let opens = ocak_tok::template::opens_think_on_request(a.engine.tokenizer.chat_template());
                     let skips = ocak_tok::template::can_skip_think(a.engine.tokenizer.chat_template());
+                    let empty_think_block = ocak_tok::template::empty_think_block(a.engine.tokenizer.chat_template());
                     let tool_dialect = crate::tools::ToolDialect::from_template(a.engine.tokenizer.chat_template());
                     self.templates.write().unwrap().insert(
                         entry.id.clone(),
@@ -1097,6 +1104,7 @@ impl AppState {
                             jinja,
                             opens_think: opens,
                             can_skip_think: skips,
+                            empty_think_block,
                             tool_dialect,
                             max_ctx: a.engine.max_ctx(),
                         },
@@ -1183,6 +1191,7 @@ impl AppState {
         let (fam, jinja) = resolve_for(&eng.tokenizer);
         let opens = ocak_tok::template::opens_think_on_request(eng.tokenizer.chat_template());
         let skips = ocak_tok::template::can_skip_think(eng.tokenizer.chat_template());
+        let empty_think_block = ocak_tok::template::empty_think_block(eng.tokenizer.chat_template());
         let tool_dialect = crate::tools::ToolDialect::from_template(eng.tokenizer.chat_template());
         self.templates.write().unwrap().insert(
             entry.id.clone(),
@@ -1190,6 +1199,7 @@ impl AppState {
                 jinja,
                 opens_think: opens,
                 can_skip_think: skips,
+                empty_think_block,
                 tool_dialect,
                 max_ctx: eng.max_ctx(),
             },

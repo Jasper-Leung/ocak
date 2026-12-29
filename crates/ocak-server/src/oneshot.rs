@@ -18,7 +18,8 @@ pub fn chat_prompt(tok: &Tokenizer, arch: &str, user: &str, think: bool) -> Opti
     let think = think && jinja.as_ref().is_none_or(|j| j.thinks_by_default()) || crate::tools::always_thinks(arch);
     let msgs = [ChatMessage::new("user", user)];
     let effort = (!think).then_some("off");
-    let mut prompt = ocak_tok::template::render_resolved_effort(fam, jinja.as_deref(), &msgs, true, think, effort);
+    let no_block = fam == TemplateFamily::ChatMl && !ocak_tok::template::empty_think_block(tok.chat_template());
+    let mut prompt = ocak_tok::template::render_resolved_effort(fam, jinja.as_deref(), &msgs, true, think || no_block, effort);
     // As in the chat route: a template that thinks only on request (Qwen3.5) gets its block opened.
     let think_opened = think && fam == TemplateFamily::ChatMl && ocak_tok::template::opens_think_on_request(tok.chat_template());
     if think_opened {

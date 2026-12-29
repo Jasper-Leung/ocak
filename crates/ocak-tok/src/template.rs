@@ -139,6 +139,12 @@ pub fn can_skip_think(chat_template: Option<&str>) -> bool {
     chat_template.is_some_and(|t| t.contains("enable_thinking") && t.contains("</think>"))
 }
 
+/// Whether a ChatML prompt gets an empty `<think>` block when thinking is off. A model whose template never mentions
+/// thinking has not seen that block: Qwen3-VL Instruct answers it with an empty reply.
+pub fn empty_think_block(chat_template: Option<&str>) -> bool {
+    chat_template.is_none_or(|t| t.contains("think"))
+}
+
 /// True when a chat template opens `<think>` only for an explicit `enable_thinking: true` (Qwen3.5:
 /// `if enable_thinking is defined and enable_thinking is true` -> `<think>\n`, otherwise an empty
 /// think block). Such models skip reasoning unless the prompt opens the block.
@@ -1000,7 +1006,8 @@ pub fn resolve_template(
     // LFM3 (`<additional_tools>`): every reply after a `<think>` block, empty without thinking, and tools without
     // instructions, called in XML.
     // SmolLM3 (`xml_tools`): the system turn names the reasoning mode and explains how to think.
-    const OWN: [&str; 8] = [
+    // Qwen2, Qwen2.5 and Qwen2.5-VL: a system turn of their own when the chat has none.
+    const OWN: [&str; 10] = [
         "Reasoning effort is set to",
         "truncate_history_thinking",
         "macro xml_enc(",
@@ -1009,6 +1016,8 @@ pub fn resolve_template(
         "suppress_thinking",
         "<additional_tools>",
         "set reasoning_mode",
+        "if loop.first and message",
+        "You are Qwen, created by Alibaba Cloud",
     ];
     let own_template = chat_template.is_some_and(|t| OWN.iter().any(|m| t.contains(m)));
     if !own_template && !matches!(fam, TemplateFamily::Zephyr | TemplateFamily::Llama2 | TemplateFamily::Raw) {
@@ -1110,6 +1119,25 @@ mod think_tests {
     use super::opens_think_on_request;
 
     #[test]
+    fn qwen2_gets_its_system_turn() {
+        const VL: &str = "{% for message in messages %}{% if loop.first and message['role'] != 'system' %}<|im_start|>system\n\
+             You are a helpful assistant.<|im_end|>\n{% endif %}<|im_start|>{{ message['role'] }}\n\
+             {% if message['content'] is string %}{{ message['content'] }}<|im_end|>\n{% endif %}{% endfor %}\
+             {% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+        let (fam, t) = super::resolve_template(Some(VL), "", "<|im_end|>", false);
+        let render = |m: &[super::ChatMessage]| {
+            let s = super::render_resolved(fam, t.as_deref(), m, true, true);
+            s.replace([crate::tokenizer::LITERAL_OPEN, crate::tokenizer::LITERAL_CLOSE], "")
+        };
+        let hi = super::ChatMessage::new("user", "Hi");
+        let end = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
+        let own = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n";
+        assert_eq!(render(std::slice::from_ref(&hi)), format!("{own}{end}"));
+        let brief = super::ChatMessage::new("system", "Be brief.");
+        assert_eq!(render(&[brief, hi]), format!("<|im_start|>system\nBe brief.<|im_end|>\n{end}"));
+    }
+
+    #[test]
     fn trim_takes_characters() {
         let t = super::JinjaTemplate::new("{{ '--a -' | trim('-') }}|{{ '  b ' | trim }}|{{ messages[0].content }}", "", "").unwrap();
         let m = [super::ChatMessage::new("user", "x")];
@@ -1144,6 +1172,8 @@ mod think_tests {
         let qwen3 = "{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n    {%- if enable_thinking is defined and enable_thinking is false %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- endif %}\n{%- endif %}";
         assert!(!opens_think_on_request(Some(qwen3)));
         // Both kinds can answer without reasoning; a template without the switch cannot.
+        assert!(super::empty_think_block(Some(qwen3)) && super::empty_think_block(None));
+        assert!(!super::empty_think_block(Some("{{- '<|im_start|>assistant\n' }}")));
         assert!(super::can_skip_think(Some(ornith)) && super::can_skip_think(Some(qwen3)));
         assert!(!super::can_skip_think(Some("{{- '<|im_start|>assistant\n' }}")) && !super::can_skip_think(None));
     }
