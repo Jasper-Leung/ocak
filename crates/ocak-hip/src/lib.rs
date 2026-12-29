@@ -1110,6 +1110,57 @@ mod tests {
     }
 
     #[test]
+    fn hip_qmv_q6_k_batch_matches_single_bitwise() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(0x6b61);
+        for (k, m) in [(2048usize, 512usize), (4096, 2048)] {
+            let w = rand_weights(GgmlType::Q6K, k, m, &mut rng);
+            let bw = ctx.buffer_from_slice(&w).unwrap();
+            let x: Vec<f32> = (0..4 * k).map(|_| rng.f()).collect();
+            let bx = ctx.buffer_from_slice(&x).unwrap();
+            let bxq = ctx.alloc_buffer(4 * k).unwrap();
+            let bxsc = ctx.alloc_buffer(4 * (k / 32) * 16).unwrap();
+            kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (4 * k / 32) as u32).unwrap();
+            for batch in 2usize..=4 {
+                let yb = ctx.alloc_buffer(batch * m * 4).unwrap();
+                kernels
+                    .qmv(HipWType::Q6K, &stream, &bw, &bx, &bxq, &bxsc, &yb, k as u32, m as u32, batch as u32)
+                    .unwrap();
+                let mut ys = Vec::new();
+                for t in 0..batch {
+                    let y1 = ctx.alloc_buffer(m * 4).unwrap();
+                    let xt = bx.sub_buffer(t * k * 4, k * 4).unwrap();
+                    let xqt = bxq.sub_buffer(t * k, k).unwrap();
+                    let xsct = bxsc.sub_buffer(t * (k / 32) * 16, (k / 32) * 16).unwrap();
+                    kernels
+                        .qmv(HipWType::Q6K, &stream, &bw, &xt, &xqt, &xsct, &y1, k as u32, m as u32, 1)
+                        .unwrap();
+                    stream.synchronize().unwrap();
+                    let mut v = vec![0f32; m];
+                    y1.download(bytemuck::cast_slice_mut(&mut v)).unwrap();
+                    ys.push(v);
+                }
+                stream.synchronize().unwrap();
+                let mut vb = vec![0f32; batch * m];
+                yb.download(bytemuck::cast_slice_mut(&mut vb)).unwrap();
+                for t in 0..batch {
+                    for i in 0..m {
+                        assert_eq!(
+                            vb[t * m + i].to_bits(),
+                            ys[t][i].to_bits(),
+                            "Q6K k={k} m={m} batch={batch} t={t} row={i}: batched {} vs single {}",
+                            vb[t * m + i],
+                            ys[t][i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hip_qmv1_q8_0_subwarp_matches_generic() {
         let Some((_g, ctx)) = try_ctx() else { return };
         let kernels = HipKernels::compile(&ctx).unwrap();
@@ -1457,6 +1508,116 @@ mod tests {
                 assert_eq!(va[i].to_bits(), vb[i].to_bits(), "{label}[{i}]: unfused {} fused {}", va[i], vb[i]);
             }
         }
+    }
+
+    #[test]
+    fn hip_ple_batch_matches_per_token() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let qops = HipQwen4Ops::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(9973);
+        let (n, streams, batch) = (2048usize, 4usize, 7usize);
+        let ch = n * streams;
+        let (kern, dil) = (4usize, 2usize);
+        let hl = (kern - 1) * dil;
+        let mk = |rng: &mut Lcg, len: usize| -> Vec<f32> { (0..len).map(|_| rng.f()).collect() };
+        let key = mk(&mut rng, batch * ch);
+        let res0 = mk(&mut rng, batch * ch);
+        let val = mk(&mut rng, batch * n);
+        let norm_key = mk(&mut rng, ch);
+        let norm_query = mk(&mut rng, ch);
+        let norm_conv = mk(&mut rng, ch);
+        let conv_w = mk(&mut rng, ch * kern);
+        let hist0 = mk(&mut rng, hl * ch);
+        let bkey = ctx.buffer_from_slice(&key).unwrap();
+        let bval = ctx.buffer_from_slice(&val).unwrap();
+        let bnk = ctx.buffer_from_slice(&norm_key).unwrap();
+        let bnq = ctx.buffer_from_slice(&norm_query).unwrap();
+        let bnc = ctx.buffer_from_slice(&norm_conv).unwrap();
+        let bcw = ctx.buffer_from_slice(&conv_w).unwrap();
+        // New batched path.
+        let bres_new = ctx.buffer_from_slice(&res0).unwrap();
+        let bhist_new = ctx.buffer_from_slice(&hist0).unwrap();
+        let bgated = ctx.alloc_buffer(batch * ch * 4).unwrap();
+        let bnrm = ctx.alloc_buffer(batch * ch * 4).unwrap();
+        let eps = 1e-6f32;
+        qops.ple_norm_batch(
+            &stream,
+            &bkey,
+            &bnk,
+            &bres_new,
+            &bnq,
+            &bval,
+            &bnc,
+            &bgated,
+            &bnrm,
+            n as u32,
+            streams as u32,
+            batch as u32,
+            eps,
+        )
+        .unwrap();
+        qops.ple_conv_batch(
+            &stream,
+            &bhist_new,
+            &bnrm,
+            &bcw,
+            &bgated,
+            &bres_new,
+            ch as u32,
+            batch as u32,
+            kern as u32,
+            dil as u32,
+        )
+        .unwrap();
+        // Per-token reference path (existing decode kernels).
+        let bres_old = ctx.buffer_from_slice(&res0).unwrap();
+        let bhist_old = ctx.buffer_from_slice(&hist0).unwrap();
+        let bgated_ref = ctx.alloc_buffer(batch * ch * 4).unwrap();
+        let bnrm_ref = ctx.alloc_buffer(batch * ch * 4).unwrap();
+        let by0 = ctx.alloc_buffer(ch * 4).unwrap();
+        let by1 = ctx.alloc_buffer(ch * 4).unwrap();
+        let gtok = ctx.alloc_buffer(ch * 4).unwrap();
+        let ntok = ctx.alloc_buffer(ch * 4).unwrap();
+        for t in 0..batch {
+            let k_t = bkey.sub_buffer(t * ch * 4, ch * 4).unwrap();
+            let x1_t = bres_old.sub_buffer(t * ch * 4, ch * 4).unwrap();
+            let v_t = bval.sub_buffer(t * n * 4, n * 4).unwrap();
+            qops.ple_norm_fused(
+                &stream,
+                &k_t,
+                &bnk,
+                &by0,
+                &x1_t,
+                &bnq,
+                &by1,
+                &v_t,
+                &bnc,
+                &gtok,
+                &ntok,
+                n as u32,
+                streams as u32,
+                eps,
+            )
+            .unwrap();
+            qops.ple_conv(&stream, &bhist_old, &ntok, &bcw, &gtok, &x1_t, ch as u32, kern as u32, dil as u32)
+                .unwrap();
+            bgated_ref.copy_from_at_async(t * ch * 4, &gtok, 0, ch * 4, &stream).unwrap();
+            bnrm_ref.copy_from_at_async(t * ch * 4, &ntok, 0, ch * 4, &stream).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let check = |label: &str, a: &HipBuffer, b: &HipBuffer, len: usize| {
+            let (mut va, mut vb) = (vec![0f32; len], vec![0f32; len]);
+            a.download(bytemuck::cast_slice_mut(&mut va)).unwrap();
+            b.download(bytemuck::cast_slice_mut(&mut vb)).unwrap();
+            for i in 0..len {
+                assert_eq!(va[i].to_bits(), vb[i].to_bits(), "{label}[{i}]: {} vs {}", va[i], vb[i]);
+            }
+        };
+        check("gated", &bgated, &bgated_ref, batch * ch);
+        check("nrm", &bnrm, &bnrm_ref, batch * ch);
+        check("res", &bres_new, &bres_old, batch * ch);
+        check("hist", &bhist_new, &bhist_old, hl * ch);
     }
 
     #[test]
@@ -3721,7 +3882,7 @@ mod tests {
         let stream = ctx.create_stream().unwrap();
         let mut rng = Lcg(7331);
         for &n_tokens in &[1usize, 2, 3, 4] {
-            let (kpool, dim, n_blocks, n_heads) = (4usize, 32usize, 8usize, 4usize);
+            let (kpool, dim, n_blocks, n_heads) = (4usize, 32usize, 80usize, 4usize);
             let w: Vec<f32> = (0..dim).map(|_| 0.25 + rng.f().abs()).collect();
             let raw: Vec<f32> = (0..n_blocks * kpool * dim).map(|_| rng.f()).collect();
             let (base, eps) = (1_000_000.0f32, 1e-6f32);
@@ -3746,7 +3907,7 @@ mod tests {
             stream.synchronize().unwrap();
             let mut pooled = vec![0f32; n_blocks * dim];
             bpool.download(bytemuck::cast_slice_mut(&mut pooled)).unwrap();
-            let pos0 = 20usize;
+            let pos0 = 300usize;
             let top = 4usize;
             let stride = (n_blocks + 1) as u32;
             let q: Vec<f32> = (0..n_tokens * n_heads * dim).map(|_| rng.f()).collect();

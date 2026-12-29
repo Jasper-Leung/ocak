@@ -4123,7 +4123,9 @@ void idx_pool_posrows_f32(
     pooled[(u64)b * dim + tid] = o;
 }
 
-// score[t][b] = sum_h max(q[t,h] . pooled[b], 0) * wscale. One 256-thread block per token.
+// score[t][b] = sum_h max(q[t,h] . pooled[b], 0) * wscale. Workgroups tile the pooled-block
+// range (`blockIdx.y`, sized by the launcher for decode/verify); decode launches enough small
+// workgroups to fill the GPU instead of one block per token.
 // Each pooled key value is loaded once and feeds all indexer heads in the same d order; the
 // per-head dot sums and the outer head accumulation keep their original order.
 extern "C" __global__ __launch_bounds__(256)
@@ -4146,8 +4148,10 @@ void idx_score_f32(
     u32 base = (pos_buf ? pos_buf[1] : pos0) + t;
     u32 nv = (base + 1u) / kpool;
     if (nv <= top) return;
+    u32 b0 = blockIdx.y * blockDim.x + tid;
+    u32 bstep = gridDim.y * blockDim.x;
     if (vec4 != 0u && (dim & 3u) == 0u) {
-        for (u32 b = tid; b < nv; b += 256u) {
+        for (u32 b = b0; b < nv; b += bstep) {
             float dots[16];
             #pragma unroll
             for (u32 h = 0u; h < 16u; h++) dots[h] = 0.0f;
@@ -4170,7 +4174,7 @@ void idx_score_f32(
             scores[(u64)t * stride + b] = sc;
         }
     } else {
-        for (u32 b = tid; b < nv; b += 256u) {
+        for (u32 b = b0; b < nv; b += bstep) {
             float dots[16];
             #pragma unroll
             for (u32 h = 0u; h < 16u; h++) dots[h] = 0.0f;
@@ -5723,7 +5727,16 @@ impl HipMoeOps {
             &mut ws as *mut _ as *mut c_void,
             &mut v4 as *mut _ as *mut c_void,
         ];
-        unsafe { self.idx_score_f32.launch(stream, (n_tokens, 1, 1), (256, 1, 1), 0, &mut params) }
+        let (block_x, grid_y) = if n_tokens <= 4 {
+            let max_blocks = stride.saturating_sub(1).max(1);
+            (32u32, max_blocks.div_ceil(32).clamp(1, 256))
+        } else {
+            (256u32, 1u32)
+        };
+        unsafe {
+            self.idx_score_f32
+                .launch(stream, (n_tokens, grid_y, 1), (block_x, 1, 1), 0, &mut params)
+        }
     }
 
     /// Select the top `top` pooled blocks per token (ties keep lower block index).

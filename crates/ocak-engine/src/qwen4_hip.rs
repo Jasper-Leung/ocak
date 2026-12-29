@@ -938,6 +938,9 @@ pub struct Qwen4HipExec {
     ple_val_buf: HipBuffer,
     ple_g_buf: HipBuffer,
     ple_nrm_buf: HipBuffer,
+    /// Batched PLE norm/conv scratch for prefill chunks (`[BATCH_MAX][hc*n_embd]` each).
+    ple_g_batch: HipBuffer,
+    ple_nrm_batch: HipBuffer,
     /// Host and device PLE histories differ until the next sync in that direction.
     ple_dev_hist_dirty: bool,
     ple_host_hist_dirty: bool,
@@ -1882,6 +1885,8 @@ impl Qwen4HipExec {
         let ple_val_buf = mk_f32(n_embd)?;
         let ple_g_buf = mk_f32(ch)?;
         let ple_nrm_buf = mk_f32(ch)?;
+        let ple_g_batch = mk_f32(BATCH_MAX * ch)?;
+        let ple_nrm_batch = mk_f32(BATCH_MAX * ch)?;
         let hc_inject = mk_f32(BATCH_MAX * hc)?;
         let bx = ctx.alloc_buffer(BATCH_MAX * ch * 4).map_err(map_e)?;
         let ba_batch = ctx.alloc_buffer(BATCH_MAX * 2 * ssm_v_heads * 4).map_err(map_e)?;
@@ -2497,6 +2502,8 @@ impl Qwen4HipExec {
             ple_val_buf,
             ple_g_buf,
             ple_nrm_buf,
+            ple_g_batch,
+            ple_nrm_batch,
             ple_dev_hist_dirty: false,
             ple_host_hist_dirty: false,
             hc_inject,
@@ -3316,10 +3323,9 @@ impl Qwen4HipExec {
         }
     }
 
-    fn ple_embedding(&self, toks: &[u32]) -> Vec<f32> {
-        let _p = phase::begin(phase::PLE);
-        let (h, table) = (self.ple_hash.as_ref().unwrap(), self.ple_table.as_ref().unwrap());
-        let pos = toks.len() - 1;
+    /// PLE n-gram table row indices for the token at absolute position `pos` in `toks`.
+    fn ple_rows_at(&self, toks: &[u32], pos: usize) -> Vec<usize> {
+        let h = self.ple_hash.as_ref().unwrap();
         let mut ctx = vec![0u64; h.ngram];
         ctx[0] = toks[pos] as u64;
         let mut cut = false;
@@ -3328,10 +3334,6 @@ impl Qwen4HipExec {
             cut = cut || t.is_none() || t == Some(h.eos);
             ctx[s] = if cut { h.eos as u64 } else { t.unwrap() as u64 };
         }
-        let dim = table.info.ne[0] as usize;
-        let rb = table.info.ty.row_bytes(dim).unwrap_or(0);
-        let data = self.g.tensor_data(&table.info);
-        // The 16 table rows are independent random reads from a table far larger than RAM: fetch them in parallel.
         let mut rows = Vec::with_capacity((h.ngram - 1) * h.per_gram);
         for n in 2..=h.ngram {
             let mut mixed = ctx[0].wrapping_mul(h.multipliers[0]);
@@ -3344,12 +3346,48 @@ impl Qwen4HipExec {
                 rows.push((mixed % h.vocab[hi] + h.offsets[hi]) as usize);
             }
         }
+        rows
+    }
+
+    fn ple_embedding(&self, toks: &[u32]) -> Vec<f32> {
+        let _p = phase::begin(phase::PLE);
+        let table = self.ple_table.as_ref().unwrap();
+        let rows = self.ple_rows_at(toks, toks.len() - 1);
+        let dim = table.info.ne[0] as usize;
+        let rb = table.info.ty.row_bytes(dim).unwrap_or(0);
+        let data = self.g.tensor_data(&table.info);
+        // The 16 table rows are independent random reads from a table far larger than RAM: fetch them in parallel.
         let mut out = vec![0f32; dim * rows.len()];
         let ty = table.info.ty;
         out.par_chunks_mut(dim).zip(rows.par_iter()).for_each(|(dst, &row)| {
             dequantize_row(ty, &data[row * rb..(row + 1) * rb], dst, dim);
         });
         out
+    }
+
+    /// Batched `ple_embedding`: gathers the n-gram rows for positions `start..start+n` and dequantizes
+    /// all of them in one parallel pass instead of one per-token rayon pass per prefill token.
+    fn ple_embeddings_batch(&self, toks: &[u32], start: usize, n: usize) -> Vec<Vec<f32>> {
+        let _p = phase::begin(phase::PLE);
+        if n == 0 {
+            return Vec::new();
+        }
+        let h = self.ple_hash.as_ref().unwrap();
+        let table = self.ple_table.as_ref().unwrap();
+        let rows_per = (h.ngram - 1) * h.per_gram;
+        let mut rows = Vec::with_capacity(n * rows_per);
+        for i in 0..n {
+            rows.extend(self.ple_rows_at(toks, start + i));
+        }
+        let dim = table.info.ne[0] as usize;
+        let rb = table.info.ty.row_bytes(dim).unwrap_or(0);
+        let data = self.g.tensor_data(&table.info);
+        let ty = table.info.ty;
+        let mut flat = vec![0f32; dim * rows.len()];
+        flat.par_chunks_mut(dim).zip(rows.par_iter()).for_each(|(dst, &row)| {
+            dequantize_row(ty, &data[row * rb..(row + 1) * rb], dst, dim);
+        });
+        flat.chunks_exact(dim * rows_per).map(|c| c.to_vec()).collect()
     }
 
     fn ple_sync_host_to_dev(&mut self) -> Result<(), EngineError> {
@@ -4472,6 +4510,43 @@ impl Qwen4HipExec {
             self.gpu_mm_launch_from_x(key_w, batch, &self.ple_emb_batch, &self.by)?;
             self.gpu_mm_launch_from_x(val_w, batch, &self.ple_emb_batch, &self.y_batch)?;
         }
+        // Prefill chunks: one batched norm/gate launch and one batched conv launch across the chunk
+        // (conv carries the history recurrence token by token inside the kernel).
+        if proj_batch && !snap {
+            let st = &self.stream;
+            self.qops
+                .ple_norm_batch(
+                    st,
+                    &self.by,
+                    l.ple_norm_key_dev.as_ref().unwrap(),
+                    &self.res_batch,
+                    l.ple_norm_query_dev.as_ref().unwrap(),
+                    &self.y_batch,
+                    l.ple_norm_conv_dev.as_ref().unwrap(),
+                    &self.ple_g_batch,
+                    &self.ple_nrm_batch,
+                    n_embd as u32,
+                    hc as u32,
+                    batch as u32,
+                    self.eps,
+                )
+                .map_err(be)?;
+            self.qops
+                .ple_conv_batch(
+                    st,
+                    l.ple_hist_dev.as_ref().unwrap(),
+                    &self.ple_nrm_batch,
+                    l.ple_conv_dev.as_ref().unwrap(),
+                    &self.ple_g_batch,
+                    &self.res_batch,
+                    ch as u32,
+                    batch as u32,
+                    kern as u32,
+                    dil as u32,
+                )
+                .map_err(be)?;
+            return Ok(());
+        }
         for t in 0..batch {
             let (key_t, val_t) = if proj_batch {
                 (
@@ -5458,16 +5533,18 @@ impl Qwen4HipExec {
         for s in 0..hc {
             res[s * n..(s + 1) * n].copy_from_slice(&emb);
         }
-        // The previous token's queued snapshot copies may still be reading res_dev: a host upload is
-        // not ordered with this non-blocking stream, so drain it first.
-        self.sync()?;
-        self.pos_meta.upload(bytemuck::cast_slice(&[0u32, pos as u32, 0u32])).map_err(be)?;
-        self.res_dev.upload(bytemuck::cast_slice(&res)).map_err(be)?;
+        // Gather the host-side PLE n-gram rows before draining the stream so this CPU work can
+        // overlap with any still-queued GPU work from the previous token.
         let ple_emb = if self.ple_hash.is_some() {
             Some(self.ple_embedding(&self.st.toks))
         } else {
             None
         };
+        // The previous token's queued snapshot copies may still be reading res_dev: a host upload is
+        // not ordered with this non-blocking stream, so drain it first.
+        self.sync()?;
+        self.pos_meta.upload(bytemuck::cast_slice(&[0u32, pos as u32, 0u32])).map_err(be)?;
+        self.res_dev.upload(bytemuck::cast_slice(&res)).map_err(be)?;
         let mut cur_host = vec![0f32; n];
         let graph_ok = hip_graph_enabled()
             && res_dev_host_mask() == 0
@@ -7799,7 +7876,7 @@ impl Qwen4HipExec {
         }
         let ple_on = self.ple_hash.is_some() && self.layers.iter().any(|l| l.ple_key.is_some());
         let ple_embs: Option<Vec<Vec<f32>>> = if ple_on {
-            Some((0..n).map(|i| self.ple_embedding(&self.st.toks[..pos0 + i + 1])).collect())
+            Some(self.ple_embeddings_batch(&self.st.toks, pos0, n))
         } else {
             None
         };
@@ -7969,7 +8046,7 @@ impl Qwen4HipExec {
             res.push(r);
         }
         let ple_embs: Option<Vec<Vec<f32>>> = if self.ple_hash.is_some() {
-            Some((0..n).map(|i| self.ple_embedding(&self.st.toks[..pos0 + i + 1])).collect())
+            Some(self.ple_embeddings_batch(&self.st.toks, pos0, n))
         } else {
             None
         };
@@ -8048,7 +8125,7 @@ impl Qwen4HipExec {
             res.push(r);
         }
         let ple_embs: Option<Vec<Vec<f32>>> = if self.ple_hash.is_some() {
-            Some((0..n).map(|i| self.ple_embedding(&self.st.toks[..pos0 + i + 1])).collect())
+            Some(self.ple_embeddings_batch(&self.st.toks, pos0, n))
         } else {
             None
         };
@@ -8157,11 +8234,46 @@ impl Qwen4HipExec {
             .copy_from_at_async(0, &self.res_batch, (n - 1) * hc_n * 4, hc_n * 4, &self.stream)
             .map_err(be)?;
         let n_vocab = self.logit_buf.size() / 4;
+        let n_embd = self.n_embd;
+        let head_batched = match self.output_gpu.as_ref() {
+            Some(w) if !w.ty.is_iq() => {
+                // Head mixer per token into a contiguous hidden batch, then one batched output-head
+                // matvec reads the Q6_K output weight once instead of once per verify row.
+                for i in 0..n {
+                    let res_row = self.res_batch.sub_buffer(i * hc_n * 4, hc_n * 4).map_err(be)?;
+                    let hidden_row = self.y_batch.sub_buffer(i * n_embd * 4, n_embd * 4).map_err(be)?;
+                    self.hc_mix_dev(&self.head, false, &res_row, &hidden_row, &self.inject_dev)?;
+                }
+                if w.ty.uses_q8_act() {
+                    self.kernels
+                        .quant_q8(&self.stream, &self.y_batch, &self.xq, &self.xsc, ((n * n_embd) / 32) as u32)
+                        .map_err(be)?;
+                }
+                self.kernels
+                    .qmv(
+                        w.ty,
+                        &self.stream,
+                        &w.buf,
+                        &self.y_batch,
+                        &self.xq,
+                        &self.xsc,
+                        &self.verify_logits,
+                        w.k,
+                        w.m,
+                        n as u32,
+                    )
+                    .map_err(be)?;
+                true
+            }
+            _ => false,
+        };
         for i in 0..n {
-            let res_row = self.res_batch.sub_buffer(i * hc_n * 4, hc_n * 4).map_err(be)?;
-            self.hc_mix_dev(&self.head, false, &res_row, &self.cur_dev, &self.inject_dev)?;
             let logits_row = self.verify_logits.sub_buffer(i * n_vocab * 4, n_vocab * 4).map_err(be)?;
-            self.lm_head_dev_to(&self.cur_dev, &logits_row)?;
+            if !head_batched {
+                let res_row = self.res_batch.sub_buffer(i * hc_n * 4, hc_n * 4).map_err(be)?;
+                self.hc_mix_dev(&self.head, false, &res_row, &self.cur_dev, &self.inject_dev)?;
+                self.lm_head_dev_to(&self.cur_dev, &logits_row)?;
+            }
             self.ops
                 .argmax(
                     &self.stream,
@@ -8235,11 +8347,13 @@ impl Qwen4HipExec {
             for s in 0..hc {
                 res_all[(i * hc + s) * n_embd..(i * hc + s + 1) * n_embd].copy_from_slice(&emb);
             }
-            if self.ple_hash.is_some() {
-                let pe = self.ple_embedding(&self.st.toks);
-                ple_all[i * n_embd..(i + 1) * n_embd].copy_from_slice(&pe);
-            }
             pos_all[i * 3 + 1] = (pos0 + i) as u32;
+        }
+        if self.ple_hash.is_some() {
+            let pe_all = self.ple_embeddings_batch(&self.st.toks, pos0, n);
+            for (i, pe) in pe_all.iter().enumerate() {
+                ple_all[i * n_embd..(i + 1) * n_embd].copy_from_slice(pe);
+            }
         }
         if self.ple_hash.is_some() {
             self.ple_sync_host_to_dev()?;

@@ -31,9 +31,9 @@ tuning, and the opt-in wide BF16 matvec for Phase 2 (see commit list below).
   and grouped-Q8 dead-column skipping. The main gates are `qwen4_hip_parity` (`PARITY OK`),
   `qwen4_hip_mtp_check` (`maxdiff 0.0000`, `HIP MTP CHECK OK`) and `ab_fix.sh` staged-vs-direct
   (`AB PASS`).
-- **Current measured snapshot** on the RX 6700 XT (Phase 5C, `BATCH_MAX = 512`): default 512/128
-  median **992.2 prefill / 79.2 decode tok/s**, MTP **74/74**; 6.2k warm **822 / 61.6**; 11.7k
-  warm **800.6 / 60.2**; decode audit 16/64: **186 stream syncs**, **9,747 kernel launches**,
+- **Current measured snapshot** on the RX 6700 XT (quick-lossless-wins batch, `BATCH_MAX = 512`):
+  default 512/128 warm **1026.0 prefill / 83.8 decode tok/s**, MTP **74/74**; 6.2k warm **843.2 / 65.3**;
+  11.7k warm **819.4 / 63.0**; decode audit 16/64: **186 stream syncs**, **9,746 kernel launches**,
   **7.9 MiB D2H / 162 calls**; placement remains **26/40 VRAM (6928 MiB of 7044 MiB), 14 GTT,
   0 CPU**. Opt-in `OCAK_HIP_PREFILL_BLAS=1` adds rocBLAS dense prefill for F32/F16/BF16
   (~3–4% warm gain, non-bitwise, off by default).
@@ -501,6 +501,37 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
   tok/s and decode ~59 -> ~62 tok/s. `idx_topk_f32` does not appear in the top-30 kernel profile
   and was left unchanged. `Q4_SPARSE_GQA_G` stays 8 (both prefill and split kernels rely on the
   8-query-head GQA group/8-warp layout).
+
+## Quick lossless wins (after Phase 5D)
+
+- **Parallel `idx_score_f32` for decode/verify**: for `n_tokens <= 4` the launcher splits pooled
+  blocks across `grid.y` in 32-thread workgroups (capped at 256 groups) so decode no longer runs
+  one workgroup for all ~1.5k pooled blocks; prefill keeps the 256-thread single-group launch.
+  Each score is still computed by one thread in the original d-order. Tests cover multi-group
+  launches (`80` blocks, positions `300+`) and bitwise vec4-vs-scalar equality.
+- **Batched PLE prefill path**: new `ple_norm_batch_f32` (one workgroup per `(stream, token)`,
+  dynamic shared intermediate norms) and `ple_conv_batch_f32` (channel-per-thread recurrence over
+  the whole chunk) replace 2 per-token launches in `ple_batch_dev` for chunks `>= 64` tokens.
+  Added `ple_g_batch`/`ple_nrm_batch` scratch (`2 x 16 MiB`); placement remains 26/40 VRAM
+  (`6928 MiB of 7000 MiB`). Bitwise test `hip_ple_batch_matches_per_token` covers `n=2048,
+  streams=4, batch=7`, `kern=4, dil=2` against the per-token norm+conv path.
+- **Host PLE embedding batching/overlap**: `ple_embeddings_batch` gathers all n-gram rows for a
+  chunk and dequantizes them in one rayon pass (replaces serial per-token `ple_embedding` calls in
+  `run_batch_dev` and host batch/verify paths); decode `step_emb_dev` computes the PLE embedding
+  before draining the stream so CPU table lookups can overlap prior GPU work.
+- **Batched verify output head**: `verify_batch_enqueue` runs the head mixer into contiguous hidden
+  rows of `y_batch` and calls one `qmv(..., batch=n)` for the Q6_K output head instead of n separate
+  398 MiB weight reads; `hip_qmv_q6_k_batch_matches_single_bitwise` verifies batch 2..4 against
+  per-row `qmv` bit for bit.
+- Measured warm:
+  - default 512/128: **1026.0 / 84.1**, **1026.1 / 83.5** (median **1026.0 / 83.8**, MTP 74/74)
+    vs **992.2 / 79.2** before;
+  - 6.2k: **843.2 / 65.3** vs **822 / 61.6**;
+  - 11.7k: **819.4 / 63.0** vs **800.6 / 60.2**;
+  - audit 16/64: 9,746 launches, 186 syncs, H2D/D2H unchanged.
+- Gates: fmt/clippy/no-default check clean; engine qwen4 9 passed/9 ignored; ocak-hip 54 passed/
+  6 ignored; parity OK; MTP check variants OK (34/60, fallback 43/60); all four long-context
+  goldens unchanged (`327.531336`, `330.790979`, `110.995192`, `129.539296`).
 
 Typical build and gate commands:
 
