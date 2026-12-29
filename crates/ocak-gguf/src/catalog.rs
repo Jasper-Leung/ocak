@@ -36,7 +36,7 @@ pub fn is_tts_arch(arch: &str) -> bool {
 
 /// Architectures that read a text at once and give an embedding or a score (`text_encoder`). They cannot chat.
 pub fn is_encoder_arch(arch: &str) -> bool {
-    matches!(arch, "bert" | "nomic-bert")
+    matches!(arch, "bert" | "nomic-bert" | "gemma-embedding" | "gemma-embedding2")
 }
 
 /// Whether a model is for speech to text: by its architecture, or by the word `asr` in its name (Qwen3-ASR's decoder has

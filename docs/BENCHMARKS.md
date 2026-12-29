@@ -99,6 +99,7 @@ Text to speech (`ocak tts`, Kokoro 82M on the Ryzen 5 5600, 2026-12-27): 129 s o
 
 Embeddings on the CPU (Ryzen 5 5600, 2026-12-27, 45 texts of 3 to 760 tokens in one call): all-MiniLM-L6-v2 about 16,000 tok/s,
 Nomic Embed Text v1.5 2,300, bge-m3 840. llama.cpp on the same CPU, one text per call: about as fast for all three.
+One text of 1800 tokens (2026-12-29, Q8_0): EmbeddingGemma 300M 1.4 s (llama.cpp 1.1), EmbeddingGemma 2 2.0 s (1.8).
 
 DiffusionGemma 26B-A4B Q4_K_M (experts in VRAM + host) writes 256 tokens at a time, so it has no row above. Six short
 prompts with two seeds each (`ocak run --no-think`, 2026-12-25): 10 tokens per step and 32 tok/s on average, 16 to 58 per

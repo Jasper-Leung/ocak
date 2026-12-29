@@ -5,6 +5,7 @@ use crate::audio::conformer::f32s;
 use crate::audio::conv::{Conv, Grid};
 use crate::engine::EmbedInput;
 use crate::exec::EngineError;
+use crate::gemma_encoder::{is_gemma_encoder, GemmaEncoder};
 use ocak_gguf::GgufFile;
 use ocak_tok::Tokenizer;
 use rayon::prelude::*;
@@ -14,8 +15,10 @@ use std::path::Path;
 const TOGETHER: usize = 16384;
 /// Queries of an attention head that run at the same time.
 const QUERIES: usize = 1024;
+/// The same for attention with a window.
+const WINDOW_QUERIES: usize = 240;
 
-fn bad(m: impl Into<String>) -> EngineError {
+pub(crate) fn bad(m: impl Into<String>) -> EngineError {
     EngineError::Unsupported(format!("text encoder: {}", m.into()))
 }
 
@@ -61,23 +64,73 @@ pub(crate) fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + (std::f32::consts::FRAC_2_PI.sqrt() * (x + 0.044715 * x * x * x)).tanh())
 }
 
-/// Attention of every step to all steps.
-pub(crate) fn attention(q: &Grid, k: &Grid, v: &Grid, heads: usize) -> Grid {
-    let (n, hd) = (q.len, q.ch / heads);
+/// How `attention` works: heads of the queries, heads of keys and values (each serves as many query heads), what the
+/// scores are multiplied by, and how far a step sees to each side (`None`: everything).
+pub(crate) struct Attention {
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub scale: f32,
+    pub window: Option<usize>,
+}
+
+impl Attention {
+    /// Every step sees all steps, and every query head has its keys.
+    pub fn plain(width: usize, heads: usize) -> Self {
+        Self {
+            heads,
+            kv_heads: heads,
+            scale: 1.0 / ((width / heads) as f32).sqrt(),
+            window: None,
+        }
+    }
+}
+
+/// Attention of the steps to one another.
+pub(crate) fn attention(q: &Grid, k: &Grid, v: &Grid, how: &Attention) -> Grid {
+    let (n, hd, scale) = (q.len, q.ch / how.heads, how.scale);
+    // With a window, few queries at a time: only the keys that some of them see are read.
+    let (step, sees) = match how.window {
+        Some(w) if w < n => (WINDOW_QUERIES, w),
+        _ => (QUERIES, n),
+    };
     let mut out = Grid::new(q.ch, n);
     out.x.par_chunks_mut(hd * n).enumerate().for_each(|(h, o)| {
-        let row = |g: &'_ Grid, c: usize, t: usize| g.x[(h * hd + c) * n + t];
-        let keys = Conv::from_fn(n, hd, 1, Vec::new(), |t, c, _| row(k, c, t));
-        let values = Conv::from_fn(hd, n, 1, Vec::new(), |c, t, _| row(v, c, t));
-        let scale = 1.0 / (hd as f32).sqrt();
-        for from in (0..n).step_by(QUERIES) {
-            let len = QUERIES.min(n - from);
+        let kv = h * how.kv_heads / how.heads;
+        let row = |g: &'_ Grid, c: usize, t: usize| g.x[(kv * hd + c) * n + t];
+        let pack = |keys: std::ops::Range<usize>| {
+            (
+                Conv::from_fn(keys.len(), hd, 1, Vec::new(), |t, c, _| row(k, c, keys.start + t)),
+                Conv::from_fn(hd, keys.len(), 1, Vec::new(), |c, t, _| row(v, c, keys.start + t)),
+            )
+        };
+        let all = (sees == n).then(|| pack(0..n));
+        for from in (0..n).step_by(step) {
+            let len = step.min(n - from);
+            let seen = from.saturating_sub(sees)..(from + len).saturating_add(sees).min(n);
+            let some;
+            let (keys, values) = match &all {
+                Some(a) => a,
+                None => {
+                    some = pack(seen.clone());
+                    &some
+                }
+            };
             let mut part = Grid::new(hd, len);
             for (c, r) in part.x.chunks_exact_mut(len).enumerate() {
                 r.copy_from_slice(&q.row(h * hd + c)[from..from + len]);
             }
             // Scores `[key][query]`, then a softmax over the keys.
             let mut s = keys.run(&part, 0, 1);
+            if sees < n {
+                for (key, r) in s.x.chunks_exact_mut(len).enumerate() {
+                    // The queries `key - sees ..= key + sees` see this key.
+                    let key = seen.start + key;
+                    let first = key.saturating_sub(sees).saturating_sub(from).min(len);
+                    let end = (key + sees + 1).saturating_sub(from).min(len);
+                    r[..first].fill(f32::NEG_INFINITY);
+                    r[end..].fill(f32::NEG_INFINITY);
+                }
+            }
             let mut max = vec![f32::MIN; len];
             for r in s.x.chunks_exact(len) {
                 max.iter_mut().zip(r).for_each(|(m, v)| *m = m.max(*v));
@@ -101,7 +154,7 @@ pub(crate) fn attention(q: &Grid, k: &Grid, v: &Grid, heads: usize) -> Grid {
     out
 }
 
-fn linear(g: &GgufFile, name: &str, inp: usize, out: usize) -> Result<Conv, EngineError> {
+pub(crate) fn linear(g: &GgufFile, name: &str, inp: usize, out: usize) -> Result<Conv, EngineError> {
     let bias = format!("{name}.bias");
     let bias = if g.tensor(&bias).is_some() {
         f32s(g, &bias, out)?
@@ -136,14 +189,28 @@ struct Head {
     out: Conv,
 }
 
+enum Body {
+    Bert(Bert),
+    Gemma(GemmaEncoder),
+}
+
 /// A loaded text encoder.
 pub struct TextEncoder {
     file: GgufFile,
     tok: Tokenizer,
     d: usize,
-    heads: usize,
     /// Longest input.
     ctx: usize,
+    body: Body,
+    pooling: Pooling,
+    /// Matrices on the pooled state (`dense_2`, `dense_3`, `output`).
+    project: Vec<Conv>,
+    head: Option<Head>,
+}
+
+struct Bert {
+    d: usize,
+    heads: usize,
     /// `[position][d]`; empty for models with rotary positions.
     positions: Vec<f32>,
     rope_base: f32,
@@ -151,29 +218,22 @@ pub struct TextEncoder {
     types: Vec<f32>,
     norm: Norm,
     layers: Vec<Layer>,
-    pooling: Pooling,
-    /// `dense_2`: a last matrix that changes the width.
-    project: Option<Conv>,
-    head: Option<Head>,
 }
 
-impl TextEncoder {
-    pub fn load(path: &Path) -> Result<Self, EngineError> {
-        let g = GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?;
-        let rotary = match g.architecture() {
-            Some("bert") => false,
-            Some("nomic-bert") => true,
-            a => return Err(bad(format!("architecture {a:?}"))),
-        };
-        let size = |key: &str, max: usize| match g.arch_u64(key) {
-            Some(v) if v >= 1 && v <= max as u64 => Ok(v as usize),
-            v => Err(bad(format!("odd {key}: {v:?}"))),
-        };
-        let d = size("embedding_length", 16384)?;
-        let ff = size("feed_forward_length", 65536)?;
-        let heads = size("attention.head_count", 256)?;
-        let n_layers = size("block_count", 256)?;
-        if d % heads != 0 || (rotary && !(d / heads).is_multiple_of(2)) {
+fn size(g: &GgufFile, key: &str, max: usize) -> Result<usize, EngineError> {
+    match g.arch_u64(key) {
+        Some(v) if v >= 1 && v <= max as u64 => Ok(v as usize),
+        v => Err(bad(format!("odd {key}: {v:?}"))),
+    }
+}
+
+impl Bert {
+    /// The model and the longest input.
+    fn load(g: &GgufFile, d: usize, rotary: bool) -> Result<(Self, usize), EngineError> {
+        let ff = size(g, "feed_forward_length", 65536)?;
+        let heads = size(g, "attention.head_count", 256)?;
+        let n_layers = size(g, "block_count", 256)?;
+        if !d.is_multiple_of(heads) || (rotary && !(d / heads).is_multiple_of(2)) {
             return Err(bad(format!("{heads} heads for a width of {d}")));
         }
         if g.arch_u64("attention.head_count_kv").is_some_and(|k| k != heads as u64) {
@@ -183,45 +243,126 @@ impl TextEncoder {
             return Err(bad("experts"));
         }
         let eps = g.arch_f64("attention.layer_norm_epsilon").unwrap_or(1e-12) as f32;
-        let tok = Tokenizer::from_gguf(&g).map_err(|e| bad(e.to_string()))?;
-        let wide = g.tensor("token_embd.weight").ok_or_else(|| bad("no token embeddings"))?;
-        if wide.ne[0] != d as u64 || (wide.ne[1] as usize) < tok.n_vocab() || !wide.ty.dequant_supported() {
-            return Err(bad(format!("token embeddings {:?} {}", wide.ne, wide.ty.name())));
-        }
-        let mut ctx = size("context_length", 1 << 20)?;
+        let mut ctx = size(g, "context_length", 1 << 20)?;
         let mut positions = Vec::new();
         if !rotary {
             let rows = g.tensor("position_embd.weight").map_or(0, |t| t.ne[1]).min(1 << 20) as usize;
-            positions = f32s(&g, "position_embd.weight", rows * d)?;
+            positions = f32s(g, "position_embd.weight", rows * d)?;
             ctx = ctx.min(rows);
         }
-        if ctx < 8 {
-            return Err(bad(format!("a context of {ctx} tokens")));
-        }
         let types = match g.tensor("token_types.weight") {
-            Some(t) => f32s(&g, "token_types.weight", (t.ne[1].clamp(1, 16) as usize) * d)?,
+            Some(t) => f32s(g, "token_types.weight", (t.ne[1].clamp(1, 16) as usize) * d)?,
             None => Vec::new(),
         };
-        let norm = |name: &str| Norm::load(&g, &format!("{name}.weight"), &format!("{name}.bias"), d, eps);
+        let norm = |name: &str| Norm::load(g, &format!("{name}.weight"), &format!("{name}.bias"), d, eps);
         let layer = |i: usize| {
             let n = |s: &str| format!("blk.{i}.{s}");
             let gate = n("ffn_gate");
             Ok(Layer {
                 qkv: if g.tensor(&n("attn_qkv.weight")).is_some() {
-                    vec![linear(&g, &n("attn_qkv"), d, 3 * d)?]
+                    vec![linear(g, &n("attn_qkv"), d, 3 * d)?]
                 } else {
-                    let one = |s: &str| linear(&g, &n(s), d, d);
+                    let one = |s: &str| linear(g, &n(s), d, d);
                     vec![one("attn_q")?, one("attn_k")?, one("attn_v")?]
                 },
-                out: linear(&g, &n("attn_output"), d, d)?,
+                out: linear(g, &n("attn_output"), d, d)?,
                 n1: norm(&n("attn_output_norm"))?,
-                up: linear(&g, &n("ffn_up"), d, ff)?,
-                gate: rotary.then(|| linear(&g, &gate, d, ff)).transpose()?,
-                down: linear(&g, &n("ffn_down"), ff, d)?,
+                up: linear(g, &n("ffn_up"), d, ff)?,
+                gate: rotary.then(|| linear(g, &gate, d, ff)).transpose()?,
+                down: linear(g, &n("ffn_down"), ff, d)?,
                 n2: norm(&n("layer_output_norm"))?,
             })
         };
-        let layers = (0..n_layers).into_par_iter().map(layer).collect::<Result<_, EngineError>>()?;
+        let bert = Self {
+            d,
+            heads,
+            positions,
+            rope_base: g.arch_f64("rope.freq_base").unwrap_or(10000.0) as f32,
+            types,
+            norm: norm("token_embd_norm")?,
+            layers: (0..n_layers).into_par_iter().map(layer).collect::<Result<_, EngineError>>()?,
+        };
+        Ok((bert, ctx))
+    }
+
+    /// The last hidden states from the token embeddings, `[step][d]`. `second`: where the second text of a pair starts.
+    fn run(&self, mut x: Vec<f32>, second: usize) -> Grid {
+        let d = self.d;
+        for (t, x) in x.chunks_exact_mut(d).enumerate() {
+            let kind = usize::from(t >= second && self.types.len() >= 2 * d);
+            let mut add = |table: &[f32], i: usize| {
+                if let Some(r) = table.get(i * d..(i + 1) * d) {
+                    x.iter_mut().zip(r).for_each(|(x, v)| *x += v);
+                }
+            };
+            add(&self.types, kind);
+            add(&self.positions, t);
+        }
+        let mut x = Grid::from_steps(&x, d);
+        self.norm.run(&mut x);
+        for l in &self.layers {
+            let mut parts: Vec<Grid> = l.qkv.iter().map(|c| c.run(&x, 0, 1)).collect();
+            if let [all] = &parts[..] {
+                let cut = |g: &[f32]| Grid {
+                    ch: d,
+                    len: x.len,
+                    x: g.to_vec(),
+                };
+                parts = all.x.chunks_exact(d * x.len).map(cut).collect();
+            }
+            if self.positions.is_empty() {
+                rotate(&mut parts[0], self.d / self.heads, self.rope_base);
+                rotate(&mut parts[1], self.d / self.heads, self.rope_base);
+            }
+            let mut y = l.out.run(
+                &attention(&parts[0], &parts[1], &parts[2], &Attention::plain(self.d, self.heads)),
+                0,
+                1,
+            );
+            drop(parts);
+            y.add(&x);
+            l.n1.run(&mut y);
+            let mut f = l.up.run(&y, 0, 1);
+            match &l.gate {
+                Some(gate) => {
+                    let gate = gate.run(&y, 0, 1);
+                    f.each_row(|c, r| r.iter_mut().zip(gate.row(c)).for_each(|(v, g)| *v *= g / (1.0 + (-g).exp())));
+                }
+                None => f.each_row(|_, r| r.iter_mut().for_each(|v| *v = gelu(*v))),
+            }
+            x = l.down.run(&f, 0, 1);
+            x.add(&y);
+            l.n2.run(&mut x);
+        }
+        x
+    }
+}
+
+impl TextEncoder {
+    pub fn load(path: &Path) -> Result<Self, EngineError> {
+        let g = GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?;
+        let arch = g.architecture().unwrap_or_default().to_string();
+        if !matches!(arch.as_str(), "bert" | "nomic-bert") && !is_gemma_encoder(&arch) {
+            return Err(bad(format!("architecture {arch:?}")));
+        }
+        let d = size(&g, "embedding_length", 16384)?;
+        let tok = Tokenizer::from_gguf(&g).map_err(|e| bad(e.to_string()))?;
+        let wide = g.tensor("token_embd.weight").ok_or_else(|| bad("no token embeddings"))?;
+        if wide.ne[0] != d as u64 || (wide.ne[1] as usize) < tok.n_vocab() || !wide.ty.dequant_supported() {
+            return Err(bad(format!("token embeddings {:?} {}", wide.ne, wide.ty.name())));
+        }
+        let gemma = is_gemma_encoder(&arch);
+        let (body, ctx) = if gemma {
+            // EmbeddingGemma 2 says 262144, which would need gigabytes and minutes here.
+            let ctx = size(&g, "context_length", 1 << 20)?.min(TOGETHER);
+            (Body::Gemma(GemmaEncoder::load(&g, d)?), ctx)
+        } else {
+            let (bert, ctx) = Bert::load(&g, d, arch == "nomic-bert")?;
+            (Body::Bert(bert), ctx)
+        };
+        if ctx < 8 {
+            return Err(bad(format!("a context of {ctx} tokens")));
+        }
         let head = match g.tensor("cls.output.weight") {
             Some(t) => {
                 let labels = t.ne[1].clamp(1, 1024) as usize;
@@ -249,19 +390,23 @@ impl TextEncoder {
             None | Some(0) => Pooling::Mean,
             Some(p) => return Err(bad(format!("pooling type {p}"))),
         };
-        let project = match g.tensor("dense_2.weight") {
-            Some(t) => Some(linear(&g, "dense_2", d, t.ne[1].clamp(1, 65536) as usize)?),
-            None => None,
-        };
+        // One after another, each as wide as the one before it puts out.
+        let mut project = Vec::new();
+        let mut width = d;
+        for name in ["dense_2", "dense_3", "output"] {
+            if name == "output" && arch != "gemma-embedding2" {
+                continue;
+            }
+            if let Some(t) = g.tensor(&format!("{name}.weight")) {
+                let out = t.ne[1].clamp(1, 65536) as usize;
+                project.push(linear(&g, name, width, out)?);
+                width = out;
+            }
+        }
         Ok(Self {
             d,
-            heads,
             ctx,
-            positions,
-            rope_base: g.arch_f64("rope.freq_base").unwrap_or(10000.0) as f32,
-            types,
-            norm: norm("token_embd_norm")?,
-            layers,
+            body,
             pooling,
             project,
             head,
@@ -296,8 +441,8 @@ impl TextEncoder {
         let inputs: Vec<_> = inputs.par_iter().map(tokens).collect();
         self.each(&inputs, |x| {
             let mut v = self.pool(x);
-            if let Some(p) = &self.project {
-                v = p.run(&Grid::from_steps(&v, self.d), 0, 1).x;
+            for p in &self.project {
+                v = p.run(&Grid::from_steps(&v, p.inp), 0, 1).x;
             }
             crate::engine::normalize(&mut v);
             v
@@ -369,67 +514,83 @@ impl TextEncoder {
         let wide = self.file.tensor("token_embd.weight").ok_or_else(|| bad("no token embeddings"))?;
         let (bytes, row) = (self.file.tensor_data(wide), wide.row_bytes());
         let mut x = vec![0f32; tokens.len() * d];
-        for (t, (id, x)) in tokens.iter().zip(x.chunks_exact_mut(d)).enumerate() {
+        for (id, x) in tokens.iter().zip(x.chunks_exact_mut(d)) {
             let at = *id as usize * row;
             let r = bytes.get(at..at + row).ok_or_else(|| bad(format!("token {id}")))?;
             ocak_gguf::quant::dequantize_row(wide.ty, r, x, d);
-            let kind = usize::from(t >= second && self.types.len() >= 2 * d);
-            let mut add = |table: &[f32], i: usize| {
-                if let Some(r) = table.get(i * d..(i + 1) * d) {
-                    x.iter_mut().zip(r).for_each(|(x, v)| *x += v);
-                }
-            };
-            add(&self.types, kind);
-            add(&self.positions, t);
         }
-        let mut x = Grid::from_steps(&x, d);
-        self.norm.run(&mut x);
-        for l in &self.layers {
-            let mut parts: Vec<Grid> = l.qkv.iter().map(|c| c.run(&x, 0, 1)).collect();
-            if let [all] = &parts[..] {
-                let cut = |g: &[f32]| Grid {
-                    ch: d,
-                    len: x.len,
-                    x: g.to_vec(),
-                };
-                parts = all.x.chunks_exact(d * x.len).map(cut).collect();
+        Ok(match &self.body {
+            Body::Bert(b) => b.run(x, second),
+            Body::Gemma(m) => m.run(Grid::from_steps(&x, d)),
+        })
+    }
+}
+
+/// Rotary positions: channel `c` of a head turns with channel `c + half`.
+pub(crate) fn rotate(x: &mut Grid, hd: usize, base: f32) {
+    let (n, half) = (x.len, hd / 2);
+    x.x.par_chunks_mut(hd * n).for_each(|head| {
+        let (a, b) = head.split_at_mut(half * n);
+        for (c, (a, b)) in a.chunks_exact_mut(n).zip(b.chunks_exact_mut(n)).enumerate() {
+            let step = base.powf(-2.0 * c as f32 / hd as f32);
+            for (t, (a, b)) in a.iter_mut().zip(b).enumerate() {
+                let (sin, cos) = (t as f32 * step).sin_cos();
+                (*a, *b) = (*a * cos - *b * sin, *a * sin + *b * cos);
             }
-            if self.positions.is_empty() {
-                self.rotate(&mut parts[0]);
-                self.rotate(&mut parts[1]);
-            }
-            let mut y = l.out.run(&attention(&parts[0], &parts[1], &parts[2], self.heads), 0, 1);
-            drop(parts);
-            y.add(&x);
-            l.n1.run(&mut y);
-            let mut f = l.up.run(&y, 0, 1);
-            match &l.gate {
-                Some(gate) => {
-                    let gate = gate.run(&y, 0, 1);
-                    f.each_row(|c, r| r.iter_mut().zip(gate.row(c)).for_each(|(v, g)| *v *= g / (1.0 + (-g).exp())));
-                }
-                None => f.each_row(|_, r| r.iter_mut().for_each(|v| *v = gelu(*v))),
-            }
-            x = l.down.run(&f, 0, 1);
-            x.add(&y);
-            l.n2.run(&mut x);
         }
-        Ok(x)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Attention as the formula says, one number at a time.
+    fn slow(q: &Grid, k: &Grid, v: &Grid, how: &Attention) -> Grid {
+        let (n, hd) = (q.len, q.ch / how.heads);
+        let mut out = Grid::new(q.ch, n);
+        for h in 0..how.heads {
+            let kv = h * how.kv_heads / how.heads;
+            for t in 0..n {
+                let sees = |u: usize| how.window.is_none_or(|w| u.abs_diff(t) <= w);
+                let score = |u: usize| (0..hd).map(|c| q.row(h * hd + c)[t] * k.row(kv * hd + c)[u]).sum::<f32>() * how.scale;
+                let e: Vec<f32> = (0..n).map(|u| if sees(u) { score(u).exp() } else { 0.0 }).collect();
+                let sum: f32 = e.iter().sum();
+                for c in 0..hd {
+                    out.x[(h * hd + c) * n + t] = (0..n).map(|u| e[u] / sum * v.row(kv * hd + c)[u]).sum();
+                }
+            }
+        }
+        out
     }
 
-    /// Rotary positions: channel `c` of a head turns with channel `c + half`.
-    fn rotate(&self, x: &mut Grid) {
-        let (n, hd) = (x.len, self.d / self.heads);
-        let half = hd / 2;
-        x.x.par_chunks_mut(hd * n).for_each(|head| {
-            let (a, b) = head.split_at_mut(half * n);
-            for (c, (a, b)) in a.chunks_exact_mut(n).zip(b.chunks_exact_mut(n)).enumerate() {
-                let step = self.rope_base.powf(-2.0 * c as f32 / hd as f32);
-                for (t, (a, b)) in a.iter_mut().zip(b).enumerate() {
-                    let (sin, cos) = (t as f32 * step).sin_cos();
-                    (*a, *b) = (*a * cos - *b * sin, *a * sin + *b * cos);
-                }
-            }
-        });
+    #[test]
+    fn attention_with_window_and_shared_keys() {
+        let grid = |ch: usize, n: usize, s: usize| {
+            let mut g = Grid::new(ch, n);
+            let x = |i: usize| ((i * 7919 + s * 104_729) % 2003) as f32 / 1001.0 - 1.0;
+            g.x.iter_mut().enumerate().for_each(|(i, v)| *v = x(i));
+            g
+        };
+        for (n, window) in [
+            (1, Some(3)),
+            (50, None),
+            (50, Some(0)),
+            (50, Some(7)),
+            (50, Some(100)),
+            (700, Some(33)),
+            (700, Some(400)),
+        ] {
+            let how = Attention {
+                heads: 6,
+                kv_heads: 2,
+                scale: 0.7,
+                window,
+            };
+            let (q, k, v) = (grid(48, n, 1), grid(16, n, 2), grid(16, n, 3));
+            let (a, b) = (attention(&q, &k, &v, &how), slow(&q, &k, &v, &how));
+            let far = a.x.iter().zip(&b.x).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(far < 1e-4, "{n} steps, window {window:?}: {far}");
+        }
     }
 }

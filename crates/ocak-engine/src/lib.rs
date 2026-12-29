@@ -19,6 +19,7 @@ pub mod engine;
 pub mod exec;
 pub mod expert_cache;
 pub mod fit;
+mod gemma_encoder;
 #[cfg(feature = "vulkan")]
 pub mod gpu_mem;
 #[cfg(feature = "hip")]

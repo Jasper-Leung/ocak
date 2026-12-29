@@ -255,7 +255,9 @@ Decided against, or not possible here, with the reason:
   (llama.cpp also rounds the activations there). WordPiece gives the same tokens as Hugging Face's `tokenizers` on 455 KB
   of docs and random text in many scripts, where llama.cpp differs on some accents; unigram the same as llama.cpp. Pairs of texts are
   joined as in training (second token type, end marks), which llama.cpp leaves out for BERT: ms-marco-MiniLM-L6 gives the
-  scores on its model card (8.604 and -4.310; card 8.607 and -4.320). Not done: a GPU version, `jina-bert-v2`, ModernBERT.
+  scores on its model card (8.604 and -4.310; card 8.607 and -4.320). EmbeddingGemma (`gemma_encoder.rs`) shares all but the
+  layers: cosine 0.9994-0.9999 against llama.cpp 5b90097 on Q8_0 files, up to 1800 tokens. Not done: EmbeddingGemma 2's
+  pictures and audio, a GPU version, `jina-bert-v2`, ModernBERT.
 - **Decision models**: `decision.rs` (questions, prompts, labels, answers) and `NativeEngine::prompt_logits`. Models with
   `attention.causal` = false read the prompt in one batch with `Executor::forward_both_ways`; in LFM3 only the layers without a
   sliding window look ahead. Checked against llama.cpp fd36a77 on 6 requests with 20 questions, up to 3000 tokens each

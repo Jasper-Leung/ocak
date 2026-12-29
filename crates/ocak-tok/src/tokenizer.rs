@@ -41,6 +41,9 @@ pub struct Tokenizer {
     /// Bytes that start some special token (a special can only begin at such a byte, which is
     /// always a UTF-8 char boundary).
     special_first: [bool; 256],
+    /// The user-defined tokens among `specials` that are only white space (Gemma's runs of spaces and newlines), longest
+    /// first. They carry no role, so they are matched in every text.
+    blanks: Vec<(String, u32)>,
     byte_tokens: [Option<u32>; 256],
     bos: Option<u32>,
     eos: Option<u32>,
@@ -182,6 +185,7 @@ impl Tokenizer {
 
         let mut tok_to_id = FxHashMap::default();
         let mut specials = Vec::new();
+        let mut blanks = Vec::new();
         let mut byte_tokens = [None; 256];
         for (i, tok) in tokens.iter().enumerate() {
             let id = i as u32;
@@ -189,6 +193,9 @@ impl Tokenizer {
             let tt = token_types.get(i).copied().unwrap_or(1);
             if (tt == 3 || tt == 4) && !tok.is_empty() {
                 specials.push((tok.clone(), id));
+                if tt == 4 && tok.chars().all(char::is_whitespace) {
+                    blanks.push((tok.clone(), id));
+                }
             }
             if tt == 6 && tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
                 if let Ok(b) = u8::from_str_radix(&tok[3..5], 16) {
@@ -198,6 +205,7 @@ impl Tokenizer {
         }
         // Longest-first for greedy special-token matching
         specials.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
+        blanks.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
         let mut special_first = [false; 256];
         for (sp, _) in &specials {
             special_first[sp.as_bytes()[0] as usize] = true;
@@ -382,6 +390,7 @@ impl Tokenizer {
             byte_char_ids,
             specials,
             special_first,
+            blanks,
             byte_tokens,
             bos,
             eos,
@@ -536,7 +545,7 @@ impl Tokenizer {
         // without special-token text inside content tokenize exactly as before.
         let (clean, literal) = strip_literal_fences(text);
         let text: &str = &clean;
-        if !parse_special || self.specials.is_empty() {
+        if (!parse_special && self.blanks.is_empty()) || self.specials.is_empty() {
             self.encode_fragment(text, true, &mut out);
             return out;
         }
@@ -551,9 +560,9 @@ impl Tokenizer {
             while lit.peek().is_some_and(|r| r.end <= pos) {
                 lit.next();
             }
-            let in_literal = lit.peek().is_some_and(|r| r.start <= pos);
-            if !in_literal && self.special_first[rest.as_bytes()[0] as usize] {
-                for (sp, id) in &self.specials {
+            let in_literal = !parse_special || lit.peek().is_some_and(|r| r.start <= pos);
+            if self.special_first[rest.as_bytes()[0] as usize] {
+                for (sp, id) in if in_literal { &self.blanks } else { &self.specials } {
                     if rest.starts_with(sp.as_str()) {
                         matched = Some((sp.len(), *id));
                         break;

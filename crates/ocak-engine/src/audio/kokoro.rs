@@ -7,7 +7,7 @@
 use super::conformer::f32s;
 use super::conv::{ada_norm, snake, Conv, Grid};
 use crate::exec::EngineError;
-use crate::text_encoder::{attention, gelu, Norm};
+use crate::text_encoder::{attention, gelu, Attention, Norm};
 use ocak_gguf::GgufFile;
 use ocak_tok::tts::{TtsDict, TtsTemplate};
 use rayon::prelude::*;
@@ -121,7 +121,7 @@ impl Bert {
         for _ in 0..BERT_LAYERS {
             let mut y = {
                 let (q, k, v) = (self.q.run(&x, 0, 1), self.k.run(&x, 0, 1), self.v.run(&x, 0, 1));
-                self.o.run(&attention(&q, &k, &v, BERT_HEADS), 0, 1)
+                self.o.run(&attention(&q, &k, &v, &Attention::plain(q.ch, BERT_HEADS)), 0, 1)
             };
             y.add(&x);
             self.n1.run(&mut y);
