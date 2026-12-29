@@ -42,19 +42,8 @@ pub fn is_uma(ctx: &VkContext) -> bool {
 pub fn free_gtt(ctx: &VkContext) -> u64 {
     match amd_telemetry(ctx) {
         Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes),
-        // Elsewhere it is system RAM; on Windows, WDDM caps shared GPU memory at ~50 % of total physical RAM.
-        _ => {
-            #[cfg(windows)]
-            {
-                let hm = ocak_sysfs::amdgpu::host_memory();
-                let wddm_cap = if hm.total_bytes > 0 { hm.total_bytes / 2 } else { 8u64 << 30 };
-                clamp_to_host(wddm_cap)
-            }
-            #[cfg(not(windows))]
-            {
-                clamp_to_host(16u64 << 30)
-            }
-        }
+        // Elsewhere it is system RAM: what is available, at most 16 GiB.
+        _ => clamp_to_host(16u64 << 30),
     }
 }
 

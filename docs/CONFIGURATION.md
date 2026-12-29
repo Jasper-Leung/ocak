@@ -265,7 +265,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_EXPERT_DIRECT_IO=0\|1` | With `Place::DiskCached`: use `FILE_FLAG_NO_BUFFERING` / `O_DIRECT` on random L3 decode reads (default `1`; `0` uses buffered random reads, which can reduce single-expert latency on Windows). |
 | `OCAK_EXPERT_PREFILL_DIRECT_IO=0\|1` | With `Place::DiskCached`: use a dedicated `FILE_FLAG_NO_BUFFERING \| FILE_FLAG_SEQUENTIAL_SCAN` (Windows) / `O_DIRECT` (Linux) handle for streamed long prefills (`bt >= 64`) to maximize sequential NVMe bandwidth without polluting the OS page cache (default `1`). |
 | `OCAK_EXPERT_PREFILL_ASYNC=0\|1` | With `Place::DiskCached`: overlap sequential NVMe reads of layer `i + 1` with GPU `qmm_grouped` compute of layer `i` using 1 or 2 persistently mapped `SharedBuffer`s depending on free host RAM (default `1`). |
-| `OCAK_EXPERT_VRAM_RESERVE_MB=N` | Qwen4 on Vulkan (discrete GPUs with cached experts): minimum free VRAM headroom in MiB maintained by elastic L1 adaptation (default `384`). When external GPU apps push free VRAM below this reserve, L1 shrinks via `replan` (never below `OCAK_QWEN4_MIN_SLOTS`) and regrows at request boundaries / idle once free VRAM exceeds `reserve + 384 MiB`. `OCAK_EXPERT_VRAM_ADAPT=0` disables elastic L1 adaptation. |
+| `OCAK_EXPERT_VRAM_RESERVE_MB=N` | With `Place::DiskCached`: minimum free VRAM headroom in MiB maintained by elastic L1 adaptation (default `384`). When external GPU apps push free VRAM below this reserve, L1 shrinks via `replan` (never below `OCAK_QWEN4_MIN_SLOTS`) and regrows at request boundaries / idle once free VRAM exceeds `reserve + 384 MiB`. `OCAK_EXPERT_VRAM_ADAPT=0` disables elastic L1 adaptation. |
 
 ### NemoChonk and Nemotron-H
 

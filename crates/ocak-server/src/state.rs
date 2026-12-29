@@ -615,7 +615,7 @@ impl AppState {
             loop {
                 iv.tick().await;
                 tick = tick.wrapping_add(1);
-                if tick % 2 == 0 {
+                if tick.is_multiple_of(2) {
                     let st_bg = Arc::clone(&st);
                     let _ = tokio::task::spawn_blocking(move || {
                         if let Ok(mut guard) = st_bg.native.try_lock() {

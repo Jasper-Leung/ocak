@@ -343,6 +343,7 @@ impl Drop for LowMemWatcher {
 
 struct ShardFile {
     file: File,
+    path: PathBuf,
     direct: bool,
 }
 
@@ -370,14 +371,22 @@ fn open_prefill_shard(path: &Path, want_direct: bool) -> Result<ShardFile, Engin
                 .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN)
                 .open(path)
             {
-                return Ok(ShardFile { file, direct: true });
+                return Ok(ShardFile {
+                    file,
+                    path: path.to_path_buf(),
+                    direct: true,
+                });
             }
         }
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::OpenOptionsExt;
             if let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path) {
-                return Ok(ShardFile { file, direct: true });
+                return Ok(ShardFile {
+                    file,
+                    path: path.to_path_buf(),
+                    direct: true,
+                });
             }
         }
     }
@@ -390,12 +399,20 @@ fn open_prefill_shard(path: &Path, want_direct: bool) -> Result<ShardFile, Engin
             .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
             .open(path)
             .map_err(|e| EngineError::Backend(format!("open {}: {e}", path.display())))?;
-        Ok(ShardFile { file, direct: false })
+        Ok(ShardFile {
+            file,
+            path: path.to_path_buf(),
+            direct: false,
+        })
     }
     #[cfg(not(windows))]
     {
         let file = File::open(path).map_err(|e| EngineError::Backend(format!("open {}: {e}", path.display())))?;
-        Ok(ShardFile { file, direct: false })
+        Ok(ShardFile {
+            file,
+            path: path.to_path_buf(),
+            direct: false,
+        })
     }
 }
 
@@ -411,14 +428,22 @@ fn open_shard(path: &Path, want_direct: bool) -> Result<ShardFile, EngineError> 
                 .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS)
                 .open(path)
             {
-                return Ok(ShardFile { file, direct: true });
+                return Ok(ShardFile {
+                    file,
+                    path: path.to_path_buf(),
+                    direct: true,
+                });
             }
         }
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::OpenOptionsExt;
             if let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path) {
-                return Ok(ShardFile { file, direct: true });
+                return Ok(ShardFile {
+                    file,
+                    path: path.to_path_buf(),
+                    direct: true,
+                });
             }
         }
     }
@@ -431,12 +456,20 @@ fn open_shard(path: &Path, want_direct: bool) -> Result<ShardFile, EngineError> 
             .custom_flags(FILE_FLAG_RANDOM_ACCESS)
             .open(path)
             .map_err(|e| EngineError::Backend(format!("open {}: {e}", path.display())))?;
-        Ok(ShardFile { file, direct: false })
+        Ok(ShardFile {
+            file,
+            path: path.to_path_buf(),
+            direct: false,
+        })
     }
     #[cfg(not(windows))]
     {
         let file = File::open(path).map_err(|e| EngineError::Backend(format!("open {}: {e}", path.display())))?;
-        Ok(ShardFile { file, direct: false })
+        Ok(ShardFile {
+            file,
+            path: path.to_path_buf(),
+            direct: false,
+        })
     }
 }
 
@@ -477,6 +510,15 @@ fn read_shard_slice(shard: &ShardFile, offset: u64, dst: &mut [u8], bounce: &mut
     let need = skip + dst.len();
     let mut got = 0usize;
     while got < need {
+        // A short direct read can leave `aligned_off + got` (and `&mut buf[got..]`) unaligned to `ALIGN`,
+        // which `O_DIRECT` / `FILE_FLAG_NO_BUFFERING` refuses with EINVAL; fall back to a buffered read for the rest.
+        if got > 0 && !got.is_multiple_of(ALIGN) {
+            let buffered = File::open(&shard.path)
+                .map_err(|e| EngineError::Backend(format!("buffered fallback open {}: {e}", shard.path.display())))?;
+            read_exact_at(&buffered, aligned_off + got as u64, &mut buf[got..need])
+                .map_err(|e| EngineError::Backend(format!("buffered fallback read failed at {}: {e}", aligned_off + got as u64)))?;
+            break;
+        }
         #[cfg(windows)]
         let r = std::os::windows::fs::FileExt::seek_read(&shard.file, &mut buf[got..], aligned_off + got as u64);
         #[cfg(unix)]
@@ -1224,71 +1266,31 @@ impl DiskExpertStore {
         } else {
             self.maybe_adapt(false, false);
         }
+        // Read all three slices first so a failed read never leaves a poisoned entry in L2.
+        read_shard_slice(
+            &self.shards[desc.shard_idx[0]],
+            desc.base_off[0] + e * desc.slice_bytes[0],
+            dst_g,
+            &mut self.bounce,
+        )?;
+        read_shard_slice(
+            &self.shards[desc.shard_idx[1]],
+            desc.base_off[1] + e * desc.slice_bytes[1],
+            dst_u,
+            &mut self.bounce,
+        )?;
+        read_shard_slice(
+            &self.shards[desc.shard_idx[2]],
+            desc.base_off[2] + e * desc.slice_bytes[2],
+            dst_d,
+            &mut self.bounce,
+        )?;
         if admit {
             if let Some(slot_buf) = self.cache.alloc_slot(key) {
-                let (g_buf, rest) = slot_buf.split_at_mut(gs);
-                let (u_buf, rest) = rest.split_at_mut(us);
-                let d_buf = &mut rest[..ds];
-                read_shard_slice(
-                    &self.shards[desc.shard_idx[0]],
-                    desc.base_off[0] + e * desc.slice_bytes[0],
-                    g_buf,
-                    &mut self.bounce,
-                )?;
-                read_shard_slice(
-                    &self.shards[desc.shard_idx[1]],
-                    desc.base_off[1] + e * desc.slice_bytes[1],
-                    u_buf,
-                    &mut self.bounce,
-                )?;
-                read_shard_slice(
-                    &self.shards[desc.shard_idx[2]],
-                    desc.base_off[2] + e * desc.slice_bytes[2],
-                    d_buf,
-                    &mut self.bounce,
-                )?;
-                dst_g.copy_from_slice(g_buf);
-                dst_u.copy_from_slice(u_buf);
-                dst_d.copy_from_slice(d_buf);
-            } else {
-                read_shard_slice(
-                    &self.shards[desc.shard_idx[0]],
-                    desc.base_off[0] + e * desc.slice_bytes[0],
-                    dst_g,
-                    &mut self.bounce,
-                )?;
-                read_shard_slice(
-                    &self.shards[desc.shard_idx[1]],
-                    desc.base_off[1] + e * desc.slice_bytes[1],
-                    dst_u,
-                    &mut self.bounce,
-                )?;
-                read_shard_slice(
-                    &self.shards[desc.shard_idx[2]],
-                    desc.base_off[2] + e * desc.slice_bytes[2],
-                    dst_d,
-                    &mut self.bounce,
-                )?;
+                slot_buf[..gs].copy_from_slice(dst_g);
+                slot_buf[gs..gs + us].copy_from_slice(dst_u);
+                slot_buf[gs + us..gs + us + ds].copy_from_slice(dst_d);
             }
-        } else {
-            read_shard_slice(
-                &self.shards[desc.shard_idx[0]],
-                desc.base_off[0] + e * desc.slice_bytes[0],
-                dst_g,
-                &mut self.bounce,
-            )?;
-            read_shard_slice(
-                &self.shards[desc.shard_idx[1]],
-                desc.base_off[1] + e * desc.slice_bytes[1],
-                dst_u,
-                &mut self.bounce,
-            )?;
-            read_shard_slice(
-                &self.shards[desc.shard_idx[2]],
-                desc.base_off[2] + e * desc.slice_bytes[2],
-                dst_d,
-                &mut self.bounce,
-            )?;
         }
         self.stats.l3_reads += 1;
         self.stats.l3_bytes += (gs + us + ds) as u64;

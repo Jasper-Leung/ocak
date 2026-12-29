@@ -1241,6 +1241,7 @@ impl Qwen4VkExec {
         };
         let room2 = stage2_room(cap);
         let vram_budget = budget_for(cap);
+        let disk_mode = DiskCacheMode::from_env();
         let (free_host, host_reserve) = (crate::gpu_mem::free_gtt(&ctx), crate::gpu_mem::host_reserve(1536));
         let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
             (Some(p), Some(t)) if t.is_apu() => {
@@ -1263,7 +1264,21 @@ impl Qwen4VkExec {
                 free_host.saturating_sub(host_reserve + mtp_gtt + raw_gtt)
             }
             (_, Some(t)) if t.gtt_total_bytes > 0 => free_host.saturating_sub(host_reserve + mtp_gtt),
-            _ => free_host.saturating_sub(host_reserve + mtp_gtt),
+            _ if disk_mode != DiskCacheMode::Off => {
+                // On Windows without amdgpu telemetry, WDDM caps shared GPU memory at ~50% of physical RAM;
+                // apply that conservative cap here so `OCAK_EXPERT_DISK_CACHE=auto` detects spill accurately
+                // without changing default planning when the option is off.
+                #[cfg(windows)]
+                let host_cap = {
+                    let hm = ocak_sysfs::amdgpu::host_memory();
+                    let wddm_cap = if hm.total_bytes > 0 { hm.total_bytes / 2 } else { 8u64 << 30 };
+                    crate::gpu_mem::clamp_to_host(wddm_cap)
+                };
+                #[cfg(not(windows))]
+                let host_cap = free_host;
+                host_cap.saturating_sub(host_reserve + mtp_gtt)
+            }
+            _ => crate::gpu_mem::clamp_to_host(14500 << 20),
         });
         let n_exp_total = cpu.n_expert_used().0;
         let n_l = layers_w.len();
@@ -1275,7 +1290,7 @@ impl Qwen4VkExec {
                 .collect(),
             n_exp_total,
             gtt_budget,
-            DiskCacheMode::from_env(),
+            disk_mode,
             is_apu,
         );
         // When DiskCached is chosen (0 GTT host layers), fold the 384 MiB extra margin for the 120 Vulkan
@@ -1804,13 +1819,17 @@ impl Qwen4VkExec {
             0
         };
         let total_extra = extra.saturating_add(stage_extra);
-        let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
-        let reserve = vram_reserve_bytes();
-        let live_budget = dgpu_free(&self.ctx).map_or(u64::MAX, |free| {
-            held.saturating_add(free)
-                .saturating_sub(reserve.saturating_add(VRAM_ADAPT_SHRINK_EXTRA))
-        });
-        let budget = self.plan_budget(self.cap).min(live_budget).saturating_sub(total_extra);
+        let budget = if self.disk_store.is_some() {
+            let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
+            let reserve = vram_reserve_bytes();
+            let live_budget = dgpu_free(&self.ctx).map_or(u64::MAX, |free| {
+                held.saturating_add(free)
+                    .saturating_sub(reserve.saturating_add(VRAM_ADAPT_SHRINK_EXTRA))
+            });
+            self.plan_budget(self.cap).min(live_budget).saturating_sub(total_extra)
+        } else {
+            self.plan_budget(self.cap).saturating_sub(extra)
+        };
         let (target, slots) = self.gs.pi.plan(budget);
         let only_caches = slots.is_some()
             && target.iter().zip(&self.gs.place).all(|(t, c)| match (t, c) {
@@ -1881,12 +1900,13 @@ impl Qwen4VkExec {
         // Never past what is free now (other programs may have taken VRAM meanwhile).
         let plan_budget = self.plan_budget(self.cap);
         let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
-        let reserve = vram_reserve_bytes();
+        let headroom = if self.disk_store.is_some() {
+            vram_reserve_bytes().saturating_add(VRAM_ADAPT_SHRINK_EXTRA)
+        } else {
+            512 << 20
+        };
         let budget = dgpu_free(&self.ctx).map_or(plan_budget, |free| {
-            plan_budget.min(
-                held.saturating_add(free)
-                    .saturating_sub(reserve.saturating_add(VRAM_ADAPT_SHRINK_EXTRA)),
-            )
+            plan_budget.min(held.saturating_add(free).saturating_sub(headroom))
         });
         self.replan(budget)?;
         if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
@@ -1946,17 +1966,19 @@ impl Qwen4VkExec {
         }
     }
 
-    /// Checks live host RAM (L2) and GPU VRAM (L1) headroom and adapts expert caches safely.
+    /// Checks live host RAM (L2) and GPU VRAM (L1) headroom and adapts `Place::DiskCached` expert caches safely.
+    /// No-op when `OCAK_EXPERT_DISK_CACHE` is off (`self.disk_store.is_none()`).
     /// - `allow_l1_grow`: only enabled at request boundaries or when idle (never mid-generation).
     /// - `force`: bypasses routine polling intervals (still respects L1 replan cooldown unless emergency).
     fn adapt_memory(&mut self, allow_l1_grow: bool, force: bool) -> Result<(), EngineError> {
-        if let Some(ds) = self.disk_store.as_mut() {
-            ds.adapt_memory(force);
-        }
+        let Some(ds) = self.disk_store.as_mut() else {
+            return Ok(());
+        };
+        ds.adapt_memory(force);
         if !vram_adapt_enabled() || self.slot_mode() || self.lent > 0 || self.stage_lent > 0 {
             return Ok(());
         }
-        let has_cache = self.gs.place.iter().any(|p| matches!(p, Place::DiskCached(_) | Place::Host(_)));
+        let has_cache = self.gs.place.iter().any(|p| matches!(p, Place::DiskCached(_)));
         if !has_cache {
             return Ok(());
         }
@@ -1976,12 +1998,7 @@ impl Qwen4VkExec {
         let n_l = self.gs.place.len();
         let held: u64 = (0..n_l).map(|il| self.held_vram(self.gs.place[il], il)).sum();
         let plan_cap = self.plan_budget(self.cap);
-        let disk_mode = self.disk_store.is_some();
-        let min_vram = if disk_mode {
-            n_l as u64 * self.gs.pi.min_slots as u64 * self.gs.pi.max_all_expert_bytes
-        } else {
-            0
-        };
+        let min_vram = n_l as u64 * self.gs.pi.min_slots as u64 * self.gs.pi.max_all_expert_bytes;
         let Some(target_budget) = vram_adapt_decision(free, held, plan_cap, min_vram, reserve, allow_l1_grow) else {
             return Ok(());
         };
@@ -1994,7 +2011,7 @@ impl Qwen4VkExec {
             .place
             .iter()
             .find_map(|p| match *p {
-                Place::DiskCached(s) | Place::Host(s) => Some(s),
+                Place::DiskCached(s) => Some(s),
                 _ => None,
             })
             .unwrap_or(0);
@@ -4428,7 +4445,7 @@ impl Qwen4VkExec {
          -> Result<u64, EngineError> {
             let e = layers[il].exp.as_ref().expect("host layer");
             let (eg, eu, ed) = e.buffers().expect("host layer buffers");
-            let st = if set_idx % 2 == 0 { stage } else { stage2 }.expect("staging set");
+            let st = if set_idx.is_multiple_of(2) { stage } else { stage2 }.expect("staging set");
             let ne = n_exp as u64;
             ctx.copy_async(
                 &[
@@ -4554,7 +4571,7 @@ impl Qwen4VkExec {
                         rec.split().map_err(be)?;
                         rec.set_submit_sync(cvals[host_k], base + host_k as u64 + 1);
                         Some(
-                            if host_k % 2 == 0 {
+                            if host_k.is_multiple_of(2) {
                                 self.stage.as_ref()
                             } else {
                                 self.stage2.as_ref()
