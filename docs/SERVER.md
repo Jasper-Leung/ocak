@@ -108,7 +108,7 @@ non-streaming only) returns several choices, run as concurrent requests with see
 `image`) get a 400 on native models instead of being dropped silently, except vision models (below); bridged models
 still receive them.
 
-**Images (Qwen3-VL, Qwen3.5 and its family (Qwen3.8, Ornith, Qwopus), Qwen4, Gemma 3, Gemma 4, Muse Glimmer, Inkling-2-Mini, Neutrino-2; native).** A decoder that has its vision `mmproj-*.gguf` in the same
+**Images (Qwen2.5-VL, Qwen3-VL, Qwen3.5 and its family (Qwen3.8, Ornith, Qwopus), Qwen4, Gemma 3, Gemma 4, Muse Glimmer, Inkling-2-Mini, Neutrino-2; native).** A decoder that has its vision `mmproj-*.gguf` in the same
 directory is served by the native engine with image input (on by default; `--native-vision false` / `OCAK_NATIVE_VISION=0`
 keeps such models on the llama-server bridge). The decoder runs on Vulkan, HIP (not the Qwen3.5 family, Inkling-2-Mini and Neutrino-2) or the CPU (`--backend`); the vision encoder runs
 on Vulkan whichever decoder is chosen (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up; Muse Glimmer's
@@ -121,7 +121,7 @@ Each image is scaled (aspect ratio kept, sides multiples of 32; 48 for Gemma 4, 
 padded to multiples of 40) to at most `--vision-max-tokens` decoder tokens (default 512), so latency is bounded; streaming, `n`, sampling and stop sequences work as for text. MTP
 heads draft for image requests too. Output matches `llama-mtmd-cli` for greedy decoding on the same image.
 
-The projector has to belong to the model's family (`qwen3vl_merger` for Qwen3-VL / Qwen3.5 / Qwen4, `gemma4v` / `gemma4uv`
+The projector has to belong to the model's family (`qwen2.5vl_merger` for Qwen2.5-VL, `qwen3vl_merger` for Qwen3-VL / Qwen3.5 / Qwen4, `gemma4v` / `gemma4uv`
 for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer` / `muse-glimmer-1.5` for Muse Glimmer, `inkling2v` for Inkling-2-Mini / Neutrino-2) and end in its embedding width, so several projectors can share a folder. One in
 the model's own folder wins; otherwise a matching projector anywhere in the models folders is used (e.g. a shared
 `gemma-mmproj/`), the one with the closest file name first. `mtp-<model>.gguf` heads are companion files too: they

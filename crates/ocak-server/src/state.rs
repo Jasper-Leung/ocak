@@ -231,16 +231,16 @@ const BATTERY_SLEEP_SECS: u64 = 30;
 
 impl AppState {
     /// The vision projector of a decoder that the native engine serves with image input (`native_vision` on, a
-    /// projector of the model's family, see `probe_vision_mmproj`: `qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` /
+    /// projector of the model's family, see `probe_vision_mmproj`: `qwen2.5vl_merger` for Qwen2.5-VL, `qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` /
     /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer[-1.5]` for Muse Glimmer, `inkling2v` for
     /// Inkling-2 / Neutrino-2; not the ASR model).
     pub(crate) fn vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
         if !self.cfg.native_vision
-            || !matches!(e.arch.as_str(), "qwen3vl" | "qwen4exp" | "qwen35" | "qwen35moe" | "gemma3" | "gemma4" | "muse-glimmer" | "inkling2_loop")
+            || !matches!(e.arch.as_str(), "qwen2vl" | "qwen3vl" | "qwen4exp" | "qwen35" | "qwen35moe" | "gemma3" | "gemma4" | "muse-glimmer" | "inkling2_loop")
             || e.is_mmproj
             || e.id.to_lowercase().contains("asr")
             // The HIP executors of these have no image path.
-            || (self.cfg.backend == BackendKind::Hip && (e.arch.starts_with("qwen35") || e.arch == "inkling2_loop"))
+            || (self.cfg.backend == BackendKind::Hip && (e.arch.starts_with("qwen35") || matches!(e.arch.as_str(), "qwen2vl" | "inkling2_loop")))
         {
             return None;
         }
@@ -273,6 +273,7 @@ impl AppState {
                         "gemma3" => ty == Some("gemma3"),
                         "muse-glimmer" => matches!(ty, Some("muse-glimmer" | "muse-glimmer-1.5")),
                         "inkling2_loop" => ty == Some("inkling2v"),
+                        "qwen2vl" => ty == Some("qwen2.5vl_merger"),
                         // The same encoder, but only Qwen3-VL takes DeepStack features from it.
                         a => {
                             ty == Some("qwen3vl_merger") && (a == "qwen3vl") == g.tensors.iter().any(|t| t.name.starts_with("v.deepstack"))

@@ -966,9 +966,9 @@ impl CpuExec {
                     let rf = if *use_rope_factors { self.rope_factors.as_deref() } else { None };
                     // Text has the same position in every section, which is the plain rotation.
                     if let Some(sec) = c.rope_sections.filter(|_| rope4 != [rope_pos; 4]) {
-                        ops::rope_imrope(q, n_h, hd, *n_rot, rope4, sec, *rope_base);
+                        ops::rope_sections(q, n_h, hd, *n_rot, rope4, sec, c.spec().rope_sections_in_order, *rope_base);
                         if *writes_kv {
-                            ops::rope_imrope(k, n_kv, hd, *n_rot, rope4, sec, *rope_base);
+                            ops::rope_sections(k, n_kv, hd, *n_rot, rope4, sec, c.spec().rope_sections_in_order, *rope_base);
                         }
                     } else {
                         ops::rope_ext(q, rf, n_h, hd, *n_rot, rope_pos as usize, *rope_base, c.rope_mode);

@@ -75,6 +75,8 @@ pub struct ArchSpec {
     pub use_rope_mscale: bool,
     /// Read 4-element `rope.dimension_sections` (M-RoPE).
     pub use_rope_sections: bool,
+    /// The M-RoPE sections lie one after the other (Qwen2-VL), not interleaved (Qwen3-VL).
+    pub rope_sections_in_order: bool,
     /// Looped transformer (`num_loops` / `skip_loop_final_norm`).
     pub looped: bool,
     /// Uses a dedicated executor rather than generic `VkExec`/`HipExec`/`CpuExec`.
@@ -145,6 +147,7 @@ impl ArchSpec {
             use_rope_factors: false,
             use_rope_mscale: false,
             use_rope_sections: false,
+            rope_sections_in_order: false,
             looped: false,
             custom_exec: false,
             max_head_dim: 256,
@@ -211,6 +214,12 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("gemma2")
     },
     ArchSpec::base("qwen2"),
+    ArchSpec {
+        // Qwen2.5-VL (and the text side of Qwen2-VL).
+        use_rope_sections: true,
+        rope_sections_in_order: true,
+        ..ArchSpec::base("qwen2vl")
+    },
     ArchSpec::base("qwen3"),
     ArchSpec {
         // Tencent Hunyuan (0.5B to 7B) and the Hy-MT translation models.

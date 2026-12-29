@@ -30,6 +30,16 @@ void main() {
     for (uint i = gl_LocalInvocationID.x; i < half_rot; i += 64u) {
         uint sector = i % pc.sect_dims;
         int p = 0;
+#ifdef IN_ORDER
+        // Qwen2-VL: the sections one after the other.
+        if (sector < pc.sec0) {
+            p = pt;
+        } else if (sector < pc.sec0 + pc.sec1) {
+            p = ph;
+        } else if (sector < pc.sec0 + pc.sec1 + pc.sec2) {
+            p = pw;
+        }
+#else
         if (sector % 3u == 1u && sector < 3u * pc.sec1) {
             p = ph;
         } else if (sector % 3u == 2u && sector < 3u * pc.sec2) {
@@ -37,6 +47,7 @@ void main() {
         } else if (sector % 3u == 0u && sector < 3u * pc.sec0) {
             p = pt;
         }
+#endif
         float theta = float(p) * pow(pc.freq_base, -2.0 * float(i) / float(pc.n_rot));
         float c = cos(theta);
         float s = sin(theta);

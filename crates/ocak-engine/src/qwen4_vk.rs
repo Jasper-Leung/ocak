@@ -2665,7 +2665,7 @@ impl Qwen4VkExec {
         rec.barrier();
         let secs = self.cpu.rope_sections().map(|v| v as u32);
         if mrope {
-            rec.rope_imrope_batch(&b.q, 0, &b.k, 0, &b.rope_pos, nh, nkv, hdu, n_rot as u32, secs, base, bt);
+            rec.rope_imrope_batch(&b.q, 0, &b.k, 0, &b.rope_pos, nh, nkv, hdu, n_rot as u32, secs, false, base, bt);
         } else if bt == 1 {
             rec.rope(&b.q, 0, &b.k, 0, nh, nkv, hdu, n_rot as u32, rope0, base, 1);
         } else {
@@ -2698,7 +2698,21 @@ impl Qwen4VkExec {
             if sparse {
                 // idx_k only serves as the (unused) key operand of the shared rope kernel here.
                 if mrope {
-                    rec.rope_imrope_batch(&b.idx_q, 0, &b.idx_k, 0, &b.rope_pos, ihu, 1, idu, n_rot as u32, secs, base, bt);
+                    rec.rope_imrope_batch(
+                        &b.idx_q,
+                        0,
+                        &b.idx_k,
+                        0,
+                        &b.rope_pos,
+                        ihu,
+                        1,
+                        idu,
+                        n_rot as u32,
+                        secs,
+                        false,
+                        base,
+                        bt,
+                    );
                 } else if bt == 1 {
                     rec.rope(&b.idx_q, 0, &b.idx_k, 0, ihu, 1, idu, n_rot as u32, rope0, base, 1);
                 } else {

@@ -1793,6 +1793,7 @@ impl<'a> Recorder<'a> {
         );
     }
     /// `rope_imrope` for `batch` tokens whose (t, h, w) ids are in `pos` (`[batch][3]` i32); e = 0.
+    #[allow(clippy::too_many_arguments)]
     pub fn rope_imrope_batch(
         &mut self,
         q: &Buffer,
@@ -1805,6 +1806,7 @@ impl<'a> Recorder<'a> {
         head_dim: u32,
         n_rot: u32,
         sections: [u32; 4],
+        in_order: bool,
         freq_base: f32,
         batch: u32,
     ) {
@@ -1822,7 +1824,11 @@ impl<'a> Recorder<'a> {
             sections.iter().sum::<u32>().max(1),
         ];
         self.dispatch_raw(
-            &self.ctx.pipelines.rope_imrope_batch,
+            if in_order {
+                &self.ctx.pipelines.rope_mrope_batch
+            } else {
+                &self.ctx.pipelines.rope_imrope_batch
+            },
             &[q.buf, k.buf, pos.buf],
             bytemuck::cast_slice(&pc),
             n_heads + n_kv_heads,
@@ -2314,7 +2320,7 @@ impl<'a> Recorder<'a> {
         let (gx, gy) = groups_1d(n, 256);
         self.dispatch_raw(&self.ctx.pipelines.clamp, &[y.buf], bytemuck::cast_slice(&pc), gx, gy, 1);
     }
-    /// Bidirectional flash attention over fused qkv rows (`head_dim` 64, 72 or 96).
+    /// Bidirectional flash attention over fused qkv rows (`head_dim` 64, 72, 80 or 96).
     pub fn attention_bidir(&mut self, qkv: &Buffer, out: &Buffer, n: u32, n_heads: u32, head_dim: u32, d: u32, scale: f32) {
         self.attention_bidir_strided(qkv, out, n, n_heads, head_dim, d, scale, 3 * d, d, 2 * d);
     }
@@ -2356,6 +2362,7 @@ impl<'a> Recorder<'a> {
         let pipe = match head_dim {
             64 => &self.ctx.pipelines.attention_bidir_64,
             72 => &self.ctx.pipelines.attention_bidir_72,
+            80 => &self.ctx.pipelines.attention_bidir_80,
             96 => &self.ctx.pipelines.attention_bidir_96,
             _ => panic!("attention_bidir: unsupported head_dim {head_dim}"),
         };
@@ -2429,7 +2436,9 @@ impl<'a> Recorder<'a> {
             1,
         );
     }
-    /// Interleaved multi-section RoPE of one token with (t, h, w, e) position ids (Qwen3-VL image patches).
+    /// Interleaved multi-section RoPE of one token with (t, h, w, e) position ids (Qwen3-VL image patches); `in_order`: the
+    /// sections one after the other (Qwen2-VL).
+    #[allow(clippy::too_many_arguments)]
     pub fn rope_imrope(
         &mut self,
         q: &Buffer,
@@ -2442,6 +2451,7 @@ impl<'a> Recorder<'a> {
         n_rot: u32,
         pos: [i32; 4],
         sections: [u32; 4],
+        in_order: bool,
         freq_base: f32,
     ) {
         let pc = [
@@ -2462,7 +2472,11 @@ impl<'a> Recorder<'a> {
             sections.iter().sum::<u32>().max(1),
         ];
         self.dispatch_raw(
-            &self.ctx.pipelines.rope_imrope,
+            if in_order {
+                &self.ctx.pipelines.rope_mrope
+            } else {
+                &self.ctx.pipelines.rope_imrope
+            },
             &[q.buf, k.buf],
             bytemuck::cast_slice(&pc),
             n_heads + n_kv_heads,

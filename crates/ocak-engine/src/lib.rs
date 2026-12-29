@@ -60,6 +60,9 @@ pub mod vision_gemma_vk;
 pub mod vision_muse;
 #[cfg(feature = "vulkan")]
 pub mod vision_muse_vk;
+pub mod vision_qwen25;
+#[cfg(feature = "vulkan")]
+pub mod vision_qwen25_vk;
 #[cfg(feature = "vulkan")]
 pub mod vision_vk;
 #[cfg(feature = "vulkan")]

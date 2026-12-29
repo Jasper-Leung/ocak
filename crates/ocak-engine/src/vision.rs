@@ -516,6 +516,9 @@ pub enum VisionEncoder {
     MuseCpu(Box<crate::vision_muse::MuseVisionEncoder>),
     #[cfg(feature = "vulkan")]
     MuseVk(Box<crate::vision_muse_vk::MuseVkEncoder>),
+    Qwen25Cpu(Box<crate::vision_qwen25::Qwen25VisionEncoder>),
+    #[cfg(feature = "vulkan")]
+    Qwen25Vk(Box<crate::vision_qwen25_vk::Qwen25VkEncoder>),
 }
 
 impl VisionEncoder {
@@ -532,6 +535,18 @@ impl VisionEncoder {
                 }
             }
             return Ok(Self::MuseCpu(Box::new(crate::vision_muse::MuseVisionEncoder::load(mmproj_path)?)));
+        }
+        if probe.as_ref().is_some_and(crate::vision_qwen25::Qwen25VisionEncoder::is_qwen25) {
+            drop(probe);
+            #[cfg(feature = "vulkan")]
+            if gpu {
+                match crate::vision_qwen25_vk::Qwen25VkEncoder::load(mmproj_path.as_ref()) {
+                    Ok(e) => return Ok(Self::Qwen25Vk(Box::new(e))),
+                    Err(e) => eprintln!("ocak: Vulkan vision encoder unavailable ({e}); using the CPU encoder"),
+                }
+            }
+            let e = crate::vision_qwen25::Qwen25VisionEncoder::load(mmproj_path)?;
+            return Ok(Self::Qwen25Cpu(Box::new(e)));
         }
         let is_gemma = probe.is_some_and(|g| crate::vision_gemma::GemmaVisionEncoder::kind_of(&g).is_some());
         if is_gemma {
@@ -571,6 +586,9 @@ impl VisionEncoder {
             Self::MuseCpu(e) => e.encode(chw, h, w),
             #[cfg(feature = "vulkan")]
             Self::MuseVk(e) => e.encode(chw, h, w),
+            Self::Qwen25Cpu(e) => e.encode(chw, h, w),
+            #[cfg(feature = "vulkan")]
+            Self::Qwen25Vk(e) => e.encode(chw, h, w),
         }
     }
 
@@ -584,73 +602,85 @@ impl VisionEncoder {
             Self::MuseCpu(e) => crate::vision_muse::preprocess_muse(e, rgb, w, h, max_tokens),
             #[cfg(feature = "vulkan")]
             Self::MuseVk(e) => crate::vision_muse::preprocess_muse(e.cpu(), rgb, w, h, max_tokens),
+            Self::Qwen25Cpu(e) => e.preprocess(rgb, w, h, max_tokens),
+            #[cfg(feature = "vulkan")]
+            Self::Qwen25Vk(e) => e.cpu().preprocess(rgb, w, h, max_tokens),
             _ => preprocess(rgb, w, h, max_tokens),
         }
     }
 
     pub fn backend_name(&self) -> &'static str {
         match self {
-            Self::Cpu(_) | Self::GemmaCpu(_) | Self::MuseCpu(_) => "cpu",
+            Self::Cpu(_) | Self::GemmaCpu(_) | Self::MuseCpu(_) | Self::Qwen25Cpu(_) => "cpu",
             #[cfg(feature = "vulkan")]
-            Self::Vk(_) | Self::GemmaVk(_) | Self::MuseVk(_) => "vulkan",
+            Self::Vk(_) | Self::GemmaVk(_) | Self::MuseVk(_) | Self::Qwen25Vk(_) => "vulkan",
         }
     }
 }
 
-/// Image preprocessing identical to llama.cpp's Qwen-VL path: the size is rounded to multiples of 32
-/// (patch 16 x merge 2) keeping the aspect ratio, scaled down to at most `max_tokens` merged tokens (and up to
-/// at least 8), resized bilinearly (align-corners, truncating to 8 bit) and normalised with mean = std = 0.5.
-/// `rgb` is `h * w * 3` interleaved bytes; returns the planar `[3][h'][w']` floats and `(h', w')`.
-pub fn preprocess(rgb: &[u8], w: usize, h: usize, max_tokens: usize) -> Result<(Vec<f32>, usize, usize), EngineError> {
-    if w == 0 || h == 0 || rgb.len() != w * h * 3 {
+/// Image preprocessing of the Qwen-VL models as in their HF processor and llama.cpp: sides rounded to multiples of
+/// `align` keeping the aspect ratio, 8 to `max_tokens` cells of that size, Pillow's bicubic resampling, then
+/// `(x / 255 - mean) / std`. Returns planar `[3][h'][w']` floats and `(h', w')`.
+pub(crate) fn preprocess_bicubic(
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    align: usize,
+    max_tokens: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> Result<(Vec<f32>, usize, usize), EngineError> {
+    if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(3)) != Some(rgb.len()) {
         return Err(EngineError::Unsupported("empty or malformed image".into()));
     }
-    const ALIGN: usize = 32;
-    let area = (ALIGN * ALIGN) as f32;
-    let (min_px, max_px) = (8.0 * area, max_tokens.max(8) as f32 * area);
-    let round_f = |x: f32| ((x / ALIGN as f32).round() as usize * ALIGN).max(ALIGN);
-    let ceil_f = |x: f32| (((x / ALIGN as f32).ceil() as usize) * ALIGN).max(ALIGN);
-    let floor_f = |x: f32| (((x / ALIGN as f32).floor() as usize) * ALIGN).max(ALIGN);
-    let (mut w2, mut h2) = (round_f(w as f32), round_f(h as f32));
-    if (h2 * w2) as f32 > max_px {
-        let beta = ((h * w) as f32 / max_px).sqrt();
-        h2 = floor_f(h as f32 / beta);
-        w2 = floor_f(w as f32 / beta);
-    } else if ((h2 * w2) as f32) < min_px {
-        let beta = (min_px / (h * w) as f32).sqrt();
-        h2 = ceil_f(h as f32 * beta);
-        w2 = ceil_f(w as f32 * beta);
-    }
-    // The 32-pixel floor on the short side keeps a very thin image's long side out of the budget above (a 1 x 4M
-    // picture would become 32 x 1.4M, ~180k patches): shorten the long side until the token budget holds.
-    while (h2 * w2) as f32 > max_px {
-        if h2 >= w2 {
-            h2 -= ALIGN;
-        } else {
-            w2 -= ALIGN;
-        }
-    }
-    let xr = if w2 > 1 { (w - 1) as f32 / (w2 - 1) as f32 } else { 0.0 };
-    let yr = if h2 > 1 { (h - 1) as f32 / (h2 - 1) as f32 } else { 0.0 };
+    let (w2, h2) = smart_size(w, h, align, max_tokens);
+    let resized;
+    let px: &[u8] = if (w2, h2) == (w, h) {
+        rgb
+    } else {
+        resized = crate::vision_gemma::resize_pillow(rgb, w, h, w2, h2, true);
+        &resized
+    };
     let mut chw = vec![0f32; 3 * h2 * w2];
-    let px = |x: usize, y: usize, c: usize| rgb[(y * w + x) * 3 + c] as f32;
-    for y in 0..h2 {
-        let py = y as f32 * yr;
-        let (y0, yf) = ((py as usize).min(h - 1), py - (py as usize).min(h - 1) as f32);
-        let y1 = (y0 + 1).min(h - 1);
-        for x in 0..w2 {
-            let pxf = x as f32 * xr;
-            let (x0, xf) = ((pxf as usize).min(w - 1), pxf - (pxf as usize).min(w - 1) as f32);
-            let x1 = (x0 + 1).min(w - 1);
-            for c in 0..3 {
-                let top = px(x0, y0, c) + (px(x1, y0, c) - px(x0, y0, c)) * xf;
-                let bot = px(x0, y1, c) + (px(x1, y1, c) - px(x0, y1, c)) * xf;
-                let v = (top + (bot - top) * yf) as u8 as f32; // truncation, as llama.cpp
-                chw[(c * h2 + y) * w2 + x] = (v / 255.0 - 0.5) / 0.5;
-            }
+    for (i, p) in px.chunks_exact(3).enumerate() {
+        for c in 0..3 {
+            chw[c * h2 * w2 + i] = (p[c] as f32 / 255.0 - mean[c]) / std[c];
         }
     }
     Ok((chw, h2, w2))
+}
+
+/// The `(width, height)` that `preprocess_bicubic` resizes to (`smart_resize` of the HF processors).
+fn smart_size(w: usize, h: usize, align: usize, max_tokens: usize) -> (usize, usize) {
+    let a = align as f64;
+    let cell = (align * align) as f64;
+    let (min_px, max_px) = (8.0 * cell, max_tokens.max(8) as f64 * cell);
+    let area = w as f64 * h as f64;
+    let sides = |f: &dyn Fn(f64) -> f64| ((f(w as f64) as usize).max(1) * align, (f(h as f64) as usize).max(1) * align);
+    let (mut w2, mut h2) = sides(&|x| (x / a).round_ties_even());
+    if (w2 * h2) as f64 > max_px {
+        let beta = (area / max_px).sqrt();
+        (w2, h2) = sides(&|x| (x / beta / a).floor());
+    } else if ((w2 * h2) as f64) < min_px {
+        let beta = (min_px / area).sqrt();
+        (w2, h2) = sides(&|x| (x * beta / a).ceil());
+    }
+    // A very thin picture is one cell wide after rounding: shorten its long side.
+    let cells = |side: usize| (max_px / (side * align) as f64) as usize * align;
+    if (w2 * h2) as f64 > max_px {
+        if w2 > h2 {
+            w2 = cells(h2);
+        } else {
+            h2 = cells(w2);
+        }
+    }
+    (w2, h2)
+}
+
+/// `preprocess_bicubic` for Qwen3-VL and the Qwen3.5 / Qwen4 family: cells of 32 pixels (patch 16 x merge 2), mean and
+/// std 0.5. `rgb` is `h * w * 3` interleaved bytes.
+pub fn preprocess(rgb: &[u8], w: usize, h: usize, max_tokens: usize) -> Result<(Vec<f32>, usize, usize), EngineError> {
+    preprocess_bicubic(rgb, w, h, 32, max_tokens, [0.5; 3], [0.5; 3])
 }
 
 #[cfg(test)]
@@ -668,6 +698,12 @@ mod tests {
             assert!(h2 % 32 == 0 && w2 % 32 == 0 && h2 >= 32 && w2 >= 32);
             assert_eq!(chw.len(), 3 * h2 * w2);
         }
+        for (w, h) in [(1usize, 40_000usize), (40_000, 1), (3, 100_000), (1, 1)] {
+            let (w2, h2) = smart_size(w, h, 28, 512);
+            assert!(w2 * h2 <= 512 * 28 * 28 && w2 * h2 >= 8 * 28 * 28, "{w}x{h} -> {w2}x{h2}");
+        }
+        assert_eq!(smart_size(1000, 600, 28, 4096), (1008, 588));
+        assert_eq!(smart_size(1000, 600, 28, 512), (812, 476));
         // An ordinary image keeps the size the unclamped rule gives.
         let (_, h2, w2) = preprocess(&vec![0u8; 1000 * 600 * 3], 1000, 600, 512).unwrap();
         assert_eq!((w2, h2), (928, 544));

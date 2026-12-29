@@ -766,6 +766,7 @@ impl VkExec {
                             c.n_rot as u32,
                             [rp[0], rp[1], rp[2], 0],
                             [sec[0] as u32, sec[1] as u32, sec[2] as u32, sec[3] as u32],
+                            c.spec().rope_sections_in_order,
                             *rope_base,
                         );
                     } else {
@@ -1152,6 +1153,7 @@ impl VkExec {
                                 c.head_dim as u32,
                                 c.n_rot as u32,
                                 [sec[0] as u32, sec[1] as u32, sec[2] as u32, sec[3] as u32],
+                                c.spec().rope_sections_in_order,
                                 *rope_base,
                                 batch,
                             );

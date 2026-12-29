@@ -452,7 +452,7 @@ fn scale_rows(x: &mut [f32], s: &[f32]) {
 
 /// Attention restricted to groups of tokens (each token attends to the members of its own group), scale
 /// `1 / sqrt(hd)`. `q`, `k`, `v` are `[n][n_head * hd]`; the result has the same layout.
-fn attention_groups(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, hd: usize, groups: &[Vec<usize>]) -> Vec<f32> {
+pub(crate) fn attention_groups(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, hd: usize, groups: &[Vec<usize>]) -> Vec<f32> {
     let d = n_head * hd;
     let scale = 1.0 / (hd as f32).sqrt();
     let mut group_of = vec![0usize; n];

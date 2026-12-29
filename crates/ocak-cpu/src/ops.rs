@@ -421,6 +421,22 @@ pub fn rope_ext(
 /// (below `3 * sections[1]`), from w when `i % 3 == 2` (below `3 * sections[2]`), from t when `i % 3 == 0`
 /// (below `3 * sections[0]`) and from e otherwise. With all four equal this is plain NEOX RoPE.
 pub fn rope_imrope(v: &mut [f32], n_heads: usize, head_dim: usize, n_rot: usize, pos: [i32; 4], sections: [usize; 4], freq_base: f32) {
+    rope_sections(v, n_heads, head_dim, n_rot, pos, sections, false, freq_base);
+}
+
+/// `rope_imrope`, or with `in_order` the sections one after the other (Qwen2-VL): the first `sections[0]` pairs turn with t,
+/// the next `sections[1]` with h, then `sections[2]` with w and the rest with e.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_sections(
+    v: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    n_rot: usize,
+    pos: [i32; 4],
+    sections: [usize; 4],
+    in_order: bool,
+    freq_base: f32,
+) {
     let sect_dims: usize = sections.iter().sum();
     let half = n_rot / 2;
     if half == 0 {
@@ -439,7 +455,14 @@ pub fn rope_imrope(v: &mut [f32], n_heads: usize, head_dim: usize, n_rot: usize,
     let mod_d = sect_dims.max(1);
     for (i, slot) in cs.iter_mut().enumerate() {
         let sector = i % mod_d;
-        let p = if sector % 3 == 1 && sector < 3 * sections[1] {
+        let p = if in_order {
+            let mut end = 0;
+            let of = |s: &usize| {
+                end += s;
+                sector < end
+            };
+            pos[sections[..3].iter().position(of).unwrap_or(3)]
+        } else if sector % 3 == 1 && sector < 3 * sections[1] {
             pos[1]
         } else if sector % 3 == 2 && sector < 3 * sections[2] {
             pos[2]
@@ -2122,6 +2145,15 @@ mod tests {
         // An image token (e = 0) leaves the last interleaved pairs unrotated, and h/w differ from t.
         let mut c = v.clone();
         rope_imrope(&mut c, heads, hd, hd, [10, 13, 17, 0], [24, 20, 20, 0], 5e6);
+        // In order: pair 15 still turns with t, 16 with h, 40 with w.
+        let (mut d, mut e) = (a.clone(), a.clone());
+        rope_sections(&mut d, heads, hd, hd, [7; 4], [16, 24, 24, 0], true, 1e6);
+        rope_sections(&mut e, heads, hd, hd, [7, 8, 9, 0], [16, 24, 24, 0], true, 1e6);
+        assert_eq!(d[..16], e[..16]);
+        assert_ne!(d[16], e[16]);
+        let mut f = a.clone();
+        rope_sections(&mut f, heads, hd, hd, [0, 0, 9, 0], [16, 24, 24, 0], true, 1e6);
+        assert_eq!(e[40..64], f[40..64]);
         assert!(c.iter().zip(&v).any(|(x, y)| (x - y).abs() > 1e-3));
         assert_eq!(c[61], v[61]); // pair 61 uses e = 0
     }
