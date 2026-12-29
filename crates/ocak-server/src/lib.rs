@@ -101,6 +101,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/models/load", post(models_load))
         .route("/models/unload", post(models_unload))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/responses", post(responses))
         .route("/v1/completions", post(completions))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))

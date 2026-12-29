@@ -1,0 +1,370 @@
+//! OpenAI Responses API (`/v1/responses`) on top of the chat route: the request becomes the chat request that asks the
+//! same, the chat reply becomes Responses items. Nothing is stored: `input` carries the whole conversation.
+use super::{chat_completions, oai_error, unix_now, ChatReq};
+use crate::AppState;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use uuid::Uuid;
+
+/// Fields that mean the same in both APIs.
+const SAME_IN_CHAT: [&str; 10] = [
+    "model",
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "seed",
+    "stop",
+    "repeat_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+];
+
+/// The value of a field that is present and not null.
+fn given<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    v.get(key).filter(|x| !x.is_null())
+}
+
+fn str_at<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// The texts of a list of parts (`output_text`, `summary_text`, `refusal`, ...).
+fn part_texts(parts: Option<&Value>) -> Vec<&str> {
+    parts
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.get("text").or_else(|| p.get("refusal")).and_then(Value::as_str))
+        .collect()
+}
+
+/// A content part in the chat API's form, which bridged servers need too.
+fn chat_part(p: &Value) -> Value {
+    match str_at(p, "type") {
+        "input_text" | "output_text" => json!({ "type": "text", "text": str_at(p, "text") }),
+        _ => p.clone(),
+    }
+}
+
+fn chat_content(content: Option<&Value>) -> Option<Value> {
+    match content? {
+        Value::String(t) => Some(json!(t)),
+        Value::Array(parts) => Some(parts.iter().map(chat_part).collect()),
+        _ => None,
+    }
+}
+
+/// The conversation as chat messages.
+#[derive(Default)]
+struct Messages {
+    list: Vec<Value>,
+}
+
+impl Messages {
+    /// The assistant message being put together: the parts of one answer share it.
+    fn answer(&mut self) -> &mut Value {
+        if self.list.last().is_none_or(|m| m["role"] != "assistant") {
+            self.list.push(json!({ "role": "assistant", "content": "" }));
+        }
+        self.list.last_mut().expect("just pushed")
+    }
+
+    fn push(&mut self, m: Value) {
+        self.list.push(m);
+    }
+
+    fn item(&mut self, it: &Value) -> Result<(), String> {
+        match str_at(it, "type") {
+            "" | "message" => {
+                let content = chat_content(it.get("content")).ok_or("a message's content must be text or a list of parts")?;
+                match str_at(it, "role") {
+                    "assistant" => {
+                        let text = match it["content"].as_str() {
+                            Some(t) => t.to_string(),
+                            None => part_texts(it.get("content")).concat(),
+                        };
+                        let m = self.answer();
+                        m["content"] = json!(format!("{}{text}", str_at(m, "content")));
+                    }
+                    role @ ("user" | "system" | "developer") => self.push(json!({ "role": role, "content": content })),
+                    role => return Err(format!("a message with the role '{role}' is not supported")),
+                }
+            }
+            t => return Err(format!("input items of type '{t}' are not supported")),
+        }
+        Ok(())
+    }
+}
+
+/// The chat request that asks the same as this Responses request.
+fn to_chat(b: &Value) -> Result<Value, String> {
+    for k in ["previous_response_id", "conversation", "prompt"] {
+        if given(b, k).is_some() {
+            return Err(format!(
+                "'{k}' is not supported: nothing is stored, send the whole conversation in 'input'"
+            ));
+        }
+    }
+    for k in ["background", "stream"] {
+        if b[k] == true {
+            return Err(format!("'{k}' is not supported"));
+        }
+    }
+    let mut msgs = Messages::default();
+    match given(b, "instructions") {
+        None => {}
+        Some(Value::String(t)) if t.is_empty() => {}
+        Some(Value::String(t)) => msgs.push(json!({ "role": "system", "content": t })),
+        Some(_) => return Err("'instructions' must be text".into()),
+    }
+    match b.get("input") {
+        Some(Value::String(t)) => msgs.push(json!({ "role": "user", "content": t })),
+        Some(Value::Array(items)) => items.iter().try_for_each(|it| msgs.item(it))?,
+        _ => return Err("'input' must be text or a list of items".into()),
+    }
+    let mut c = json!({ "messages": msgs.list });
+    for k in SAME_IN_CHAT {
+        if let Some(v) = given(b, k) {
+            c[k] = v.clone();
+        }
+    }
+    if let Some(n) = given(b, "max_output_tokens") {
+        c["max_completion_tokens"] = n.clone();
+    }
+    Ok(c)
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Kind {
+    Message,
+}
+
+impl Kind {
+    fn id_prefix(self) -> &'static str {
+        match self {
+            Kind::Message => "msg",
+        }
+    }
+
+    fn part(self, text: &str) -> Value {
+        match self {
+            Kind::Message => json!({ "type": "output_text", "text": text, "annotations": [], "logprobs": [] }),
+        }
+    }
+
+    fn item(self, id: &str, status: &str, parts: Vec<Value>) -> Value {
+        match self {
+            Kind::Message => json!({ "type": "message", "id": id, "status": status, "role": "assistant", "content": parts }),
+        }
+    }
+}
+
+/// Turns the pieces of one answer into Responses items.
+struct Writer {
+    key: String,
+    /// The response object without what the answer adds to it.
+    head: Value,
+    done: Vec<Value>,
+    open: Option<(Kind, String)>,
+    text: String,
+}
+
+impl Writer {
+    fn new(key: &str, made: u64, model: &str, request: &Value) -> Self {
+        let or = |k: &str, default: Value| given(request, k).cloned().unwrap_or(default);
+        let head = json!({
+            "id": format!("resp_{key}"),
+            "object": "response",
+            "created_at": made,
+            "model": model,
+            "instructions": or("instructions", Value::Null),
+            "max_output_tokens": or("max_output_tokens", Value::Null),
+            "metadata": or("metadata", json!({})),
+            "parallel_tool_calls": true,
+            "previous_response_id": null,
+            "store": false,
+            "temperature": or("temperature", Value::Null),
+            "tool_choice": or("tool_choice", json!("auto")),
+            "tools": or("tools", json!([])),
+            "top_p": or("top_p", Value::Null)
+        });
+        Self {
+            key: key.into(),
+            head,
+            done: Vec::new(),
+            open: None,
+            text: String::new(),
+        }
+    }
+
+    fn response(&self, status: &str) -> Value {
+        let mut r = self.head.clone();
+        r["status"] = json!(status);
+        r["output"] = json!(self.done);
+        for k in ["error", "incomplete_details", "usage"] {
+            r[k] = Value::Null;
+        }
+        r
+    }
+
+    fn item_id(&self, prefix: &str) -> String {
+        format!("{prefix}_{}_{}", self.key, self.done.len())
+    }
+
+    fn write(&mut self, k: Kind, t: &str) {
+        if t.is_empty() {
+            return;
+        }
+        let id = match self.open.take() {
+            Some((open, id)) if open == k => id,
+            other => {
+                self.open = other;
+                self.close("completed");
+                self.item_id(k.id_prefix())
+            }
+        };
+        self.text.push_str(t);
+        self.open = Some((k, id));
+    }
+
+    /// Ends the item being written, if there is one.
+    fn close(&mut self, status: &str) {
+        let Some((k, id)) = self.open.take() else { return };
+        let full = std::mem::take(&mut self.text);
+        self.done.push(k.item(&id, status, vec![k.part(&full)]));
+    }
+
+    /// The answer is complete, or cut off by the token limit. Returns the whole response.
+    fn finish(&mut self, reason: &str, usage: &Value) -> Value {
+        let cut = reason == "length";
+        let status = if cut { "incomplete" } else { "completed" };
+        self.close(status);
+        let mut r = self.response(status);
+        if cut {
+            r["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+        }
+        if usage.is_object() {
+            let n = |p: &str| usage.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+            let (prompt, written) = (n("/prompt_tokens"), n("/completion_tokens"));
+            r["usage"] = json!({
+                "input_tokens": prompt,
+                "input_tokens_details": {
+                    "cached_tokens": n("/prompt_tokens_details/cached_tokens"),
+                    "cache_write_tokens": 0
+                },
+                "output_tokens": written,
+                // The chat route counts neither these nor the cache writes; the SDKs' types need both fields.
+                "output_tokens_details": { "reasoning_tokens": 0 },
+                "total_tokens": prompt + written
+            });
+        }
+        r
+    }
+}
+
+/// A whole chat completion as a response object.
+fn whole_response(mut w: Writer, chat: &Value) -> Value {
+    let choice = &chat["choices"][0];
+    w.write(Kind::Message, str_at(&choice["message"], "content"));
+    w.finish(str_at(choice, "finish_reason"), &chat["usage"])
+}
+
+pub(crate) async fn responses(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let chat = to_chat(&body).and_then(|c| serde_json::from_value::<ChatReq>(c).map_err(|e| format!("invalid request: {e}")));
+    let req = match chat {
+        Ok(r) => r,
+        Err(e) => return oai_error(StatusCode::BAD_REQUEST, e),
+    };
+    let model = st.find_model(&req.model).map_or_else(|| req.model.clone(), |e| e.id);
+    let w = Writer::new(&Uuid::new_v4().simple().to_string(), unix_now(), &model, &body);
+    let chat = chat_completions(State(st), headers, Json(req)).await;
+    if !chat.status().is_success() {
+        return chat;
+    }
+    let chat = match axum::body::to_bytes(chat.into_body(), usize::MAX).await {
+        Ok(b) => serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    match chat {
+        Ok(v) => Json(whole_response(w, &v)).into_response(),
+        Err(e) => oai_error(StatusCode::BAD_GATEWAY, format!("bad chat reply: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn messages(b: Value) -> Vec<Value> {
+        to_chat(&b).unwrap()["messages"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn a_text_input_becomes_a_chat_request() {
+        let c = to_chat(&json!({
+            "model": "m", "instructions": "Be brief.", "input": "Hi", "max_output_tokens": 50,
+            "previous_response_id": null, "text": { "format": null }
+        }))
+        .unwrap();
+        assert_eq!(
+            c,
+            json!({
+                "model": "m", "max_completion_tokens": 50,
+                "messages": [{ "role": "system", "content": "Be brief." }, { "role": "user", "content": "Hi" }]
+            })
+        );
+    }
+
+    #[test]
+    fn an_answer_in_two_items_is_one_message() {
+        let m = messages(json!({ "input": [
+            { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Weather?" }] },
+            { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Rain. " }] },
+            { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Take a coat." }] }
+        ] }));
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[1]["content"], "Rain. Take a coat.");
+    }
+
+    #[test]
+    fn what_cannot_be_done_is_refused() {
+        for bad in [
+            json!({}),
+            json!({ "input": "a", "previous_response_id": "resp_1" }),
+            json!({ "input": "a", "prompt": { "id": "pmpt_1" } }),
+            json!({ "input": "a", "background": true }),
+            json!({ "input": [{ "type": "item_reference", "id": "x" }] }),
+            json!({ "input": [{ "role": "tool", "content": "x" }] }),
+        ] {
+            assert!(to_chat(&bad).is_err(), "{bad}");
+        }
+    }
+
+    fn writer() -> Writer {
+        Writer::new("k", 7, "m", &json!({ "tools": [{ "type": "function", "name": "f" }] }))
+    }
+
+    #[test]
+    fn a_whole_reply_becomes_a_response() {
+        let chat = |finish: &str| {
+            json!({
+                "choices": [{ "message": { "role": "assistant", "content": "Hi!"}, "finish_reason": finish }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 6 }
+            })
+        };
+        let r = whole_response(writer(), &chat("stop"));
+        assert_eq!(r["object"], "response");
+        assert_eq!(r["status"], "completed");
+        assert_eq!(r["output"][0]["content"][0]["text"], "Hi!");
+        assert_eq!(r["usage"]["output_tokens"], 6);
+        let r = whole_response(writer(), &chat("length"));
+        assert_eq!(r["status"], "incomplete");
+        assert_eq!(r["output"][0]["status"], "incomplete");
+        assert_eq!(r["incomplete_details"]["reason"], "max_output_tokens");
+    }
+}
