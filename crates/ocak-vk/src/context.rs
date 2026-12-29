@@ -499,6 +499,24 @@ unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) ->
     (budget.heap_budget[i] > 0).then(|| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
 }
 
+/// Free bytes of the largest host (non-device-local) heap per `VK_EXT_memory_budget` (shared GPU memory / GTT on
+/// discrete cards). `None` without the extension, a host heap, or a positive budget.
+unsafe fn host_heap_free(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<u64> {
+    if !has_extension(instance, pd, ash::ext::memory_budget::NAME) {
+        return None;
+    }
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut mp2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    instance.get_physical_device_memory_properties2(pd, &mut mp2);
+    let mp = mp2.memory_properties;
+    let (i, _) = mp.memory_heaps[..mp.memory_heap_count as usize]
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .max_by_key(|(_, h)| h.size)?;
+    (budget.heap_budget[i] > 0).then(|| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
+}
+
 unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<EligibleDev>, Vec<String>), VkError> {
     let devs = instance.enumerate_physical_devices()?;
     let mut eligible = Vec::new();
@@ -1147,6 +1165,12 @@ impl VkContext {
     /// largest device-local heap), when the driver reports it.
     pub fn vram_free(&self) -> Option<u64> {
         unsafe { device_local_free(&self.instance, self._phys) }
+    }
+
+    /// Host-visible (non-device-local) memory still free right now per `VK_EXT_memory_budget` (heap budget minus heap
+    /// usage of the largest non-device-local heap), when the driver reports it.
+    pub fn host_free(&self) -> Option<u64> {
+        unsafe { host_heap_free(&self.instance, self._phys) }
     }
 
     pub fn create_device_buffer(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {

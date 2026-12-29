@@ -37,12 +37,27 @@ pub fn is_uma(ctx: &VkContext) -> bool {
 }
 
 /// Windows WDDM caps shared GPU memory at ~50% of physical RAM (capped at 16 GiB; falls back to 8 GiB if total RAM is unknown).
-#[cfg(any(windows, test))]
 fn windows_wddm_gtt_cap(total_bytes: u64) -> u64 {
     if total_bytes > 0 {
         (total_bytes / 2).min(16u64 << 30)
     } else {
         8u64 << 30
+    }
+}
+
+/// Resolves free host-visible GPU memory when amdgpu sysfs telemetry is unavailable (Windows, NVIDIA, Intel):
+/// takes the minimum of the Vulkan `VK_EXT_memory_budget` non-device-local heap free figure (when reported),
+/// the OS ceiling (half of physical RAM under Windows WDDM, 16 GiB elsewhere), and host available RAM.
+fn resolve_non_amdgpu_gtt_free(vk_host_free: Option<u64>, total_ram: u64, avail_ram: u64, is_windows: bool) -> u64 {
+    let os_cap = if is_windows { windows_wddm_gtt_cap(total_ram) } else { 16u64 << 30 };
+    let cap = match vk_host_free {
+        Some(f) => f.min(os_cap),
+        None => os_cap,
+    };
+    if avail_ram > 0 {
+        cap.min(avail_ram)
+    } else {
+        cap
     }
 }
 
@@ -52,13 +67,11 @@ fn windows_wddm_gtt_cap(total_bytes: u64) -> u64 {
 pub fn free_gtt(ctx: &VkContext) -> u64 {
     match amd_telemetry(ctx) {
         Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes),
-        // Elsewhere it is system RAM: what is available, at most 16 GiB (and at most half of physical RAM under Windows WDDM).
+        // Elsewhere use the driver's live `VK_EXT_memory_budget` host-heap headroom when available,
+        // bounded by the OS ceiling (half of physical RAM on Windows WDDM, 16 GiB elsewhere) and available RAM.
         _ => {
-            #[cfg(windows)]
-            let cap = windows_wddm_gtt_cap(ocak_sysfs::amdgpu::host_memory().total_bytes);
-            #[cfg(not(windows))]
-            let cap = 16u64 << 30;
-            clamp_to_host(cap)
+            let hm = ocak_sysfs::amdgpu::host_memory();
+            resolve_non_amdgpu_gtt_free(ctx.host_free(), hm.total_bytes, hm.available_bytes, cfg!(windows))
         }
     }
 }
@@ -130,7 +143,7 @@ pub(crate) fn host_has_room(bytes: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{extra_after_loss, windows_wddm_gtt_cap};
+    use super::{extra_after_loss, resolve_non_amdgpu_gtt_free, windows_wddm_gtt_cap};
 
     #[test]
     fn device_loss_grows_the_reserve_only_when_host_memory_was_short() {
@@ -148,5 +161,21 @@ mod tests {
         assert_eq!(windows_wddm_gtt_cap(16 * gib), 8 * gib);
         assert_eq!(windows_wddm_gtt_cap(32 * gib), 16 * gib);
         assert_eq!(windows_wddm_gtt_cap(64 * gib), 16 * gib);
+    }
+
+    #[test]
+    fn resolve_non_amdgpu_gtt_free_combines_vk_budget_os_cap_and_avail_ram() {
+        let gib = 1u64 << 30;
+        // Driver reports tighter live host budget (e.g. external apps took 3 GiB of WDDM shared pool):
+        assert_eq!(resolve_non_amdgpu_gtt_free(Some(4 * gib), 16 * gib, 9 * gib, true), 4 * gib);
+        // Driver over-reports host budget on 16 GiB Windows: OS WDDM 50% cap protects it.
+        assert_eq!(resolve_non_amdgpu_gtt_free(Some(14 * gib), 16 * gib, 10 * gib, true), 8 * gib);
+        // Available RAM is tighter than both driver budget and OS cap:
+        assert_eq!(resolve_non_amdgpu_gtt_free(Some(7 * gib), 16 * gib, 5 * gib, true), 5 * gib);
+        // Extension missing (`None`): falls back to OS cap clamped by available RAM.
+        assert_eq!(resolve_non_amdgpu_gtt_free(None, 16 * gib, 10 * gib, true), 8 * gib);
+        assert_eq!(resolve_non_amdgpu_gtt_free(None, 32 * gib, 20 * gib, false), 16 * gib);
+        // Available RAM unknown (`0`): keeps `min(vk_host_free, os_cap)`.
+        assert_eq!(resolve_non_amdgpu_gtt_free(Some(6 * gib), 16 * gib, 0, true), 6 * gib);
     }
 }
