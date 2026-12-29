@@ -116,7 +116,7 @@ impl ToolDialect {
             Self::Zyphra
         } else if arch == "gpt-oss" {
             Self::Harmony
-        } else if matches!(arch, "spark2_5" | "flint" | "hy_v3") {
+        } else if matches!(arch, "spark2_5" | "flint" | "hy_v3" | "bailingmoe3") {
             Self::ArgKey
         } else if arch == "lfm2moe" {
             Self::Lfm

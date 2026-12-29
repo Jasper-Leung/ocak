@@ -1,4 +1,4 @@
-//! Vulkan executor for GigaChat 4 and Raon-1 mini; see `delta_mla_exec.rs` for the architectures and the shared
+//! Vulkan executor for GigaChat 4, Raon-1 mini and Ling 3.0; see `delta_mla_exec.rs` for the architectures and the shared
 //! configuration. The delta layers use NemoChonk's kernel, the MLA layers those of GLM-4.7-Flash (`xing_exec.rs`): one
 //! f16 latent row per token, absorbed attention for small batches, per-head keys and values rebuilt for prompt batches.
 //! The routed experts of a layer are in VRAM, in host memory behind a VRAM cache, or, when that is full too, in the
@@ -418,7 +418,7 @@ impl DeltaMlaVkExec {
                 [row(kd)?, row(kd)?, row(vd)?]
             },
             qkv: row(c.conv_channels())?,
-            low: row(c.vector_decay.map_or(1, |v| v.rank))?,
+            low: row(c.vector_decay.and_then(|v| v.rank).unwrap_or(1))?,
             alpha: row(if fused { c.hv } else { kd })?,
             beta: row(c.hv)?,
             rda: row(c.hv)?,
@@ -457,6 +457,9 @@ impl DeltaMlaVkExec {
             logits: mk(SLOT_ROWS * c.n_vocab)?,
             argmax: mk(16)?,
         };
+
+        // Layers without a write gate write everything (a gate of zero).
+        ctx.upload(&b.rda, 0, &vec![0u8; pb * c.hv * 4]).map_err(be)?;
 
         // Everything but the experts, then their placement in what is left.
         let mut mtp = MtpHead::load(&ctx, &g, c, &seq.work);
@@ -864,7 +867,11 @@ impl DeltaMlaVkExec {
             }
             rec.barrier();
         }
-        rec.mul_sigmoid(&b.val, &b.gate, bt * w.gate.m);
+        if c.head_gate {
+            rec.mul_head_sigmoid_batch(&b.val, &b.gate, nh, c.value_dim as u32, bt);
+        } else {
+            rec.mul_sigmoid(&b.val, &b.gate, bt * w.gate.m);
+        }
         rec.barrier();
         Self::proj(rec, &w.out, &b.val, &b.upd, bt);
     }
@@ -936,7 +943,13 @@ impl DeltaMlaVkExec {
             Self::proj(&mut rec, u, &b.cur, &b.su, bt);
         }
         rec.barrier();
-        rec.moe_topk_batch_mode(&b.router, &l.bias, &b.ids, &b.ws, n_exp, used, 1, true, c.exp_scale, bt);
+        match c.groups {
+            Some((n, g_used)) => {
+                let groups = (n as u32, g_used as u32);
+                rec.moe_topk_groups_batch(&b.router, &l.bias, &b.ids, &b.ws, n_exp, used, groups, c.exp_scale, bt);
+            }
+            None => rec.moe_topk_batch_mode(&b.router, &l.bias, &b.ids, &b.ws, n_exp, used, 1, true, c.exp_scale, bt),
+        }
         if let Some([g, ..]) = &l.shared {
             self.act(&mut rec, &b.sg, &b.su, &b.sg, bt * g.m);
         }

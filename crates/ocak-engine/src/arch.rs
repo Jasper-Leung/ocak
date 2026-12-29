@@ -500,7 +500,7 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("zaya1")
     },
     ArchSpec {
-        // GigaChat 4 (37B, 4B active) and Raon-1 mini (29B, 4B active): gated delta attention, multi-head latent
+        // GigaChat 4 (37B, 4B active), Raon-1 mini (29B, 4B active) and Ling 3.0 tiny (7.9B, 1.3B active): gated delta attention, multi-head latent
         // attention and routed experts (`delta_mla_exec.rs`).
         moe: MoeStyle::Custom,
         custom_exec: true,
@@ -513,6 +513,12 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         custom_exec: true,
         hip_supported: false,
         ..ArchSpec::base("raon1")
+    },
+    ArchSpec {
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("bailingmoe3")
     },
     ArchSpec {
         // NVIDIA Nemotron-H (dense) and Nemotron 3 (MoE): Mamba2 + GQA without positional encoding + squared-ReLU FFN

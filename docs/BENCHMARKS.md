@@ -27,6 +27,7 @@ differences under ~5% as run-to-run clock/thermal noise.
 | Qwen3-ASR-1.7B Q8_0 | `qwen3vl` | 2.02 GiB | 5058 | 166 | |
 | LFM3-1.7B-AD Q6_K | `lfm3` | 1.48 GiB | 4924 | 195 | |
 | Qwen3-1.7B Q4_K_M | `qwen3` | 1.03 GiB | 4720 | 237 | |
+| Ling 3.0 tiny Q4_K_M | `bailingmoe3` (MoE) | 4.49 GiB | 4695 | 257 | |
 | Qwen3-VL-2B Q4_K_M | `qwen3vl` | 1.03 GiB | 4768 | 233 | |
 | LFM2.5-8B-A1B Q4_K_M | `lfm2moe` (MoE) | 4.80 GiB | 4198 | 266 | |
 | Hy-MT2 1.8B Q4_K_M | `hunyuan-dense` | 1.06 GiB | 4173 | 238 | |

@@ -326,6 +326,11 @@ Decided against, or not possible here, with the reason:
   them when it drafts, in a KV cache of its own that may start anywhere. It uses the model's token tables: its own copies
   in the file are the same tables in Q8_0. Verified rows go through the MLA layers one by one, because `mla_attn_batch`
   splits the keys by the number of rows, which changes the rounding (greedy text would differ from plain decoding).
+- **Ling 3.0 (`bailingmoe3`)** uses the same executor: Raon's delta layers with a full-rank decay, slopes of the opposite
+  sign in the file and no write gate (zeros on the GPU), one MLA gate per head, and grouped routing (`moe_topk_groups`: the
+  experts of the 4 best of 8 groups, a group scored by its two best). Without the groups the text still looks fine, but the
+  probabilities differ from llama.cpp's. With them the first-token log-probabilities of four prompts are as close to
+  llama.cpp 5b90097 (Vulkan and CPU, Q4_K_M) as those two are to each other.
 - **Flint (`flint`)**, **Aion / Relic-Y2K (`aion`)** and **SenseNova Loop (`sensenova_loop`)**: `ArchSpec` entries on the
   generic executors. Same check: Loop KL 0.009-0.012, Relic 0.0003-0.001. Loop's two residual streams are `two_streams`.
   Flint Q4_K_M: 0.01-0.025 at 300 to 700 tokens, but 0.1-0.7 on windows that hold a few unstable tokens (KL above 1 on

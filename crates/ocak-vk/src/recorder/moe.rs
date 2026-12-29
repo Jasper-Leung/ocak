@@ -125,6 +125,34 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// `moe_topk_batch_mode` with sigmoid scores and normalized weights, for experts in `groups.0` equal groups of which
+    /// the `groups.1` best are used.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_groups_batch(
+        &mut self,
+        logits: &Buffer,
+        bias: &Buffer,
+        ids: &Buffer,
+        weights: &Buffer,
+        n_exp: u32,
+        n_used: u32,
+        groups: (u32, u32),
+        scale: f32,
+        batch: u32,
+    ) {
+        assert!(n_exp <= 512 && n_used <= n_exp, "moe_topk supports up to 512 experts");
+        assert!((1..=64).contains(&groups.0) && n_exp.is_multiple_of(groups.0), "groups of experts");
+        let pc = [n_exp, n_used, 1, 1, scale.to_bits(), groups.0, groups.1];
+        self.dispatch_raw(
+            &self.ctx.pipelines.moe_topk_groups,
+            &[logits.buf, bias.buf, ids.buf, weights.buf],
+            bytemuck::cast_slice(&pc),
+            1,
+            batch,
+            1,
+        );
+    }
+
     pub fn qmv_id(
         &mut self,
         ty: WType,
