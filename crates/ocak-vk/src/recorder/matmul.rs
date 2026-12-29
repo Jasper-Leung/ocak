@@ -57,6 +57,22 @@ impl<'a> Recorder<'a> {
         // decode bit for bit (speculative decoding stays lossless). Large matrices already take
         // the int8 path above; this only affects small / Q8_0 ones.
         if k.is_multiple_of(32) && (!matches!(ty, WType::BF16 | WType::F16 | WType::F32) || w_off.is_multiple_of(16)) {
+            static BF16_V2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let bf16_v2 = *BF16_V2.get_or_init(|| std::env::var("OCAK_BF16_V2").as_deref() == Ok("1"));
+            if bf16_v2 && ty == WType::BF16 && x_off.is_multiple_of(4) && k.is_multiple_of(8) {
+                if let Some(p) = self.ctx.pipelines.qmv_bf16_v2.as_ref() {
+                    let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
+                    self.dispatch_raw(
+                        p,
+                        &[w.buf, x.buf, y.buf, self.ctx.iq_buf],
+                        bytemuck::cast_slice(&pc),
+                        m.div_ceil(8),
+                        1,
+                        1,
+                    );
+                    return;
+                }
+            }
             let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
             let p = &self.ctx.pipelines.qmvm[qmmt_index(ty)];
             self.dispatch_raw(
@@ -604,6 +620,21 @@ impl<'a> Recorder<'a> {
             return;
         }
         if batch <= 8 && k.is_multiple_of(32) && qmvm_aligned {
+            static BF16_V2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let bf16_v2 = *BF16_V2.get_or_init(|| std::env::var("OCAK_BF16_V2").as_deref() == Ok("1"));
+            if bf16_v2 && ty == WType::BF16 && batch <= 5 && x_off.is_multiple_of(4) {
+                if let Some(p) = self.ctx.pipelines.qmv_bf16_v2.as_ref() {
+                    self.dispatch_raw(
+                        p,
+                        &[w.buf, x.buf, y.buf, self.ctx.iq_buf],
+                        bytemuck::cast_slice(&pc),
+                        m.div_ceil(8),
+                        1,
+                        1,
+                    );
+                    return;
+                }
+            }
             // Small batch: one weight read for all tokens.
             let p = &self.ctx.pipelines.qmvm[qmmt_index(ty)];
             self.dispatch_raw(p, &[w.buf, x.buf, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), gx, 1, 1);

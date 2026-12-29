@@ -254,6 +254,117 @@ impl<'a> Recorder<'a> {
         true
     }
 
+    /// Returns whether fused down+weighted-sum (`OCAK_VK_DOWN_SUM=1`) is enabled.
+    pub fn vk_down_sum_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("OCAK_VK_DOWN_SUM").as_deref() == Ok("1"))
+    }
+
+    /// Fused routed-expert Q4_K down projection + routing-weight sum into `y`.
+    /// Consumes separated Q8_0 directly from `q8_scratch` at `(oq_bytes, os_bytes)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qmv_id_down_sum_q4k(
+        &mut self,
+        ty: WType,
+        w: &Buffer,
+        ids: &Buffer,
+        weights: &Buffer,
+        id_off: u32,
+        bt: u32,
+        n_run: u32,
+        id_stride: u32,
+        oq_bytes: u64,
+        os_bytes: u64,
+        y: &Buffer,
+        y_off: u64,
+        k: u32,
+        m: u32,
+        slice_bytes: u64,
+    ) -> bool {
+        if !Self::vk_down_sum_enabled()
+            || ty != WType::Q4K
+            || !k.is_multiple_of(256)
+            || !slice_bytes.is_multiple_of(4)
+            || !oq_bytes.is_multiple_of(16)
+            || !os_bytes.is_multiple_of(16)
+        {
+            return false;
+        }
+        let Some(pipe) = self.ctx.pipelines.qmv_id_down_sum_q4_k.as_ref() else {
+            return false;
+        };
+        let pc = [
+            0u32,
+            off_u32(oq_bytes / 8),
+            off_u32(os_bytes / 16),
+            off_u32(y_off),
+            k,
+            m,
+            ty.row_bytes(k),
+            off_u32(slice_bytes),
+            id_off,
+            n_run,
+            id_stride,
+        ];
+        let q8 = self.ctx.q8_scratch;
+        self.dispatch_raw(
+            pipe,
+            &[w.buf, q8, q8, y.buf, self.ctx.iq_buf, ids.buf, weights.buf],
+            bytemuck::cast_slice(&pc),
+            m.div_ceil(4),
+            bt,
+            1,
+        );
+        true
+    }
+
+    /// Quantizes `bt * id_stride` rows of FP32 `e_act` and runs `qmv_id_down_sum_q4k` (standalone `OCAK_VK_DOWN_SUM=1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qmv_id_down_sum_from_f32_q4k(
+        &mut self,
+        ty: WType,
+        w: &Buffer,
+        ids: &Buffer,
+        weights: &Buffer,
+        id_off: u32,
+        bt: u32,
+        n_run: u32,
+        id_stride: u32,
+        x: &Buffer,
+        x_off: u64,
+        y: &Buffer,
+        y_off: u64,
+        k: u32,
+        m: u32,
+        slice_bytes: u64,
+    ) -> bool {
+        if !Self::vk_down_sum_enabled() || ty != WType::Q4K || !k.is_multiple_of(256) || !slice_bytes.is_multiple_of(4) {
+            return false;
+        }
+        let rows = if bt == 1 { n_run } else { bt * id_stride };
+        let Some(q_off) = self.quantize_q8(x, x_off, k, rows) else {
+            return false;
+        };
+        let n = rows as u64 * k as u64;
+        self.qmv_id_down_sum_q4k(
+            ty,
+            w,
+            ids,
+            weights,
+            id_off,
+            bt,
+            n_run,
+            id_stride,
+            q_off,
+            q_off + n,
+            y,
+            y_off,
+            k,
+            m,
+            slice_bytes,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn qmv_id_batch(
         &mut self,

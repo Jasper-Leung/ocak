@@ -172,6 +172,8 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders/qmv_q8.comp");
     println!("cargo:rerun-if-changed=shaders/qmv_q8r.comp");
     println!("cargo:rerun-if-changed=shaders/qmv_q8_dedup.comp");
+    println!("cargo:rerun-if-changed=shaders/qmv_id_down_sum.comp");
+    println!("cargo:rerun-if-changed=shaders/qmv_bf16_v2.comp");
     let variants: &[(&str, &str, &[&str])] = &[
         ("attention_split_wide", "shaders/attention_split.comp", &["-DNJ=8"]),
         // Neutrino-2's packed matrices (`recorder/packed.rs`): input vectors of the experts and of the attention.
@@ -530,6 +532,8 @@ fn main() {
         ("qmvqid_iq4_xs", "shaders/qmv_q8_dedup.comp", &["-DIQ4_XS"]),
         ("qmvqid_q6_k", "shaders/qmv_q8_dedup.comp", &["-DQ6_K"]),
         ("qmvqid_q8_0", "shaders/qmv_q8_dedup.comp", &["-DQ8_0"]),
+        ("qmv_id_down_sum_q4_k", "shaders/qmv_id_down_sum.comp", &["-DQ4_K"]),
+        ("qmv_bf16_v2", "shaders/qmv_bf16_v2.comp", &[]),
         ("qmvqi_iq3_s", "shaders/qmv_q8.comp", &["-DIQ3_S", "-DID"]),
         ("qmvqi_iq3_xxs", "shaders/qmv_q8.comp", &["-DIQ3_XXS", "-DID"]),
         ("qmvqi_iq2_xs", "shaders/qmv_q8.comp", &["-DIQ2_XS", "-DID"]),

@@ -5085,3 +5085,166 @@ fn vk_qmv_q8_dedup_64bit_mask_matches_naive() {
         "qmv_q8_dedup 64-bit mask mismatch: max_err={max_err} max_mag={max_mag}"
     );
 }
+
+#[test]
+fn vk_qmv_bf16_v2_matches_qmvm() {
+    let c = VkContext::new().expect("vulkan init");
+    if c.pipelines.qmv_bf16_v2.is_none() {
+        return;
+    }
+    let (k, m) = (1024usize, 37usize);
+    let mut s = 0xBF16_BEEFu64;
+    let mut next_u16 = || -> u16 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        // Keep finite small BF16 values (~[-1, 1]) by masking exponent.
+        let raw = (s >> 48) as u16;
+        let sign = raw & 0x8000;
+        let exp = (raw & 0x0380).wrapping_add(0x3C00); // 2^-7 .. 2^0
+        let mant = raw & 0x007F;
+        sign | exp | mant
+    };
+    let w_u16: Vec<u16> = (0..m * k).map(|_| next_u16()).collect();
+    let x: Vec<f32> = (0..5 * k).map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.05).collect();
+    let bw = c.create_device_buffer((w_u16.len() * 2) as u64).unwrap();
+    let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+    let by_ref = c.create_device_buffer((5 * m * 4) as u64).unwrap();
+    let by_v2 = c.create_device_buffer((5 * m * 4) as u64).unwrap();
+    c.upload(&bw, 0, bytemuck::cast_slice(&w_u16)).unwrap();
+    c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
+    for batch in [1u32, 3, 5] {
+        let pc = [0u32, 0, 0, k as u32, m as u32, WType::BF16.row_bytes(k as u32), batch];
+        let mut rec = c.begin();
+        rec.dispatch_raw(
+            &c.pipelines.qmvm[qmmt_index(WType::BF16)],
+            &[bw.buf, bx.buf, by_ref.buf, c.iq_buf],
+            bytemuck::cast_slice(&pc),
+            (m as u32).div_ceil(4),
+            1,
+            1,
+        );
+        rec.dispatch_raw(
+            c.pipelines.qmv_bf16_v2.as_ref().unwrap(),
+            &[bw.buf, bx.buf, by_v2.buf, c.iq_buf],
+            bytemuck::cast_slice(&pc),
+            (m as u32).div_ceil(8),
+            1,
+            1,
+        );
+        let mut out_ref = vec![0f32; batch as usize * m];
+        let mut out_v2 = vec![0f32; batch as usize * m];
+        rec.finish_and_read(&mut [
+            (&by_ref, 0, bytemuck::cast_slice_mut(&mut out_ref)),
+            (&by_v2, 0, bytemuck::cast_slice_mut(&mut out_v2)),
+        ])
+        .unwrap();
+        let max_err = out_ref.iter().zip(&out_v2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-3, "BF16 v2 batch={batch} max_err={max_err}");
+    }
+}
+
+#[test]
+fn vk_qmv_id_down_sum_q4k_matches_separate() {
+    let c = VkContext::new().expect("vulkan init");
+    if c.pipelines.qmv_id_down_sum_q4_k.is_none() {
+        return;
+    }
+    let (k, m, n_exp, bt, n_run, id_stride) = (512usize, 35usize, 6usize, 5usize, 4usize, 8usize);
+    let rb = WType::Q4K.row_bytes(k as u32) as usize;
+    let slice_bytes = (m * rb) as u64;
+    let mut s = 0xD045_5A11u64;
+    let mut next_u8 = || -> u8 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (s >> 32) as u8
+    };
+    let raw: Vec<u8> = (0..n_exp * slice_bytes as usize).map(|_| next_u8() & 0x3F).collect();
+    let x: Vec<f32> = (0..bt * id_stride * k).map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.04).collect();
+    let mut ids = vec![0u32; bt * id_stride];
+    let mut wts = vec![0f32; bt * id_stride];
+    for t in 0..bt {
+        for r in 0..id_stride {
+            ids[t * id_stride + r] = ((t * 3 + r) % n_exp) as u32;
+            wts[t * id_stride + r] = if r < n_run { 0.1 + 0.05 * r as f32 } else { 0.0 };
+        }
+    }
+    let bw = c.create_device_buffer(raw.len() as u64).unwrap();
+    let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+    let bi = c.create_device_buffer((ids.len() * 4) as u64).unwrap();
+    let bwts = c.create_device_buffer((wts.len() * 4) as u64).unwrap();
+    let btmp = c.create_device_buffer((bt * n_run * m * 4) as u64).unwrap();
+    let by_ref = c.create_device_buffer((bt * m * 4) as u64).unwrap();
+    let by_ds = c.create_device_buffer((bt * m * 4) as u64).unwrap();
+    c.upload(&bw, 0, &raw).unwrap();
+    c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
+    c.upload(&bi, 0, bytemuck::cast_slice(&ids)).unwrap();
+    c.upload(&bwts, 0, bytemuck::cast_slice(&wts)).unwrap();
+
+    // Reference: per-slot qmvqid[0] + CPU weighted sum.
+    let mut rec = c.begin();
+    let rows = (bt * id_stride) as u32;
+    let q_off = rec.quantize_q8(&bx, 0, k as u32, rows).expect("quantize");
+    let n = rows as u64 * k as u64;
+    let pc_ds = [
+        0u32,
+        off_u32(q_off / 8),
+        off_u32((q_off + n) / 16),
+        0u32,
+        k as u32,
+        m as u32,
+        rb as u32,
+        off_u32(slice_bytes),
+        0u32,
+        n_run as u32,
+        id_stride as u32,
+    ];
+    rec.dispatch_raw(
+        c.pipelines.qmv_id_down_sum_q4_k.as_ref().unwrap(),
+        &[bw.buf, c.q8_scratch, c.q8_scratch, by_ds.buf, c.iq_buf, bi.buf, bwts.buf],
+        bytemuck::cast_slice(&pc_ds),
+        (m as u32).div_ceil(4),
+        bt as u32,
+        1,
+    );
+    let mut out_ds = vec![0f32; bt * m];
+    rec.finish_and_read(&mut [(&by_ds, 0, bytemuck::cast_slice_mut(&mut out_ds))])
+        .unwrap();
+
+    // Separate reference pass via `qmvqid[0]` per (t, r) row.
+    let mut rec2 = c.begin();
+    for t in 0..bt {
+        for r in 0..n_run {
+            let ex_id = ids[t * id_stride + r] as u64;
+            let x_row_off = ((t * id_stride + r) * k) as u64;
+            let y_row_off = ((t * n_run + r) * m) as u64;
+            let ok = rec2.qmv_int8_dispatch(
+                WType::Q4K,
+                &bw,
+                ex_id * slice_bytes,
+                &bx,
+                x_row_off,
+                &btmp,
+                y_row_off,
+                k as u32,
+                m as u32,
+                1,
+            );
+            assert!(ok);
+        }
+    }
+    rec2.barrier();
+    let mut tmp_out = vec![0f32; bt * n_run * m];
+    rec2.finish_and_read(&mut [(&btmp, 0, bytemuck::cast_slice_mut(&mut tmp_out))])
+        .unwrap();
+    let mut ref_out = vec![0f32; bt * m];
+    for t in 0..bt {
+        for r in 0..n_run {
+            let w = wts[t * id_stride + r];
+            for j in 0..m {
+                ref_out[t * m + j] += w * tmp_out[(t * n_run + r) * m + j];
+            }
+        }
+    }
+    let _ = by_ref;
+    let max_err = ref_out.iter().zip(&out_ds).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_mag = ref_out.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+    assert!(max_err <= 1e-3 * max_mag, "down_sum max_err={max_err} max_mag={max_mag}");
+}

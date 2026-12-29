@@ -3945,6 +3945,15 @@ impl Qwen4VkExec {
             let rows = if bt == 1 { n_run } else { bt * n_used };
             rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, rows * n_ffe);
             rec.barrier();
+            if e.down.ty == WType::Q4K
+                && ocak_vk::Recorder::vk_down_sum_enabled()
+                && rec.qmv_id_down_sum_from_f32_q4k(
+                    e.down.ty, wd, ids, &b.top_w, 0, bt, n_run, n_used, &b.e_act, 0, &b.moe_up, 0, e.down.k, e.down.m, e.d_slice,
+                )
+            {
+                rec.barrier();
+                return;
+            }
             for t in 0..bt {
                 let a_off = (t * n_used * n_ffe) as u64;
                 rec.qmv_id_batch(

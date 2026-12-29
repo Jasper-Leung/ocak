@@ -323,6 +323,10 @@ pub(crate) struct Pipelines {
     pub(crate) qmvqi: Vec<PipelineBundle>,
     /// Deduplicated batched routed-expert integer-dot matvecs (Q4_K, IQ4_XS, Q6_K, Q8_0).
     pub(crate) qmvqid: Vec<PipelineBundle>,
+    /// Fused routed-expert down projection + routing-weight sum (`OCAK_VK_DOWN_SUM=1`).
+    pub(crate) qmv_id_down_sum_q4_k: Option<PipelineBundle>,
+    /// High-bandwidth Wave32 BF16 matvec (`OCAK_BF16_V2=1`).
+    pub(crate) qmv_bf16_v2: Option<PipelineBundle>,
     /// Grouped (MoE) integer-dot matmuls, indexed by qmmq_index.
     pub(crate) qmmqg: Vec<PipelineBundle>,
 }
@@ -512,6 +516,8 @@ impl Pipelines {
         .chain(self.qmvqr16.iter())
         .chain(self.qmvqi.iter())
         .chain(self.qmvqid.iter())
+        .chain(self.qmv_id_down_sum_q4_k.iter())
+        .chain(self.qmv_bf16_v2.iter())
         .chain(self.attn_sparse.iter())
         .chain(self.attention_prefill_128_f2.iter())
         .chain(self.mla_attn_prefill_f2.iter())
@@ -686,6 +692,10 @@ impl Pipelines {
                 }
             };
         }
+        let bp_sg32 = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
+            let req = if sg != Sg32Policy::None { 32 } else { 0 };
+            build_pipeline(device, spv, name, nb, pc, use_push_desc, req, false, cache)
+        };
         let bp = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
             let sg32 = match sg {
                 Sg32Policy::All => true,
@@ -1776,6 +1786,22 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqid_q6_k.spv")), "qmvqid_q6_k", 6, 52)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqid_q8_0.spv")), "qmvqid_q8_0", 6, 52)?,
             ],
+            qmv_id_down_sum_q4_k: Some(bp_sg32(
+                include_bytes!(concat!(env!("OUT_DIR"), "/qmv_id_down_sum_q4_k.spv")),
+                "qmv_id_down_sum_q4_k",
+                7,
+                44,
+            )?),
+            qmv_bf16_v2: if sg != Sg32Policy::None {
+                Some(bp_sg32(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/qmv_bf16_v2.spv")),
+                    "qmv_bf16_v2",
+                    4,
+                    28,
+                )?)
+            } else {
+                None
+            },
             qmvqr: if row_tiles {
                 vec![
                     bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q4_k.spv")), "qmvqr_q4_k", 5, 32)?,
