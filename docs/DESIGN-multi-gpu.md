@@ -1,6 +1,6 @@
 # Design: one model on several GPUs
 
-Status: accepted 2026-12-29. Steps 0 to 2 and the drafts of step 3 are done (1 is untested on two real cards; 2 ran on an RTX 4060 with an AMD integrated GPU under Windows), the rest is not implemented.
+Status: accepted 2026-12-29. Steps 0 to 3 are done (1 is untested on two real cards; 2 ran on an RTX 4060 with an AMD integrated GPU under Windows), the rest is not implemented.
 
 ## Goal
 
@@ -147,9 +147,11 @@ Each step is useful by itself and can be released.
 | **4** | Both cards at once for long prompts: card A reads the next batch while card B finishes the last one. Up to nearly twice the prompt speed with equal cards | correctness yes, speed no |
 | **5** | Qwen4, which has its own executor | correctness yes |
 
-Of step 3, drafts are done: verifying, rolling back and the layer inputs a DFlash drafter reads go through all cards. The
+Step 3 is done. Drafts: verifying, rolling back and the layer inputs a DFlash drafter reads go through all cards. The
 last card has the drafter or MTP head, and its share of the layers leaves room for the MTP head. With the card used twice,
-texts and accepted drafts are those of the unsplit model.
+texts and accepted drafts are those of the unsplit model. Several chats: one step carries a row per chat through all
+cards, each of which has the chats' recurrent states and KV rings for its own layers. Pictures and audio: the rows of the
+encoder go in where the tokens would, and every card gets their positions and the DeepStack features of its layers.
 
 Not planned: HIP, more than one computer, and the other executors with their own code (Nemotron-H, NemoChonk, ZAYA, Xing,
 Inkling, GigaChat 4, Ling) until someone asks.

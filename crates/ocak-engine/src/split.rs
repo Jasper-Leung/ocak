@@ -3,9 +3,9 @@
 
 use crate::config::{BothWays, ModelConfig};
 use crate::engine::{kv_budget_margin, plan_memory, BackendKind, MemPlan};
-use crate::exec::{EngineError, Executor, Out};
+use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::fit::DenseLayout;
-use crate::vk_exec::{Verified, VkExec};
+use crate::vk_exec::{ImageRows, Verified, VkExec};
 use ocak_gguf::GgufFile;
 use ocak_vk::{Buffer, VkContext, VkDeviceInfo, WType};
 use std::ops::Range;
@@ -18,6 +18,12 @@ const VRAM_RATE: f64 = 300e9;
 const HOST_RATE: f64 = 14e9;
 /// What another card costs per token: the hand-over, and that every card idles, and clocks down, while another works.
 const EXTRA_CARD: f64 = 1e-3;
+
+/// What a card gives that is not the last one: only its rows.
+const NOTHING: Out = Out {
+    logits: false,
+    hidden: false,
+};
 
 /// The cards of `--gpus`, in this order. `None`: one card, as without the option.
 fn listed_cards() -> Result<Option<Vec<VkDeviceInfo>>, EngineError> {
@@ -509,27 +515,14 @@ impl SplitExec {
     /// One batch through every card but the last; returns the rows that one starts from.
     /// `verify`: the tokens are drafts, which can be taken back.
     fn up_to_last(&mut self, tokens: &[u32], pos: usize, page_table: &[u32], verify: bool) -> Result<Vec<f32>, EngineError> {
-        let none = Out {
-            logits: false,
-            hidden: false,
-        };
-        let mut rows: Option<Vec<f32>> = None;
-        let n = self.parts.len() - 1;
-        for i in 0..n {
-            let t0 = Instant::now();
+        self.hand_through(verify || tokens.len() == 1, |p, rows| {
             if verify {
-                self.parts[i].run_verify(tokens, rows.as_deref(), pos, page_table, true)?;
+                p.run_verify(tokens, rows, pos, page_table, true)?;
             } else {
-                self.parts[i].run_part(tokens, rows.as_deref(), pos, page_table, none, false, None)?;
+                p.run_part(tokens, rows, pos, page_table, NOTHING, false, None)?;
             }
-            self.note_time(i, verify || tokens.len() == 1, t0);
-            // Each card keeps a buffer: the one it was given goes back to the card before.
-            let next = std::mem::take(self.parts[i].hand_over());
-            if let (Some(r), Some(before)) = (rows.replace(next), i.checked_sub(1)) {
-                *self.parts[before].hand_over() = r;
-            }
-        }
-        Ok(rows.unwrap_or_default())
+            Ok(())
+        })
     }
 
     fn step(
@@ -560,6 +553,41 @@ impl SplitExec {
         let t0 = Instant::now();
         let r = self.parts[n - 1].run_verify(tokens, Some(&rows), pos, page_table, greedy);
         self.note_time(n - 1, true, t0);
+        *self.parts[n - 2].hand_over() = rows;
+        r
+    }
+
+    /// What `f(part, rows)` does on every card but the last; returns the rows that one starts from.
+    fn hand_through(
+        &mut self,
+        is_step: bool,
+        mut f: impl FnMut(&mut VkExec, Option<&[f32]>) -> Result<(), EngineError>,
+    ) -> Result<Vec<f32>, EngineError> {
+        let mut rows: Option<Vec<f32>> = None;
+        for i in 0..self.parts.len() - 1 {
+            let t0 = Instant::now();
+            f(&mut self.parts[i], rows.as_deref())?;
+            self.note_time(i, is_step, t0);
+            // Each card keeps a buffer: the one it was given goes back to the card before.
+            let next = std::mem::take(self.parts[i].hand_over());
+            if let (Some(r), Some(before)) = (rows.replace(next), i.checked_sub(1)) {
+                *self.parts[before].hand_over() = r;
+            }
+        }
+        Ok(rows.unwrap_or_default())
+    }
+
+    /// `f(part, rows, is_last)` on every card.
+    fn through_all(
+        &mut self,
+        is_step: bool,
+        mut f: impl FnMut(&mut VkExec, Option<&[f32]>, bool) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let rows = self.hand_through(is_step, |p, rows| f(p, rows, false))?;
+        let n = self.parts.len();
+        let t0 = Instant::now();
+        let r = f(&mut self.parts[n - 1], Some(&rows), true);
+        self.note_time(n - 1, is_step, t0);
         *self.parts[n - 2].hand_over() = rows;
         r
     }
@@ -802,6 +830,47 @@ impl Executor for SplitExec {
         Ok(true)
     }
 
+    fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
+        // Every card has to take the step before the first one starts it.
+        if slots.is_empty() || self.parts.iter().any(|p| !p.takes_slots(slots)) {
+            return Ok(None);
+        }
+        let mut logits = None;
+        self.through_all(true, |p, rows, _| {
+            logits = p.run_slots(slots, rows)?;
+            Ok(())
+        })?;
+        Ok(logits)
+    }
+
+    fn supports_hybrid_slots(&self) -> bool {
+        self.last().supports_hybrid_slots()
+    }
+
+    /// On all cards or on none.
+    fn slot_state_alloc(&mut self, id: usize) -> Result<bool, EngineError> {
+        for i in 0..self.parts.len() {
+            let ok = self.parts[i].slot_state_alloc(id);
+            if !matches!(ok, Ok(true)) {
+                self.parts[..i].iter_mut().for_each(|p| p.slot_state_free(id));
+                return ok;
+            }
+        }
+        Ok(true)
+    }
+
+    fn slot_state_save(&mut self, id: usize) -> Result<(), EngineError> {
+        self.parts.iter_mut().try_for_each(|p| p.slot_state_save(id))
+    }
+
+    fn slot_state_load(&mut self, id: usize) -> Result<(), EngineError> {
+        self.parts.iter_mut().try_for_each(|p| p.slot_state_load(id))
+    }
+
+    fn slot_state_free(&mut self, id: usize) {
+        self.parts.iter_mut().for_each(|p| p.slot_state_free(id));
+    }
+
     fn swa_plan(&self) -> Option<&crate::swa_pool::SwaPlan> {
         self.last().swa_plan()
     }
@@ -823,18 +892,57 @@ impl Executor for SplitExec {
         self.parts[i].import_kv_page(layer, page, kv_dim, data)
     }
 
+    fn forward_embd(&mut self, embd: &[f32], pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        self.through_all(true, |p, rows, last| {
+            p.forward_embd(rows.unwrap_or(embd), pos, page_table, if last { out } else { NOTHING })
+        })
+    }
+
+    fn set_media_audio(&mut self, audio: bool) {
+        self.parts.iter_mut().for_each(|p| p.set_media_audio(audio));
+    }
+
     fn forward_image_embd(
         &mut self,
-        _embd: &[f32],
-        _deepstack: &[&[f32]],
-        _pos: usize,
-        _rope: [i32; 3],
-        _page_table: &[u32],
-        _out: Out,
+        embd: &[f32],
+        deepstack: &[&[f32]],
+        pos: usize,
+        rope: [i32; 3],
+        page_table: &[u32],
+        out: Out,
     ) -> Result<(), EngineError> {
-        Err(EngineError::Unsupported(
-            "pictures and audio do not work yet on a model split over several GPUs (--gpus)".into(),
-        ))
+        self.through_all(false, |p, rows, last| {
+            let out = if last { out } else { NOTHING };
+            p.forward_image_embd(rows.unwrap_or(embd), deepstack, pos, rope, page_table, out)
+        })
+    }
+
+    fn forward_image_batch(
+        &mut self,
+        embds: &[&[f32]],
+        deepstack: &[Vec<&[f32]>],
+        pos0: usize,
+        rope: &[[i32; 3]],
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        self.last().check_image(embds, deepstack, rope)?;
+        if let ([e], [d], [r], false) = (embds, deepstack, rope, self.last().linear_images()) {
+            return self.forward_image_embd(e, d, pos0, *r, page_table, out);
+        }
+        let mut rows = usize::MAX;
+        for p in &self.parts {
+            rows = rows.min(p.image_rows(embds.len())?);
+        }
+        let img = ImageRows { embds, deepstack, rope };
+        for at in (0..embds.len()).step_by(rows) {
+            let part = at..(at + rows).min(embds.len());
+            self.through_all(false, |p, rows, last| {
+                let out = if last { out } else { NOTHING };
+                p.run_image(&img, part.clone(), rows, pos0, page_table, out)
+            })?;
+        }
+        Ok(())
     }
 
     fn cpu_share(&self) -> bool {
@@ -1080,6 +1188,61 @@ mod tests {
                 seen.push(taps);
             }
             e.set_layer_taps(&[], 0);
+            e.set_tap_steps(false);
+            // Several chats, each with its own pages, ring and recurrent state: three at a time, then two.
+            let hybrid = e.supports_hybrid_slots();
+            let lens = [90, 41, 17];
+            let pages = |id: usize| &pt[id * 8..(id + 1) * 8];
+            for (id, len) in lens.into_iter().enumerate() {
+                assert!(!hybrid || e.slot_state_alloc(id).unwrap());
+                e.reset_recurrent().unwrap();
+                e.set_swa_lease(id);
+                e.forward_batch(&toks[id * 100..id * 100 + len], 0, pages(id), both).unwrap();
+                if hybrid {
+                    e.slot_state_save(id).unwrap();
+                }
+            }
+            for i in 0..5 {
+                let ids = if i < 3 { 0..3 } else { 1..3 };
+                let steps: Vec<SlotStep<'_>> = ids
+                    .map(|id| SlotStep {
+                        token: toks[500 + id * 10 + i],
+                        pos: lens[id] + i,
+                        page_table: pages(id),
+                        rec_slot: id,
+                        rope_delta: 0,
+                        swa_lease: id,
+                    })
+                    .collect();
+                let rows = e.forward_multi_slot(&steps).unwrap().expect("several chats in one step");
+                assert_eq!(rows.len(), steps.len());
+                seen.extend(rows);
+            }
+            if hybrid {
+                (0..lens.len()).for_each(|id| e.slot_state_free(id));
+            }
+            e.set_swa_lease(0);
+            // A picture between two texts, then a lone row of one, and a sound.
+            if cfg.rope_sections.is_some() || cfg.image_linear_positions() {
+                let ne = cfg.n_embd;
+                let noise: Vec<f32> = (0..260 * ne).map(|i| ((i * 7919) % 2003) as f32 / 2003.0 - 0.5).collect();
+                let all: Vec<&[f32]> = noise.chunks_exact(ne).collect();
+                e.reset_recurrent().unwrap();
+                e.forward_batch(&toks[..20], 0, &pt, both).unwrap();
+                for (at, n, audio) in [(20, 256, false), (276, 1, false), (277, 60, true)] {
+                    let ds: Vec<Vec<&[f32]>> = (0..n).map(|i| (0..cfg.n_deepstack).map(|k| all[i + k + 1]).collect()).collect();
+                    let rope: Vec<[i32; 3]> = (0..n as i32).map(|i| [20, 20 + i / 16, 20 + i % 16]).collect();
+                    e.set_media_audio(audio);
+                    e.forward_image_batch(&all[..n], &ds, at, &rope, &pt, both).unwrap();
+                    e.set_media_audio(false);
+                    seen.extend([e.logits().to_vec(), e.hidden().to_vec()]);
+                }
+                e.set_rope_delta(if cfg.rope_sections.is_some() { -240 } else { 0 }).unwrap();
+                e.forward_batch(&toks[337..360], 337, &pt, both).unwrap();
+                e.forward(toks[360], 360, &pt, both).unwrap();
+                seen.extend([e.logits().to_vec(), e.hidden().to_vec()]);
+                e.set_rope_delta(0).unwrap();
+            }
             seen
         };
         let whole = {

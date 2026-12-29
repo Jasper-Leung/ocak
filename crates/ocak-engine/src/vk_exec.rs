@@ -1174,14 +1174,242 @@ impl Executor for VkExec {
     }
 
     fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
-        if slots.is_empty() || slots.len() > self.prefill_max {
+        self.run_slots(slots, None)
+    }
+
+    fn forward_embd(&mut self, embd: &[f32], pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        self.forward_inner(None, Some(embd), pos, page_table, out, false).map(|_| ())
+    }
+
+    fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
+        self.rope_delta = delta;
+        Ok(())
+    }
+
+    fn set_media_audio(&mut self, audio: bool) {
+        self.media_audio = audio;
+    }
+
+    fn forward_image_batch(
+        &mut self,
+        embds: &[&[f32]],
+        deepstack: &[Vec<&[f32]>],
+        pos0: usize,
+        rope: &[[i32; 3]],
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        self.check_image(embds, deepstack, rope)?;
+        let linear = self.cfg.image_linear_positions();
+        // Gemma has no single-token image path: a batch of one goes through the batched layer loop.
+        if !linear && embds.len() <= 1 {
+            for i in 0..embds.len() {
+                let last = i + 1 == embds.len();
+                self.forward_image_embd(
+                    embds[i],
+                    &deepstack[i],
+                    pos0 + i,
+                    rope[i],
+                    page_table,
+                    Out {
+                        logits: last && out.logits,
+                        hidden: last && out.hidden,
+                    },
+                )?;
+            }
+            return Ok(());
+        }
+        let rows = self.image_rows(embds.len())?;
+        for at in (0..embds.len()).step_by(rows) {
+            let img = ImageRows { embds, deepstack, rope };
+            self.run_image(&img, at..(at + rows).min(embds.len()), None, pos0, page_table, out)?;
+        }
+        Ok(())
+    }
+
+    fn forward_image_embd(
+        &mut self,
+        embd: &[f32],
+        deepstack: &[&[f32]],
+        pos: usize,
+        rope: [i32; 3],
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        if self.cfg.rope_sections.is_none()
+            || deepstack.len() > self.cfg.n_deepstack
+            || deepstack.iter().any(|d| d.len() != self.cfg.n_embd)
+        {
+            return Err(EngineError::Unsupported("image embedding does not fit this model".into()));
+        }
+        self.pending_image = Some((rope, deepstack.concat()));
+        self.forward_inner(None, Some(embd), pos, page_table, out, false).map(|_| ())
+    }
+
+    fn export_kv_page(&self, layer: usize, page: u32, kv_dim: usize, out: &mut [f32]) -> Result<(), EngineError> {
+        let nkv = kv_dim / self.cfg.head_dim;
+        let (rowk, rowv) = ocak_vk::kv_row_words(nkv, self.cfg.head_dim);
+        let words_per_page = ocak_vk::kv_page_words(nkv, self.cfg.head_dim);
+        if !self.kv_is_swa[layer] && (page as usize) >= self.kv_cap_pages {
+            out.fill(0.0);
+            return Ok(());
+        }
+        let off_words = page as u64 * words_per_page as u64;
+        let mut words = vec![0u32; words_per_page];
+        self.ctx
+            .download(&self.kv[layer], off_words * 4, bytemuck::cast_slice_mut(&mut words))
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let hd = self.cfg.head_dim;
+        let nkv = self.cfg.n_head_kv;
+        let per_plane = 16 * kv_dim;
+        let mode = ocak_vk::kv_mode();
+        for plane in 0..2 {
+            let (row, base, four) = if plane == 0 {
+                (rowk, 0, matches!(mode, ocak_vk::KvMode::Q4 | ocak_vk::KvMode::HQ4))
+            } else {
+                (rowv, 16 * rowk, mode != ocak_vk::KvMode::Q8)
+            };
+            for slot in 0..16 {
+                let src = &words[base + slot * row..base + (slot + 1) * row];
+                let dst = &mut out[plane * per_plane + slot * kv_dim..plane * per_plane + (slot + 1) * kv_dim];
+                dequant_q8_words(src, hd, nkv, four, dst);
+            }
+        }
+        Ok(())
+    }
+
+    fn import_kv_page(&mut self, layer: usize, page: u32, kv_dim: usize, data: &[f32]) -> Result<(), EngineError> {
+        if !self.kv_is_swa[layer] {
+            self.ensure_kv_cap(page as usize + 1)?;
+        }
+        let nkv = kv_dim / self.cfg.head_dim;
+        let (rowk, rowv) = ocak_vk::kv_row_words(nkv, self.cfg.head_dim);
+        let words_per_page = ocak_vk::kv_page_words(nkv, self.cfg.head_dim);
+        let off_words = page as u64 * words_per_page as u64;
+        let mut words = vec![0u32; words_per_page];
+        let hd = self.cfg.head_dim;
+        let nkv = self.cfg.n_head_kv;
+        let per_plane = 16 * kv_dim;
+        let mode = ocak_vk::kv_mode();
+        for plane in 0..2 {
+            let (row, base, four) = if plane == 0 {
+                (rowk, 0, matches!(mode, ocak_vk::KvMode::Q4 | ocak_vk::KvMode::HQ4))
+            } else {
+                (rowv, 16 * rowk, mode != ocak_vk::KvMode::Q8)
+            };
+            for slot in 0..16 {
+                let src = &data[plane * per_plane + slot * kv_dim..plane * per_plane + (slot + 1) * kv_dim];
+                let dst = &mut words[base + slot * row..base + (slot + 1) * row];
+                quant_q8_words(src, hd, nkv, four, dst);
+            }
+        }
+        self.ctx
+            .upload(&self.kv[layer], off_words * 4, bytemuck::cast_slice(&words))
+            .map_err(|e| EngineError::Backend(e.to_string()))
+    }
+
+    fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+    fn hidden(&self) -> &[f32] {
+        &self.hidden
+    }
+}
+
+/// A picture or a sound: its embeddings, their DeepStack features and RoPE positions.
+pub(crate) struct ImageRows<'a> {
+    pub embds: &'a [&'a [f32]],
+    pub deepstack: &'a [Vec<&'a [f32]>],
+    pub rope: &'a [[i32; 3]],
+}
+
+/// What `VkExec::run_verify` finds after each token.
+#[derive(Default)]
+pub(crate) struct Verified {
+    /// The most likely next tokens (greedy), or all logits.
+    pub best: Vec<u32>,
+    pub logits: Vec<Vec<f32>>,
+    pub hiddens: Vec<Vec<f32>>,
+}
+
+/// One card's part of a model split over several (`split::SplitExec`).
+impl VkExec {
+    /// Verifies drafts: `tokens` are the current token and the drafts after it, 2..=`max_verify()` in all (else `None`).
+    /// `rows` as for `run_part`; what every card but the last returns is empty, its rows are in `hand_over`.
+    pub(crate) fn run_verify(
+        &mut self,
+        tokens: &[u32],
+        rows: Option<&[f32]>,
+        pos0: usize,
+        page_table: &[u32],
+        greedy: bool,
+    ) -> Result<Option<Verified>, EngineError> {
+        let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
+        let n = tokens.len();
+        if !(2..=max_verify()).contains(&n) {
             return Ok(None);
         }
-        if self.cfg.is_hybrid {
-            let ready = self.slot_scratch.is_some() && slots.iter().all(|s| matches!(self.slot_states.get(s.rec_slot), Some(Some(_))));
-            if !ready {
-                return Ok(None);
+        if page_table.len() > self.max_pages {
+            return Err(EngineError::Context("page table exceeds GPU capacity".into()));
+        }
+        self.ensure_rec_snaps()?;
+        self.upload_pt(page_table)?;
+        let c = &self.cfg;
+        let (ne, nv) = (c.n_embd, c.n_vocab);
+        let mut rec = self.ctx.try_begin().map_err(be)?;
+        rec.set_attn_softcap(c.attn_softcap);
+        if !self.drafting {
+            rec.set_attn_vis_end(self.image_vis_end);
+        }
+        rec.set_defer_barriers(true);
+        if let Some(r) = rows {
+            rec.update(&self.x, 0, bytemuck::cast_slice(r));
+        }
+        self.record_batch_layers(&mut rec, tokens, pos0, true, self.span.clone(), LastFfn::All)?;
+        if self.span.end < self.layers.len() {
+            self.hand_over.resize(n * ne, 0.0);
+            rec.finish_and_read(&mut [(&self.x, 0, bytemuck::cast_slice_mut(&mut self.hand_over))])
+                .map_err(be)?;
+            self.collect_taps(n)?;
+            return Ok(Some(Verified::default()));
+        }
+        for t in 0..n as u64 {
+            let at = t * ne as u64;
+            rec.rms_norm(&self.x, at, &self.out_norm, 0, &self.hidden_buf2, at, ne as u32, c.eps);
+        }
+        rec.barrier();
+        self.record_lm_head(&mut rec, &self.hidden_buf2, 0, &self.logits_buf2, n as u32, true);
+        // Greedy: argmax of each row on the device; only n indices and the hidden states cross PCIe instead of
+        // n x n_vocab logits.
+        let mut best = vec![0u32; if greedy { n } else { 0 }];
+        let mut l_all = vec![0f32; if greedy { 0 } else { n * nv }];
+        let mut h_all = vec![0f32; n * ne];
+        let first: (&Buffer, u64, &mut [u8]) = if greedy {
+            for t in 0..n as u32 {
+                rec.argmax_at(&self.logits_buf2, t as u64 * nv as u64, &self.argmax_buf, t, nv as u32);
             }
+            rec.barrier();
+            (&self.argmax_buf, 0, bytemuck::cast_slice_mut(&mut best))
+        } else {
+            (&self.logits_buf2, 0, bytemuck::cast_slice_mut(&mut l_all))
+        };
+        rec.finish_and_read(&mut [first, (&self.hidden_buf2, 0, bytemuck::cast_slice_mut(&mut h_all))])
+            .map_err(be)?;
+        let logits: Vec<Vec<f32>> = l_all.chunks(nv).map(|l| l.to_vec()).collect();
+        let hiddens: Vec<Vec<f32>> = h_all.chunks(ne).map(|h| h.to_vec()).collect();
+        self.hidden.copy_from_slice(&hiddens[n - 1]);
+        if let Some(l) = logits.last() {
+            self.logits.copy_from_slice(l);
+        }
+        self.collect_taps(n)?;
+        Ok(Some(Verified { best, logits, hiddens }))
+    }
+
+    /// One token of each of several sequences: `Executor::forward_multi_slot` on this card's layers. `rows` as for
+    /// `run_part`, one row per sequence; every card but the last returns no logits, its rows are in `hand_over`.
+    pub(crate) fn run_slots(&mut self, slots: &[SlotStep<'_>], rows: Option<&[f32]>) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
+        if slots.is_empty() || !self.takes_slots(slots) {
+            return Ok(None);
         }
         // Pack all slots' page tables contiguously into self.pt_buf
         let mut pt_packed = Vec::new();
@@ -1203,7 +1431,8 @@ impl Executor for VkExec {
         }
         self.upload_global_pt(&pt_packed)?;
 
-        if slots.len() > 2 {
+        let hands_over = self.span.end < self.layers.len();
+        if slots.len() > 2 && !hands_over {
             let need_alloc = self.multi_logits_buf.as_ref().is_none_or(|(cap, _)| *cap < slots.len());
             if need_alloc {
                 let cap = slots.len().max(8);
@@ -1215,7 +1444,7 @@ impl Executor for VkExec {
             }
         }
         if self.cfg.spec().batched_decode {
-            return self.forward_multi_slot_batched(slots, &pt_offs).map(Some);
+            return self.forward_multi_slot_batched(slots, rows, &pt_offs).map(Some);
         }
 
         let c = &self.cfg;
@@ -1227,20 +1456,24 @@ impl Executor for VkExec {
         rec.set_attn_softcap(self.cfg.attn_softcap);
         rec.set_attn_vis_end(self.image_vis_end);
         rec.set_defer_barriers(true);
-        for (b, s) in slots.iter().enumerate() {
-            rec.embed(self.embd.ty, &self.embd.buf, s.token, &self.x, (b * c.n_embd) as u64, ne);
+        if let Some(r) = rows {
+            rec.update(&self.x, 0, bytemuck::cast_slice(r));
+        } else {
+            for (b, s) in slots.iter().enumerate() {
+                rec.embed(self.embd.ty, &self.embd.buf, s.token, &self.x, (b * c.n_embd) as u64, ne);
+            }
+            rec.barrier();
+            self.maybe_inv_hadamard_embd(&mut rec, batch);
         }
-        rec.barrier();
-        self.maybe_inv_hadamard_embd(&mut rec, batch);
 
-        if !self.layers.is_empty() {
+        if !self.span.is_empty() {
             for b in 0..slots.len() {
                 pre_norm(
                     &mut rec,
                     c,
                     &self.x,
                     (b * c.n_embd) as u64,
-                    &self.layers[0].attn_norm,
+                    &self.layers[self.span.start].attn_norm,
                     &self.xn,
                     (b * c.n_embd) as u64,
                     ne,
@@ -1251,7 +1484,7 @@ impl Executor for VkExec {
         }
 
         let mut rec_idx = 0usize;
-        for (li, l) in self.layers.iter().enumerate() {
+        for (li, l) in self.layers.iter().enumerate().take(self.span.end).skip(self.span.start) {
             if !matches!(l.mixer, VkMixer::FullAttn { .. }) {
                 let sc = self.slot_scratch.as_ref().unwrap();
                 match &l.mixer {
@@ -1495,7 +1728,14 @@ impl Executor for VkExec {
                     true,
                 );
             }
-            self.record_layer_tail(&mut rec, li, slots.len(), true, None, LastLayer::Norm(&self.xn))?;
+            let last = if hands_over { LastLayer::Add } else { LastLayer::Norm(&self.xn) };
+            self.record_layer_tail(&mut rec, li, slots.len(), true, None, last)?;
+        }
+        if hands_over {
+            self.hand_over.resize(slots.len() * c.n_embd, 0.0);
+            rec.finish_and_read(&mut [(&self.x, 0, bytemuck::cast_slice_mut(&mut self.hand_over))])
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            return Ok(Some(Vec::new()));
         }
 
         // Output logits for all B slots using cached multi-slot buffer (zero per-step VRAM allocs)
@@ -1515,32 +1755,9 @@ impl Executor for VkExec {
         Ok(Some(out))
     }
 
-    fn forward_embd(&mut self, embd: &[f32], pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
-        self.forward_inner(None, Some(embd), pos, page_table, out, false).map(|_| ())
-    }
-
-    fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
-        self.rope_delta = delta;
-        Ok(())
-    }
-
-    fn set_media_audio(&mut self, audio: bool) {
-        self.media_audio = audio;
-    }
-
-    fn forward_image_batch(
-        &mut self,
-        embds: &[&[f32]],
-        deepstack: &[Vec<&[f32]>],
-        pos0: usize,
-        rope: &[[i32; 3]],
-        page_table: &[u32],
-        out: Out,
-    ) -> Result<(), EngineError> {
-        let ne = self.cfg.n_embd;
-        let n_ds = self.cfg.n_deepstack;
-        let linear = self.cfg.image_linear_positions();
-        if (self.cfg.rope_sections.is_none() && !linear)
+    pub(crate) fn check_image(&self, embds: &[&[f32]], deepstack: &[Vec<&[f32]>], rope: &[[i32; 3]]) -> Result<(), EngineError> {
+        let (ne, n_ds) = (self.cfg.n_embd, self.cfg.n_deepstack);
+        if (self.cfg.rope_sections.is_none() && !self.cfg.image_linear_positions())
             || embds.len() != rope.len()
             || embds.len() != deepstack.len()
             || embds.iter().any(|e| e.len() != ne)
@@ -1548,255 +1765,86 @@ impl Executor for VkExec {
         {
             return Err(EngineError::Unsupported("image batch does not fit this model".into()));
         }
-        // Gemma has no single-token image path: a batch of one goes through the batched layer loop.
-        if !linear && embds.len() <= 1 {
-            for i in 0..embds.len() {
-                let last = i + 1 == embds.len();
-                self.forward_image_embd(
-                    embds[i],
-                    &deepstack[i],
-                    pos0 + i,
-                    rope[i],
-                    page_table,
-                    Out {
-                        logits: last && out.logits,
-                        hidden: last && out.hidden,
-                    },
-                )?;
-            }
-            return Ok(());
+        Ok(())
+    }
+
+    /// Whether an image's rows have the positions of a text; other models take a lone row by `forward_image_embd`.
+    pub(crate) fn linear_images(&self) -> bool {
+        self.cfg.image_linear_positions()
+    }
+
+    /// Image rows look both ways: every one attends to keys written by the same pass.
+    fn image_both_ways(&self) -> bool {
+        self.cfg.image_bidirectional() && !self.media_audio
+    }
+
+    /// How many of an image's `n` rows `run_image` takes at once; a block that looks both ways must be one batch.
+    pub(crate) fn image_rows(&self, n: usize) -> Result<usize, EngineError> {
+        if !self.image_both_ways() {
+            return Ok(self.prefill_chunk.min(self.prefill_max).max(1));
         }
-        if page_table.len() > self.max_pages {
-            return Err(EngineError::Context("page table exceeds GPU capacity".into()));
-        }
-        self.upload_pt(page_table)?;
-        // A bidirectional image block must be one batch: every token attends to keys written by the same pass.
-        let bidir = self.cfg.image_bidirectional() && !self.media_audio;
-        if bidir && embds.len() > self.prefill_max {
+        if n > self.prefill_max {
             return Err(EngineError::Context(format!(
-                "image of {} tokens exceeds this model's image limit of {} tokens",
-                embds.len(),
+                "image of {n} tokens exceeds this model's image limit of {} tokens",
                 self.prefill_max
             )));
         }
-        let chunk_max = if bidir {
-            self.prefill_max
-        } else {
-            self.prefill_chunk.min(self.prefill_max).max(1)
-        };
-        let mut offset = 0usize;
-        while offset < embds.len() {
-            let n = (embds.len() - offset).min(chunk_max);
-            let flat: Vec<f32> = embds[offset..offset + n].iter().flat_map(|e| e.iter().copied()).collect();
-            self.ctx
-                .upload(&self.x, 0, bytemuck::cast_slice(&flat))
-                .map_err(|e| EngineError::Backend(e.to_string()))?;
-            for k in 0..n_ds {
-                let layer: Vec<f32> = (0..n).flat_map(|i| deepstack[offset + i][k].iter().copied()).collect();
-                self.ctx
-                    .upload(
-                        &self.ds_batch_buf,
-                        (k * self.prefill_max * ne * 4) as u64,
-                        bytemuck::cast_slice(&layer),
-                    )
-                    .map_err(|e| EngineError::Backend(e.to_string()))?;
-            }
-            let ids: Vec<i32> = rope[offset..offset + n].iter().flat_map(|r| r.iter().copied()).collect();
-            self.ctx
-                .upload(&self.img_pos_buf, 0, bytemuck::cast_slice(&ids))
-                .map_err(|e| EngineError::Backend(e.to_string()))?;
-            let last = offset + n == embds.len();
-            self.image_batch = Some(n_ds);
-            if bidir {
-                self.image_vis_end = (pos0 + offset + n) as u32;
-            }
-            let dummy = vec![0u32; n];
-            let r = self.forward_batch_chunk(
-                &dummy,
-                pos0 + offset,
-                Out {
-                    logits: last && out.logits,
-                    hidden: last && out.hidden,
-                },
-                None,
-            );
-            self.image_batch = None;
-            self.image_vis_end = 0;
-            r?;
-            offset += n;
-        }
-        Ok(())
+        Ok(self.prefill_max)
     }
 
-    fn forward_image_embd(
+    /// The rows `part` of an image, which starts at `pos0`, through this card's layers; `rows` as for `run_part`.
+    /// `out` is for the image's last row.
+    pub(crate) fn run_image(
         &mut self,
-        embd: &[f32],
-        deepstack: &[&[f32]],
-        pos: usize,
-        rope: [i32; 3],
-        page_table: &[u32],
-        out: Out,
-    ) -> Result<(), EngineError> {
-        if self.cfg.rope_sections.is_none()
-            || deepstack.len() > self.cfg.n_deepstack
-            || deepstack.iter().any(|d| d.len() != self.cfg.n_embd)
-        {
-            return Err(EngineError::Unsupported("image embedding does not fit this model".into()));
-        }
-        self.pending_image = Some((rope, deepstack.concat()));
-        self.forward_inner(None, Some(embd), pos, page_table, out, false).map(|_| ())
-    }
-
-    fn export_kv_page(&self, layer: usize, page: u32, kv_dim: usize, out: &mut [f32]) -> Result<(), EngineError> {
-        let nkv = kv_dim / self.cfg.head_dim;
-        let (rowk, rowv) = ocak_vk::kv_row_words(nkv, self.cfg.head_dim);
-        let words_per_page = ocak_vk::kv_page_words(nkv, self.cfg.head_dim);
-        if !self.kv_is_swa[layer] && (page as usize) >= self.kv_cap_pages {
-            out.fill(0.0);
-            return Ok(());
-        }
-        let off_words = page as u64 * words_per_page as u64;
-        let mut words = vec![0u32; words_per_page];
-        self.ctx
-            .download(&self.kv[layer], off_words * 4, bytemuck::cast_slice_mut(&mut words))
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
-        let hd = self.cfg.head_dim;
-        let nkv = self.cfg.n_head_kv;
-        let per_plane = 16 * kv_dim;
-        let mode = ocak_vk::kv_mode();
-        for plane in 0..2 {
-            let (row, base, four) = if plane == 0 {
-                (rowk, 0, matches!(mode, ocak_vk::KvMode::Q4 | ocak_vk::KvMode::HQ4))
-            } else {
-                (rowv, 16 * rowk, mode != ocak_vk::KvMode::Q8)
-            };
-            for slot in 0..16 {
-                let src = &words[base + slot * row..base + (slot + 1) * row];
-                let dst = &mut out[plane * per_plane + slot * kv_dim..plane * per_plane + (slot + 1) * kv_dim];
-                dequant_q8_words(src, hd, nkv, four, dst);
-            }
-        }
-        Ok(())
-    }
-
-    fn import_kv_page(&mut self, layer: usize, page: u32, kv_dim: usize, data: &[f32]) -> Result<(), EngineError> {
-        if !self.kv_is_swa[layer] {
-            self.ensure_kv_cap(page as usize + 1)?;
-        }
-        let nkv = kv_dim / self.cfg.head_dim;
-        let (rowk, rowv) = ocak_vk::kv_row_words(nkv, self.cfg.head_dim);
-        let words_per_page = ocak_vk::kv_page_words(nkv, self.cfg.head_dim);
-        let off_words = page as u64 * words_per_page as u64;
-        let mut words = vec![0u32; words_per_page];
-        let hd = self.cfg.head_dim;
-        let nkv = self.cfg.n_head_kv;
-        let per_plane = 16 * kv_dim;
-        let mode = ocak_vk::kv_mode();
-        for plane in 0..2 {
-            let (row, base, four) = if plane == 0 {
-                (rowk, 0, matches!(mode, ocak_vk::KvMode::Q4 | ocak_vk::KvMode::HQ4))
-            } else {
-                (rowv, 16 * rowk, mode != ocak_vk::KvMode::Q8)
-            };
-            for slot in 0..16 {
-                let src = &data[plane * per_plane + slot * kv_dim..plane * per_plane + (slot + 1) * kv_dim];
-                let dst = &mut words[base + slot * row..base + (slot + 1) * row];
-                quant_q8_words(src, hd, nkv, four, dst);
-            }
-        }
-        self.ctx
-            .upload(&self.kv[layer], off_words * 4, bytemuck::cast_slice(&words))
-            .map_err(|e| EngineError::Backend(e.to_string()))
-    }
-
-    fn logits(&self) -> &[f32] {
-        &self.logits
-    }
-    fn hidden(&self) -> &[f32] {
-        &self.hidden
-    }
-}
-
-/// What `VkExec::run_verify` finds after each token.
-#[derive(Default)]
-pub(crate) struct Verified {
-    /// The most likely next tokens (greedy), or all logits.
-    pub best: Vec<u32>,
-    pub logits: Vec<Vec<f32>>,
-    pub hiddens: Vec<Vec<f32>>,
-}
-
-/// One card's part of a model split over several (`split::SplitExec`).
-impl VkExec {
-    /// Verifies drafts: `tokens` are the current token and the drafts after it, 2..=`max_verify()` in all (else `None`).
-    /// `rows` as for `run_part`; what every card but the last returns is empty, its rows are in `hand_over`.
-    pub(crate) fn run_verify(
-        &mut self,
-        tokens: &[u32],
+        img: &ImageRows<'_>,
+        part: Range<usize>,
         rows: Option<&[f32]>,
         pos0: usize,
         page_table: &[u32],
-        greedy: bool,
-    ) -> Result<Option<Verified>, EngineError> {
+        out: Out,
+    ) -> Result<(), EngineError> {
         let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
-        let n = tokens.len();
-        if !(2..=max_verify()).contains(&n) {
-            return Ok(None);
-        }
         if page_table.len() > self.max_pages {
             return Err(EngineError::Context("page table exceeds GPU capacity".into()));
         }
-        self.ensure_rec_snaps()?;
         self.upload_pt(page_table)?;
-        let c = &self.cfg;
-        let (ne, nv) = (c.n_embd, c.n_vocab);
-        let mut rec = self.ctx.try_begin().map_err(be)?;
-        rec.set_attn_softcap(c.attn_softcap);
-        if !self.drafting {
-            rec.set_attn_vis_end(self.image_vis_end);
-        }
-        rec.set_defer_barriers(true);
-        if let Some(r) = rows {
-            rec.update(&self.x, 0, bytemuck::cast_slice(r));
-        }
-        self.record_batch_layers(&mut rec, tokens, pos0, true, self.span.clone(), LastFfn::All)?;
-        if self.span.end < self.layers.len() {
-            self.hand_over.resize(n * ne, 0.0);
-            rec.finish_and_read(&mut [(&self.x, 0, bytemuck::cast_slice_mut(&mut self.hand_over))])
-                .map_err(be)?;
-            self.collect_taps(n)?;
-            return Ok(Some(Verified::default()));
-        }
-        for t in 0..n as u64 {
-            let at = t * ne as u64;
-            rec.rms_norm(&self.x, at, &self.out_norm, 0, &self.hidden_buf2, at, ne as u32, c.eps);
-        }
-        rec.barrier();
-        self.record_lm_head(&mut rec, &self.hidden_buf2, 0, &self.logits_buf2, n as u32, true);
-        // Greedy: argmax of each row on the device; only n indices and the hidden states cross PCIe instead of
-        // n x n_vocab logits.
-        let mut best = vec![0u32; if greedy { n } else { 0 }];
-        let mut l_all = vec![0f32; if greedy { 0 } else { n * nv }];
-        let mut h_all = vec![0f32; n * ne];
-        let first: (&Buffer, u64, &mut [u8]) = if greedy {
-            for t in 0..n as u32 {
-                rec.argmax_at(&self.logits_buf2, t as u64 * nv as u64, &self.argmax_buf, t, nv as u32);
+        let (ne, n_ds, n) = (self.cfg.n_embd, self.cfg.n_deepstack, part.len());
+        let last = part.end == img.embds.len();
+        let flat;
+        let x = match rows {
+            Some(r) => r,
+            None => {
+                flat = img.embds[part.clone()].concat();
+                &flat
             }
-            rec.barrier();
-            (&self.argmax_buf, 0, bytemuck::cast_slice_mut(&mut best))
-        } else {
-            (&self.logits_buf2, 0, bytemuck::cast_slice_mut(&mut l_all))
         };
-        rec.finish_and_read(&mut [first, (&self.hidden_buf2, 0, bytemuck::cast_slice_mut(&mut h_all))])
-            .map_err(be)?;
-        let logits: Vec<Vec<f32>> = l_all.chunks(nv).map(|l| l.to_vec()).collect();
-        let hiddens: Vec<Vec<f32>> = h_all.chunks(ne).map(|h| h.to_vec()).collect();
-        self.hidden.copy_from_slice(&hiddens[n - 1]);
-        if let Some(l) = logits.last() {
-            self.logits.copy_from_slice(l);
+        self.ctx.upload(&self.x, 0, bytemuck::cast_slice(x)).map_err(be)?;
+        for k in 0..n_ds {
+            let layer: Vec<f32> = img.deepstack[part.clone()].iter().flat_map(|d| d[k].iter().copied()).collect();
+            let at = (k * self.prefill_max * ne * 4) as u64;
+            self.ctx.upload(&self.ds_batch_buf, at, bytemuck::cast_slice(&layer)).map_err(be)?;
         }
-        self.collect_taps(n)?;
-        Ok(Some(Verified { best, logits, hiddens }))
+        let ids: Vec<i32> = img.rope[part.clone()].iter().flatten().copied().collect();
+        self.ctx.upload(&self.img_pos_buf, 0, bytemuck::cast_slice(&ids)).map_err(be)?;
+        self.image_batch = Some(n_ds);
+        if self.image_both_ways() {
+            self.image_vis_end = (pos0 + part.end) as u32;
+        }
+        let out = Out {
+            logits: last && out.logits,
+            hidden: last && out.hidden,
+        };
+        let r = self.forward_batch_chunk(&vec![0u32; n], pos0 + part.start, out, None);
+        self.image_batch = None;
+        self.image_vis_end = 0;
+        r
+    }
+
+    /// Whether `run_slots` can take these sequences in one step: there is room for the rows, and a hybrid model has a
+    /// state for each of them.
+    pub(crate) fn takes_slots(&self, slots: &[SlotStep<'_>]) -> bool {
+        let has_state = |s: &SlotStep<'_>| matches!(self.slot_states.get(s.rec_slot), Some(Some(_)));
+        slots.len() <= self.prefill_max && (!self.cfg.is_hybrid || (self.slot_scratch.is_some() && slots.iter().all(has_state)))
     }
 
     /// Whether this card has the token table; the last one does when it is the output matrix too.
@@ -1978,7 +2026,12 @@ impl VkExec {
     /// One decode step of several sequences through the batched layer loop (the path Gemma 4 decodes
     /// with): row `b` is slot `b`'s token, and RoPE, the KV write and attention use that slot's
     /// position and page table (already uploaded, packed at `pt_offs`).
-    fn forward_multi_slot_batched(&mut self, slots: &[SlotStep<'_>], pt_offs: &[u64]) -> Result<Vec<Vec<f32>>, EngineError> {
+    fn forward_multi_slot_batched(
+        &mut self,
+        slots: &[SlotStep<'_>],
+        rows: Option<&[f32]>,
+        pt_offs: &[u64],
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
         let toks: Vec<u32> = slots.iter().map(|s| s.token).collect();
         self.slot_rows = slots
             .iter()
@@ -1989,27 +2042,36 @@ impl VkExec {
                 rope_pos: (s.pos as i64 + s.rope_delta) as u32,
             })
             .collect();
-        let r = self.record_slot_rows(&toks);
+        let r = self.record_slot_rows(&toks, rows);
         self.slot_rows.clear();
         r
     }
 
-    fn record_slot_rows(&self, toks: &[u32]) -> Result<Vec<Vec<f32>>, EngineError> {
+    fn record_slot_rows(&mut self, toks: &[u32], rows: Option<&[f32]>) -> Result<Vec<Vec<f32>>, EngineError> {
         let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
         let c = &self.cfg;
         let batch = toks.len() as u32;
-        let lbuf = if toks.len() > 2 {
-            &self.multi_logits_buf.as_ref().unwrap().1
-        } else {
-            &self.logits_buf2
-        };
         let mut rec = self.ctx.try_begin().map_err(be)?;
         rec.set_attn_softcap(c.attn_softcap);
         rec.set_attn_vis_end(0);
         rec.set_defer_barriers(true);
         // Every row is a single-token decode: split-K attention keeps long contexts fast.
         rec.set_attn_split(true);
-        self.record_batch_layers(&mut rec, toks, 0, false, 0..self.layers.len(), LastFfn::All)?;
+        if let Some(r) = rows {
+            rec.update(&self.x, 0, bytemuck::cast_slice(r));
+        }
+        self.record_batch_layers(&mut rec, toks, 0, false, self.span.clone(), LastFfn::All)?;
+        if self.span.end < self.layers.len() {
+            self.hand_over.resize(toks.len() * c.n_embd, 0.0);
+            rec.finish_and_read(&mut [(&self.x, 0, bytemuck::cast_slice_mut(&mut self.hand_over))])
+                .map_err(be)?;
+            return Ok(Vec::new());
+        }
+        let lbuf = if toks.len() > 2 {
+            &self.multi_logits_buf.as_ref().unwrap().1
+        } else {
+            &self.logits_buf2
+        };
         rec.rms_norm_batch(&self.x, 0, &self.out_norm, 0, &self.xn, 0, c.n_embd as u32, c.eps, batch);
         rec.barrier();
         self.record_lm_head(&mut rec, &self.xn, 0, lbuf, batch, true);

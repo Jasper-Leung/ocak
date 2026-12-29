@@ -147,8 +147,10 @@ the last GPU of the split, a DFlash drafter on another one with `--draft-gpu`; a
 fastest, before the layers are divided. Diffusion models that draft for themselves (Nemotron-Labs-Diffusion) do not do so on
 a split.
 
-What does not work yet on a split model: pictures and audio, and decoding several chats in one step (they take turns). These models stay on the first GPU of the list: Gemma 4 E2B / E4B,
-looped models, diffusion models, and all with an executor of their own (Qwen4, Nemotron-H, NemoChonk, ZAYA1, Xing, GLM-4.7-Flash,
+Several chats at once share every step, as on one GPU, and pictures and audio work too; their encoder runs on the first GPU
+of the list.
+
+These models stay on the first GPU of the list: Gemma 4 E2B / E4B, looped models, diffusion models, and all with an executor of their own (Qwen4, Nemotron-H, NemoChonk, ZAYA1, Xing, GLM-4.7-Flash,
 Inkling, GigaChat 4, Ling, Dory). `ocak assess` and the Web UI's advice count one GPU only.
 
 It has been checked with several parts on one GPU, where the results are bit-identical to the whole model, and it ran on a
@@ -284,7 +286,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_QMVQR5=0\|1` | Vulkan on AMD (RADV): kernels that read 2 rows at a time instead of 4, for steps of 2 to 5 tokens (drafts, several chats) with Q4_K, Q5_K, Q6_K and Q8_0 weights. The text is the same. By default discrete RDNA2 cards use them for the matrix sizes where they are faster; `1` uses them for all sizes and on every AMD GPU (not measured on RDNA3 and later), `0` never. |
 | `OCAK_MOE_DEDUP=1` | Qwen4 on Vulkan: experts that several tokens of a draft step share are read once. Same text; about the same speed on an RX 6700 XT. |
 | `OCAK_MTP_LMHEAD_K=N` | Qwen4 on Vulkan: the draft head only looks at the first N tokens of the vocabulary (for example 98304). Rarer tokens are not drafted, the text stays the same. |
-| `OCAK_MTP_LMHEAD_AUTO=1` | Qwen4 on Vulkan: the draft head looks at the first 32768 tokens of the vocabulary (or `OCAK_MTP_LMHEAD_K`), and at the Chinese ones while the reply is in Chinese. Same text; see [DESIGN-mtp-lmhead-auto.md](DESIGN-mtp-lmhead-auto.md) for the finer settings. |
+| `OCAK_MTP_LMHEAD_AUTO` | Qwen4 on Vulkan, on by default: the draft head looks only at the part of the vocabulary before the Chinese tokens (or at the first `OCAK_MTP_LMHEAD_K`), at the Chinese ones while the reply is in Chinese, and at everything when many words of the reply lie outside, as in Japanese or Russian. Same text, 4-9% faster on a 12 GB card. `0`: always everything; see [DESIGN-mtp-lmhead-auto.md](DESIGN-mtp-lmhead-auto.md) for the finer settings. |
 | `OCAK_MTP_EMA_THRESH=X` | How often drafts have to be right for more than one per step (default 0.65 on Qwen4, 0.5 elsewhere). |
 | `OCAK_MTP_EXPERT_K_ACTIVE=N`, `OCAK_MTP_CACHE_ROUTE_BIAS=X` | Qwen4 on Vulkan: only N experts per token in the draft head, and a preference for those already in VRAM. Drafts can get worse, the text stays the same. Off by default. |
 | `OCAK_VK_DOWN_SUM=1`, `OCAK_BF16_V2=1` | Qwen4 on Vulkan: one kernel for the experts' last matrix (Q4_K) and their sum, and a faster one for BF16 matrices. They round differently, so the wording of a reply can change. |
