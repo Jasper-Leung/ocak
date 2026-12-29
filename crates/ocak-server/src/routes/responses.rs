@@ -1,18 +1,25 @@
 //! OpenAI Responses API (`/v1/responses`) on top of the chat route: the request becomes the chat request that asks the
-//! same, the chat reply becomes Responses items. Nothing is stored: `input` carries the whole conversation.
+//! same, the chat reply becomes Responses items and events. Nothing is stored: `input` carries the whole conversation.
 use super::{chat_completions, oai_error, unix_now, ChatReq};
 use crate::AppState;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures::StreamExt;
 use serde_json::{json, Value};
+use std::convert::Infallible;
 use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 /// Fields that mean the same in both APIs.
-const SAME_IN_CHAT: [&str; 10] = [
+const SAME_IN_CHAT: [&str; 11] = [
     "model",
+    "stream",
     "temperature",
     "top_p",
     "top_k",
@@ -110,10 +117,8 @@ fn to_chat(b: &Value) -> Result<Value, String> {
             ));
         }
     }
-    for k in ["background", "stream"] {
-        if b[k] == true {
-            return Err(format!("'{k}' is not supported"));
-        }
+    if b["background"] == true {
+        return Err("'background' is not supported".into());
     }
     let mut msgs = Messages::default();
     match given(b, "instructions") {
@@ -127,7 +132,7 @@ fn to_chat(b: &Value) -> Result<Value, String> {
         Some(Value::Array(items)) => items.iter().try_for_each(|it| msgs.item(it))?,
         _ => return Err("'input' must be text or a list of items".into()),
     }
-    let mut c = json!({ "messages": msgs.list });
+    let mut c = json!({ "messages": msgs.list, "stream_options": { "include_usage": true } });
     for k in SAME_IN_CHAT {
         if let Some(v) = given(b, k) {
             c[k] = v.clone();
@@ -151,6 +156,13 @@ impl Kind {
         }
     }
 
+    /// The names of the part events, of the text events and of the part's index.
+    fn names(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Kind::Message => ("content_part", "output_text", "content_index"),
+        }
+    }
+
     fn part(self, text: &str) -> Value {
         match self {
             Kind::Message => json!({ "type": "output_text", "text": text, "annotations": [], "logprobs": [] }),
@@ -164,11 +176,14 @@ impl Kind {
     }
 }
 
-/// Turns the pieces of one answer into Responses items.
+/// Turns the pieces of one answer into Responses items, and the events that announce them.
 struct Writer {
     key: String,
     /// The response object without what the answer adds to it.
     head: Value,
+    /// Events not sent yet.
+    events: Vec<Value>,
+    seq: u64,
     done: Vec<Value>,
     open: Option<(Kind, String)>,
     text: String,
@@ -196,10 +211,19 @@ impl Writer {
         Self {
             key: key.into(),
             head,
+            events: Vec::new(),
+            seq: 0,
             done: Vec::new(),
             open: None,
             text: String::new(),
         }
+    }
+
+    fn event(&mut self, kind: &str, mut fields: Value) {
+        fields["type"] = json!(format!("response.{kind}"));
+        fields["sequence_number"] = json!(self.seq);
+        self.seq += 1;
+        self.events.push(fields);
     }
 
     fn response(&self, status: &str) -> Value {
@@ -216,19 +240,47 @@ impl Writer {
         format!("{prefix}_{}_{}", self.key, self.done.len())
     }
 
+    /// An event about the open item's part.
+    fn part_event(&mut self, kind: &str, (k, id): (Kind, &str), field: &str, v: Value) {
+        let mut e = json!({ "item_id": id, "output_index": self.done.len() });
+        e[k.names().2] = json!(0);
+        e[field] = v;
+        if field != "part" && k == Kind::Message {
+            e["logprobs"] = json!([]);
+        }
+        self.event(kind, e);
+    }
+
+    fn item_done(&mut self, item: Value) {
+        self.event("output_item.done", json!({ "output_index": self.done.len(), "item": item }));
+        self.done.push(item);
+    }
+
+    fn start(&mut self) {
+        let r = self.response("in_progress");
+        self.event("created", json!({ "response": r }));
+        self.event("in_progress", json!({ "response": r }));
+    }
+
     fn write(&mut self, k: Kind, t: &str) {
         if t.is_empty() {
             return;
         }
+        let (part, text, _) = k.names();
         let id = match self.open.take() {
             Some((open, id)) if open == k => id,
             other => {
                 self.open = other;
                 self.close("completed");
-                self.item_id(k.id_prefix())
+                let id = self.item_id(k.id_prefix());
+                let item = k.item(&id, "in_progress", Vec::new());
+                self.event("output_item.added", json!({ "output_index": self.done.len(), "item": item }));
+                self.part_event(&format!("{part}.added"), (k, &id), "part", k.part(""));
+                id
             }
         };
         self.text.push_str(t);
+        self.part_event(&format!("{text}.delta"), (k, &id), "delta", json!(t));
         self.open = Some((k, id));
     }
 
@@ -236,7 +288,10 @@ impl Writer {
     fn close(&mut self, status: &str) {
         let Some((k, id)) = self.open.take() else { return };
         let full = std::mem::take(&mut self.text);
-        self.done.push(k.item(&id, status, vec![k.part(&full)]));
+        let (part, text, _) = k.names();
+        self.part_event(&format!("{text}.done"), (k, &id), "text", json!(full));
+        self.part_event(&format!("{part}.done"), (k, &id), "part", k.part(&full));
+        self.item_done(k.item(&id, status, vec![k.part(&full)]));
     }
 
     /// The answer is complete, or cut off by the token limit. Returns the whole response.
@@ -263,7 +318,15 @@ impl Writer {
                 "total_tokens": prompt + written
             });
         }
+        self.event(status, json!({ "response": r }));
         r
+    }
+
+    fn failed(&mut self, why: &str) {
+        self.close("incomplete");
+        let mut r = self.response("failed");
+        r["error"] = json!({ "code": "server_error", "message": why });
+        self.event("failed", json!({ "response": r }));
     }
 }
 
@@ -274,17 +337,92 @@ fn whole_response(mut w: Writer, chat: &Value) -> Value {
     w.finish(str_at(choice, "finish_reason"), &chat["usage"])
 }
 
+/// Sends the events written so far; false when the client is gone.
+async fn send(w: &mut Writer, tx: &mpsc::Sender<Value>) -> bool {
+    for e in std::mem::take(&mut w.events) {
+        if tx.send(e).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Turns the chat route's SSE stream (our own or a bridged server's) into Responses events.
+async fn relay<S, E>(mut chat: S, tx: mpsc::Sender<Value>, mut w: Writer)
+where
+    S: futures::Stream<Item = Result<Bytes, E>> + Unpin,
+{
+    w.start();
+    if !send(&mut w, &tx).await {
+        return;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let (mut finish, mut usage) = (None, Value::Null);
+    'stream: loop {
+        // Returning drops the chat stream, which cancels the request, also while it waits for its turn.
+        let chunk = tokio::select! {
+            c = chat.next() => c,
+            _ = tx.closed() => return,
+        };
+        let Some(Ok(bytes)) = chunk else { break };
+        buf.extend_from_slice(&bytes);
+        let whole = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let lines: Vec<u8> = buf.drain(..whole).collect();
+        for line in String::from_utf8_lossy(&lines).lines() {
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if data == "[DONE]" {
+                break 'stream;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if let Some(e) = given(&v, "error") {
+                w.failed(e["message"].as_str().unwrap_or("generation failed"));
+                send(&mut w, &tx).await;
+                return;
+            }
+            if let Some(u) = given(&v, "usage") {
+                usage = u.clone();
+            }
+            let choice = &v["choices"][0];
+            if let Some(f) = choice["finish_reason"].as_str() {
+                finish = Some(f.to_string());
+            }
+            w.write(Kind::Message, str_at(&choice["delta"], "content"));
+        }
+        if !send(&mut w, &tx).await {
+            return;
+        }
+    }
+    match finish {
+        Some(f) => {
+            w.finish(&f, &usage);
+        }
+        None => w.failed("the model's reply ended before it was finished"),
+    }
+    send(&mut w, &tx).await;
+}
+
 pub(crate) async fn responses(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let chat = to_chat(&body).and_then(|c| serde_json::from_value::<ChatReq>(c).map_err(|e| format!("invalid request: {e}")));
     let req = match chat {
         Ok(r) => r,
         Err(e) => return oai_error(StatusCode::BAD_REQUEST, e),
     };
+    let stream = req.stream;
     let model = st.find_model(&req.model).map_or_else(|| req.model.clone(), |e| e.id);
     let w = Writer::new(&Uuid::new_v4().simple().to_string(), unix_now(), &model, &body);
     let chat = chat_completions(State(st), headers, Json(req)).await;
     if !chat.status().is_success() {
         return chat;
+    }
+    if stream {
+        let (tx, rx) = mpsc::channel(1024);
+        tokio::spawn(relay(chat.into_body().into_data_stream(), tx, w));
+        let events = ReceiverStream::new(rx).map(|e| Ok::<_, Infallible>(Event::default().event(str_at(&e, "type")).data(e.to_string())));
+        return Sse::new(events).keep_alive(KeepAlive::default()).into_response();
     }
     let chat = match axum::body::to_bytes(chat.into_body(), usize::MAX).await {
         Ok(b) => serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()),
@@ -308,13 +446,13 @@ mod tests {
     fn a_text_input_becomes_a_chat_request() {
         let c = to_chat(&json!({
             "model": "m", "instructions": "Be brief.", "input": "Hi", "max_output_tokens": 50,
-            "previous_response_id": null, "text": { "format": null }
+            "stream": true, "previous_response_id": null, "text": { "format": null }
         }))
         .unwrap();
         assert_eq!(
             c,
             json!({
-                "model": "m", "max_completion_tokens": 50,
+                "model": "m", "stream": true, "stream_options": { "include_usage": true }, "max_completion_tokens": 50,
                 "messages": [{ "role": "system", "content": "Be brief." }, { "role": "user", "content": "Hi" }]
             })
         );
@@ -347,6 +485,85 @@ mod tests {
 
     fn writer() -> Writer {
         Writer::new("k", 7, "m", &json!({ "tools": [{ "type": "function", "name": "f" }] }))
+    }
+
+    fn sse(v: Value) -> Vec<u8> {
+        format!("data: {v}\r\n\r\n").into_bytes()
+    }
+
+    fn delta(d: Value) -> Vec<u8> {
+        sse(json!({ "choices": [{ "delta": d, "finish_reason": null }] }))
+    }
+
+    async fn relayed(chunks: Vec<Vec<u8>>) -> Vec<Value> {
+        let (tx, mut rx) = mpsc::channel(128);
+        let chat = futures::stream::iter(chunks.into_iter().map(|c| Ok::<_, Infallible>(Bytes::from(c))));
+        relay(chat, tx, writer()).await;
+        let mut events = Vec::new();
+        while let Some(e) = rx.recv().await {
+            events.push(e);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn a_chat_stream_becomes_events_in_order() {
+        let mut stream = delta(json!({ "content": "При" }));
+        stream.extend(delta(json!({ "content": "віт" })));
+        stream.extend(sse(json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] })));
+        stream.extend(sse(json!({ "choices": [], "usage": {
+            "prompt_tokens": 10, "completion_tokens": 6, "prompt_tokens_details": { "cached_tokens": 4 } } })));
+        stream.extend(b"data: [DONE]\n\n");
+        // One byte at a time, so that letters and lines are split too.
+        let events = relayed(stream.iter().map(|&b| vec![b]).collect()).await;
+        let types: Vec<&str> = events.iter().map(|e| str_at(e, "type").trim_start_matches("response.")).collect();
+        assert_eq!(
+            types,
+            [
+                "created",
+                "in_progress",
+                "output_item.added",
+                "content_part.added",
+                "output_text.delta",
+                "output_text.delta",
+                "output_text.done",
+                "content_part.done",
+                "output_item.done",
+                "completed"
+            ]
+        );
+        assert!(events.iter().enumerate().all(|(i, e)| e["sequence_number"] == i));
+        let r = &events.last().unwrap()["response"];
+        assert_eq!(r["status"], "completed");
+        assert_eq!(r["tools"][0]["name"], "f");
+        assert_eq!(r["output"][0]["content"][0]["text"], "Привіт");
+        assert_eq!(r["usage"]["input_tokens_details"]["cached_tokens"], 4);
+        assert_eq!(r["usage"]["total_tokens"], 16);
+    }
+
+    #[tokio::test]
+    async fn a_broken_or_failed_stream_ends_with_failed() {
+        let text = delta(json!({ "content": "Hi" }));
+        let error = sse(json!({ "error": { "message": "out of memory" } }));
+        for (chunks, why) in [(vec![text.clone()], "before it was finished"), (vec![text, error], "out of memory")] {
+            let events = relayed(chunks).await;
+            let last = events.last().unwrap();
+            assert_eq!(last["type"], "response.failed");
+            assert_eq!(last["response"]["output"][0]["status"], "incomplete");
+            assert!(last["response"]["error"]["message"].as_str().unwrap().contains(why), "{last}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_ends_the_chat_stream() {
+        // The request waits for its turn: the chat route sends nothing.
+        let chat = futures::stream::pending::<Result<Bytes, Infallible>>();
+        let (tx, mut rx) = mpsc::channel(128);
+        let task = tokio::spawn(relay(chat, tx, writer()));
+        assert_eq!(rx.recv().await.unwrap()["type"], "response.created");
+        drop(rx);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+        assert!(ended.is_ok(), "the request goes on without a client");
     }
 
     #[test]
