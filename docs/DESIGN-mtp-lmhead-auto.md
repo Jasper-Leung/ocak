@@ -1,6 +1,6 @@
-# Runtime Dual-Window MTP Draft LM Head (`OCAK_MTP_LMHEAD_AUTO=1`)
+# Runtime Dual-Window MTP Draft LM Head (`OCAK_MTP_LMHEAD_AUTO`)
 
-> Status: opt-in (disabled by default), validated on `Qwen4-35B-A3B-UD-IQ4_XS` (Vulkan, RX 6700 XT 12 GiB).  
+> Status: on by default since 2026-12-30 (`OCAK_MTP_LMHEAD_AUTO=0` turns it off), validated on `Qwen4-35B-A3B-UD-IQ4_XS` (Vulkan, RX 6700 XT 12 GiB).  
 > Correctness: **strictly lossless** — only narrows/switches the MTP draft head's `lm_head` scan; target-model verification always uses the full vocabulary.
 
 ## Motivation
@@ -26,18 +26,19 @@ No extra VRAM, no new shaders, and no per-language builds are required:
 
 1. **Load-time auto-detection (`detect_cjk_draft_window`)**: scans `tokenizer.ggml.tokens` in 1,024-token buckets to locate a dense contiguous CJK block (`density >= 50%`, `>= 16k` tokens), refines `zh_lo`/`zh_hi`, and picks `p1` in `[4096, 8192]` to cover frequent CJK punctuation before `zh_lo`. English-only or interleaved vocabularies return `None`, safely disabling dual-window switching.
 2. **Runtime switching with hysteresis**:
-   - **ASCII/code mode**: contiguous `[0 .. 32,768)` (or `OCAK_MTP_LMHEAD_K`).
+   - **ASCII/code mode**: contiguous `[0 .. zh_lo)`, 95,726 tokens in Qwen4 (or `OCAK_MTP_LMHEAD_K`; the benchmarks below used `32768`). See "The default".
    - **CJK mode**: when an accepted token falls inside `[zh_lo .. zh_hi)`, `mtp_zh_hold` is set to `hold` (default `8`) and only decrements on confirmed non-CJK tokens (`h.is_some()`), avoiding oscillation on punctuation or short inline English terms. Two **contiguous** `qmv` calls write `[0 .. p1)` and `[zh_lo .. zh_hi)` back-to-back into `b.logits` (reusing the same `q8_cache` quantization), followed by one `argmax` and index restoration (`map_draft_lmhead_idx`).
-   - `mtp_zh_hold` is cleared on `reset_recurrent()` to prevent cross-request leakage.
+   - **Other scripts**: a moving average counts how many of the reply's tokens lie outside the window. Above 12 % the draft head reads the whole vocabulary until the average falls again (`WindowMisses`).
+   - `mtp_zh_hold` and that average are cleared on `reset_recurrent()` to prevent cross-request leakage.
 3. **Why not per-language builds?** Even Chinese users mix English and code within a single response (`<think>` blocks and code snippets are predominantly ASCII). Runtime switching handles both seamlessly without maintaining separate binaries.
 
 ### Environment Variables
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `OCAK_MTP_LMHEAD_AUTO` | off | Set to `1` to enable runtime dual-window switching |
+| `OCAK_MTP_LMHEAD_AUTO` | on | `0` disables runtime dual-window switching; a set `OCAK_MTP_LMHEAD_K` does so too, unless this is `1` |
 | `OCAK_MTP_LMHEAD_AUTO_MODE` | `dual` | `dual` (`[0..p1) + [zh_lo..zh_hi)`) or `single` (`[zh_lo..zh_hi)`) |
-| `OCAK_MTP_LMHEAD_K` | `0` (full) | Prefix length in ASCII/code mode (`32768` when `AUTO=1` and `0`) |
+| `OCAK_MTP_LMHEAD_K` | `0` (full) | Prefix length in ASCII/code mode (up to the Chinese block when automatic) |
 | `OCAK_MTP_LMHEAD_P1` | auto | Override prefix rows kept in CJK mode |
 | `OCAK_MTP_LMHEAD_ZH_LO` | auto | Override CJK block start (inclusive) |
 | `OCAK_MTP_LMHEAD_ZH_HI` | auto | Override CJK block end (exclusive) |

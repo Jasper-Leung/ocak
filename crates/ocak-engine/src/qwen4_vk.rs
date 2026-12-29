@@ -170,6 +170,35 @@ fn detect_cjk_draft_window(tokens: &[String]) -> Option<CjkDraftWindow> {
     })
 }
 
+/// `OCAK_MTP_LMHEAD_AUTO`: the draft head looks at the part of the vocabulary. On by default, unless `OCAK_MTP_LMHEAD_K`
+/// sets a fixed part.
+fn draft_window_on() -> bool {
+    match std::env::var("OCAK_MTP_LMHEAD_AUTO") {
+        Ok(v) => v == "1",
+        Err(_) => std::env::var_os("OCAK_MTP_LMHEAD_K").is_none(),
+    }
+}
+
+/// How often the reply's tokens lie outside the draft window. A text in another script or with many rare words is
+/// drafted from the whole vocabulary: a token that is not looked at costs a draft, which is more than the longer look.
+#[derive(Debug, Default)]
+struct WindowMisses {
+    rate: f32,
+}
+
+impl WindowMisses {
+    const KEEP: f32 = 0.95;
+    const TOO_MANY: f32 = 0.12;
+
+    fn note(&mut self, outside: bool) {
+        self.rate = Self::KEEP * self.rate + if outside { 1.0 - Self::KEEP } else { 0.0 };
+    }
+
+    fn too_many(&self) -> bool {
+        self.rate > Self::TOO_MANY
+    }
+}
+
 /// Maps a local argmax index from `[0..p1) + [zh_lo..zh_hi)` back to the global vocabulary token ID.
 fn map_draft_lmhead_idx(local: u32, p1: u32, zh_lo: u32) -> u32 {
     if zh_lo > 0 && local >= p1 {
@@ -736,6 +765,7 @@ pub struct Qwen4VkExec {
     pending_mtp_warm: Vec<(Vec<f32>, u32, usize)>,
     /// Hysteresis counter for runtime MTP lm_head window switching (`OCAK_MTP_LMHEAD_AUTO=1`).
     mtp_zh_hold: u32,
+    mtp_misses: WindowMisses,
     /// Automatically detected contiguous CJK window from the model's tokenizer vocabulary, if any.
     mtp_cjk_win: Option<CjkDraftWindow>,
     /// PLE conv kernel and dilation (1, 1 without PLE).
@@ -1773,7 +1803,8 @@ impl Qwen4VkExec {
             collected: Vec::new(),
             pending_mtp_warm: Vec::new(),
             mtp_zh_hold: 0,
-            mtp_cjk_win: (std::env::var("OCAK_MTP_LMHEAD_AUTO").as_deref() == Ok("1"))
+            mtp_misses: WindowMisses::default(),
+            mtp_cjk_win: (mtp_file.is_some() && draft_window_on())
                 .then(|| g.strings("tokenizer.ggml.tokens").and_then(|t| detect_cjk_draft_window(t)))
                 .flatten(),
             ple_conv: (ple_kern as u32, ple_dil as u32),
@@ -3044,7 +3075,7 @@ impl Qwen4VkExec {
         let base_k =
             (*MTP_HEAD_K.get_or_init(|| std::env::var("OCAK_MTP_LMHEAD_K").ok().and_then(|v| v.parse().ok()).unwrap_or(0))).min(o.m);
         let auto_env = *MTP_AUTO_ENV.get_or_init(|| {
-            if std::env::var("OCAK_MTP_LMHEAD_AUTO").as_deref() != Ok("1") {
+            if !draft_window_on() {
                 return None;
             }
             let dual = std::env::var("OCAK_MTP_LMHEAD_AUTO_MODE").as_deref() != Ok("single");
@@ -3079,11 +3110,17 @@ impl Qwen4VkExec {
                 } else if h.is_some() {
                     self.mtp_zh_hold = self.mtp_zh_hold.saturating_sub(1);
                 }
-                if self.mtp_zh_hold > 0 && zh_hi > zh_lo {
+                // Everything before the Chinese block: 32768 tokens lose drafts to names and rare words (JSON -11 %).
+                let en_m = if base_k > 0 { base_k } else { zh_lo };
+                if h.is_some() {
+                    self.mtp_misses.note(!in_zh && token >= en_m);
+                }
+                if self.mtp_misses.too_many() {
+                    (o.m, 0, 0)
+                } else if self.mtp_zh_hold > 0 && zh_hi > zh_lo {
                     let p1 = if dual { w.p1.min(zh_lo) } else { 0 };
                     (p1, zh_hi - zh_lo, zh_lo)
                 } else {
-                    let en_m = if base_k > 0 { base_k } else { 32768u32.min(o.m) };
                     (en_m, 0, 0)
                 }
             } else {
@@ -5238,6 +5275,7 @@ impl Executor for Qwen4VkExec {
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
         self.pending_mtp_warm.clear();
         self.mtp_zh_hold = 0;
+        self.mtp_misses = WindowMisses::default();
         self.cpu.reset_state();
         self.ctx
             .upload(&self.b.ple_hist, 0, &vec![0u8; self.b.ple_hist.size() as usize])
@@ -5985,6 +6023,23 @@ mod tests {
         assert_eq!(win.zh_lo, 9990);
         assert_eq!(win.zh_hi, 30_000);
         assert_eq!(win.p1, 6116);
+    }
+
+    #[test]
+    fn draft_window_gives_way_to_other_scripts() {
+        let misses = |every: usize, n: usize| {
+            let mut m = WindowMisses::default();
+            (0..n).for_each(|i| m.note(i % every == 0));
+            m.too_many()
+        };
+        // A rare word now and then keeps the window; a text with every third token outside does not, after a few of them.
+        assert!(!misses(20, 400) && !misses(12, 400));
+        assert!(misses(3, 12) && misses(3, 400));
+        // Back to English.
+        let mut m = WindowMisses::default();
+        (0..100).for_each(|_| m.note(true));
+        (0..60).for_each(|_| m.note(false));
+        assert!(!m.too_many());
     }
 
     #[test]
