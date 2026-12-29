@@ -202,7 +202,7 @@ impl<'a> Recorder<'a> {
         if !Self::moe_dedup_enabled() || per_slot {
             return false;
         }
-        if !qmv_int8_enabled() || !(2..=8).contains(&bt) || n_run == 0 || n_run > id_stride || bt * n_run > 32 {
+        if !qmv_int8_enabled() || !(2..=8).contains(&bt) || n_run == 0 || n_run > id_stride || bt * n_run > 64 {
             return false;
         }
         let (qi, gx_qi) = match ty {
