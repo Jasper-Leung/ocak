@@ -70,6 +70,8 @@ fn chat_content(content: Option<&Value>) -> Option<Value> {
 #[derive(Default)]
 struct Messages {
     list: Vec<Value>,
+    /// Reasoning items that wait for the answer they belong to.
+    thought: Vec<String>,
 }
 
 impl Messages {
@@ -78,10 +80,18 @@ impl Messages {
         if self.list.last().is_none_or(|m| m["role"] != "assistant") {
             self.list.push(json!({ "role": "assistant", "content": "" }));
         }
-        self.list.last_mut().expect("just pushed")
+        let m = self.list.last_mut().expect("just pushed");
+        if !self.thought.is_empty() {
+            let before = m.get("reasoning_content").and_then(Value::as_str).map(str::to_string);
+            let all: Vec<String> = before.into_iter().chain(std::mem::take(&mut self.thought)).collect();
+            m["reasoning_content"] = json!(all.join("\n\n"));
+        }
+        m
     }
 
     fn push(&mut self, m: Value) {
+        // Reasoning without an answer (a reply that was cut off) does not belong to the next one.
+        self.thought.clear();
         self.list.push(m);
     }
 
@@ -107,6 +117,11 @@ impl Messages {
 
     fn item(&mut self, it: &Value) -> Result<(), String> {
         match str_at(it, "type") {
+            "reasoning" => {
+                let full = part_texts(it.get("content"));
+                let parts = if full.is_empty() { part_texts(it.get("summary")) } else { full };
+                self.thought.extend(parts.into_iter().map(str::to_string));
+            }
             "" | "message" => {
                 let content = chat_content(it.get("content")).ok_or("a message's content must be text or a list of parts")?;
                 match str_at(it, "role") {
@@ -162,17 +177,22 @@ fn to_chat(b: &Value) -> Result<Value, String> {
     if let Some(n) = given(b, "max_output_tokens") {
         c["max_completion_tokens"] = n.clone();
     }
+    if let Some(e) = b.get("reasoning").and_then(|r| given(r, "effort")) {
+        c["reasoning_effort"] = e.clone();
+    }
     Ok(c)
 }
 
 #[derive(PartialEq, Clone, Copy)]
 enum Kind {
+    Reasoning,
     Message,
 }
 
 impl Kind {
     fn id_prefix(self) -> &'static str {
         match self {
+            Kind::Reasoning => "rs",
             Kind::Message => "msg",
         }
     }
@@ -180,18 +200,21 @@ impl Kind {
     /// The names of the part events, of the text events and of the part's index.
     fn names(self) -> (&'static str, &'static str, &'static str) {
         match self {
+            Kind::Reasoning => ("reasoning_summary_part", "reasoning_summary_text", "summary_index"),
             Kind::Message => ("content_part", "output_text", "content_index"),
         }
     }
 
     fn part(self, text: &str) -> Value {
         match self {
+            Kind::Reasoning => json!({ "type": "summary_text", "text": text }),
             Kind::Message => json!({ "type": "output_text", "text": text, "annotations": [], "logprobs": [] }),
         }
     }
 
     fn item(self, id: &str, status: &str, parts: Vec<Value>) -> Value {
         match self {
+            Kind::Reasoning => json!({ "type": "reasoning", "id": id, "status": status, "summary": parts }),
             Kind::Message => json!({ "type": "message", "id": id, "status": status, "role": "assistant", "content": parts }),
         }
     }
@@ -354,6 +377,7 @@ impl Writer {
 /// A whole chat completion as a response object.
 fn whole_response(mut w: Writer, chat: &Value) -> Value {
     let choice = &chat["choices"][0];
+    w.write(Kind::Reasoning, str_at(&choice["message"], "reasoning_content"));
     w.write(Kind::Message, str_at(&choice["message"], "content"));
     w.finish(str_at(choice, "finish_reason"), &chat["usage"])
 }
@@ -411,6 +435,7 @@ where
             if let Some(f) = choice["finish_reason"].as_str() {
                 finish = Some(f.to_string());
             }
+            w.write(Kind::Reasoning, str_at(&choice["delta"], "reasoning_content"));
             w.write(Kind::Message, str_at(&choice["delta"], "content"));
         }
         if !send(&mut w, &tx).await {
@@ -467,27 +492,40 @@ mod tests {
     fn a_text_input_becomes_a_chat_request() {
         let c = to_chat(&json!({
             "model": "m", "instructions": "Be brief.", "input": "Hi", "max_output_tokens": 50,
-            "stream": true, "previous_response_id": null, "text": { "format": null }
+            "reasoning": { "effort": "medium" }, "stream": true, "previous_response_id": null, "text": { "format": null }
         }))
         .unwrap();
         assert_eq!(
             c,
             json!({
                 "model": "m", "stream": true, "stream_options": { "include_usage": true }, "max_completion_tokens": 50,
+                "reasoning_effort": "medium",
                 "messages": [{ "role": "system", "content": "Be brief." }, { "role": "user", "content": "Hi" }]
             })
         );
     }
 
     #[test]
-    fn an_answer_in_two_items_is_one_message() {
+    fn one_answer_with_reasoning_and_text_is_one_message() {
         let m = messages(json!({ "input": [
             { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Weather?" }] },
-            { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Rain. " }] },
-            { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Take a coat." }] }
+            { "type": "reasoning", "id": "rs_1", "summary": [{ "type": "summary_text", "text": "Need a tool." }] },
+            { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Checking." }] }
         ] }));
         assert_eq!(m.len(), 2);
-        assert_eq!(m[1]["content"], "Rain. Take a coat.");
+        assert_eq!(m[1]["content"], "Checking.");
+        assert_eq!(m[1]["reasoning_content"], "Need a tool.");
+    }
+
+    #[test]
+    fn reasoning_of_a_cut_off_reply_does_not_move_to_the_next_answer() {
+        let m = messages(json!({ "input": [
+            { "role": "user", "content": "A" },
+            { "type": "reasoning", "summary": [{ "type": "summary_text", "text": "about A" }] },
+            { "role": "user", "content": "B" },
+            { "role": "assistant", "content": "b" }
+        ] }));
+        assert_eq!(m[2], json!({ "role": "assistant", "content": "b" }));
     }
 
     #[test]
@@ -539,7 +577,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_chat_stream_becomes_events_in_order() {
-        let mut stream = delta(json!({ "content": "При" }));
+        let mut stream = delta(json!({ "reasoning_content": "hm" }));
+        stream.extend(delta(json!({ "content": "При" })));
         stream.extend(delta(json!({ "content": "віт" })));
         stream.extend(sse(json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] })));
         stream.extend(sse(json!({ "choices": [], "usage": {
@@ -554,6 +593,12 @@ mod tests {
                 "created",
                 "in_progress",
                 "output_item.added",
+                "reasoning_summary_part.added",
+                "reasoning_summary_text.delta",
+                "reasoning_summary_text.done",
+                "reasoning_summary_part.done",
+                "output_item.done",
+                "output_item.added",
                 "content_part.added",
                 "output_text.delta",
                 "output_text.delta",
@@ -567,7 +612,8 @@ mod tests {
         let r = &events.last().unwrap()["response"];
         assert_eq!(r["status"], "completed");
         assert_eq!(r["tools"][0]["name"], "f");
-        assert_eq!(r["output"][0]["content"][0]["text"], "Привіт");
+        assert_eq!(r["output"][0]["summary"][0]["text"], "hm");
+        assert_eq!(r["output"][1]["content"][0]["text"], "Привіт");
         assert_eq!(r["usage"]["input_tokens_details"]["cached_tokens"], 4);
         assert_eq!(r["usage"]["total_tokens"], 16);
     }
@@ -601,18 +647,19 @@ mod tests {
     fn a_whole_reply_becomes_a_response() {
         let chat = |finish: &str| {
             json!({
-                "choices": [{ "message": { "role": "assistant", "content": "Hi!"}, "finish_reason": finish }],
+                "choices": [{ "message": { "role": "assistant", "content": "Hi!", "reasoning_content": "hm" }, "finish_reason": finish }],
                 "usage": { "prompt_tokens": 10, "completion_tokens": 6 }
             })
         };
         let r = whole_response(writer(), &chat("stop"));
         assert_eq!(r["object"], "response");
         assert_eq!(r["status"], "completed");
-        assert_eq!(r["output"][0]["content"][0]["text"], "Hi!");
+        assert_eq!(r["output"][0]["type"], "reasoning");
+        assert_eq!(r["output"][1]["content"][0]["text"], "Hi!");
         assert_eq!(r["usage"]["output_tokens"], 6);
         let r = whole_response(writer(), &chat("length"));
         assert_eq!(r["status"], "incomplete");
-        assert_eq!(r["output"][0]["status"], "incomplete");
+        assert_eq!(r["output"][1]["status"], "incomplete");
         assert_eq!(r["incomplete_details"]["reason"], "max_output_tokens");
     }
 }
