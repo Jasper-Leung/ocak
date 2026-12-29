@@ -1245,7 +1245,7 @@ fn corrupt(rng: &mut Rng) -> Vec<u8> {
         }
     }
     if rng.below(2) == 0 {
-        const ARCHS: [&str; 32] = [
+        const ARCHS: [&str; 35] = [
             "qwen2",
             "qwen3",
             "gemma2",
@@ -1278,6 +1278,9 @@ fn corrupt(rng: &mut Rng) -> Vec<u8> {
             "granite",
             "granitemoe",
             "granitehybrid",
+            "hunyuan-dense",
+            "hy_v3",
+            "bailingmoe3",
         ];
         m = m.arch(ARCHS[rng.below(ARCHS.len())]);
     }
@@ -1412,6 +1415,73 @@ fn tiny_encoder(rotary: bool, unigram: bool, head: bool) -> Model {
     m
 }
 
+/// A tiny EmbeddingGemma, or the second one: per-layer inputs, and other sizes for the layers without a window.
+fn tiny_gemma_encoder(second: bool) -> Model {
+    let arch = if second { "gemma-embedding2" } else { "gemma-embedding" };
+    let mut m = Model::tiny()
+        .arch(arch)
+        .set("tokenizer.ggml.add_eos_token", Kv::Bool(true))
+        .set(&format!("{arch}.attention.sliding_window"), Kv::U32(8))
+        .set(&format!("{arch}.attention.key_length"), Kv::U32(16))
+        .set(&format!("{arch}.attention.head_count"), Kv::U32(4))
+        .set(&format!("{arch}.attention.head_count_kv"), Kv::Ints(vec![2, 1]))
+        .set(&format!("{arch}.feed_forward_length"), Kv::U32(64))
+        .set(&format!("{arch}.block_count"), Kv::U32(2));
+    if second {
+        m = m
+            .set(&format!("{arch}.attention.key_length_swa"), Kv::U32(8))
+            .set(&format!("{arch}.attention.sliding_window_pattern"), Kv::Ints(vec![1, 0]))
+            .set(&format!("{arch}.embedding_length_per_layer_input"), Kv::U32(24));
+    }
+    m.tensors.clear();
+    let mut rng = Rng(12);
+    let mut t = |name: String, ne: &[u64]| {
+        let n: u64 = ne.iter().product();
+        m.tensors.push(Tensor {
+            name: format!("{name}.weight"),
+            ne: ne.to_vec(),
+            data: (0..n).map(|_| (rng.below(2001) as f32 - 1000.0) / 5000.0).collect(),
+        });
+    };
+    t("token_embd".into(), &[N_EMBD, N_VOCAB]);
+    t("output_norm".into(), &[N_EMBD]);
+    if second {
+        t("output".into(), &[N_EMBD, 40]);
+        t("per_layer_model_proj".into(), &[N_EMBD, 48]);
+        t("per_layer_proj_norm".into(), &[24]);
+    } else {
+        t("dense_2".into(), &[N_EMBD, 96]);
+        t("dense_3".into(), &[96, 40]);
+    }
+    for i in 0..2 {
+        let hd = if second && i == 0 { 8 } else { 16 };
+        let kv = if i == 0 { 2 } else { 1 };
+        for (n, ne) in [
+            ("attn_q", [N_EMBD, 4 * hd]),
+            ("attn_k", [N_EMBD, kv * hd]),
+            ("attn_v", [N_EMBD, kv * hd]),
+            ("attn_output", [4 * hd, N_EMBD]),
+            ("ffn_up", [N_EMBD, 64]),
+            ("ffn_gate", [N_EMBD, 64]),
+            ("ffn_down", [64, N_EMBD]),
+        ] {
+            t(format!("blk.{i}.{n}"), &ne);
+        }
+        for n in ["attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"] {
+            t(format!("blk.{i}.{n}"), &[N_EMBD]);
+        }
+        t(format!("blk.{i}.attn_q_norm"), &[hd]);
+        t(format!("blk.{i}.attn_k_norm"), &[hd]);
+        if second {
+            t(format!("blk.{i}.inp_gate"), &[N_EMBD, 24]);
+            t(format!("blk.{i}.proj"), &[24, N_EMBD]);
+            t(format!("blk.{i}.post_norm"), &[N_EMBD]);
+            t(format!("blk.{i}.layer_output_scale"), &[1]);
+        }
+    }
+    m
+}
+
 /// The numbers a text encoder gives for a few texts.
 fn encode(bytes: &[u8]) -> Result<Vec<f32>, String> {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1438,6 +1508,11 @@ fn text_encoders_run() {
         let m = tiny_encoder(rotary, unigram, head);
         let v = encode(&m.bytes()).unwrap();
         assert_eq!(v.len(), if head { 3 } else { 3 * N_EMBD as usize });
+        assert!(v.iter().all(|v| v.is_finite()) && v.iter().any(|v| *v != 0.0));
+    }
+    for second in [false, true] {
+        let v = encode(&tiny_gemma_encoder(second).bytes()).unwrap();
+        assert_eq!(v.len(), 3 * 40);
         assert!(v.iter().all(|v| v.is_finite()) && v.iter().any(|v| *v != 0.0));
     }
 }
@@ -1485,11 +1560,47 @@ fn token_ids_are_embedded_like_their_text() {
     std::fs::remove_file(&p).ok();
 }
 
+/// Gemma's tokens for runs of spaces and newlines count in every text, control tokens only where the template puts them.
+#[test]
+fn white_space_tokens_match_in_literal_text() {
+    let m = Model::tiny();
+    let mut toks = m.tokens();
+    (toks[50], toks[51], toks[52]) = ("   ".into(), "\n\n".into(), "<turn>".into());
+    let types = (0..toks.len()).map(|i| {
+        if i == 50 || i == 51 {
+            4
+        } else {
+            1 + 2 * i32::from(i < 3 || i == 52)
+        }
+    });
+    let m = m
+        .set("tokenizer.ggml.token_type", Kv::Ints(types.collect()))
+        .set("tokenizer.ggml.tokens", Kv::Strs(toks));
+    let p = std::env::temp_dir().join(format!("ocak-blank-tokens-{}.gguf", std::process::id()));
+    std::fs::write(&p, m.bytes()).unwrap();
+    let tok = ocak_tok::Tokenizer::from_gguf(&ocak_gguf::GgufFile::open(&p).unwrap()).unwrap();
+    std::fs::remove_file(&p).ok();
+    let count = |ids: &[u32], id: u32| ids.iter().filter(|i| **i == id).count();
+    let text = "a   b\n\n<turn>";
+    // As the server marks message text (`LITERAL_OPEN`, `LITERAL_CLOSE`).
+    let fenced = format!("\u{E000}{text}\u{E001}");
+    for (ids, turns) in [
+        (tok.encode(text, false, true), 1),
+        (tok.encode(text, false, false), 0),
+        (tok.encode(&fenced, false, true), 0),
+    ] {
+        assert_eq!([50, 51, 52].map(|i| count(&ids, i)), [1, 1, turns], "{ids:?}");
+    }
+}
+
 #[test]
 fn damaged_text_encoders_do_not_crash() {
     let mut rng = Rng(23);
-    for i in 0..400 {
-        let mut m = tiny_encoder(i % 3 == 0, i % 2 == 0, i % 4 == 1);
+    for i in 0..700 {
+        let mut m = match i % 5 {
+            1 | 3 => tiny_gemma_encoder(i % 5 == 1),
+            _ => tiny_encoder(i % 3 == 0, i % 2 == 0, i % 4 == 1),
+        };
         for _ in 0..1 + rng.below(2) {
             const EDGE: [u64; 9] = [0, 1, 3, 31, 33, 4096, 1 << 24, i32::MAX as u64, u32::MAX as u64];
             let e = EDGE[rng.below(EDGE.len())];
@@ -1509,7 +1620,7 @@ fn damaged_text_encoders_do_not_crash() {
             }
         }
         let mut b = m.bytes();
-        if i % 5 == 0 {
+        if i % 7 == 0 {
             let at = rng.below(b.len());
             b[at] ^= 1 << rng.below(8);
         }

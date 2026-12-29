@@ -37,7 +37,7 @@ flowchart TD
 
 | Executor | Models | Backend |
 | :--- | :--- | :--- |
-| `VkExec` | `llama`, `phi3`, `granite`, `granitemoe`, `olmo2`, `gemma2`, `gemma3`, `gemma4`, `diffusion-gemma`, `lfm2moe`, `spark2_5`, `qwen2`, `qwen3`, `qwen3moe`, `mellum`, `smollm3`, `qwen3vl`, `qwen35`, `qwen35moe`, `glm4`, `glm4moe`, `mistral3`, `dream`, `minicpm5_moe`, `bienenelfe1`, `muse-glimmer`, `nanbeige`, `gpt-oss`, `lfm2`, `lfm3`, `flint`, `aion`, `sensenova_loop` | Vulkan |
+| `VkExec` | `llama`, `phi3`, `granite`, `granitemoe`, `olmo2`, `gemma2`, `gemma3`, `gemma4`, `diffusion-gemma`, `lfm2moe`, `spark2_5`, `qwen2`, `qwen3`, `qwen3moe`, `mellum`, `hunyuan-dense`, `hy_v3`, `smollm3`, `qwen3vl`, `qwen35`, `qwen35moe`, `glm4`, `glm4moe`, `mistral3`, `dream`, `minicpm5_moe`, `bienenelfe1`, `muse-glimmer`, `nanbeige`, `gpt-oss`, `lfm2`, `lfm3`, `flint`, `aion`, `sensenova_loop` | Vulkan |
 | `Qwen4VkExec` | `qwen4exp` | Vulkan (dense layers and routed experts on the GPU; experts split between VRAM and host-visible memory) |
 | `Qwen4HipExec` | `qwen4exp` | HIP (initial native ROCm executor) |
 | `Qwen4Exec` | `qwen4exp` | CPU (reference, also the fallback for layers whose experts fit nowhere) |
@@ -45,7 +45,7 @@ flowchart TD
 | `NemoChonkVkExec`, `NemoChonkCpuExec` | `nemochonk` | Vulkan (3-tier VRAM + GTT + parallel CPU-mmap experts) / CPU reference |
 | `Dory2VkExec`, `Dory2CpuExec` | `dory2` | Vulkan / CPU reference |
 | `ZayaVkExec`, `ZayaCpuExec` | `zaya1` | Vulkan / CPU reference |
-| `DeltaMlaVkExec`, `DeltaMlaCpuExec` | `gigachat4`, `raon1` | Vulkan (experts in VRAM, host memory or the file) / CPU reference |
+| `DeltaMlaVkExec`, `DeltaMlaCpuExec` | `gigachat4`, `raon1`, `bailingmoe3` | Vulkan (experts in VRAM, host memory or the file) / CPU reference |
 | `XingExec` | `xing4_0`, `deepseek2` | Vulkan (+ CPU for offloaded experts) |
 | `InklingExec` | `inkling2_loop`, also with the packed weights of Neutrino-2 (`neutrino/`) | Vulkan (+ host memory for experts that do not fit VRAM) |
 | `HipExec`, `XingHipExec`, `InklingHipExec` | dense / hybrid / MoE architectures with HIP support | HIP |
@@ -103,11 +103,11 @@ prefills the rest. Unused pages are evicted least-recently-used. Models with rec
 engine snapshots it (host memory, LRU, `OCAK_REC_SNAP_MB` budget) at page-aligned positions, every
 `OCAK_REC_SNAP_EVERY` tokens plus one just before the end of the prompt, and a later prompt resumes
 from the longest snapshot still covered by KV pages. A resumed run finishes the prompt in a smaller batch than a full prefill would, so floating-point rounding can differ slightly and a near-tie greedy token may differ between the two. Executors with their own position-indexed KV keep
-one state per request instead, for the next chat turn to resume from: Qwen4, Nemotron-H, Dory, ZAYA1, GigaChat 4 and Raon-1 take it at the start of the
+one state per request instead, for the next chat turn to resume from: Qwen4, Nemotron-H, Dory, ZAYA1, GigaChat 4, Raon-1 and Ling 3.0 take it at the start of the
 prompt's final turn (`<|im_start|>`, or after GigaChat's last `<|message_sep|>`) (the next turn re-renders the generation header) once the text before it reaches
 `OCAK_LINEAR_SNAP_MIN` tokens, Inkling and NemoChonk at the end of
 the prompt (`[/INST]` prompts are a prefix of the next turn's). Xing's per-position KV resumes any common prefix of the
-previous sequence. Inkling does the same for chats about pictures. Qwen4, Nemotron-H, NemoChonk, Dory, ZAYA1, GigaChat 4 and Raon-1 also park up to `OCAK_PARK_SEQS` earlier sequences in host memory (their whole caches and
+previous sequence. Inkling does the same for chats about pictures. Qwen4, Nemotron-H, NemoChonk, Dory, ZAYA1, GigaChat 4, Raon-1 and Ling 3.0 also park up to `OCAK_PARK_SEQS` earlier sequences in host memory (their whole caches and
 state, with their resume points): a request that cannot continue the live sequence parks it first, and one that extends
 a parked sequence copies it back, so an agent's side requests or a switch between chats do not cost a full prefill.
 
@@ -158,7 +158,7 @@ another sequence state, the request waits for a running one to finish. Qwen4 (`q
 same way, but its KV and sparse-indexer caches are per-layer contiguous buffers rather than engine pages, so each
 sequence owns a whole cache set (KV, indexer keys, DeltaNet states, PLE history, token history) that grows on its own
 from 2k tokens; loading and saving a slot swaps buffer handles instead of copying. Nemotron-H, NemoChonk, Dory, ZAYA1,
-GigaChat 4, Raon-1, Inkling-2-Mini and Neutrino-2 batch on Vulkan too (`seq_store.rs`: per-sequence buffers, also swapped by handle).
+GigaChat 4, Raon-1, Ling 3.0, Inkling-2-Mini and Neutrino-2 batch on Vulkan too (`seq_store.rs`: per-sequence buffers, also swapped by handle).
 With experts in host memory Inkling steps its sequences one after another, each through the VRAM expert caches.
 Xing and `deepseek2` process one request at a time.
 

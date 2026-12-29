@@ -7,6 +7,8 @@
 //! - Raon-1 mini (`raon1`): delta layers with a decay per key dimension and a write gate besides the erase gate, MLA
 //!   without positions, SiTU, four residual streams mixed by routers (`Streams`). The `ffn_effort_steer` vectors of its
 //!   reasoning-effort levels are not applied, which is the level "max".
+//! - Ling 3.0 (`bailingmoe3`): Raon's delta layers without the write gate and with full-rank decay, MLA with RoPE and one
+//!   gate per head, experts chosen from the best groups, plain residuals and SwiGLU.
 //!
 //! A layer is one mixer and one dense or routed FFN. Position-indexed state is only the MLA latent (512 + 64 values).
 
@@ -23,7 +25,7 @@ use crate::xing_exec::{yarn_consts, YarnConsts};
 pub(crate) const GATE_RANK: usize = 16;
 
 pub fn is_delta_mla(arch: &str) -> bool {
-    matches!(arch, "gigachat4" | "raon1")
+    matches!(arch, "gigachat4" | "raon1" | "bailingmoe3")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,11 +59,13 @@ impl Act {
     }
 }
 
-/// Raon's delta layers.
+/// Raon's and Ling's delta layers.
 #[derive(Clone, Copy, Debug)]
 pub struct VectorDecay {
-    /// Rank of the decay projection.
-    pub rank: usize,
+    /// Rank of the decay projection (None: one full matrix).
+    pub rank: Option<usize>,
+    /// The sign of the learned slopes in the file.
+    pub a_sign: f32,
     pub lower: f32,
 }
 
@@ -85,6 +89,8 @@ pub struct DeltaMlaCfg {
     /// Factor on the delta layers' normed output.
     pub delta_scale: f32,
 
+    /// One gate value per MLA head instead of one per value.
+    pub head_gate: bool,
     pub n_head: usize,
     pub q_rank: usize,
     pub latent: usize,
@@ -109,6 +115,8 @@ pub struct DeltaMlaCfg {
     pub n_ff_shexp: usize,
     pub n_expert: usize,
     pub n_used: usize,
+    /// Equal groups of experts, and how many of them a token may use.
+    pub groups: Option<(usize, usize)>,
     pub exp_scale: f32,
     pub act: Act,
     /// Soft cap of the logits (0: none).
@@ -122,11 +130,11 @@ fn bad(why: impl std::fmt::Display) -> EngineError {
 impl DeltaMlaCfg {
     pub fn from_gguf(g: &GgufFile) -> Result<Self, EngineError> {
         let arch = g.architecture().unwrap_or("").to_string();
-        let raon = match arch.as_str() {
-            "gigachat4" => false,
-            "raon1" => true,
-            a => return Err(bad(format!("expected gigachat4 or raon1, got {a}"))),
-        };
+        let (raon, ling) = (arch == "raon1", arch == "bailingmoe3");
+        if !is_delta_mla(&arch) {
+            return Err(bad(format!("expected gigachat4, raon1 or bailingmoe3, got {arch}")));
+        }
+        let by_key = raon || ling;
         let req = |k: &str| {
             g.arch_u64(k)
                 .map(|v| v as usize)
@@ -138,11 +146,11 @@ impl DeltaMlaCfg {
         let kinds = g
             .ints(&format!(
                 "{arch}.attention.{}",
-                if raon { "head_count_kv" } else { "recurrent_layers" }
+                if by_key { "head_count_kv" } else { "recurrent_layers" }
             ))
             .filter(|v| v.len() >= n_layer)
             .ok_or_else(|| bad(format!("{arch}: no layer kinds")))?;
-        let delta: Vec<bool> = kinds[..n_layer].iter().map(|&k| (k == 0) == raon).collect();
+        let delta: Vec<bool> = kinds[..n_layer].iter().map(|&k| (k == 0) == by_key).collect();
         let embd = g
             .tensor("token_embd.weight")
             .ok_or_else(|| bad(format!("{arch}: missing token_embd.weight")))?;
@@ -150,7 +158,7 @@ impl DeltaMlaCfg {
         let (q_rank, latent) = (req("attention.q_lora_rank")?, req("attention.kv_lora_rank")?);
         let (n_rot, key_dim) = (req("rope.dimension_count")?, req("attention.key_length_mla")?);
         let eps = real("attention.layer_norm_rms_epsilon", 1e-6);
-        let (hv, hk, d_state, d_inner) = if raon {
+        let (hv, hk, d_state, d_inner) = if by_key {
             let d = req("kda.head_dim")?;
             (n_head, n_head, d, d * n_head)
         } else {
@@ -177,7 +185,7 @@ impl DeltaMlaCfg {
             let all: Vec<f64> = [limits("swiglu_clamp_exp"), limits("swiglu_clamp_shexp")].concat();
             let first = all.first().copied().unwrap_or(0.0);
             if all.iter().any(|v| *v != first) {
-                return Err(bad("gigachat4: layers with different SwiGLU limits"));
+                return Err(bad(format!("{arch}: layers with different SwiGLU limits")));
             }
             Act::Clamped(if first > 0.0 { first as f32 } else { f32::MAX })
         };
@@ -192,17 +200,19 @@ impl DeltaMlaCfg {
             d_state,
             v_dim: d_inner / hv.max(1),
             d_conv: req("ssm.conv_kernel")?,
-            vector_decay: if raon {
+            vector_decay: if by_key {
                 Some(VectorDecay {
-                    rank: req("ssm.time_step_rank")?,
+                    rank: raon.then(|| req("ssm.time_step_rank")).transpose()?,
+                    a_sign: if ling { -1.0 } else { 1.0 },
                     lower: g
                         .arch_f64("kda.gate_lower_bound")
-                        .ok_or_else(|| bad("raon1: missing kda.gate_lower_bound"))? as f32,
+                        .ok_or_else(|| bad(format!("{arch}: missing kda.gate_lower_bound")))? as f32,
                 })
             } else {
                 None
             },
-            delta_scale: if raon { 1.0 } else { 2.0 },
+            delta_scale: if by_key { 1.0 } else { 2.0 },
+            head_gate: ling,
             n_head,
             q_rank,
             latent,
@@ -210,7 +220,7 @@ impl DeltaMlaCfg {
             key_dim,
             value_dim: req("attention.value_length_mla")?,
             latent_eps: real("attention.latent_norm_rms_epsilon", eps as f64),
-            latent_scale: if raon { (1.0, 1.0) } else { (up(q_rank), up(latent)) },
+            latent_scale: if by_key { (1.0, 1.0) } else { (up(q_rank), up(latent)) },
             rope_base,
             rope_factor,
             yarn: if raon {
@@ -231,7 +241,7 @@ impl DeltaMlaCfg {
                     (real("rope.scaling.yarn_beta_fast", 32.0), real("rope.scaling.yarn_beta_slow", 1.0)),
                 )
             },
-            gated_norms: !raon,
+            gated_norms: !by_key,
             streams: raon.then(|| (real("hyper_connection.epsilon", 1e-5), real("hyper_connection.magnitude", 2.0))),
             n_dense: req("leading_dense_block_count")?,
             n_ff: req("feed_forward_length")?,
@@ -239,6 +249,10 @@ impl DeltaMlaCfg {
             n_ff_shexp: n_ff_exp * g.arch_u64("expert_shared_count").unwrap_or(0) as usize,
             n_expert: req("expert_count")?,
             n_used: req("expert_used_count")?,
+            groups: match g.arch_u64("expert_group_count") {
+                Some(n) if n > 1 => Some((n as usize, req("expert_group_used_count")?)),
+                _ => None,
+            },
             exp_scale: real("expert_weights_scale", 1.0),
             act,
             logit_cap: real("final_logit_softcapping", 0.0),
@@ -263,7 +277,7 @@ impl DeltaMlaCfg {
             c.n_expert,
             c.n_used,
         ];
-        let rank = c.vector_decay.map_or(1, |v| v.rank);
+        let rank = c.vector_decay.and_then(|v| v.rank).unwrap_or(1);
         if sizes.iter().any(|&n| n == 0 || n > 1 << 20)
             || c.delta.is_empty()
             || !c.hv.is_multiple_of(c.hk)
@@ -275,6 +289,9 @@ impl DeltaMlaCfg {
             || c.n_used > c.n_expert
             || !(1..=1 << 16).contains(&rank)
             || c.n_ff_shexp > 1 << 20
+            || c.groups.is_some_and(|(n, used)| {
+                n > 64 || !c.n_expert.is_multiple_of(n) || !(1..=n).contains(&used) || used * (c.n_expert / n) < c.n_used
+            })
         {
             return Err(bad(format!("{}: invalid layer sizes", c.arch)));
         }
@@ -315,7 +332,7 @@ impl DeltaMlaCfg {
 
     /// RoPE factor as the kernels take it: huge without positions.
     pub fn kernel_rope_factor(&self) -> f32 {
-        if self.vector_decay.is_some() {
+        if self.streams.is_some() {
             1e30
         } else {
             self.rope_factor
@@ -379,9 +396,10 @@ impl DeltaMlaCfg {
         let v = |s: &str, n: usize| self.f32s(g, &p(s), n);
         let (kd, vd, d) = (self.kd(), self.vd(), self.d_conv);
         let mixer = if self.delta[il] {
-            let raon = self.vector_decay;
+            let by_key = self.vector_decay;
+            let raon = by_key.filter(|v| v.rank.is_some());
             Mixer::Delta(Box::new(Delta {
-                qkv: if raon.is_some() {
+                qkv: if by_key.is_some() {
                     vec![
                         m("attn_q.weight", ne, kd)?,
                         m("attn_k.weight", ne, kd)?,
@@ -390,7 +408,7 @@ impl DeltaMlaCfg {
                 } else {
                     vec![m("attn_qkv.weight", ne, 2 * kd + vd)?]
                 },
-                conv: if raon.is_some() {
+                conv: if by_key.is_some() {
                     [
                         v("ssm_conv1d_q.weight", d * kd)?,
                         v("ssm_conv1d_k.weight", d * kd)?,
@@ -400,17 +418,29 @@ impl DeltaMlaCfg {
                 } else {
                     v("ssm_conv1d.weight", d * (2 * kd + vd))?
                 },
-                alpha: match raon {
-                    Some(r) => vec![m("ssm_f_a.weight", ne, r.rank)?, m("ssm_f_b.weight", r.rank, kd)?],
+                alpha: match by_key.map(|v| v.rank) {
+                    Some(Some(r)) => vec![m("ssm_f_a.weight", ne, r)?, m("ssm_f_b.weight", r, kd)?],
+                    Some(None) => vec![m("ssm_f_a.weight", ne, kd)?],
                     None => vec![m("ssm_alpha.weight", ne, self.hv)?],
                 },
                 rda: raon.map(|_| m("ssm_rda.weight", ne, self.hv)).transpose()?,
                 beta: m("ssm_beta.weight", ne, self.hv)?,
-                a: v("ssm_a", self.hv)?,
-                dt: v("ssm_dt.bias", if raon.is_some() { kd } else { self.hv })?,
-                gate: m(if raon.is_some() { "ssm_g.weight" } else { "attn_gate.weight" }, ne, vd)?,
+                a: {
+                    let sign = by_key.map_or(1.0, |v| v.a_sign);
+                    v("ssm_a", self.hv)?.into_iter().map(|a| a * sign).collect()
+                },
+                dt: v("ssm_dt.bias", if by_key.is_some() { kd } else { self.hv })?,
+                gate: m(
+                    match (by_key, raon) {
+                        (None, _) => "attn_gate.weight",
+                        (_, Some(_)) => "ssm_g.weight",
+                        _ => "ssm_g_a.weight",
+                    },
+                    ne,
+                    vd,
+                )?,
                 norm: v("ssm_norm.weight", self.v_dim)?,
-                out: m(if raon.is_some() { "attn_output.weight" } else { "ssm_out.weight" }, vd, ne)?,
+                out: m(if by_key.is_some() { "attn_output.weight" } else { "ssm_out.weight" }, vd, ne)?,
             }))
         } else {
             let od = self.n_head * self.value_dim;
@@ -422,7 +452,7 @@ impl DeltaMlaCfg {
                 kv_norm: self.norm(g, &p("attn_kv_a_norm"), self.latent)?,
                 k_b: self.mats(g, &p("attn_k_b.weight"), self.nope(), self.latent, self.n_head)?,
                 v_b: self.mats(g, &p("attn_v_b.weight"), self.latent, self.value_dim, self.n_head)?,
-                gate: m("attn_gate.weight", ne, od)?,
+                gate: m("attn_gate.weight", ne, if self.head_gate { self.n_head } else { od })?,
                 out: m("attn_output.weight", od, ne)?,
             }))
         };
@@ -813,7 +843,11 @@ impl DeltaMlaCfg {
                 }
                 gemv::gemm_serial(l.v_b.ty, &vb[h * vs..(h + 1) * vs], &v, y, lat, vd, 1);
             });
-        y.iter_mut().zip(mv(g, &l.gate, x)).for_each(|(y, z)| *y *= sigmoid(z));
+        let gate = mv(g, &l.gate, x);
+        let per_gate = y.len() / gate.len();
+        for (y, z) in y.chunks_mut(per_gate).zip(&gate) {
+            y.iter_mut().for_each(|y| *y *= sigmoid(*z));
+        }
         mv(g, &l.out, &y)
     }
 
@@ -822,6 +856,22 @@ impl DeltaMlaCfg {
         let p: Vec<f32> = logits.iter().map(|l| sigmoid(*l)).collect();
         let mut ids: Vec<u32> = (0..p.len() as u32).collect();
         let key = |i: u32| p[i as usize] + bias[i as usize];
+        if let Some((n, used)) = self.groups {
+            // A group counts as much as its two best experts together.
+            let per = p.len() / n;
+            let mut scores: Vec<(usize, f32)> = ids
+                .chunks(per)
+                .map(|g| {
+                    let mut k: Vec<f32> = g.iter().map(|&i| key(i)).collect();
+                    k.sort_by(|a, b| b.total_cmp(a));
+                    k.iter().take(2).sum()
+                })
+                .enumerate()
+                .collect();
+            scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+            scores.truncate(used);
+            ids.retain(|&i| scores.iter().any(|s| s.0 == i as usize / per));
+        }
         ids.sort_by(|&a, &b| key(b).total_cmp(&key(a)));
         ids.truncate(self.n_used);
         let sum: f32 = ids.iter().map(|&i| p[i as usize]).sum();

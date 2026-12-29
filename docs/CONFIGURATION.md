@@ -269,7 +269,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_NEMOTRON_CACHE_SLOTS=N` | The same models: cached experts per host-resident layer to aim for (default 24). More of them speed up decoding and leave fewer whole layers in VRAM. |
 | `OCAK_NEMOTRON_PREFILL_SPLIT=N`, `OCAK_NEMOTRON_SPLIT=N` | The same models: layers per submission in prefill (default 8), and the layer after which a decode step submits its first part (default 6). |
 
-### Dory, ZAYA1, GigaChat 4, Raon-1, Nemotron-Labs-Diffusion
+### Dory, ZAYA1, GigaChat 4, Raon-1, Ling 3.0, Nemotron-Labs-Diffusion
 
 | Variable | Meaning |
 | :--- | :--- |
@@ -282,17 +282,17 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_SELF_DRAFT_LORA=DIR` | Folder with `adapter_model.safetensors` and `adapter_config.json`, NVIDIA's adapter for the drafting pass. Default: `linear_spec_lora` beside the model, if there. `0`: do not use it. |
 | `OCAK_ZAYA_DRAFT` | ZAYA1.5-8B-Diffusion: `1` lets the model draft for itself with its diffusion heads, from the GGUF or from `draft-heads.safetensors` beside it (`OCAK_ZAYA_HEADS=PATH` for another place; 0.7 GiB of VRAM). Steps are timed, and it goes back to plain decoding while that is faster; `always` drafts regardless. Off by default. |
 | `OCAK_ZAYA_CANVAS=N`, `OCAK_ZAYA_DRAFTS=N` | Mask tokens per drafting pass (1-16, default 12) and tokens drafted from them (1-7, default 5). The model was trained with 16 and 7; on an RX 6700 XT that is 10% slower. |
-| `OCAK_DELTA_MLA_PB=N` | GigaChat 4 and Raon-1 on Vulkan: prefill chunk in tokens (16-2048, default 1024). Smaller chunks leave more VRAM for experts and read prompts more slowly. |
-| `OCAK_DELTA_MLA_CACHE_SLOTS=N` | GigaChat 4 and Raon-1 on Vulkan: cached experts per host-resident layer to aim for (default 48, Raon-1 24; at most 128); whole layers move to host memory to make room. More of them make decoding faster and prompts slower. |
+| `OCAK_DELTA_MLA_PB=N` | GigaChat 4, Raon-1 and Ling 3.0 on Vulkan: prefill chunk in tokens (16-2048, default 1024). Smaller chunks leave more VRAM for experts and read prompts more slowly. |
+| `OCAK_DELTA_MLA_CACHE_SLOTS=N` | GigaChat 4, Raon-1 and Ling 3.0 on Vulkan: cached experts per host-resident layer to aim for (default 48, Raon-1 24; at most 128); whole layers move to host memory to make room. More of them make decoding faster and prompts slower. |
 | `OCAK_DORY_SPLIT=N`, `OCAK_ZAYA_SPLIT=N`, `OCAK_DELTA_MLA_SPLIT=N` | The layer after which a decode step submits its first part, as `OCAK_VK_SPLIT` (default 12, 8 and 4). |
 
 ### Conversations and concurrent requests
 
 | Variable | Meaning |
 | :--- | :--- |
-| `OCAK_NO_LINEAR_SNAP` | Qwen4, Nemotron-H, Dory, ZAYA1, GigaChat 4 and Raon-1: do not snapshot the linear state before the final assistant turn (disables prefix reuse between chat turns). |
-| `OCAK_LINEAR_SNAP_MIN=N` | Qwen4, Nemotron-H, Dory, ZAYA1, GigaChat 4 and Raon-1: shortest prefix (tokens before the final turn) that gets that snapshot (default 256). Taking it splits the prefill, an extra pass over the weights (~0.15-0.2 s on a 12 GB card with host-resident experts) that only a later, longer turn pays back. |
-| `OCAK_PARK_SEQS=N` | Qwen4, Nemotron, NemoChonk, Dory, ZAYA1, GigaChat 4 and Raon-1 (Vulkan): conversations kept in host memory (default 4, `0` off). A request that cannot continue the live sequence (an agent's title or summary call, another chat) first copies it (KV, indexer keys, DeltaNet state; ~90 MiB at 1.1K tokens, ~200 MiB at 7.8K) to host memory, and a later request that extends a parked conversation copies it back instead of evaluating its prompt again: an 8K-token agent conversation with a side request between turns took 0.55 s per turn instead of 7 s, same output. Least recently used ones go first. |
+| `OCAK_NO_LINEAR_SNAP` | Qwen4, Nemotron-H, Dory, ZAYA1, GigaChat 4, Raon-1 and Ling 3.0: do not snapshot the linear state before the final assistant turn (disables prefix reuse between chat turns). |
+| `OCAK_LINEAR_SNAP_MIN=N` | Qwen4, Nemotron-H, Dory, ZAYA1, GigaChat 4, Raon-1 and Ling 3.0: shortest prefix (tokens before the final turn) that gets that snapshot (default 256). Taking it splits the prefill, an extra pass over the weights (~0.15-0.2 s on a 12 GB card with host-resident experts) that only a later, longer turn pays back. |
+| `OCAK_PARK_SEQS=N` | Qwen4, Nemotron, NemoChonk, Dory, ZAYA1, GigaChat 4, Raon-1 and Ling 3.0 (Vulkan): conversations kept in host memory (default 4, `0` off). A request that cannot continue the live sequence (an agent's title or summary call, another chat) first copies it (KV, indexer keys, DeltaNet state; ~90 MiB at 1.1K tokens, ~200 MiB at 7.8K) to host memory, and a later request that extends a parked conversation copies it back instead of evaluating its prompt again: an 8K-token agent conversation with a side request between turns took 0.55 s per turn instead of 7 s, same output. Least recently used ones go first. |
 | `OCAK_PARK_MIN=N` | Shortest sequence worth parking (default 256 tokens, Nemotron 1024). |
 | `OCAK_PARK_RESERVE_MB=N` | RAM that parked conversations leave free (default 2048). With less available, nothing new is parked and each request first drops parked ones, least recently used first. |
 | `OCAK_SLOTS_MTP=0` | Disable native Qwen4 slot drafting and its extra per-slot buffers. Enabled by default with a native head; `OCAK_DISABLE_MTP` also disables it. Only an unconstrained lone text slot drafts. Row batching or interleaved hybrid prefill disables drafting for the remainder of that request. Solo generation is unchanged. |
@@ -307,6 +307,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_MUSE_VISION_HOST` | Where the vision encoder of Muse Glimmer (1.9 GB of weights) and of Inkling-2-Mini / Neutrino-2 (0.6 GB) keeps them: `1` host memory the GPU reads over the bus, `0` VRAM. By default VRAM when it has the weights plus 1 GiB free when the encoder loads (it loads at the first image, after the decoder), else host memory; oversubscribing VRAM makes the submit fail. Host memory costs ~0.4 s per image on PCIe 4.0. |
 | `OCAK_MOE_STAGE_MIN=N` | Vulkan, mixture-of-experts models with experts in host memory: a prompt (or its last chunk) of at least N tokens copies each such layer to VRAM first, a shorter one reads the experts it needs in place. Same output. Default on discrete AMD cards: 96 (GLM) to 256 (NemoChonk, Inkling), 160 for the rest, only for formats that read well in place (Q4_0, Q4_K, Q5_K, Q6_K, IQ4_XS, MXFP4, NVFP4, IQ2_XS); other cards always copy (`0`). Worth trying `160` on NVIDIA and Intel Arc: 40-150-token prompts got up to twice as fast on an RX 6700 XT. |
 | `OCAK_COLD_READ` | Linux: weights that are not in memory yet are read with four parallel 2 MiB reads while they are copied to the GPU; a file larger than 60 % of the free RAM is read past the page cache. `0` goes back to page faults on the mapped file. |
+| `OCAK_VK_AHEAD=0` | Vulkan decode, models of the generic executor: record each one-token step only once its token is known. By default the next step is recorded while the GPU runs the current one, all but the token's embedding (same text, 1-4% faster). |
 | `OCAK_VK_SPLIT` | Vulkan decode (one token per step, every model except Qwen4, which has `OCAK_QWEN4_SPLIT`): submit the command buffer after this layer and keep recording the rest, so the GPU starts while the CPU is still recording. Default 4 for models of at least 8 layers (+4-9% decode on 1.7B-4B dense models, +5% on Gemma 4 E2B / E4B); `0` = one submit at the end. After it, the engine submits again whenever the GPU runs out of work before the recording is done. |
 | `OCAK_VISION_CPU` | Force the CPU vision encoder (diagnostic: much slower than the Vulkan one, which matches it to within about 2%). |
 

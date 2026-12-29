@@ -581,6 +581,7 @@ fn main() {
         ("shortconv_step_snap", "shaders/shortconv_step.comp", &["-DSNAP"]),
         ("ssm_conv_silu_d3", "shaders/ssm_conv_silu.comp", &["-DDCONV3"]),
         ("ssm_conv_silu_sec", "shaders/ssm_conv_silu.comp", &["-DSECTION"]),
+        ("moe_topk_groups", "shaders/moe_topk.comp", &["-DGROUPS"]),
         ("gdp_step_kh", "shaders/gdp_step.comp", &["-DKEY_HEADS"]),
         ("gdp_step_vd", "shaders/gdp_step.comp", &["-DVECTOR_DECAY"]),
     ];

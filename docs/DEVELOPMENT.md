@@ -255,7 +255,9 @@ Decided against, or not possible here, with the reason:
   (llama.cpp also rounds the activations there). WordPiece gives the same tokens as Hugging Face's `tokenizers` on 455 KB
   of docs and random text in many scripts, where llama.cpp differs on some accents; unigram the same as llama.cpp. Pairs of texts are
   joined as in training (second token type, end marks), which llama.cpp leaves out for BERT: ms-marco-MiniLM-L6 gives the
-  scores on its model card (8.604 and -4.310; card 8.607 and -4.320). Not done: a GPU version, `jina-bert-v2`, ModernBERT.
+  scores on its model card (8.604 and -4.310; card 8.607 and -4.320). EmbeddingGemma (`gemma_encoder.rs`) shares all but the
+  layers: cosine 0.9994-0.9999 against llama.cpp 5b90097 on Q8_0 files, up to 1800 tokens. Not done: EmbeddingGemma 2's
+  pictures and audio, a GPU version, `jina-bert-v2`, ModernBERT.
 - **Decision models**: `decision.rs` (questions, prompts, labels, answers) and `NativeEngine::prompt_logits`. Models with
   `attention.causal` = false read the prompt in one batch with `Executor::forward_both_ways`; in LFM3 only the layers without a
   sliding window look ahead. Checked against llama.cpp fd36a77 on 6 requests with 20 questions, up to 3000 tokens each
@@ -324,11 +326,20 @@ Decided against, or not possible here, with the reason:
   them when it drafts, in a KV cache of its own that may start anywhere. It uses the model's token tables: its own copies
   in the file are the same tables in Q8_0. Verified rows go through the MLA layers one by one, because `mla_attn_batch`
   splits the keys by the number of rows, which changes the rounding (greedy text would differ from plain decoding).
+- **Ling 3.0 (`bailingmoe3`)** uses the same executor: Raon's delta layers with a full-rank decay, slopes of the opposite
+  sign in the file and no write gate (zeros on the GPU), one MLA gate per head, and grouped routing (`moe_topk_groups`: the
+  experts of the 4 best of 8 groups, a group scored by its two best). Without the groups the text still looks fine, but the
+  probabilities differ from llama.cpp's. With them the first-token log-probabilities of four prompts are as close to
+  llama.cpp 5b90097 (Vulkan and CPU, Q4_K_M) as those two are to each other.
 - **Flint (`flint`)**, **Aion / Relic-Y2K (`aion`)** and **SenseNova Loop (`sensenova_loop`)**: `ArchSpec` entries on the
   generic executors. Same check: Loop KL 0.009-0.012, Relic 0.0003-0.001. Loop's two residual streams are `two_streams`.
   Flint Q4_K_M: 0.01-0.025 at 300 to 700 tokens, but 0.1-0.7 on windows that hold a few unstable tokens (KL above 1 on
   each of them). Our exact CPU, integer CPU and Vulkan runs disagree with each other by as much on the same tokens, so
   this looks like its router reacting to rounding; it was not confirmed with a higher-precision file (43 GB in Q8_0).
+- **Hy-MT2 (`hunyuan-dense`, `hy_v3`)**: `ArchSpec` entries. The dense models normalize queries and keys after RoPE
+  (`qk_norm_after_rope`); the MoE one has no `leading_dense_block_count` in its file (taken from the first layer with a
+  router) and calls the router bias `exp_probs_b` without `.bias` (`router_bias_name`). Same token ids and the same greedy
+  text as llama.cpp 5b90097 in 10 of 12 test chats; the other two choose a different wording later on.
 - **Granite (`granite`, `granitemoe`)**: `ArchSpec` entries. `GraniteScales` (`config.rs`) turns the four constants into
   what the executors have: the residual scale goes away with the embedding scale and the norms' epsilon divided by it,
   the attention scale rides on the RoPE table's magnitude, the logit scale is folded into the final norm. KL against

@@ -367,6 +367,14 @@ fn f32t(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
     Ok(g.tensor_to_f32(&ti))
 }
 
+/// The norm of queries or keys: of every head, or of all together where the weight is as long (OLMo 2).
+fn norm_heads(x: &mut [f32], w: &Option<Vec<f32>>, heads: usize, hd: usize, eps: f32) {
+    if let Some(w) = w {
+        let (heads, hd) = if w.len() == x.len() { (1, x.len()) } else { (heads, hd) };
+        ops::rms_norm_heads(x, w, heads, hd, eps);
+    }
+}
+
 impl CpuExec {
     pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize) -> Result<Self, EngineError> {
         let mut layers = Vec::with_capacity(cfg.n_layer);
@@ -531,7 +539,9 @@ impl CpuExec {
                 up_exps_b: g.tensor(&p("ffn_up_exps.bias")).map(|ti| g.tensor_to_f32(ti)),
                 down_exps_b: g.tensor(&p("ffn_down_exps.bias")).map(|ti| g.tensor_to_f32(ti)),
                 exp_probs_b: if cfg.moe.is_some_and(|m| m.sigmoid && i >= m.leading_dense) {
-                    g.tensor(&p("exp_probs_b.bias")).map(|ti| g.tensor_to_f32(ti))
+                    crate::config::router_bias_name(&g, i)
+                        .and_then(|n| g.tensor(&n))
+                        .map(|ti| g.tensor_to_f32(ti))
                 } else {
                     None
                 },
@@ -940,23 +950,13 @@ impl CpuExec {
                     if let Some(b) = bv {
                         ops::add(v, b);
                     }
-                    if let Some(qn) = q_norm {
-                        // OLMo 2 normalises the whole projection (weight length n_head * head_dim).
-                        if qn.len() == q.len() && n_h > 1 {
-                            let n = q.len();
-                            ops::rms_norm_heads(q, qn, 1, n, c.eps);
-                        } else {
-                            ops::rms_norm_heads(q, qn, n_h, hd, c.eps);
-                        }
+                    let late = c.spec().qk_norm_after_rope;
+                    if !late {
+                        norm_heads(q, q_norm, n_h, hd, c.eps);
                     }
                     if *writes_kv {
-                        if let Some(kn) = k_norm {
-                            if kn.len() == k.len() && n_kv > 1 {
-                                let n = k.len();
-                                ops::rms_norm_heads(k, kn, 1, n, c.eps);
-                            } else {
-                                ops::rms_norm_heads(k, kn, n_kv, hd, c.eps);
-                            }
+                        if !late {
+                            norm_heads(k, k_norm, n_kv, hd, c.eps);
                         }
                         if c.spec().v_norm_unweighted {
                             // Unweighted per-head V normalization (e.g. Gemma 4).
@@ -974,6 +974,12 @@ impl CpuExec {
                         ops::rope_ext(q, rf, n_h, hd, *n_rot, rope_pos as usize, *rope_base, c.rope_mode);
                         if *writes_kv {
                             ops::rope_ext(k, rf, n_kv, hd, *n_rot, rope_pos as usize, *rope_base, c.rope_mode);
+                        }
+                    }
+                    if late {
+                        norm_heads(q, q_norm, n_h, hd, c.eps);
+                        if *writes_kv {
+                            norm_heads(k, k_norm, n_kv, hd, c.eps);
                         }
                     }
                     let grow = c.query_scale(rope_pos as usize);
@@ -1573,6 +1579,7 @@ impl CpuExec {
                 } => {
                     let (hd, n_h, n_kv) = (*head_dim, *n_head, *n_head_kv);
                     let (q_dim, kv_dim) = (n_h * hd, n_kv * hd);
+                    let late = c.spec().qk_norm_after_rope;
                     let rf = if *use_rope_factors { self.rope_factors.as_deref() } else { None };
                     let off = *kv_layer_idx * self.layer_stride;
                     if last_skip {
@@ -1590,18 +1597,16 @@ impl CpuExec {
                                 if let Some(b) = bv {
                                     ops::add(vt, b);
                                 }
-                                if let Some(kn) = k_norm {
-                                    if kn.len() == kt.len() && n_kv > 1 {
-                                        let l = kt.len();
-                                        ops::rms_norm_heads(kt, kn, 1, l, c.eps);
-                                    } else {
-                                        ops::rms_norm_heads(kt, kn, n_kv, hd, c.eps);
-                                    }
+                                if !late {
+                                    norm_heads(kt, k_norm, n_kv, hd, c.eps);
                                 }
                                 if c.spec().v_norm_unweighted {
                                     ops::rms_norm_heads(vt, &vec![1.0; hd], n_kv, hd, c.eps);
                                 }
                                 ops::rope_ext(kt, rf, n_kv, hd, *n_rot, rope_pos, *rope_base, c.rope_mode);
+                                if late {
+                                    norm_heads(kt, k_norm, n_kv, hd, c.eps);
+                                }
                                 self.kv.write(kt, vt, off, page_table, pos0 + t, kv_dim);
                             }
                         }
@@ -1624,16 +1629,14 @@ impl CpuExec {
                         if let Some(b) = bq {
                             ops::add(&mut q, b);
                         }
-                        if let Some(qn) = q_norm {
-                            if qn.len() == q.len() && n_h > 1 {
-                                let l = q.len();
-                                ops::rms_norm_heads(&mut q, qn, 1, l, c.eps);
-                            } else {
-                                ops::rms_norm_heads(&mut q, qn, n_h, hd, c.eps);
-                            }
+                        if !late {
+                            norm_heads(&mut q, q_norm, n_h, hd, c.eps);
                         }
                         let rope_pos = ((pos0 + t_last) as i64 + self.rope_delta) as usize;
                         ops::rope_ext(&mut q, rf, n_h, hd, *n_rot, rope_pos, *rope_base, c.rope_mode);
+                        if late {
+                            norm_heads(&mut q, q_norm, n_h, hd, c.eps);
+                        }
                         let grow = c.query_scale(rope_pos);
                         if grow != 1.0 {
                             q.iter_mut().for_each(|x| *x *= grow);
@@ -1713,16 +1716,14 @@ impl CpuExec {
                             if let Some(b) = bq {
                                 ops::add(qt, b);
                             }
-                            if let Some(qn) = q_norm {
-                                if qn.len() == qt.len() && n_h > 1 {
-                                    let l = qt.len();
-                                    ops::rms_norm_heads(qt, qn, 1, l, c.eps);
-                                } else {
-                                    ops::rms_norm_heads(qt, qn, n_h, hd, c.eps);
-                                }
+                            if !late {
+                                norm_heads(qt, q_norm, n_h, hd, c.eps);
                             }
                             let rope_pos = ((pos0 + t) as i64 + self.rope_delta) as usize;
                             ops::rope_ext(qt, rf, n_h, hd, *n_rot, rope_pos, *rope_base, c.rope_mode);
+                            if late {
+                                norm_heads(qt, q_norm, n_h, hd, c.eps);
+                            }
                             let grow = c.query_scale(rope_pos);
                             if grow != 1.0 {
                                 qt.iter_mut().for_each(|x| *x *= grow);
@@ -1736,18 +1737,16 @@ impl CpuExec {
                                 if let Some(b) = bv {
                                     ops::add(vt, b);
                                 }
-                                if let Some(kn) = k_norm {
-                                    if kn.len() == kt.len() && n_kv > 1 {
-                                        let l = kt.len();
-                                        ops::rms_norm_heads(kt, kn, 1, l, c.eps);
-                                    } else {
-                                        ops::rms_norm_heads(kt, kn, n_kv, hd, c.eps);
-                                    }
+                                if !late {
+                                    norm_heads(kt, k_norm, n_kv, hd, c.eps);
                                 }
                                 if c.spec().v_norm_unweighted {
                                     ops::rms_norm_heads(vt, &vec![1.0; hd], n_kv, hd, c.eps);
                                 }
                                 ops::rope_ext(kt, rf, n_kv, hd, *n_rot, rope_pos, *rope_base, c.rope_mode);
+                                if late {
+                                    norm_heads(kt, k_norm, n_kv, hd, c.eps);
+                                }
                                 self.kv.write(kt, vt, off, page_table, pos0 + t, kv_dim);
                             }
                         }

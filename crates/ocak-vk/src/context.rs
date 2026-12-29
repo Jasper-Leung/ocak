@@ -30,6 +30,13 @@ pub(crate) struct ExecState {
     pub(crate) alt_cmd: vk::CommandBuffer,
     pub(crate) alt_fence: vk::Fence,
     pub(crate) split_pending: bool,
+    /// Steps recorded in advance (`Recorder::begin_ahead`): two command buffers in turn, as one can still run while the
+    /// next is recorded. `ahead_last` is the one recorded last, `ahead_ticket` its number and `ahead_frees` the value of
+    /// `VkContext::frees` when its recording began.
+    pub(crate) ahead_cmds: [vk::CommandBuffer; 2],
+    pub(crate) ahead_last: usize,
+    pub(crate) ahead_ticket: u64,
+    pub(crate) ahead_frees: u64,
 }
 
 unsafe impl Send for ExecState {}
@@ -79,6 +86,8 @@ pub struct VkContext {
     /// Set while `upload_async` copies may be in flight, so `Buffer::drop` knows to wait for
     /// them (cleared by `drain_async`). Never set while a `Recorder` holds `exec`.
     pub(crate) async_pending: AtomicBool,
+    /// Buffers freed so far: a step recorded in advance is not used after one (`Recorder::ahead_valid`).
+    pub(crate) frees: std::sync::atomic::AtomicU64,
     pub(crate) ts_period_ns: f64,
     /// Async copy queue (`copy_async`), when the device has a second compute queue family.
     pub(crate) copyq: Option<crate::copyq::CopyQueue>,
@@ -912,6 +921,12 @@ impl VkContext {
                     .command_buffer_count(2),
             )?;
             let up_cmds = [up_cmd_vec[0], up_cmd_vec[1]];
+            let ahead_cmd_vec = device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cmd_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(2),
+            )?;
             let up_fences = [
                 device.create_fence(&vk::FenceCreateInfo::default(), None)?,
                 device.create_fence(&vk::FenceCreateInfo::default(), None)?,
@@ -1012,6 +1027,7 @@ impl VkContext {
                 q8_scratch_bytes,
                 q8_scratch_mem,
                 async_pending: AtomicBool::new(false),
+                frees: std::sync::atomic::AtomicU64::new(0),
                 exec: Mutex::new(ExecState {
                     cmd_pool,
                     cmd_buf,
@@ -1030,6 +1046,10 @@ impl VkContext {
                     alt_cmd,
                     alt_fence,
                     split_pending: false,
+                    ahead_cmds: [ahead_cmd_vec[0], ahead_cmd_vec[1]],
+                    ahead_last: 0,
+                    ahead_ticket: 0,
+                    ahead_frees: 0,
                 }),
                 ts_period_ns,
                 copyq,
@@ -1500,6 +1520,7 @@ impl VkContext {
             attn_split: true,
             held_merges: None,
             q8_cursor: 0,
+            q8_wraps: 0,
             q8_cache: Vec::new(),
             mmq: mmq_enabled(),
             mmq_prefill: self.use_mmq_prefill,
@@ -1510,6 +1531,8 @@ impl VkContext {
             attn_sinks: None,
             sync_wait: 0,
             sync_signal: 0,
+            in_flight: false,
+            in_ahead: false,
         })
     }
 }

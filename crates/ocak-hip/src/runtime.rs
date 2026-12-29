@@ -559,16 +559,15 @@ impl HipBuffer {
         })
     }
 
-    /// Synchronously zeros the entire buffer. `hipMemset` may return before device memory is written, and other streams do
-    /// not wait for it: kernels launched right after a state reset could still read the old state, or lose their results.
+    /// Synchronously zeros the entire buffer by uploading zeros. `hipMemset` may return before device memory is written, and
+    /// other streams do not wait for it: kernels launched right after a state reset could still read the old state, or lose
+    /// their results. Waiting for the whole device instead can hang in ROCm while other threads use their streams.
     pub fn zero(&self) -> Result<(), HipError> {
-        if self.size == 0 {
-            return Ok(());
+        static ZEROS: [u8; 1 << 20] = [0; 1 << 20];
+        for off in (0..self.size).step_by(ZEROS.len()) {
+            self.upload_at(off, &ZEROS[..ZEROS.len().min(self.size - off)])?;
         }
-        let _guard = acquire_sync_mem_guard()?;
-        let ctx = &self.alloc.ctx;
-        ctx.api.check(unsafe { (ctx.api.memset)(self.ptr, 0, self.size) })?;
-        ctx.synchronize()
+        Ok(())
     }
 
     /// Asynchronously zeros the entire buffer on `stream`.

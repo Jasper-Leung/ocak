@@ -1206,7 +1206,8 @@ async function loadServerChats() {
     if (!current() && chats.length) currentId = chats[0].id;
     saveChats(false);
     renderList(); renderThread(); renderContextMeter();
-    for (const c of toPush.slice(0, 25)) syncChatToServer(c);
+    // The server keeps 200 chats and never drops the one just sent: an older one would push out a newer chat.
+    for (const c of toPush.filter(c => chats.includes(c)).slice(0, 25)) syncChatToServer(c);
   } catch {}
 }
 function saveChats(syncCurrent = true) {

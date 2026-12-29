@@ -960,7 +960,10 @@ impl ModelConfig {
             let gemma4 = spec.moe == MoeStyle::Gemma4Optional;
             let sigmoid_shared = spec.moe == MoeStyle::SigmoidShared;
             let leading_dense = if sigmoid_shared {
-                g.arch_u64("leading_dense_block_count").unwrap_or(0) as usize
+                // Hunyuan V3 files do not say it: the layers before the first router.
+                let routed = |i: &usize| g.tensor(&format!("blk.{i}.ffn_gate_inp.weight")).is_some();
+                g.arch_u64("leading_dense_block_count")
+                    .map_or_else(|| (0..n_layer).find(routed).unwrap_or(0), |n| n as usize)
             } else {
                 0
             };
@@ -1200,4 +1203,12 @@ impl ModelConfig {
         }
         Ok(cfg)
     }
+}
+
+/// Name of layer `i`'s selection bias of a sigmoid router; Hunyuan V3 files leave the `.bias` out.
+pub(crate) fn router_bias_name(g: &GgufFile, i: usize) -> Option<String> {
+    ["exp_probs_b.bias", "exp_probs_b"]
+        .iter()
+        .map(|n| format!("blk.{i}.{n}"))
+        .find(|n| g.tensor(n).is_some())
 }

@@ -111,6 +111,7 @@ impl Drop for Buffer {
             let mut exec = self.ctx.exec.lock().unwrap_or_else(|e| e.into_inner());
             self.ctx.drain_async(&mut exec);
         }
+        self.ctx.frees.fetch_add(1, Ordering::Release);
         unsafe {
             self.ctx.device.destroy_buffer(self.buf, None);
             self.ctx.device.free_memory(self.mem, None);

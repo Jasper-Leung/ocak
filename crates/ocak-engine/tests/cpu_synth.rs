@@ -2379,9 +2379,10 @@ fn zaya_bad_metadata_is_refused() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// GigaChat 4 (`gigachat4`), with its draft head, or Raon-1 mini (`raon1`): one dense layer and two with experts, the second
+/// GigaChat 4 (`gigachat4`), with its draft head, Raon-1 mini (`raon1`) or Ling 3.0 (`bailingmoe3`): one dense layer and two with experts, the second
 /// one MLA. `heads` is the head count in the metadata.
-fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
+fn build_delta_mla(path: &std::path::Path, arch: &'static str, heads: u32) {
+    let (raon, giga) = (arch == "raon1", arch == "gigachat4");
     let mut r = Rng(0x6167_4C4F_1122_3344);
     let mut ts = Vec::new();
     let mut mat = |name: String, dims: &[usize]| {
@@ -2394,11 +2395,11 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
         });
     };
     let [d, rank, q_rank, latent, exps, ff, ff_dense] = [128usize, 16, 32, 512, 8, 32, 96];
-    let (hk, v_dim) = if raon { (NH, 128) } else { (NH / 2, 32) };
+    let (hk, v_dim) = if !giga { (NH, 128) } else { (NH / 2, 32) };
     let (kd, vd) = (hk * d, NH * v_dim);
     let norm = |mat: &mut dyn FnMut(String, &[usize]), name: String, n: usize| {
         mat(format!("{name}.weight"), &[n]);
-        if !raon {
+        if giga {
             mat(format!("{name}_gate_up.weight"), &[n, rank]);
             mat(format!("{name}_gate_down.weight"), &[rank, n]);
         }
@@ -2406,7 +2407,7 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
     mat("token_embd.weight".into(), &[E, V]);
     mat("output.weight".into(), &[E, V]);
     norm(&mut mat, "output_norm".into(), E);
-    for l in 0..if raon { 3 } else { 4 } {
+    for l in 0..if !giga { 3 } else { 4 } {
         let p = |s: &str| format!("blk.{l}.{s}");
         for n in ["attn_norm", "ffn_norm"] {
             norm(&mut mat, p(n), E);
@@ -2423,7 +2424,7 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
                 mat(p(&format!("hc_{s}_base.weight")), &[17]);
                 mat(p(&format!("hc_{s}_scale.weight")), &[4]);
             }
-        } else {
+        } else if giga {
             for n in ["post_attention_norm", "post_ffw_norm"] {
                 norm(&mut mat, p(n), E);
             }
@@ -2438,7 +2439,7 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
                 ("attn_kv_a_mqa", &[E, latent + 64]),
                 ("attn_k_b", &[128, latent, NH]),
                 ("attn_v_b", &[latent, 128, NH]),
-                ("attn_gate", &[E, NH * 128]),
+                ("attn_gate", &[E, if raon || giga { NH * 128 } else { NH }]),
                 ("attn_output", &[NH * 128, E]),
             ] {
                 mat(p(&format!("{n}.weight")), dims);
@@ -2447,16 +2448,21 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
             mat(p("ssm_a"), &[NH]);
             mat(p("ssm_norm.weight"), &[v_dim]);
             mat(p("ssm_beta.weight"), &[E, NH]);
-            if raon {
+            if !giga {
                 for (n, w) in [("q", kd), ("k", kd), ("v", vd)] {
                     mat(p(&format!("attn_{n}.weight")), &[E, w]);
                     mat(p(&format!("ssm_conv1d_{n}.weight")), &[4, 1, w]);
                 }
-                mat(p("ssm_f_a.weight"), &[E, rank * 2]);
-                mat(p("ssm_f_b.weight"), &[rank * 2, kd]);
-                mat(p("ssm_rda.weight"), &[E, NH]);
+                if raon {
+                    mat(p("ssm_f_a.weight"), &[E, rank * 2]);
+                    mat(p("ssm_f_b.weight"), &[rank * 2, kd]);
+                    mat(p("ssm_rda.weight"), &[E, NH]);
+                    mat(p("ssm_g.weight"), &[E, vd]);
+                } else {
+                    mat(p("ssm_f_a.weight"), &[E, kd]);
+                    mat(p("ssm_g_a.weight"), &[E, vd]);
+                }
                 mat(p("ssm_dt.bias"), &[kd]);
-                mat(p("ssm_g.weight"), &[E, vd]);
                 mat(p("attn_output.weight"), &[vd, E]);
             } else {
                 mat(p("attn_qkv.weight"), &[E, 2 * kd + vd]);
@@ -2489,6 +2495,16 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
             Kv::F32("raon1.activation.situ_beta", 0.2),
             Kv::F32("raon1.activation.situ_linear_beta", 0.1),
         ]
+    } else if !giga {
+        vec![
+            Kv::Str("general.architecture", "bailingmoe3".into()),
+            Kv::Ints("bailingmoe3.attention.head_count_kv", vec![0, 1, 0]),
+            Kv::F32("bailingmoe3.kda.gate_lower_bound", -5.0),
+            Kv::U32("bailingmoe3.expert_group_count", 4),
+            Kv::U32("bailingmoe3.expert_group_used_count", 2),
+            Kv::F32("bailingmoe3.expert_weights_scale", 2.5),
+            Kv::F32("bailingmoe3.rope.freq_base", 6e6),
+        ]
     } else {
         vec![
             Kv::Str("general.architecture", "gigachat4".into()),
@@ -2503,7 +2519,7 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
         ]
     };
     for (k, v) in [
-        ("block_count", if raon { 3 } else { 4 }),
+        ("block_count", if !giga { 3 } else { 4 }),
         ("context_length", 256),
         ("embedding_length", E as u32),
         ("feed_forward_length", ff_dense as u32),
@@ -2519,14 +2535,14 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
         ("expert_shared_count", 1),
         ("expert_feed_forward_length", ff as u32),
         ("ssm.conv_kernel", 4),
-        ("ssm.time_step_rank", if raon { 2 * rank as u32 } else { NH as u32 }),
+        ("ssm.time_step_rank", if !giga { 2 * rank as u32 } else { NH as u32 }),
         ("kda.head_dim", d as u32),
         ("hyper_connection.count", 4),
         ("ssm.group_count", hk as u32),
         ("ssm.state_size", d as u32),
         ("ssm.inner_size", vd as u32),
     ] {
-        let k = format!("{}.{k}", if raon { "raon1" } else { "gigachat4" });
+        let k = format!("{arch}.{k}");
         kvs.push(Kv::U32(k.leak(), v));
     }
     write_gguf(path, &kvs, &ts);
@@ -2534,9 +2550,9 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
 
 #[test]
 fn delta_mla_cpu_and_vk_match() {
-    for raon in [false, true] {
-        let path = std::env::temp_dir().join(format!("ocak-delta-mla-{raon}-{}.gguf", std::process::id()));
-        build_delta_mla(&path, raon, NH as u32);
+    for arch in ["gigachat4", "raon1", "bailingmoe3"] {
+        let path = std::env::temp_dir().join(format!("ocak-delta-mla-{arch}-{}.gguf", std::process::id()));
+        build_delta_mla(&path, arch, NH as u32);
         let g = Arc::new(GgufFile::open(&path).unwrap());
         // Long enough for every kind of prompt batch.
         let toks: Vec<u32> = (0..104u32).map(|i| (i * 7 + i * i / 5) % V as u32).collect();
@@ -2552,7 +2568,7 @@ fn delta_mla_cpu_and_vk_match() {
         let close = |what: &str, got: &[f32]| {
             let top = want.iter().fold(0f32, |a, v| a.max(v.abs()));
             let err = want.iter().zip(got).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
-            assert!(err <= 0.004 * top, "raon={raon} {what}: {err} of {top}");
+            assert!(err <= 0.004 * top, "{arch} {what}: {err} of {top}");
         };
 
         #[cfg(feature = "vulkan")]
@@ -2572,7 +2588,7 @@ fn delta_mla_cpu_and_vk_match() {
             vk.forward_batch(&toks[84..100], 84, &[], out(false)).unwrap();
             vk.forward_batch(&toks[100..], 100, &[], out(true)).unwrap();
             close("VK batched vs CPU", vk.logits());
-            if raon {
+            if arch != "gigachat4" {
                 assert_eq!(vk.self_drafts(), 0);
                 assert!(vk.forward_verify_argmax(&toks[..2], 104, &[]).unwrap().is_none());
             } else {
@@ -2581,9 +2597,9 @@ fn delta_mla_cpu_and_vk_match() {
         }
         // Metadata that does not fit the tensors is an error.
         for heads in [0, 3, 8] {
-            build_delta_mla(&path, raon, heads);
+            build_delta_mla(&path, arch, heads);
             let g = Arc::new(GgufFile::open(&path).unwrap());
-            assert!(ocak_engine::delta_mla_exec::DeltaMlaCpuExec::new(g, 64).is_err(), "{raon} {heads}");
+            assert!(ocak_engine::delta_mla_exec::DeltaMlaCpuExec::new(g, 64).is_err(), "{arch} {heads}");
         }
         let _ = std::fs::remove_file(&path);
     }

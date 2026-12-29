@@ -61,6 +61,8 @@ fn is_chat(id: &str, arch: &str) -> bool {
             | "clip"
             | "bert"
             | "nomic-bert"
+            | "gemma-embedding"
+            | "gemma-embedding2"
             | "jina-bert-v2"
             | "t5encoder"
     ) && !lower.contains("dflash")

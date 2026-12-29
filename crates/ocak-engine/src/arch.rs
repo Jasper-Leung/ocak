@@ -83,6 +83,8 @@ pub struct ArchSpec {
     pub max_head_dim: usize,
     /// QK-norm normalizes across the full Q/K projection (`n_heads * head_dim`) rather than per-head.
     pub qk_norm_full_proj: bool,
+    /// The Q/K norms come after RoPE, not before it (`hunyuan-dense`).
+    pub qk_norm_after_rope: bool,
     /// V tensor is RMS-normalized per head with unit weights before attention.
     pub v_norm_unweighted: bool,
     /// Run single-token and multi-slot decode through the batched layer loop rather than the 1-token decode path.
@@ -147,6 +149,7 @@ impl ArchSpec {
             custom_exec: false,
             max_head_dim: 256,
             qk_norm_full_proj: false,
+            qk_norm_after_rope: false,
             v_norm_unweighted: false,
             batched_decode: false,
             supports_mtp_drafter: false,
@@ -209,6 +212,12 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
     },
     ArchSpec::base("qwen2"),
     ArchSpec::base("qwen3"),
+    ArchSpec {
+        // Tencent Hunyuan (0.5B to 7B) and the Hy-MT translation models.
+        qk_norm_after_rope: true,
+        hip_supported: false,
+        ..ArchSpec::base("hunyuan-dense")
+    },
     ArchSpec {
         moe: MoeStyle::Softmax,
         hip_spills_experts: true,
@@ -389,6 +398,13 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("minicpm5_moe")
     },
     ArchSpec {
+        // Tencent Hunyuan V3, among them Hy-MT2 30B-A3B.
+        moe: MoeStyle::SigmoidShared,
+        hip_spills_experts: true,
+        moe_vram_reserve_mb: 1024,
+        ..ArchSpec::base("hy_v3")
+    },
+    ArchSpec {
         rope_mode: 0,
         may_have_post_norms: true,
         use_rope_sections: true,
@@ -484,7 +500,7 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("zaya1")
     },
     ArchSpec {
-        // GigaChat 4 (37B, 4B active) and Raon-1 mini (29B, 4B active): gated delta attention, multi-head latent
+        // GigaChat 4 (37B, 4B active), Raon-1 mini (29B, 4B active) and Ling 3.0 tiny (7.9B, 1.3B active): gated delta attention, multi-head latent
         // attention and routed experts (`delta_mla_exec.rs`).
         moe: MoeStyle::Custom,
         custom_exec: true,
@@ -497,6 +513,12 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         custom_exec: true,
         hip_supported: false,
         ..ArchSpec::base("raon1")
+    },
+    ArchSpec {
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("bailingmoe3")
     },
     ArchSpec {
         // NVIDIA Nemotron-H (dense) and Nemotron 3 (MoE): Mamba2 + GQA without positional encoding + squared-ReLU FFN
@@ -528,7 +550,7 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         swiglu_oai: true,
         hip_supported: true,
         hip_spills_experts: true,
-        moe_vram_reserve_mb: 1536,
+        moe_vram_reserve_mb: 1024,
         ..ArchSpec::base("gpt-oss")
     },
 ];

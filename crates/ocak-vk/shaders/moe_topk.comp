@@ -9,6 +9,8 @@
 // Uses 2-slot ping-pong shared reduction (1 barrier per selected expert instead of 2) and scans
 // only the active subgroups covering `n_exp` (e.g. 2 instead of 8 on wave64 when n_exp = 128).
 // has_bias: 0 = none, 1 = add bias to sigmoid prob ("score"), 2 = add bias to raw logit ("logit").
+// GROUPS: the experts come in `n_group` equal groups, and only those of the `g_used` best groups are eligible. A group
+// counts as much as its two best experts together.
 layout(local_size_x = 512) in;
 layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
 layout(set = 0, binding = 1) readonly buffer Bias { float bias[]; };
@@ -20,11 +22,19 @@ layout(push_constant) uniform PC {
     uint has_bias;
     uint norm_w;
     float scale;
+#ifdef GROUPS
+    uint n_group;
+    uint g_used;
+#endif
 } pc;
 shared float sp[512];
 shared float wv[2][32];
 shared uint wi[2][32];
 shared float sel_p[512];
+#ifdef GROUPS
+shared float sv[512];
+shared float gs[64];
+#endif
 void main() {
     uint b = gl_WorkGroupID.y;
     uint e = gl_LocalInvocationID.x;
@@ -40,6 +50,28 @@ void main() {
         v = isnan(bval) ? -3.402823466e38 : bval;
         sp[e] = p;
     }
+#ifdef GROUPS
+    sv[e] = v;
+    barrier();
+    uint per = pc.n_exp / pc.n_group;
+    if (e < pc.n_group) {
+        float a = -3.402823466e38, c = -3.402823466e38;
+        for (uint i = e * per; i < (e + 1u) * per; i++) {
+            float s = sv[i];
+            c = max(c, min(a, s));
+            a = max(a, s);
+        }
+        gs[e] = a + c;
+    }
+    barrier();
+    if (alive) {
+        uint g = e / per, better = 0u;
+        for (uint i = 0u; i < pc.n_group; i++) {
+            if (gs[i] > gs[g] || (gs[i] == gs[g] && i < g)) better++;
+        }
+        alive = better < pc.g_used;
+    }
+#endif
     uint active_sg = min(gl_NumSubgroups, (pc.n_exp + gl_SubgroupSize - 1u) / gl_SubgroupSize);
     for (uint k = 0u; k < pc.n_used; k++) {
         uint pp = k & 1u;

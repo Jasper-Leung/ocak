@@ -1,5 +1,6 @@
 //! Dense matvec / matmul dispatch (float, int8 and tiled kernels, split-K).
 use super::check_matmul;
+use crate::recorder::moe::qmv_id_int8;
 use crate::*;
 
 impl<'a> Recorder<'a> {
@@ -146,7 +147,7 @@ impl<'a> Recorder<'a> {
         if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
             // Earlier matmuls may still read the region being reused.
             self.barrier();
-            self.q8_cursor = 0;
+            self.q8_restart();
         }
         let q_off = self.q8_cursor;
         self.q8_cursor += bytes;
@@ -170,6 +171,28 @@ impl<'a> Recorder<'a> {
     /// following `quantize_q8(act, ...)` hits the cache and skips re-quantizing. Returns None
     /// (nothing recorded) when fused quantization is off or the shapes do not fit.
     pub fn quantize_swiglu_q8(
+        &mut self,
+        gate: &Buffer,
+        gate_off: u64,
+        up: &Buffer,
+        up_off: u64,
+        act: &Buffer,
+        act_off: u64,
+        k: u32,
+        rows: u32,
+        down_ty: WType,
+        require_min_batch: bool,
+    ) -> Option<u64> {
+        let q = self.quantize_swiglu_q8_deferred(gate, gate_off, up, up_off, act, act_off, k, rows, down_ty, require_min_batch);
+        if q.is_some() && self.defer_barriers {
+            self.barrier();
+        }
+        q
+    }
+
+    /// The same without the barrier: the caller must place one before the matmul.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn quantize_swiglu_q8_deferred(
         &mut self,
         gate: &Buffer,
         gate_off: u64,
@@ -206,7 +229,7 @@ impl<'a> Recorder<'a> {
         }
         if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
             self.barrier();
-            self.q8_cursor = 0;
+            self.q8_restart();
         }
         let q_off = self.q8_cursor;
         self.q8_cursor += bytes;
@@ -227,11 +250,43 @@ impl<'a> Recorder<'a> {
             1,
             1,
         );
-        if self.defer_barriers {
-            self.barrier();
-        }
         self.q8_cache_put((act.buf, act_off, k, rows, q_off));
         Some(q_off)
+    }
+
+    /// `act = swiglu(gate, up)` for `rows` rows of `down.k` values that only the matvec(s) `down` read (`experts`: one
+    /// `qmv_id_batch` row per expert). Where those take int8 inputs, `act` is written in that form only, which saves a
+    /// dispatch and a barrier. The caller places the barrier before `down`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn swiglu_for_matvec(
+        &mut self,
+        gate: &Buffer,
+        up: &Buffer,
+        act: &Buffer,
+        off: u64,
+        rows: u32,
+        down: (WType, u32, u32),
+        experts: Option<u64>,
+    ) {
+        let (ty, k, m) = down;
+        let int8 = match experts {
+            Some(slice) => qmv_id_int8(ty, k, m, rows, k, slice).is_some(),
+            None => rows == 1 && qmv_takes_int8(ty, k, m),
+        };
+        if !int8
+            || self
+                .quantize_swiglu_q8_deferred(gate, off, up, off, act, off, k, rows, ty, false)
+                .is_none()
+        {
+            self.swiglu(gate, off, up, off, act, off, rows * k);
+        }
+    }
+
+    /// Quantizes `x` for experts that `qmv_id_batch` will read it with (one row for all), while other work runs.
+    pub fn prequantize_for_experts(&mut self, x: &Buffer, x_off: u64, k: u32, m: u32, ty: WType, count: u32, slice_bytes: u64) {
+        if qmv_id_int8(ty, k, m, count, 0, slice_bytes).is_some() {
+            self.prequantize_q8_deferred(x, x_off, k, 1);
+        }
     }
 
     /// Pre-quantizes `rows` activation rows of `k` floats at `x_off` into the Q8 scratch and caches
@@ -253,7 +308,7 @@ impl<'a> Recorder<'a> {
         let mut saved = std::mem::take(&mut self.q8_cache);
         if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
             self.barrier();
-            self.q8_cursor = 0;
+            self.q8_restart();
             saved.clear();
         }
         let q_off = self.q8_cursor;
@@ -288,20 +343,7 @@ impl<'a> Recorder<'a> {
         m: u32,
         batch: u32,
     ) -> bool {
-        // Tiny matvecs (e.g. Xing's per-head absorbed projections, ~1500 per token) would pay an
-        // activation-quantize dispatch and barrier each, serializing work that otherwise overlaps.
-        // For Q8_0, narrow matrices (k < 4096, e.g. Inkling's dense layers) stay on the float
-        // kernel; wide large Q8_0 matrices (k >= 4096 and >= 2M weights, e.g. Qwen4 hc_down
-        // 260x8192) use int8 dot4 for both batch=1 and batch=2..8 (keeping decode/verify identical).
-        if !qmv_int8_enabled() || (k as u64) * (m as u64) < (1 << 20) {
-            return false;
-        }
-        if ty == WType::Q8_0 && ((k as u64) * (m as u64) < (2 << 20) || (k < 4096 && (k as u64) * (m as u64) < (32 << 20))) {
-            return false;
-        }
-        // Q5_1 stays on float decode matvec (qmmq_q5_1 / qmmqg_q5_1 still run in prefill):
-        // in Nemotron-H / Cascade-3 shared experts, an un-deferred quant_q8 barrier hurts decode overlap.
-        if ty == WType::Q5_1 {
+        if !qmv_takes_int8(ty, k, m) {
             return false;
         }
         self.qmv_int8_dispatch(ty, w, w_off, x, x_off, y, y_off, k, m, batch)
@@ -637,4 +679,25 @@ impl<'a> Recorder<'a> {
             self.qmv(ty, w, w_off, x, x_off + (b * k) as u64, y, y_off + (b * m) as u64, k, m);
         }
     }
+}
+
+/// Whether one-token matvecs of this size read their input as int8 (`qmv_int8`).
+fn qmv_takes_int8(ty: WType, k: u32, m: u32) -> bool {
+    // Tiny matvecs (e.g. Xing's per-head absorbed projections, ~1500 per token) would pay an
+    // activation-quantize dispatch and barrier each, serializing work that otherwise overlaps.
+    // For Q8_0, narrow matrices (k < 4096, e.g. Inkling's dense layers) stay on the float
+    // kernel; wide large Q8_0 matrices (k >= 4096 and >= 2M weights, e.g. Qwen4 hc_down
+    // 260x8192) use int8 dot4 for both batch=1 and batch=2..8 (keeping decode/verify identical).
+    if !qmv_int8_enabled() || (k as u64) * (m as u64) < (1 << 20) {
+        return false;
+    }
+    if ty == WType::Q8_0 && ((k as u64) * (m as u64) < (2 << 20) || (k < 4096 && (k as u64) * (m as u64) < (32 << 20))) {
+        return false;
+    }
+    // Q5_1 stays on float decode matvec (qmmq_q5_1 / qmmqg_q5_1 still run in prefill):
+    // in Nemotron-H / Cascade-3 shared experts, an un-deferred quant_q8 barrier hurts decode overlap.
+    if ty == WType::Q5_1 {
+        return false;
+    }
+    qmmq_index(ty).is_some()
 }

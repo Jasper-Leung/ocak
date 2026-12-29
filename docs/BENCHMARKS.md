@@ -27,8 +27,10 @@ differences under ~5% as run-to-run clock/thermal noise.
 | Qwen3-ASR-1.7B Q8_0 | `qwen3vl` | 2.02 GiB | 5058 | 166 | |
 | LFM3-1.7B-AD Q6_K | `lfm3` | 1.48 GiB | 4924 | 195 | |
 | Qwen3-1.7B Q4_K_M | `qwen3` | 1.03 GiB | 4720 | 237 | |
+| Ling 3.0 tiny Q4_K_M | `bailingmoe3` (MoE) | 4.49 GiB | 4695 | 257 | |
 | Qwen3-VL-2B Q4_K_M | `qwen3vl` | 1.03 GiB | 4768 | 233 | |
 | LFM2.5-8B-A1B Q4_K_M | `lfm2moe` (MoE) | 4.80 GiB | 4198 | 266 | |
+| Hy-MT2 1.8B Q4_K_M | `hunyuan-dense` | 1.06 GiB | 4173 | 238 | |
 | Mellum 2.1 12B-A2.5B Thinking Q4_K_M | `mellum` (MoE) | 7.52 GiB | 3255 | 171 | |
 | MiniCPM5-2B Q4_K_M | `llama` | 1.45 GiB | 3381 | 185 | |
 | LFM2.5-2.6B Q4_K_M | `lfm2` | 1.56 GiB | 3290 | 184 | |
@@ -43,7 +45,7 @@ differences under ~5% as run-to-run clock/thermal noise.
 | Qwen3-4B Q4_K_M (2026-12-14) | `qwen3` | 2.33 GiB | 2250 | 113 | |
 | Sharp-Spark-X2.5-4B Q4_K_XL | `spark2_5` | 2.49 GiB | 2065 | 109 | |
 | Gemma 4 E4B Q4_K_M | `gemma4` | 4.64 GiB | 3138 | 90 | |
-| gpt-oss-20b Q4_K_M | `gpt-oss` (MoE) | 10.83 GiB | 1966 | 116 | |
+| gpt-oss-20b Q4_K_M | `gpt-oss` (MoE) | 10.83 GiB | 2213 | 127 | |
 | Gemma 4 26B-A4B QAT UD-Q4_K_XL (experts in VRAM + host) | `gemma4` (MoE) | 13.27 GiB | 1469 | 82 | |
 | Nanbeige4.3-3B Q4_K_M | `nanbeige` (22x2 looped) | 2.60 GiB | 1260 | 70 | |
 | LFM2.5-24B-A2B Q4_K_M (experts in VRAM + host; 112-142 in chat answers) | `lfm2moe` (MoE) | 13.53 GiB | 1245 | 150 | |
@@ -56,7 +58,9 @@ differences under ~5% as run-to-run clock/thermal noise.
 | Qwen3-30B-A3B Q4_K_M (experts in VRAM + host) | `qwen3moe` (MoE) | 17.28 GiB | 1022 | 94 | |
 | Ornith-1.5-35B Q4_K_M (experts in VRAM + host) | `qwen35moe` (MoE) | 20.22 GiB | 880 | 101 | 93% |
 | Dory 2.0 4B Q4_K_M (4 loops) | `dory2` (looped) | 2.57 GiB | 855 | 50 | |
+| Hy-MT2 7B Q4_K_M | `hunyuan-dense` | 4.31 GiB | 1171 | 71 | |
 | GLM-4.7-Flash IQ4_XS (experts in VRAM + host) | `deepseek2` (MoE) | 15.15 GiB | 881 | 65 | |
+| Hy-MT2 30B-A3B Q4_K_M (experts in VRAM + host) | `hy_v3` (MoE) | 16.98 GiB | 843 | 89 | |
 | GigaChat4-37B-A4B Q4_K_M (experts in VRAM + host) | `gigachat4` (MoE) | 21.66 GiB | 796 | 49 | |
 | Gemma 4 12B Q4_K_M | `gemma4` | 6.63 GiB | 763 | 46 | |
 | Raon-1 mini Q4_K_M (experts in VRAM + host) | `raon1` (MoE) | 18.33 GiB | 746 | 70 | |
@@ -99,6 +103,7 @@ Text to speech (`ocak tts`, Kokoro 82M on the Ryzen 5 5600, 2026-12-27): 129 s o
 
 Embeddings on the CPU (Ryzen 5 5600, 2026-12-27, 45 texts of 3 to 760 tokens in one call): all-MiniLM-L6-v2 about 16,000 tok/s,
 Nomic Embed Text v1.5 2,300, bge-m3 840. llama.cpp on the same CPU, one text per call: about as fast for all three.
+One text of 1800 tokens (2026-12-29, Q8_0): EmbeddingGemma 300M 1.4 s (llama.cpp 1.1), EmbeddingGemma 2 2.0 s (1.8).
 
 DiffusionGemma 26B-A4B Q4_K_M (experts in VRAM + host) writes 256 tokens at a time, so it has no row above. Six short
 prompts with two seeds each (`ocak run --no-think`, 2026-12-25): 10 tokens per step and 32 tok/s on average, 16 to 58 per

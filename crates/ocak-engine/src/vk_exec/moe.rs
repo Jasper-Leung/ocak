@@ -50,7 +50,24 @@ impl VkExec {
         let m = c.moe.as_ref().expect("moe layer without moe config");
         let (ne, n_used, n_exp, n_ffe) = (c.n_embd as u32, m.n_used as u32, m.n_expert as u32, m.n_ff_exp as u32);
         let (vg, vu, vd) = (&l.gate, &l.up, &l.down);
+        // One token: the shared expert runs next to the routed ones, in the part of the buffers behind theirs.
+        let (ff_off, tmp_off) = ((n_used * n_ffe).next_multiple_of(64) as u64, (n_used * ne) as u64);
+        let side = moe.shexp.as_ref().filter(|[sg, _, sd]| {
+            let fits = |b: &Buffer, end: u64| end * 4 <= b.size();
+            batch < self.moe_grouped_min().min(2)
+                && moe.shexp_gate_inp.is_none()
+                && !(sg.hadamard || sd.hadamard)
+                && [&self.gate, &self.up, &self.act].iter().all(|b| fits(b, ff_off + sg.m as u64))
+                && fits(&self.moe_tmp, tmp_off + ne as u64)
+        });
+        let mut xn_q8 = None;
         if batch == 1 {
+            if let Some([sg, su, _]) = side {
+                rec.qmv(sg.ty, &sg.buf, 0, &self.xn, 0, &self.gate, ff_off, sg.k, sg.m);
+                rec.qmv(su.ty, &su.buf, 0, &self.xn, 0, &self.up, ff_off, su.k, su.m);
+            }
+            rec.prequantize_for_experts(&self.xn, 0, vg.k, vg.m, vg.ty, n_used, moe.g_slice);
+            xn_q8 = rec.q8_keep(&self.xn, 0, ne, 1);
             rec.qmv(
                 moe.router.ty,
                 &moe.router.buf,
@@ -106,6 +123,11 @@ impl VkExec {
             );
         } else {
             rec.moe_topk_softmax_batch(&self.router_logits, &self.top_ids, &self.top_w, n_exp, n_used, m.scale, None, batch);
+        }
+        let mut act_q8 = None;
+        if let Some([sg, _, sd]) = side {
+            rec.swiglu_for_matvec(&self.gate, &self.up, &self.act, ff_off, 1, (sd.ty, sd.k, sd.m), None);
+            act_q8 = rec.q8_keep(&self.act, ff_off, sg.m, 1);
         }
         rec.barrier();
         // Grouped (expert-sorted) matmuls pay off for prefill-sized batches; small batches (decode, speculative
@@ -291,6 +313,11 @@ impl VkExec {
                 Some(c) => (&self.cache_slot_ids, &c.bufs[0], &c.bufs[1]),
                 None => (&self.top_ids, &*vg.buf, &*vu.buf),
             };
+            if let Some([_, _, sd]) = side {
+                rec.q8_restore(act_q8);
+                rec.qmv(sd.ty, &sd.buf, 0, &self.act, ff_off, &self.moe_tmp, tmp_off, sd.k, sd.m);
+            }
+            rec.q8_restore(xn_q8);
             for t in 0..batch {
                 let slot_base = t * n_used;
                 let y_off = (t * n_used * n_ffe) as u64;
@@ -338,6 +365,8 @@ impl VkExec {
         }
         if self.cfg.spec().swiglu_oai {
             rec.swiglu_oai(&self.gate, 0, &self.up, 0, &self.act, 0, batch * n_used * n_ffe, 1.702, 7.0);
+        } else if batch == 1 && n_ffe == vd.k {
+            rec.swiglu_for_matvec(&self.gate, &self.up, &self.act, 0, n_used, (vd.ty, vd.k, vd.m), Some(moe.d_slice));
         } else {
             rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * n_used * n_ffe);
         }
@@ -394,7 +423,10 @@ impl VkExec {
         }
         rec.add_scaled_id_tokens(&self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, batch);
         rec.barrier();
-        if let Some(shexp) = &moe.shexp {
+        if side.is_some() {
+            rec.add(&self.o, 0, &self.moe_tmp, tmp_off, ne);
+            rec.barrier();
+        } else if let Some(shexp) = &moe.shexp {
             self.record_shexp_add(rec, shexp, moe.shexp_gate_inp.as_ref(), batch);
         }
     }

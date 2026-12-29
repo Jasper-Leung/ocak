@@ -24,6 +24,8 @@ pub struct Recorder<'a> {
     /// Merges of split attention put off by `hold_attn_merges` (`None`: each follows its own split pass).
     pub(crate) held_merges: Option<Vec<AttnMerge>>,
     pub(crate) q8_cursor: u64,
+    /// How often `q8_cursor` started over: what was quantized before may be overwritten since.
+    pub(crate) q8_wraps: u32,
     /// Recently int8-quantized activation blocks (up to 4 entries), reusable by back-to-back
     /// integer-dot matmuls on the same input: (x buffer, x_off, k, batch, q8 scratch byte offset).
     /// Any dispatch other than such a matmul (or any copy / fill) clears it, since it might rewrite x.
@@ -43,6 +45,20 @@ pub struct Recorder<'a> {
     /// Copy-queue point the next submission of this recording waits for, and main point it signals (0: none).
     pub(crate) sync_wait: u64,
     pub(crate) sync_signal: u64,
+    /// Submitted with `submit` and not waited for yet.
+    pub(crate) in_flight: bool,
+    /// Between `begin_ahead` and `end_ahead`: `exec.cmd_buf` is the next step's command buffer.
+    pub(crate) in_ahead: bool,
+}
+
+/// A step recorded in advance (`Recorder::end_ahead`), to be submitted with `Recorder::submit`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ahead(u64);
+
+/// A quantized input remembered across other dispatches (`Recorder::q8_keep`).
+pub struct Q8Kept {
+    entry: (vk::Buffer, u64, u32, u32, u64),
+    wraps: u32,
 }
 
 /// The second pass of split attention: buffers (partials, output, sinks), push constants and heads.
@@ -90,6 +106,14 @@ pub static BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 impl Drop for Recorder<'_> {
     fn drop(&mut self) {
+        if self.in_ahead {
+            self.swap_ahead();
+        }
+        if self.in_flight {
+            unsafe {
+                let _ = self.ctx.device.wait_for_fences(&[self.exec.fence], true, u64::MAX);
+            }
+        }
         // A recording abandoned after `split()` (error / panic) leaves the first part in flight; buffers dropped next
         // must not be freed under it.
         if self.exec.split_pending {
@@ -149,6 +173,26 @@ impl<'a> Recorder<'a> {
             .iter()
             .find(|&&(b, o, kk, rr, _)| (b, o, kk, rr) == key)
             .map(|&(_, _, _, _, q_off)| q_off)
+    }
+
+    pub(crate) fn q8_restart(&mut self) {
+        self.q8_cursor = 0;
+        self.q8_wraps += 1;
+    }
+
+    /// Remembers the quantized form of `x` (if there is one) over dispatches that do not write to `x`.
+    pub fn q8_keep(&self, x: &Buffer, x_off: u64, k: u32, rows: u32) -> Option<Q8Kept> {
+        let q_off = self.q8_cache_get((x.buf, x_off, k, rows))?;
+        Some(Q8Kept {
+            entry: (x.buf, x_off, k, rows, q_off),
+            wraps: self.q8_wraps,
+        })
+    }
+
+    pub fn q8_restore(&mut self, kept: Option<Q8Kept>) {
+        if let Some(k) = kept.filter(|k| k.wraps == self.q8_wraps) {
+            self.q8_cache_put(k.entry);
+        }
     }
 
     #[inline]
@@ -394,7 +438,32 @@ impl<'a> Recorder<'a> {
             }
             return Ok(());
         }
-        let mut offs = Vec::with_capacity(reads.len());
+        let spec: Vec<(&Buffer, u64, u64)> = reads.iter().map(|r| (r.0, r.1, r.2.len() as u64)).collect();
+        self.record_reads(&spec);
+        self.end_submit()?;
+        self.copy_staged(reads.iter_mut().map(|r| &mut *r.2));
+        Ok(())
+    }
+
+    /// Copies out what `record_reads` put in the staging buffer, once the GPU is done.
+    fn copy_staged<'b>(&self, outs: impl Iterator<Item = &'b mut [u8]>) {
+        let mut so = 0usize;
+        for o in outs {
+            assert!((so + o.len()) as u64 <= self.exec.staging_cap);
+            unsafe { std::ptr::copy_nonoverlapping(self.exec.staging_ptr.add(so), o.as_mut_ptr(), o.len()) };
+            so += o.len().next_multiple_of(16);
+        }
+    }
+
+    /// Whether `reads` (bytes) fit the staging buffer, as `record_reads` needs.
+    pub fn reads_fit(&self, reads: &[(&Buffer, u64, u64)]) -> bool {
+        reads.iter().map(|r| r.2.next_multiple_of(16)).sum::<u64>() <= self.exec.staging_cap
+    }
+
+    /// Records the copies of `(buffer, offset, bytes)` to the staging buffer, one after another.
+    pub fn record_reads(&mut self, reads: &[(&Buffer, u64, u64)]) {
+        assert!(self.reads_fit(reads), "reads larger than the staging buffer");
+        let ctx = self.ctx;
         unsafe {
             // Covers compute writes and recorded transfers (copies, `update`) before the readback.
             let pre = [vk::MemoryBarrier::default()
@@ -411,14 +480,13 @@ impl<'a> Recorder<'a> {
             );
             let mut so = 0u64;
             for r in reads.iter() {
-                if !r.2.is_empty() {
-                    assert!(r.1 + r.2.len() as u64 <= r.0.size, "vk read out of bounds");
-                    let region = [vk::BufferCopy::default().src_offset(r.1).dst_offset(so).size(r.2.len() as u64)];
+                if r.2 > 0 {
+                    assert!(r.1 + r.2 <= r.0.size, "vk read out of bounds");
+                    let region = [vk::BufferCopy::default().src_offset(r.1).dst_offset(so).size(r.2)];
                     ctx.device
                         .cmd_copy_buffer(self.exec.cmd_buf, r.0.buf, self.exec.staging_buf, &region);
                 }
-                offs.push(so);
-                so += (r.2.len() as u64).next_multiple_of(16);
+                so += r.2.next_multiple_of(16);
             }
             let host = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -433,12 +501,74 @@ impl<'a> Recorder<'a> {
                 &[],
             );
         }
-        let staging = self.exec.staging_ptr as usize;
-        self.end_submit()?;
-        for (r, &o) in reads.iter_mut().zip(&offs) {
-            unsafe { std::ptr::copy_nonoverlapping((staging + o as usize) as *const u8, r.2.as_mut_ptr(), r.2.len()) };
+    }
+
+    /// Submits the recording without waiting, followed by `ahead` (which must be valid, see `ahead_valid`): that one runs
+    /// after a barrier only if this recording ends with one. Afterwards only `begin_ahead` .. `end_ahead` may record.
+    pub fn submit(&mut self, ahead: Option<Ahead>) -> Result<(), VkError> {
+        assert!(ahead.is_none_or(|a| self.ahead_valid(a)), "stale prepared step");
+        unsafe {
+            self.ctx.device.end_command_buffer(self.exec.cmd_buf)?;
+            self.ctx.device.reset_fences(&[self.exec.fence])?;
+            let bufs = [self.exec.cmd_buf, self.exec.ahead_cmds[self.exec.ahead_last]];
+            self.exec.ahead_ticket += 1;
+            self.submit_synced(&bufs[..1 + usize::from(ahead.is_some())], self.exec.fence)?;
+        }
+        self.in_flight = true;
+        Ok(())
+    }
+
+    /// Waits for `submit` and copies the `record_reads` data (of the recording, or of the prepared step) to `outs`.
+    pub fn wait_and_read(mut self, outs: &mut [&mut [u8]]) -> Result<(), VkError> {
+        assert!(self.in_flight && !self.in_ahead);
+        unsafe { self.ctx.device.wait_for_fences(&[self.exec.fence], true, u64::MAX)? };
+        self.in_flight = false;
+        self.ctx.drain_async(&mut self.exec);
+        self.copy_staged(outs.iter_mut().map(|o| &mut **o));
+        Ok(())
+    }
+
+    /// Whether the prepared step can still be submitted: it is the last one recorded, was not submitted yet, and no
+    /// buffer it might use was freed since.
+    pub fn ahead_valid(&self, a: Ahead) -> bool {
+        a.0 == self.exec.ahead_ticket && self.exec.ahead_frees == self.ctx.frees.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn swap_ahead(&mut self) {
+        let exec = &mut *self.exec;
+        std::mem::swap(&mut exec.cmd_buf, &mut exec.ahead_cmds[exec.ahead_last]);
+        self.in_ahead = false;
+    }
+
+    /// After `submit`: what follows is recorded for a later submission, while the GPU works.
+    pub fn begin_ahead(&mut self) -> Result<(), VkError> {
+        assert!(self.in_flight && !self.in_ahead && self.can_split() && self.held_merges.is_none());
+        let exec = &mut *self.exec;
+        exec.ahead_last ^= 1;
+        exec.ahead_frees = self.ctx.frees.load(std::sync::atomic::Ordering::Acquire);
+        std::mem::swap(&mut exec.cmd_buf, &mut exec.ahead_cmds[exec.ahead_last]);
+        self.in_ahead = true;
+        self.scratch_cursor = 0;
+        self.q8_restart();
+        self.q8_cache.clear();
+        unsafe {
+            self.ctx
+                .device
+                .reset_command_buffer(self.exec.cmd_buf, vk::CommandBufferResetFlags::empty())?;
+            self.ctx.device.begin_command_buffer(
+                self.exec.cmd_buf,
+                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
         }
         Ok(())
+    }
+
+    pub fn end_ahead(&mut self) -> Result<Ahead, VkError> {
+        assert!(self.in_ahead);
+        unsafe { self.ctx.device.end_command_buffer(self.exec.cmd_buf)? };
+        self.swap_ahead();
+        self.exec.ahead_ticket += 1;
+        Ok(Ahead(self.exec.ahead_ticket))
     }
 
     pub fn finish_and_wait(mut self) -> Result<(), VkError> {

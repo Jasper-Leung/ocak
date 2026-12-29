@@ -232,6 +232,7 @@ pub(crate) struct Pipelines {
     /// mla_attn.comp -DROW: one token of a batch (`mla_attn_rows`).
     pub(crate) mla_attn_row: PipelineBundle,
     pub(crate) moe_topk: PipelineBundle,
+    pub(crate) moe_topk_groups: PipelineBundle,
     pub(crate) moe_topk_softmax: PipelineBundle,
     pub(crate) qmv_nvfp4_id: PipelineBundle,
     pub(crate) qmv_q4_k_id: PipelineBundle,
@@ -466,6 +467,7 @@ impl Pipelines {
             &self.mla_attn_row,
             &self.mla_unpack_latent,
             &self.moe_topk,
+            &self.moe_topk_groups,
             &self.moe_topk_softmax,
             &self.qmv_nvfp4_id,
             &self.qmv_q4_k_id,
@@ -1068,6 +1070,12 @@ impl Pipelines {
                 "mla_unpack_latent",
                 2,
                 8,
+            )?,
+            moe_topk_groups: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk_groups.spv")),
+                "moe_topk_groups",
+                4,
+                28,
             )?,
             moe_topk: bp(include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk.spv")), "moe_topk", 4, 20)?,
             moe_topk_softmax: bp(
