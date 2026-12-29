@@ -412,13 +412,13 @@ impl<'a> Recorder<'a> {
             4
         };
         let several = qmvqr_index(ty).filter(|_| batch > 1 && self.row_tiles);
-        // Opt-in `OCAK_QMVQR5=1` (also accepts `3` for benchmark compatibility):
-        // lower-register MAXB=5, RT=2 variant of qmv_q8r.comp for Q4_K/Q5_K/Q6_K/Q8_0.
-        static QMVQR5: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let qr5 = *QMVQR5.get_or_init(|| matches!(std::env::var("OCAK_QMVQR5").as_deref(), Ok("1") | Ok("3")));
+        let two_rows = match crate::select::qmvqr5_env() {
+            Some(on) => on,
+            None => !self.ctx.rdna3_plus && !self.ctx.is_amd_apu() && crate::select::two_row_tiles(ty, k, m),
+        };
         let (pipe, rpw_eff) = match several {
             Some(i) if batch > 8 => (&self.ctx.pipelines.qmvqr16[i], rpw),
-            Some(i) if batch <= 5 && i < 4 && qr5 => (&self.ctx.pipelines.qmvqr5r2c[i], 2),
+            Some(i) if batch <= 5 && i < 4 && two_rows => (&self.ctx.pipelines.qmvqr5r2c[i], 2),
             Some(i) => (&self.ctx.pipelines.qmvqr[i], rpw),
             None => (&self.ctx.pipelines.qmvq[qi], rpw),
         };

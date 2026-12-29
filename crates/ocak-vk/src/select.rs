@@ -190,6 +190,28 @@ pub(crate) fn qmvqr_index(ty: WType) -> Option<usize> {
     }
 }
 
+/// `OCAK_QMVQR5`: `1` (or `3`) takes the kernels with 2 rows per subgroup for every matvec of 2 to 5 tokens that has
+/// them, `0` for none.
+pub(crate) fn qmvqr5_env() -> Option<bool> {
+    static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("OCAK_QMVQR5").as_deref() {
+        Ok("1" | "3") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    })
+}
+
+/// Whether a `k` x `m` matvec for 2 to 5 tokens is faster with 2 rows per subgroup than with 4 (`vk_row_tiles_bench` on an
+/// RX 6700 XT, 27 shapes). Q6_K and Q8_0: 0 to 16 % faster, at worst 2 % slower. Q4_K and Q5_K: up to 20 % faster with few
+/// rows, or where 4 rows of a power-of-two length compete for the same memory channels, but up to 18 % slower elsewhere.
+pub(crate) fn two_row_tiles(ty: WType, k: u32, m: u32) -> bool {
+    match ty {
+        WType::Q6K | WType::Q8_0 => true,
+        WType::Q4K | WType::Q5K => m <= 2560 || (k.is_multiple_of(4096) && (4096..=32768).contains(&m)),
+        _ => false,
+    }
+}
+
 /// Tokens per workgroup in mla_attn_prefill.comp (its TOKS).
 pub(crate) const MLA_PREFILL_TOKS: u32 = 2;
 

@@ -315,7 +315,7 @@ pub(crate) struct Pipelines {
     pub(crate) qmvq: Vec<PipelineBundle>,
     /// The same for several tokens, 4 rows per subgroup (`qmv_q8r.comp`); by `qmvqr_index`. Empty where they are not used.
     pub(crate) qmvqr: Vec<PipelineBundle>,
-    /// Low-register `qmvqr` (`MAXB=5`, `RT=2`) for Q4_K/Q5_K/Q6_K/Q8_0 (indices 0..4), enabled by `OCAK_QMVQR5=1|3`.
+    /// Low-register `qmvqr` (`MAXB=5`, `RT=2`) for Q4_K/Q5_K/Q6_K/Q8_0 (indices 0..4), see `select::two_row_tiles`.
     pub(crate) qmvqr5r2c: Vec<PipelineBundle>,
     /// `qmvqr` for 9 to 16 tokens.
     pub(crate) qmvqr16: Vec<PipelineBundle>,

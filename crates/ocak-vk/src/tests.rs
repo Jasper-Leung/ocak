@@ -671,7 +671,7 @@ fn vk_row_tiled_matvec_matches_single_bitwise() {
             .collect();
         let bw = c.create_device_buffer(raw.len() as u64).unwrap();
         c.upload(&bw, 0, &raw).unwrap();
-        for nb in [2usize, 5, 8, 9, 16] {
+        for nb in [2usize, 3, 4, 5, 8, 9, 16] {
             let mut rec = c.begin();
             rec.row_tiles = true;
             assert!(rec.qmv_int8_dispatch(wt, &bw, 0, &bx, 0, &ya, 0, k as u32, m as u32, nb as u32));
@@ -2163,6 +2163,53 @@ fn vk_attention_prefill_bench() {
             dt * 1e3,
             flops / dt / 1e12
         );
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn vk_row_tiles_bench() {
+    // Matvecs for 2 to 8 tokens (drafts, several chats) in the shapes of small and large models. The weight copies are
+    // larger than the Infinity Cache together.
+    let c = VkContext::new().expect("vulkan init");
+    for (k, m) in [(1536usize, 6144usize), (2560, 10240), (4096, 4096), (5120, 17408), (2048, 151936)] {
+        let x: Vec<f32> = (0..8 * k).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
+        let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+        c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
+        let by = c.create_device_buffer((8 * m * 4) as u64).unwrap();
+        for wt in [WType::Q4K, WType::Q5K, WType::Q6K, WType::Q8_0] {
+            let raw: Vec<u8> = (0..m * wt.row_bytes(k as u32) as usize)
+                .map(|i| (i.wrapping_mul(2654435761) >> 7) as u8 & 0x3F)
+                .collect();
+            let copies = (300_000_000 / raw.len()).clamp(2, 40);
+            let bws: Vec<_> = (0..copies)
+                .map(|_| {
+                    let b = c.create_device_buffer(raw.len() as u64).unwrap();
+                    c.upload(&b, 0, &raw).unwrap();
+                    b
+                })
+                .collect();
+            let mut line = String::new();
+            for batch in 1u32..=6 {
+                let run = |n: usize| {
+                    let mut rec = c.begin();
+                    for i in 0..n {
+                        rec.qmv_int8_dispatch(wt, &bws[i % copies], 0, &bx, 0, &by, 0, k as u32, m as u32, batch);
+                        rec.barrier();
+                    }
+                    rec.finish_and_wait().unwrap();
+                };
+                run(copies);
+                let mut dt = f64::MAX;
+                for _ in 0..8 {
+                    let t = std::time::Instant::now();
+                    run(2 * copies);
+                    dt = dt.min(t.elapsed().as_secs_f64() / (2 * copies) as f64);
+                }
+                line += &format!(" {:.1}", dt * 1e6);
+            }
+            eprintln!("{wt:?} {k}x{m}, us for 1..6 tokens:{line}");
+        }
     }
 }
 
