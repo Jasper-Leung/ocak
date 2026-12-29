@@ -443,7 +443,7 @@ fn nanbeige_looped_cpu_and_vk_match() {
         assert_eq!(a, b, "nanbeige CPU batched != per-token (skip={skip})");
 
         #[cfg(feature = "vulkan")]
-        if let Ok(mut vk_pt) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+        if let Some(mut vk_pt) = vulkan(|| ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None)) {
             let toks = tokens();
             for (i, &t) in toks.iter().enumerate() {
                 vk_pt
@@ -521,7 +521,7 @@ fn minicpm5_moe_cpu_and_vk_match() {
     assert!(err_cpu < 1e-5, "minicpm5_moe CPU batched != per-token (err={err_cpu})");
 
     #[cfg(feature = "vulkan")]
-    if let Ok(mut vk_pt) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+    if let Some(mut vk_pt) = vulkan(|| ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None)) {
         let toks = tokens();
         for (i, &t) in toks.iter().enumerate() {
             vk_pt
@@ -647,12 +647,19 @@ fn verify_hip_multi_slot(g: &Arc<GgufFile>, cfg: &ModelConfig, hip: &mut ocak_en
     assert_logits_match(&format!("{tag} HIP multi_slot[1]"), &want_b, &res[1]);
 }
 
+/// A Vulkan executor, None without a GPU. With one, a model that does not load is a failure.
+#[cfg(feature = "vulkan")]
+fn vulkan<T>(load: impl FnOnce() -> Result<T, ocak_engine::EngineError>) -> Option<T> {
+    ocak_vk::VkContext::new().ok()?;
+    Some(load().unwrap())
+}
+
 #[cfg(any(feature = "vulkan", feature = "hip"))]
 fn verify_vk_and_hip(tag: &str, g: &Arc<GgufFile>, cfg: &ModelConfig, cpu_ref: &[f32], #[allow(unused_variables)] moe_gtt_layers: usize) {
     let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let toks = tokens();
     #[cfg(feature = "vulkan")]
-    if let Ok(mut vk_pt) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+    if let Some(mut vk_pt) = vulkan(|| ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None)) {
         for (i, &t) in toks.iter().enumerate() {
             vk_pt
                 .forward(
@@ -1256,7 +1263,7 @@ fn gemma4_e_kv_readers_run_for_the_last_token_only() {
     two_calls(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap(), "gemma4_e CPU in two calls");
     let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "vulkan")]
-    if let Ok(mut vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+    if let Some(mut vk) = vulkan(|| ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None)) {
         two_calls(&mut vk, "gemma4_e VK in two calls");
     }
     #[cfg(feature = "hip")]
@@ -1302,7 +1309,7 @@ fn canvas_cpu_and_vk_match() {
     #[cfg(feature = "vulkan")]
     for host_layers in [0, 2] {
         let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(mut vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 5, host_layers, None) else {
+        let Some(mut vk) = vulkan(|| ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 5, host_layers, None)) else {
             break;
         };
         let (b, vk_logits) = run_canvas(&mut vk);
@@ -1603,7 +1610,7 @@ fn mask_drafting_mistral3_cpu_and_vk_match() {
     #[cfg(feature = "vulkan")]
     {
         let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(mut vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+        if let Some(mut vk) = vulkan(|| ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None)) {
             assert_logits_match("VK per token", &want, &logits_per_token(&mut vk));
             assert_logits_match("VK batched", &want, &logits_batched(&mut vk));
             let toks = tokens();
@@ -1781,7 +1788,7 @@ fn qwen35moe_draft_head_matches() {
     #[cfg(feature = "vulkan")]
     {
         let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+        if let Some(vk) = vulkan(|| ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None)) {
             for host_experts in [false, true] {
                 let mut m = head();
                 let (ctx, buf, ty, k, rows) = vk.mtp_gpu_shared().unwrap();
@@ -3148,7 +3155,7 @@ fn granite_hybrid_cpu_and_vk_match() {
         {
             use ocak_engine::nemotron_h_vk::NemotronHVkExec;
             let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok(mut vk) = NemotronHVkExec::new(g.clone(), 256) {
+            if let Some(mut vk) = vulkan(|| NemotronHVkExec::new(g.clone(), 256)) {
                 assert_logits_match("granite hybrid VK per-token vs CPU", &a, &logits_per_token(&mut vk));
                 vk.reset_recurrent().unwrap();
                 assert_logits_match("granite hybrid VK batched vs CPU", &a, &logits_batched(&mut vk));
@@ -3180,7 +3187,7 @@ fn both_ways_cpu_and_vk_match() {
     #[cfg(feature = "vulkan")]
     for host_layers in [0, 1] {
         let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(mut vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, host_layers, None) else {
+        let Some(mut vk) = vulkan(|| ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, host_layers, None)) else {
             break;
         };
         assert_logits_match(&format!("both ways VK vs CPU, {host_layers} host layers"), &want, &read(&mut vk));

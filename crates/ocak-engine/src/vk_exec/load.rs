@@ -695,7 +695,11 @@ impl VkExec {
                         bq: b("attn_q.bias")?,
                         bk: b("attn_k.bias")?,
                         bv: b("attn_v.bias")?,
-                        bo: b("attn_output.bias")?,
+                        // gpt-oss has one, Qwen2 only biases on Q, K and V.
+                        bo: g
+                            .tensor(&p("attn_output.bias"))
+                            .map(|_| upload_f32(&ctx, &g, &p("attn_output.bias")))
+                            .transpose()?,
                         attn_sinks: g
                             .tensor(&p("attn_sinks.weight"))
                             .map(|_| upload_f32(&ctx, &g, &p("attn_sinks.weight")))
