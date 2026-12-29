@@ -183,7 +183,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_MMQ=0\|1` | on (off on AMD APUs without int8 dot product, i.e. Vega) | Disable (`0`) or force (`1`) the int8 prefill matmuls. Vega APUs lack hardware `sdot4` and default to the packed fp16 tiles while keeping int8 decode (`OCAK_QMV_INT8`). |
 | `OCAK_QMV_INT8=0` | on | Disable the int8 decode matvecs (K-quants, IQ formats, NVFP4, PTQ1_0, Q8_0, Q5_0, Q4_0). |
 | `OCAK_QMMT_MIN` | 9 (Intel Arc: 64) | Smallest batch that uses tiled matmuls. |
-| `OCAK_QMV_ROWS` | AMD with an int8 dot product: 1 | Matvecs for 2 to 16 tokens at once (checking drafts, concurrent chats) take 4 rows per subgroup. `0`: one row, and tiled matmuls from `OCAK_QMMT_MIN` tokens on. |
+| `OCAK_QMV_ROWS` | AMD with Mesa (Linux) and an int8 dot product: 1 | Matvecs for 2 to 16 tokens at once (checking drafts, concurrent chats) take 4 rows per subgroup. `0`: one row, and tiled matmuls from `OCAK_QMMT_MIN` tokens on. |
 | `OCAK_QMM_COOPMAT` | `0` | Experimental, RDNA4 with Mesa RADV only (ignored elsewhere): int8 prefill matmuls, dense and MoE, on the GPU's matrix units with `1`, for batches over 128 tokens. On an RX 9060 XT prompts of 200 to 8192 tokens are read 11-45% faster. |
 | `OCAK_ATTN_COOPMAT` | `0` | Experimental, needs `OCAK_QMM_COOPMAT=1`: prompt attention on the GPU's matrix units too with `1`, for head size 128 with the 8-bit KV cache and no sliding window. |
 | `OCAK_QMM_TN16` | auto (RDNA3+) | Dense int8 prefill GEMM tile width for non-`HAS_MIN` formats: `1` uses wider `TN=16` (`BN=256`, faster on AMD RDNA3/4) for batches over 128 tokens, `0` keeps `TN=8` (`BN=128`, avoids VGPR spills on RDNA2). |

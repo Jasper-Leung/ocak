@@ -291,12 +291,13 @@ fn use_mmq_prefill_default(vendor_id: u32, integrated: bool, int8_dot: bool) -> 
 
 /// Whether the int8 matvec for 2 to 8 tokens takes 4 rows per subgroup (`qmv_q8r.comp`), which reads the activations a
 /// quarter as often. RX 6700 XT, Q4_K, 5120 x 17408: 4 tokens 169 -> 147 us, 8 tokens 230 -> 177 us. It needs some 110
-/// registers per lane, far more than Intel has at 32 lanes, and is untested on NVIDIA, so only AMD GPUs with an int8 dot
+/// registers per lane, far more than Intel has at 32 lanes, and is untested on NVIDIA. AMD's Windows driver runs it 10-100%
+/// slower than one row (RX 6900 XT; Qwen4 with drafts lost 3-8%), so only AMD GPUs with Mesa's driver and an int8 dot
 /// product use it unless `OCAK_QMV_ROWS` = 0 or 1 says otherwise.
-pub(crate) fn row_tiles(vendor_id: u32, int8_dot: bool) -> bool {
+pub(crate) fn row_tiles(radv: bool, int8_dot: bool) -> bool {
     match std::env::var("OCAK_QMV_ROWS") {
         Ok(v) => v != "0",
-        Err(_) => vendor_id == 0x1002 && int8_dot,
+        Err(_) => radv && int8_dot,
     }
 }
 

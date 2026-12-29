@@ -640,7 +640,7 @@ impl VkContext {
             let rdna3_plus = crate::select::is_rdna3_plus(vendor_id, mixed_sign_dot);
             let use_tn16 = crate::select::use_qmm_tn16(rdna3_plus);
             let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, !chosen.info.discrete, int8_dot);
-            let row_tiles = crate::select::row_tiles(vendor_id, int8_dot);
+            let row_tiles = crate::select::row_tiles(radv, int8_dot);
             let qmmt_min = crate::select::qmmt_min_batch(vendor_id, !chosen.info.discrete);
             // Scale down scratch and staging buffers on low-VRAM (<=4 GiB) discrete GPUs and integrated GPUs.
             let discrete = chosen.info.discrete;
