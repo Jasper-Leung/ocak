@@ -2025,6 +2025,7 @@ async fn chat_rejects_tts_encoder_and_speech_models() {
                 "/v1/messages",
                 json!({ "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}] }),
             ),
+            ("/v1/responses", json!({ "model": model, "input": "hi" })),
         ];
         for (uri, body) in requests {
             let (st, reply) = call(&app, "POST", uri, Some(body)).await;

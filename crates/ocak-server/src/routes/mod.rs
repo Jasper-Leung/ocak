@@ -9,6 +9,7 @@ mod decision;
 mod hf;
 mod openai;
 mod rerank;
+mod responses;
 mod speech;
 
 pub(crate) use admin::*;
@@ -20,4 +21,5 @@ pub(crate) use decision::*;
 pub(crate) use hf::*;
 pub(crate) use openai::*;
 pub(crate) use rerank::*;
+pub(crate) use responses::*;
 pub(crate) use speech::*;

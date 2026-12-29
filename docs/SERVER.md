@@ -23,6 +23,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `POST` | `/models/load` | `{"model": NAME}`: load a model, as in llama.cpp's router. Takes the exact id or an alias. Answers `{"success": true}` once the model is loaded (llama.cpp answers at once), 404 for an unknown model, 400 if it is already loaded |
 | `POST` | `/models/unload` | `{"model": NAME}`: unload a model and release the GPU, after a reply that is still being written. 400 if it is unknown or not loaded |
 | `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
+| `POST` | `/v1/responses` | OpenAI Responses API (streaming, function tools, `text.format`, reasoning as summaries), see [below](#request-features) |
 | `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
 | `POST` | `/v1/embeddings` | L2-normalised embeddings, pooled as the model file says (Qwen3-Embedding: the last token; chat models: the mean over the text). `input` is a text, a list of the model's own token ids, or an array of up to 256 of them, each cut to the model's context. Token ids are read as they are, without added BOS, EOS or other marks; `dimensions` and `encoding_format` (`float`, `base64`) work as in the OpenAI API |
 | `POST` | `/v1/rerank` | Scores documents for a query, best first (also at `/rerank` and `/v2/rerank`), as in the Jina and Cohere APIs: `query`, `documents` (up to 1000 texts, or objects with a `text`), `top_n`, `return_documents`; without `model` the first reranker is used. Scores go from 0 to 1; `raw_scores: true` gives the number a `bert` model makes itself. With `texts` in place of `documents` the reply is that of text-embeddings-inference (`[{index, score}]`, `return_text`) |
@@ -83,6 +84,12 @@ sample render falls back to a plain layout. The BOS token is left out of the ren
 tokenizer adds it itself. Message content never becomes control tokens: special-token text typed
 by a user (`<|im_end|>`, `</s>`, …) stays plain text. Tool definitions are still folded into the
 messages by the server rather than passed as a `tools` template variable.
+
+**Responses API.** `/v1/responses` turns the request into a chat request, so the rest of this section applies to
+it too, except `n` and `logprobs`. Nothing is stored: send the whole conversation in `input`;
+`previous_response_id`, `conversation`, `prompt` and `background` get a 400. `reasoning: {"effort": "none"}` turns
+thinking off. Function tools work, tools that OpenAI runs itself (`web_search`, ...) are ignored.
+`usage.output_tokens_details.reasoning_tokens` is always 0: reasoning is counted in `output_tokens` only.
 
 **Structured output.** `response_format: {"type": "json_object"}` forces a JSON object. With
 `{"type": "json_schema", "json_schema": {"schema": {...}}}` the reply is constrained to the schema

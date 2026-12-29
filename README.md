@@ -36,7 +36,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
   sliding-window layers use a small per-sequence ring instead of a full-context pool (Gemma 4 12B
   runs 31k+ tokens on 12 GB; `OCAK_SWA_POOL=0` disables it), and Qwen4-35B-A3B reaches up to
   531k tokens (Q8 KV) on 12 GB with raw indexer keys in GTT.
-- **API server.** OpenAI chat / completions / embeddings / audio, reranking, typed decisions (`/v1/systemone`), Anthropic Messages (with prompt-cache usage reporting: `cache_read_input_tokens` / `cache_creation_input_tokens` and OpenAI `prompt_tokens_details.cached_tokens`), streaming, document attachments
+- **API server.** OpenAI chat / responses / completions / embeddings / audio, reranking, typed decisions (`/v1/systemone`), Anthropic Messages (with prompt-cache usage reporting: `cache_read_input_tokens` / `cache_creation_input_tokens` and OpenAI `prompt_tokens_details.cached_tokens`), streaming, document attachments
   (PDF, Office, OpenDocument, EPUB, RTF, HTML, text), tool calling (incl. forced `tool_choice`), JSON mode, reasoning budgets, continuous batching of
   up to 8 requests, Prometheus metrics, a web dashboard and a terminal monitor.
 - **Web UI.** Chat with streaming, image / audio / document attachments and a microphone, a model menu, per-model
