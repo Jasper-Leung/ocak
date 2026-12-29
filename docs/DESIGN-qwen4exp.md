@@ -212,3 +212,31 @@ buffer and fence alternate; the new part starts with a full barrier) while the C
 table does not fit the page cache next to the model on a 32 GB machine, so unseen n-grams are random disk reads. A row cache
 would not help (about 15% of rows repeat across generations), and the rows depend on the token that was just sampled, so the
 gather cannot start earlier.
+
+## Disk-cached MoE (`Place::DiskCached`)
+
+When opted in on a discrete GPU (`OCAK_EXPERT_DISK_CACHE=auto` when VRAM plus host-visible GTT — capped at ~50% of
+physical RAM on Windows WDDM — cannot fit all 40 routed-expert layers without spilling to `Place::Cpu`, or
+`OCAK_EXPERT_DISK_CACHE=1` to force it for all non-resident layers; disabled by default and on APUs),
+`PlanInputs::plan` selects `Place::DiskCached(slots)`:
+
+- **3-tier hierarchy (0 MiB GTT, 0 CPU layers).** Every layer gets an L1 VRAM LRU `ExpertCache`, backed by
+  `DiskExpertStore` (`crates/ocak-engine/src/disk_expert_store.rs`): an elastic L2 RAM LRU pool with second-chance
+  admission (`seen >= 2`, keeping one-shot experts from evicting warm ones) and L3 direct shard-file reads
+  (`GgufFile::tensor_file_location` + `seek_read`/`pread` across up to 4 threads, bypassing `mmap` page faults).
+- **Elastic L2 RAM & L1 VRAM safety margins.** By default (`OCAK_EXPERT_RAM_MB=auto`), L2 is backed by ~128 MiB OS
+  chunks (`VirtualAlloc`/`VirtualFree` on Windows, `mmap`/`munmap` on Unix) that grow lazily from `256 MiB` up to
+  `3072 MiB` while free host RAM exceeds the `3072 MiB` reserve + 512 MiB hysteresis, and shrink immediately under
+  memory pressure (relocating surviving hot entries out of the dropped tail chunk so physical pages return to the OS).
+  L1 VRAM similarly shrinks under external GPU pressure (`free < 384 MiB` reserve) and regrows at request boundaries or
+  while `ocakd` is idle (`Executor::adapt_memory_pressure`). `grow()` preserves `DiskCached` down to `min_slots` instead
+  of falling back to `cache_off`.
+- **On-demand prefill staging, async `NO_BUFFERING` NVMe prefill & `pb_lend = 2048`.** In pure `DiskCached` mode, the
+  ~312 MiB `stage` buffers are allocated only during streamed prefills (`bt >= 64`) and released back to L1 expert
+  caches for decode (+7 L1 slots/layer on 8 GiB VRAM). For batched prefills, `PrefillPrefetcher`
+  streams layer `i + 1` over a dedicated sequential `FILE_FLAG_NO_BUFFERING` / `O_DIRECT` handle into 1 or 2
+  persistently mapped `SharedBuffer`s while the GPU computes layer `i` via `qmm_grouped`, paired with `pb_lend = 2048`
+  (borrowing 416 MiB from unused L1 caches on prompts > 1024 tokens and restoring them before decode). On an 8 GB
+  RX 6700S + 16 GB RAM Windows laptop (`GSQ-RCO-IQ3_S`, Micron 2450 NVMe at 3.04 GiB/s), this moves prefill from ~90 to
+  301–328 tok/s, cuts load time from 38.8 s to ~2.5 s, halves RAM Working Set (~3.9–4.8 GiB vs 8.5+ GiB WDDM OOM),
+  and supports dynamic KV growth up to 64K–128K tokens.

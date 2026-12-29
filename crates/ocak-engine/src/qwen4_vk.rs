@@ -3,10 +3,11 @@
 //! is reached). The routed experts live in VRAM for as many layers as fit, the rest in host-visible GTT memory that
 //! the GPU reads over PCIe; layers that fit in neither fall back to the CPU (`Qwen4Exec`, which is also the
 //! numerical reference and does the PLE n-gram gather).
+use crate::disk_expert_store::DiskExpertStore;
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::qwen4_exec::{Hc, Mat, Mixer, Qwen4Exec};
 use ocak_gguf::GgufFile;
-use ocak_vk::{Buffer, VkContext, WType};
+use ocak_vk::{Buffer, SharedBuffer, VkContext, WType};
 use std::sync::Arc;
 
 /// `(OCAK_EXPERT_K_ACTIVE, OCAK_EXPERT_K_ACTIVE_MIN_LAYER)`: from that layer on, only the first so many of a token's
@@ -109,17 +110,77 @@ enum GMixer {
     },
 }
 
-/// Routed experts of one layer on the device: stacked `[n_expert]` tensors in VRAM or host-visible GTT.
+/// Geometry of a quantized expert matrix without owning a device buffer.
+#[derive(Clone, Copy)]
+struct GMatMeta {
+    ty: WType,
+    k: u32,
+    m: u32,
+    row_bytes: u64,
+}
+
+impl GMatMeta {
+    fn from_gmat(m: &GMat) -> Self {
+        Self {
+            ty: m.ty,
+            k: m.k,
+            m: m.m,
+            row_bytes: m.row_bytes,
+        }
+    }
+
+    fn from_mat(m: &Mat) -> Result<Self, EngineError> {
+        let ty = WType::from_ggml(m.info.ty).map_err(be)?;
+        let k = m.info.ne[0] as u32;
+        Ok(Self {
+            ty,
+            k,
+            m: m.info.ne[1] as u32,
+            row_bytes: ty.row_bytes(k) as u64,
+        })
+    }
+}
+
+enum ExpBacking {
+    /// Stacked `[n_expert]` buffers in VRAM (`in_gtt == false`) or host-visible GTT (`in_gtt == true`).
+    Buffers {
+        gate: Buffer,
+        up: Buffer,
+        down: Buffer,
+        in_gtt: bool,
+    },
+    /// No full-layer GTT allocation: L1 LRU cache in VRAM backed by `DiskExpertStore` (L2 RAM + L3 NVMe).
+    Disk,
+}
+
+/// Routed experts of one layer on the device: stacked `[n_expert]` tensors in VRAM or GTT, or disk-backed L1 cache.
 struct GExp {
-    gate: GMat,
-    up: GMat,
-    down: GMat,
+    gate: GMatMeta,
+    up: GMatMeta,
+    down: GMatMeta,
+    backing: ExpBacking,
     g_slice: u64,
     u_slice: u64,
     d_slice: u64,
-    in_gtt: bool,
-    /// VRAM LRU cache of this host-resident layer's experts (decode and short batches).
+    /// VRAM LRU cache of this host-resident or disk-backed layer's experts (decode and short batches).
     cache: Option<crate::expert_cache::ExpertCache>,
+}
+
+impl GExp {
+    fn in_gtt(&self) -> bool {
+        matches!(self.backing, ExpBacking::Buffers { in_gtt: true, .. })
+    }
+
+    fn is_disk(&self) -> bool {
+        matches!(self.backing, ExpBacking::Disk)
+    }
+
+    fn buffers(&self) -> Option<(&Buffer, &Buffer, &Buffer)> {
+        match &self.backing {
+            ExpBacking::Buffers { gate, up, down, .. } => Some((gate, up, down)),
+            ExpBacking::Disk => None,
+        }
+    }
 }
 
 /// Per-token embedding (PLE) layer on the device: low-rank key/value projections of the n-gram embedding gate the
@@ -335,7 +396,7 @@ fn make_bufs(ctx: &Arc<VkContext>, d: &BufDims, p: usize, cap: usize, pad: usize
         factors: z(16)?,
         rope_pos: z(p * 3)?,
         pos3_all: z((cap + pad) * 3)?,
-        cache_ids: z(crate::expert_cache::MAX_IDS_LIMIT)?,
+        cache_ids: z((p * d.n_used).max(crate::expert_cache::MAX_IDS_LIMIT))?,
         cache_misses: z(1 + 2 * crate::expert_cache::MAX_IDS_LIMIT)?,
         idx_k: z(p * d.idx_dim.max(1))?,
         idx_q: z(p * d.idx_heads.max(1) * d.idx_dim.max(1))?,
@@ -456,6 +517,18 @@ pub struct Qwen4VkExec {
     stage2: Option<[Buffer; 3]>,
     /// Host-resident experts are read in place by the prefill matmuls, with no staging copy (`direct_host_experts`).
     direct_host: bool,
+    /// Bounded L2 RAM + L3 NVMe store backing `Place::DiskCached` layers (0 MiB GTT).
+    disk_store: Option<DiskExpertStore>,
+    /// Persistently mapped staging buffer for uploading missed experts into L1 VRAM slots.
+    miss_stage: Option<SharedBuffer>,
+    /// Maximum experts that fit in `miss_stage` at once, and byte stride per expert record.
+    miss_stage_cap: usize,
+    miss_stage_stride: usize,
+    /// Reusable bounce buffer for streaming full `DiskCached` layers into `stage` on long prefills.
+    prefill_bounce: Vec<u8>,
+    /// Timestamps throttling live L1 VRAM pressure checks and replans.
+    last_vram_check: std::time::Instant,
+    last_vram_replan: std::time::Instant,
     /// Context limit, and the token capacity the KV, indexer and MTP caches are allocated for now (`grow`).
     max_ctx: usize,
     cap: usize,
@@ -469,6 +542,10 @@ pub struct Qwen4VkExec {
     pb_pad: usize,
     /// VRAM the expert caches have lent to the bigger chunk's scratch right now (0 when not lending).
     lent: u64,
+    /// Per-tensor byte sizes of one on-demand `DiskCached` prefill staging set (`[gate, up, down]`), and VRAM
+    /// temporarily borrowed from L1 caches while `stage` is live for streamed prefill.
+    disk_stage_need: [u64; 3],
+    stage_lent: u64,
     bd: BufDims,
     /// First capacity: the tiers are this doubled.
     cap_base: usize,
@@ -724,6 +801,75 @@ const MTP_KV_PER_TOK: u64 = 2048 + 128 * 4;
 /// request and only tracks <= 255 warmup rows + generated tokens, never the full prompt context).
 const MTP_CAP0: usize = 4096;
 
+/// Default minimum free VRAM safety margin kept for Windows/apps during elastic L1 adaptation (MiB).
+const DEFAULT_EXPERT_VRAM_RESERVE_MB: u64 = 384;
+const VRAM_ADAPT_HYSTERESIS: u64 = 384 << 20;
+const VRAM_ADAPT_MIN_GAIN: u64 = 192 << 20;
+const VRAM_ADAPT_SHRINK_EXTRA: u64 = 64 << 20;
+const VRAM_ADAPT_GROW_MARGIN: u64 = 192 << 20;
+const VRAM_ADAPT_MIN_SHRINK: u64 = 64 << 20;
+
+fn vram_adapt_enabled() -> bool {
+    std::env::var("OCAK_EXPERT_VRAM_ADAPT").as_deref() != Ok("0")
+}
+
+fn vram_reserve_bytes() -> u64 {
+    std::env::var("OCAK_EXPERT_VRAM_RESERVE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_EXPERT_VRAM_RESERVE_MB)
+        << 20
+}
+
+/// Pure elastic L1 VRAM budget controller (returns `Some(target_vram_budget)` when a replan is warranted).
+/// - Shrinks whenever `free < reserve` to restore `reserve + 128 MiB` headroom (never below `min_vram`).
+/// - Regrows only when `allow_grow` and `free >= reserve + 384 MiB` (deadband hysteresis) and at least
+///   `192 MiB` of expert VRAM can be reclaimed without exceeding `plan_cap`.
+fn vram_adapt_decision(free: u64, held: u64, plan_cap: u64, min_vram: u64, reserve: u64, allow_grow: bool) -> Option<u64> {
+    if free < reserve {
+        let target = held
+            .saturating_add(free)
+            .saturating_sub(reserve.saturating_add(VRAM_ADAPT_SHRINK_EXTRA))
+            .max(min_vram)
+            .min(plan_cap);
+        if target.saturating_add(VRAM_ADAPT_MIN_SHRINK) < held {
+            return Some(target);
+        }
+        return None;
+    }
+    if allow_grow && free >= reserve.saturating_add(VRAM_ADAPT_HYSTERESIS) {
+        let target = held
+            .saturating_add(free)
+            .saturating_sub(reserve.saturating_add(VRAM_ADAPT_GROW_MARGIN))
+            .min(plan_cap);
+        if target >= held.saturating_add(VRAM_ADAPT_MIN_GAIN) {
+            return Some(target);
+        }
+    }
+    None
+}
+
+/// Policy for `Place::DiskCached` (`OCAK_EXPERT_DISK_CACHE`: `0` | `auto` | `1`, off by default).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DiskCacheMode {
+    /// Activate automatically when `Host`+`Resident` would otherwise spill layers to `Place::Cpu`.
+    Auto,
+    /// Force `DiskCached` for all non-resident layers (0 MiB GTT).
+    Force,
+    /// Disable `DiskCached` (default upstream behavior).
+    Off,
+}
+
+impl DiskCacheMode {
+    fn from_env() -> Self {
+        match std::env::var("OCAK_EXPERT_DISK_CACHE").as_deref() {
+            Ok("auto") => Self::Auto,
+            Ok("1") | Ok("on") | Ok("true") | Ok("force") => Self::Force,
+            _ => Self::Off,
+        }
+    }
+}
+
 /// Where a layer's routed experts live.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Place {
@@ -731,37 +877,72 @@ enum Place {
     Resident,
     /// In host-visible memory, with a VRAM LRU cache of this many experts (0: none).
     Host(usize),
+    /// L1 VRAM LRU cache of this many experts backed by `DiskExpertStore` (L2 bounded RAM + L3 NVMe, 0 MiB GTT).
+    DiskCached(usize),
     /// Computed on the CPU from the mmap'd weights.
     Cpu,
 }
 
 /// Uploads one layer's routed experts for `pl` (`None` for the CPU): VRAM when resident, host-visible memory with an
-/// optional VRAM cache otherwise.
+/// optional VRAM cache otherwise, or L1 VRAM cache alone when `DiskCached`.
 fn build_exp(ctx: &Arc<VkContext>, g: &GgufFile, w: [&Mat; 3], pl: Place, n_exp_total: usize) -> Result<Option<GExp>, EngineError> {
     if pl == Place::Cpu {
         return Ok(None);
     }
+    if let Place::DiskCached(slots) = pl {
+        let gate = GMatMeta::from_mat(w[0])?;
+        let up = GMatMeta::from_mat(w[1])?;
+        let down = GMatMeta::from_mat(w[2])?;
+        let (g_slice, u_slice, d_slice) = (
+            gate.m as u64 * gate.row_bytes,
+            up.m as u64 * up.row_bytes,
+            down.m as u64 * down.row_bytes,
+        );
+        let cache = if slots > 0 {
+            crate::expert_cache::ExpertCache::new(ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots)
+        } else {
+            None
+        };
+        let Some(cache) = cache else {
+            return Ok(None);
+        };
+        return Ok(Some(GExp {
+            gate,
+            up,
+            down,
+            backing: ExpBacking::Disk,
+            g_slice,
+            u_slice,
+            d_slice,
+            cache: Some(cache),
+        }));
+    }
     let gtt = pl != Place::Resident;
-    let gate = upload_experts(ctx, g, w[0], gtt)?;
-    let up = upload_experts(ctx, g, w[1], gtt)?;
-    let down = upload_experts(ctx, g, w[2], gtt)?;
+    let gate_m = upload_experts(ctx, g, w[0], gtt)?;
+    let up_m = upload_experts(ctx, g, w[1], gtt)?;
+    let down_m = upload_experts(ctx, g, w[2], gtt)?;
     let (g_slice, u_slice, d_slice) = (
-        gate.m as u64 * gate.row_bytes,
-        up.m as u64 * up.row_bytes,
-        down.m as u64 * down.row_bytes,
+        gate_m.m as u64 * gate_m.row_bytes,
+        up_m.m as u64 * up_m.row_bytes,
+        down_m.m as u64 * down_m.row_bytes,
     );
     let cache = match pl {
         Place::Host(slots) if slots > 0 => crate::expert_cache::ExpertCache::new(ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots),
         _ => None,
     };
     Ok(Some(GExp {
+        gate: GMatMeta::from_gmat(&gate_m),
+        up: GMatMeta::from_gmat(&up_m),
+        down: GMatMeta::from_gmat(&down_m),
+        backing: ExpBacking::Buffers {
+            gate: gate_m.buf,
+            up: up_m.buf,
+            down: down_m.buf,
+            in_gtt: gtt,
+        },
         g_slice,
         u_slice,
         d_slice,
-        gate,
-        up,
-        down,
-        in_gtt: gtt,
         cache,
     }))
 }
@@ -783,13 +964,15 @@ struct PlanInputs {
     /// Layers that live in host memory (the largest ones that fit the host-visible budget).
     host_set: Vec<bool>,
     max_expert_bytes: u64,
+    max_all_expert_bytes: u64,
     gtt_budget: u64,
     cache_off: bool,
     min_slots: usize,
+    disk_mode: DiskCacheMode,
 }
 
 impl PlanInputs {
-    fn new(lbytes: Vec<u64>, n_exp_total: usize, gtt_budget: u64) -> Self {
+    fn new_with_mode(lbytes: Vec<u64>, n_exp_total: usize, gtt_budget: u64, disk_mode: DiskCacheMode, is_apu: bool) -> Self {
         let n_l = lbytes.len();
         // Host-resident layers: the largest ones that fit the host-visible budget (the smaller rest stays in VRAM).
         let mut by_size: Vec<usize> = (0..n_l).collect();
@@ -806,6 +989,7 @@ impl PlanInputs {
             .map(|i| lbytes[i] / n_exp_total.max(1) as u64)
             .max()
             .unwrap_or(1);
+        let max_all_expert_bytes = lbytes.iter().map(|&b| b / n_exp_total.max(1) as u64).max().unwrap_or(1);
         // Smallest per-layer cache worth having. Decode with the VRAM budget set just above each size (9 layers resident,
         // 31 cached, 12 GB RX 6700 XT, greedy, 120 tokens): no cache 34.5 tok/s, 8 slots 36.2, 13 slots 46.9, 18 slots
         // 49.2, 25 slots 46.9-53.9 (31 slots 53.9). The knee is near 12; it used to be 24, which dropped the cache entirely
@@ -818,19 +1002,23 @@ impl PlanInputs {
             lbytes,
             host_set,
             max_expert_bytes,
+            max_all_expert_bytes,
             gtt_budget,
             cache_off: std::env::var("OCAK_EXPERT_CACHE").is_ok_and(|v| v == "0"),
             min_slots,
+            disk_mode: if is_apu { DiskCacheMode::Off } else { disk_mode },
         }
     }
 
-    /// Where each layer's routed experts live for `vram_budget` bytes of VRAM, and the cache slots per host layer of
+    /// Where each layer's routed experts live for `vram_budget` bytes of VRAM, and the cache slots per host/disk layer of
     /// the cached plan. Preferred plan: as many layers as host memory can hold keep their experts there with a VRAM
     /// LRU cache each (routing is skewed: a 32-slot cache hit 78% and a 96-slot one 95% on a 300-token story), the
-    /// rest stay fully resident; the VRAM budget is split between the two. OCAK_EXPERT_CACHE=0 (or too little VRAM for
-    /// a useful cache) gives the older plan: resident layers first, then uncached host layers, then CPU.
+    /// rest stay fully resident; the VRAM budget is split between the two. When VRAM + GTT cannot fit all layers without
+    /// falling back to `Place::Cpu` (or when `OCAK_EXPERT_DISK_CACHE=1`), all non-resident layers use `Place::DiskCached`
+    /// (L1 VRAM LRU cache + L2 bounded RAM + L3 NVMe, 0 MiB GTT).
     fn plan(&self, vram_budget: u64) -> (Vec<Place>, Option<usize>) {
         let n_l = self.lbytes.len();
+        let total_bytes: u64 = self.lbytes.iter().sum();
         let n_host = self.host_set.iter().filter(|&&x| x).count();
         let resident_bytes: u64 = (0..n_l).filter(|&i| !self.host_set[i]).map(|i| self.lbytes[i]).sum();
         let cached_plan = {
@@ -840,32 +1028,68 @@ impl PlanInputs {
             } else {
                 0
             };
-            (!self.cache_off && vram_budget < self.lbytes.iter().sum::<u64>() && resident_bytes <= vram_budget && slots >= self.min_slots)
+            (self.disk_mode != DiskCacheMode::Force
+                && !self.cache_off
+                && vram_budget < total_bytes
+                && resident_bytes <= vram_budget
+                && slots >= self.min_slots)
                 .then(|| slots.min(128))
         };
         let mut place = vec![Place::Cpu; n_l];
-        match cached_plan {
-            Some(slots) => {
-                for il in 0..n_l {
-                    place[il] = if self.host_set[il] { Place::Host(slots) } else { Place::Resident };
-                }
+        if let Some(slots) = cached_plan {
+            for il in 0..n_l {
+                place[il] = if self.host_set[il] { Place::Host(slots) } else { Place::Resident };
             }
-            None => {
-                let (mut v, mut h) = (0u64, 0u64);
+            return (place, Some(slots));
+        }
+
+        // DiskCached fallback (Auto when VRAM + GTT would spill to CPU, or Force): L1 VRAM LRU cache on every layer,
+        // 0 MiB GTT, 0 CPU layers.
+        let want_disk = match self.disk_mode {
+            DiskCacheMode::Off => false,
+            DiskCacheMode::Force => !self.cache_off && vram_budget < total_bytes && n_l > 0,
+            DiskCacheMode::Auto => {
+                !self.cache_off && vram_budget < total_bytes && vram_budget.saturating_add(self.gtt_budget) < total_bytes && n_l > 0
+            }
+        };
+        if want_disk {
+            let raw_slots = (vram_budget / (n_l as u64 * self.max_all_expert_bytes.max(1))) as usize;
+            if raw_slots >= self.min_slots {
+                let slots = raw_slots.min(128);
+                // If VRAM exceeds 128 slots/layer across all layers, promote the smallest layers to full Resident.
+                let mut left = vram_budget.saturating_sub(n_l as u64 * slots as u64 * self.max_all_expert_bytes);
+                let mut by_small: Vec<usize> = (0..n_l).collect();
+                by_small.sort_by_key(|&i| self.lbytes[i]);
                 for il in 0..n_l {
-                    place[il] = if v + self.lbytes[il] <= vram_budget {
-                        v += self.lbytes[il];
-                        Place::Resident
-                    } else if h + self.lbytes[il] <= self.gtt_budget {
-                        h += self.lbytes[il];
-                        Place::Host(0)
-                    } else {
-                        Place::Cpu
-                    };
+                    place[il] = Place::DiskCached(slots);
                 }
+                if slots == 128 {
+                    let slot_cost = 128u64 * self.max_all_expert_bytes;
+                    for &il in &by_small {
+                        let extra = self.lbytes[il].saturating_sub(slot_cost);
+                        if extra <= left {
+                            left -= extra;
+                            place[il] = Place::Resident;
+                        }
+                    }
+                }
+                return (place, Some(slots));
             }
         }
-        (place, cached_plan)
+
+        let (mut v, mut h) = (0u64, 0u64);
+        for il in 0..n_l {
+            place[il] = if v + self.lbytes[il] <= vram_budget {
+                v += self.lbytes[il];
+                Place::Resident
+            } else if h + self.lbytes[il] <= self.gtt_budget {
+                h += self.lbytes[il];
+                Place::Host(0)
+            } else {
+                Place::Cpu
+            };
+        }
+        (place, None)
     }
 }
 
@@ -1039,20 +1263,44 @@ impl Qwen4VkExec {
                 free_host.saturating_sub(host_reserve + mtp_gtt + raw_gtt)
             }
             (_, Some(t)) if t.gtt_total_bytes > 0 => free_host.saturating_sub(host_reserve + mtp_gtt),
-            _ => crate::gpu_mem::clamp_to_host(14500 << 20),
+            _ => free_host.saturating_sub(host_reserve + mtp_gtt),
         });
         let n_exp_total = cpu.n_expert_used().0;
         let n_l = layers_w.len();
-        let pi = PlanInputs::new(
+        let is_apu = tel.as_ref().is_some_and(|t| t.is_apu()) || ctx.is_integrated();
+        let pi = PlanInputs::new_with_mode(
             layers_w
                 .iter()
                 .map(|l| l.ffn.gate_exps.info.n_bytes + l.ffn.up_exps.info.n_bytes + l.ffn.down_exps.info.n_bytes)
                 .collect(),
             n_exp_total,
             gtt_budget,
+            DiskCacheMode::from_env(),
+            is_apu,
         );
+        // When DiskCached is chosen (0 GTT host layers), fold the 384 MiB extra margin for the 120 Vulkan
+        // ExpertCache allocations + WDDM page-table overhead into `budget_for` itself so both initial load
+        // AND `grow()` / `replan()` at 32K+ stay cleanly inside 8 GB VRAM without ever spilling to GTT/CPU.
+        let mut vram_budget = vram_budget;
+        let mut pb_lend = pb_lend;
+        let (mut place, mut cached_plan) = pi.plan(vram_budget);
+        let uses_disk = place.iter().any(|p| matches!(p, Place::DiskCached(_)));
+        let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = if uses_disk && std::env::var_os("OCAK_QWEN4_VRAM_EXPERTS_MB").is_none() {
+            let inner = budget_for;
+            Box::new(move |c| inner(c).saturating_sub(384 << 20))
+        } else {
+            budget_for
+        };
+        if uses_disk {
+            // Borrowing 832 MiB for 3072-token scratch is too tight on 8 GB GPUs, whereas 2048 tokens
+            // only borrows +416 MiB from L1 (which is unused during streamed prefill) and halves NVMe sweeps!
+            if std::env::var_os("OCAK_QWEN4_PB_LEND").is_none() {
+                pb_lend = pb_lend.min(2048);
+            }
+            vram_budget = budget_for(cap);
+            (place, cached_plan) = pi.plan(vram_budget);
+        }
         let n_host = pi.host_set.iter().filter(|&&x| x).count();
-        let (place, cached_plan) = pi.plan(vram_budget);
         eprintln!(
             "ocak: qwen4exp expert budgets: VRAM {} MiB, host-visible {} MiB; {n_host} of {n_l} layers fit host memory",
             vram_budget >> 20,
@@ -1062,7 +1310,7 @@ impl Qwen4VkExec {
             eprintln!("ocak: qwen4exp KV capacity {cap} of {max_ctx} tokens (grows on demand)");
         }
         let (mut vram_used, mut gtt_used) = (0u64, 0u64);
-        let (mut n_vram, mut n_gtt, mut n_cpu, mut n_cached) = (0usize, 0usize, 0usize, 0usize);
+        let (mut n_vram, mut n_gtt, mut n_disk, mut n_cpu, mut n_cached) = (0usize, 0usize, 0usize, 0usize, 0usize);
         // Staging must fit the largest host-resident layer (mixed-quant GGUFs differ per layer).
         let mut stage_max = [0u64; 3];
         for (il, l) in layers_w.iter().enumerate() {
@@ -1136,7 +1384,15 @@ impl Qwen4VkExec {
             let exp = build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], place[il], n_exp_total)?;
             match &exp {
                 None => n_cpu += 1,
-                Some(e) if e.in_gtt => {
+                Some(e) if e.is_disk() => {
+                    n_disk += 1;
+                    n_cached += usize::from(e.cache.is_some());
+                    vram_used += e.cache.as_ref().map_or(0, |c| c.bufs.iter().map(|b| b.size()).sum::<u64>());
+                    for (m, t) in stage_max.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
+                        *m = (*m).max(t.info.n_bytes);
+                    }
+                }
+                Some(e) if e.in_gtt() => {
                     gtt_used += bytes;
                     n_gtt += 1;
                     n_cached += usize::from(e.cache.is_some());
@@ -1173,8 +1429,55 @@ impl Qwen4VkExec {
                 sg,
             });
         }
+        let (disk_store, miss_stage, miss_stage_cap, miss_stage_stride) = if n_disk > 0 {
+            let layer_ts: Vec<Option<[&ocak_gguf::TensorInfo; 3]>> = layers_w
+                .iter()
+                .enumerate()
+                .map(|(il, l)| {
+                    layers[il].exp.as_ref().is_some_and(|e| e.is_disk()).then_some([
+                        &l.ffn.gate_exps.info,
+                        &l.ffn.up_exps.info,
+                        &l.ffn.down_exps.info,
+                    ])
+                })
+                .collect();
+            let policy = DiskExpertStore::configured_policy();
+            let store = DiskExpertStore::from_gguf_with_policy(&g, &layer_ts, policy)?;
+            let max_exp = layers
+                .iter()
+                .filter_map(|l| l.exp.as_ref().filter(|e| e.is_disk()))
+                .map(|e| (e.g_slice + e.u_slice + e.d_slice) as usize)
+                .max()
+                .unwrap_or(1)
+                .next_multiple_of(16);
+            let stage_cap = crate::expert_cache::MAX_IDS; // 32 experts (~39 MiB for IQ3_S)
+            let ms = ctx.create_shared_buffer((stage_cap * max_exp) as u64).map_err(be)?;
+            if policy.dynamic {
+                eprintln!(
+                    "ocak: qwen4exp disk expert store: L2 RAM auto {}..{} MiB (initial {} MiB / {} slots, reserve {} MiB), direct_io={}, miss_stage {} MiB",
+                    policy.min_bytes >> 20,
+                    policy.max_bytes >> 20,
+                    store.l2_capacity_bytes() >> 20,
+                    store.l2_capacity_slots(),
+                    policy.reserve_bytes >> 20,
+                    store.is_direct_io(),
+                    (stage_cap * max_exp) >> 20
+                );
+            } else {
+                eprintln!(
+                    "ocak: qwen4exp disk expert store: L2 RAM fixed {} MiB ({} slots), direct_io={}, miss_stage {} MiB",
+                    store.l2_capacity_bytes() >> 20,
+                    store.l2_capacity_slots(),
+                    store.is_direct_io(),
+                    (stage_cap * max_exp) >> 20
+                );
+            }
+            (Some(store), Some(ms), stage_cap, max_exp)
+        } else {
+            (None, None, 0, 0)
+        };
         eprintln!(
-            "ocak: qwen4exp experts: {n_vram} layers in VRAM ({} MiB), {n_gtt} in host memory ({} MiB, {n_cached} with a VRAM cache of {} experts), {n_cpu} on the CPU",
+            "ocak: qwen4exp experts: {n_vram} layers in VRAM ({} MiB), {n_gtt} in host memory ({} MiB), {n_disk} disk-cached ({n_cached} with a VRAM cache of {} experts), {n_cpu} on the CPU",
             vram_used >> 20,
             gtt_used >> 20,
             cached_plan.unwrap_or(0)
@@ -1217,13 +1520,15 @@ impl Qwen4VkExec {
             n_vocab,
         };
         let b = make_bufs(&ctx, &bd, p, cap, pb_pad, pt_buf)?;
+        // Pure DiskCached mode allocates `stage` on demand only during streamed prefills (`bt >= 64`)
+        // so its ~312 MiB of VRAM stays available for L1 expert-cache slots during decode.
         let stage = if n_gtt > 0 && !direct_host {
             let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
             Some([mk(stage_max[0])?, mk(stage_max[1])?, mk(stage_max[2])?])
         } else {
             None
         };
-        let stage2 = if room2 && n_gtt > 0 && n_cpu == 0 && !direct_host {
+        let stage2 = if room2 && n_gtt > 0 && n_disk == 0 && n_cpu == 0 && !direct_host {
             let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
             Some([mk(stage_max[0])?, mk(stage_max[1])?, mk(stage_max[2])?])
         } else {
@@ -1251,6 +1556,13 @@ impl Qwen4VkExec {
             stage,
             stage2,
             direct_host,
+            disk_store,
+            miss_stage,
+            miss_stage_cap,
+            miss_stage_stride,
+            prefill_bounce: Vec::new(),
+            last_vram_check: std::time::Instant::now() - std::time::Duration::from_secs(10),
+            last_vram_replan: std::time::Instant::now() - std::time::Duration::from_secs(10),
             max_ctx,
             cap,
             pb,
@@ -1258,6 +1570,8 @@ impl Qwen4VkExec {
             pb_lend,
             pb_pad,
             lent: 0,
+            disk_stage_need: stage_max,
+            stage_lent: 0,
             bd,
             cap_base: cap,
             shrink_on: !grow_off && !std::env::var("OCAK_QWEN4_SHRINK").is_ok_and(|v| v == "0"),
@@ -1372,9 +1686,91 @@ impl Qwen4VkExec {
     }
 
     /// VRAM the expert placement may use at capacity `cap`: the load-time plan's budget less what is lent to a bigger
-    /// prefill chunk right now.
+    /// prefill chunk or on-demand `DiskCached` prefill staging right now.
     fn plan_budget(&self, cap: usize) -> u64 {
-        (self.gs.budget)(cap).saturating_sub(self.lent)
+        (self.gs.budget)(cap).saturating_sub(self.lent.saturating_add(self.stage_lent))
+    }
+
+    fn is_pure_disk(&self) -> bool {
+        self.disk_store.is_some() && !self.gs.place.iter().any(|p| matches!(p, Place::Host(_)))
+    }
+
+    /// Allocates `self.stage` on demand before a streamed `DiskCached` prefill (`bt >= 64`), borrowing
+    /// VRAM from L1 expert caches only if live free VRAM does not already cover `stage + reserve`.
+    fn ensure_disk_stage(&mut self) -> Result<(), EngineError> {
+        if !self.is_pure_disk() || self.direct_host || self.stage.is_some() || self.disk_stage_need.iter().all(|&n| n == 0) {
+            return Ok(());
+        }
+        let need = self.disk_stage_need;
+        let total: u64 = need.iter().sum();
+        let reserve = vram_reserve_bytes();
+        let need_borrow = dgpu_free(&self.ctx).is_some_and(|free| free < total.saturating_add(reserve));
+        if need_borrow {
+            let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
+            let live_budget = dgpu_free(&self.ctx).map_or(u64::MAX, |free| {
+                held.saturating_add(free)
+                    .saturating_sub(reserve.saturating_add(VRAM_ADAPT_SHRINK_EXTRA))
+            });
+            let budget = self.plan_budget(self.cap).min(live_budget).saturating_sub(total);
+            let (target, slots) = self.gs.pi.plan(budget);
+            let only_caches = slots.is_some()
+                && target.iter().zip(&self.gs.place).all(|(t, c)| match (t, c) {
+                    (Place::DiskCached(a), Place::DiskCached(b)) => a <= b,
+                    (a, b) => a == b,
+                });
+            if !only_caches {
+                return Ok(());
+            }
+            self.stage_lent = total;
+            if let Err(e) = self.replan(budget) {
+                self.stage_lent = 0;
+                return Err(e);
+            }
+        }
+        let mk = |bytes: u64| self.ctx.create_device_buffer(bytes.max(16)).map_err(be);
+        match (mk(need[0]), mk(need[1]), mk(need[2])) {
+            (Ok(b0), Ok(b1), Ok(b2)) => {
+                self.stage = Some([b0, b1, b2]);
+            }
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                eprintln!("ocak: qwen4exp could not allocate on-demand prefill stage ({e}); falling back to cached path");
+                self.release_disk_stage()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the on-demand `DiskCached` prefill staging buffers when returning to decode (`bt < 64`)
+    /// and restores any VRAM borrowed from L1 expert caches.
+    fn release_disk_stage(&mut self) -> Result<(), EngineError> {
+        if !self.is_pure_disk() || (self.stage.is_none() && self.stage_lent == 0) {
+            return Ok(());
+        }
+        let free0 = dgpu_free(&self.ctx);
+        let freed = self.stage.as_ref().map_or(0, |s| s.iter().map(|b| b.size()).sum::<u64>());
+        self.stage = None;
+        let was_lent = self.stage_lent;
+        self.stage_lent = 0;
+        if was_lent > 0 {
+            if let Some(f0) = free0 {
+                let mut waited = 0;
+                while waited < 20 && dgpu_free(&self.ctx).is_some_and(|f| f < f0 + freed * 3 / 4) {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    waited += 1;
+                }
+            }
+            let plan_budget = self.plan_budget(self.cap);
+            let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
+            let reserve = vram_reserve_bytes();
+            let budget = dgpu_free(&self.ctx).map_or(plan_budget, |free| {
+                plan_budget.min(
+                    held.saturating_add(free)
+                        .saturating_sub(reserve.saturating_add(VRAM_ADAPT_SHRINK_EXTRA)),
+                )
+            });
+            self.replan(budget)?;
+        }
+        Ok(())
     }
 
     /// Activation scratch of prefill chunks of `p` tokens, as the load-time plan counts it.
@@ -1394,18 +1790,32 @@ impl Qwen4VkExec {
         if self.lent > 0 {
             return Ok(true);
         }
-        if big <= self.pb || n.div_ceil(self.pb) < n.div_ceil(big) + 2 || self.slot_mode() {
+        let min_saved = if self.disk_store.is_some() { 1 } else { 2 };
+        if big <= self.pb || n.div_ceil(self.pb) < n.div_ceil(big) + min_saved || self.slot_mode() {
             return Ok(false);
         }
         if self.gs.place.iter().all(|p| *p == Place::Resident) {
             return Ok(false); // nothing streams over PCIe: a bigger chunk gains little
         }
         let extra = self.scratch_bytes(big).saturating_sub(self.scratch_bytes(self.pb));
-        let budget = self.plan_budget(self.cap).saturating_sub(extra);
+        let stage_extra = if self.is_pure_disk() && !self.direct_host && self.stage.is_none() {
+            self.disk_stage_need.iter().sum::<u64>()
+        } else {
+            0
+        };
+        let total_extra = extra.saturating_add(stage_extra);
+        let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
+        let reserve = vram_reserve_bytes();
+        let live_budget = dgpu_free(&self.ctx).map_or(u64::MAX, |free| {
+            held.saturating_add(free)
+                .saturating_sub(reserve.saturating_add(VRAM_ADAPT_SHRINK_EXTRA))
+        });
+        let budget = self.plan_budget(self.cap).min(live_budget).saturating_sub(total_extra);
         let (target, slots) = self.gs.pi.plan(budget);
         let only_caches = slots.is_some()
             && target.iter().zip(&self.gs.place).all(|(t, c)| match (t, c) {
                 (Place::Host(a), Place::Host(b)) => a <= b,
+                (Place::DiskCached(a), Place::DiskCached(b)) => a <= b,
                 (a, b) => a == b,
             });
         if !only_caches {
@@ -1413,34 +1823,48 @@ impl Qwen4VkExec {
         }
         let t0 = std::time::Instant::now();
         self.lent = extra;
-        if let Err(e) = self.replan(budget).and_then(|()| self.rebuild_chunk_bufs(big)) {
+        self.stage_lent = stage_extra;
+        let res = self.replan(budget).and_then(|()| self.rebuild_chunk_bufs(big)).and_then(|()| {
+            if stage_extra > 0 {
+                let need = self.disk_stage_need;
+                let mk = |bytes: u64| self.ctx.create_device_buffer(bytes.max(16)).map_err(be);
+                self.stage = Some([mk(need[0])?, mk(need[1])?, mk(need[2])?]);
+            }
+            Ok(())
+        });
+        if let Err(e) = res {
             eprintln!(
                 "ocak: qwen4exp could not lend {} MiB of expert cache to {big}-token prefill chunks: {e}",
-                extra >> 20
+                total_extra >> 20
             );
-            self.unlend()?;
+            self.unlend(false)?;
             return Ok(false);
         }
         if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
             eprintln!(
                 "ocak: qwen4exp prefill chunk {} -> {big} tokens for {n} tokens ({} MiB from the expert caches, {:.0} ms)",
                 self.pb_base,
-                extra >> 20,
+                total_extra >> 20,
                 t0.elapsed().as_secs_f64() * 1e3
             );
         }
         Ok(true)
     }
 
-    /// Gives the lent VRAM back: the normal chunk scratch, then the expert caches as planned for the capacity. A no-op
-    /// when nothing is lent.
-    fn unlend(&mut self) -> Result<(), EngineError> {
+    /// Gives the lent VRAM back: the normal chunk scratch (and on-demand `DiskCached` stage when `!keep_stage`),
+    /// then the expert caches as planned for the capacity. A no-op when nothing is lent.
+    fn unlend(&mut self, keep_stage: bool) -> Result<(), EngineError> {
         if self.lent == 0 && self.pb == self.pb_base {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
         let free0 = dgpu_free(&self.ctx);
-        let freed = self.scratch_bytes(self.pb).saturating_sub(self.scratch_bytes(self.pb_base));
+        let mut freed = self.scratch_bytes(self.pb).saturating_sub(self.scratch_bytes(self.pb_base));
+        if !keep_stage && self.is_pure_disk() && self.stage.is_some() {
+            freed += self.stage.as_ref().map_or(0, |s| s.iter().map(|b| b.size()).sum::<u64>());
+            self.stage = None;
+            self.stage_lent = 0;
+        }
         self.rebuild_chunk_bufs(self.pb_base)?;
         self.lent = 0;
         // The driver may release freed buffers lazily, and on amdgpu caches allocated before the scratch's memory shows
@@ -1457,7 +1881,13 @@ impl Qwen4VkExec {
         // Never past what is free now (other programs may have taken VRAM meanwhile).
         let plan_budget = self.plan_budget(self.cap);
         let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
-        let budget = dgpu_free(&self.ctx).map_or(plan_budget, |free| plan_budget.min((held + free).saturating_sub(512 << 20)));
+        let reserve = vram_reserve_bytes();
+        let budget = dgpu_free(&self.ctx).map_or(plan_budget, |free| {
+            plan_budget.min(
+                held.saturating_add(free)
+                    .saturating_sub(reserve.saturating_add(VRAM_ADAPT_SHRINK_EXTRA)),
+            )
+        });
         self.replan(budget)?;
         if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
             eprintln!(
@@ -1511,9 +1941,78 @@ impl Qwen4VkExec {
         let n_exp = self.cpu.n_expert_used().0.max(1) as u64;
         match p {
             Place::Resident => self.gs.pi.lbytes[il],
-            Place::Host(s) => s as u64 * self.gs.pi.lbytes[il] / n_exp,
+            Place::Host(s) | Place::DiskCached(s) => s as u64 * self.gs.pi.lbytes[il] / n_exp,
             Place::Cpu => 0,
         }
+    }
+
+    /// Checks live host RAM (L2) and GPU VRAM (L1) headroom and adapts expert caches safely.
+    /// - `allow_l1_grow`: only enabled at request boundaries or when idle (never mid-generation).
+    /// - `force`: bypasses routine polling intervals (still respects L1 replan cooldown unless emergency).
+    fn adapt_memory(&mut self, allow_l1_grow: bool, force: bool) -> Result<(), EngineError> {
+        if let Some(ds) = self.disk_store.as_mut() {
+            ds.adapt_memory(force);
+        }
+        if !vram_adapt_enabled() || self.slot_mode() || self.lent > 0 || self.stage_lent > 0 {
+            return Ok(());
+        }
+        let has_cache = self.gs.place.iter().any(|p| matches!(p, Place::DiskCached(_) | Place::Host(_)));
+        if !has_cache {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        if !force && now.duration_since(self.last_vram_check) < std::time::Duration::from_secs(2) {
+            return Ok(());
+        }
+        self.last_vram_check = now;
+        let Some(free) = dgpu_free(&self.ctx) else {
+            return Ok(());
+        };
+        let reserve = vram_reserve_bytes();
+        let emergency = free < (reserve / 2).max(256 << 20);
+        if !emergency && now.duration_since(self.last_vram_replan) < std::time::Duration::from_secs(3) {
+            return Ok(());
+        }
+        let n_l = self.gs.place.len();
+        let held: u64 = (0..n_l).map(|il| self.held_vram(self.gs.place[il], il)).sum();
+        let plan_cap = self.plan_budget(self.cap);
+        let disk_mode = self.disk_store.is_some();
+        let min_vram = if disk_mode {
+            n_l as u64 * self.gs.pi.min_slots as u64 * self.gs.pi.max_all_expert_bytes
+        } else {
+            0
+        };
+        let Some(target_budget) = vram_adapt_decision(free, held, plan_cap, min_vram, reserve, allow_l1_grow) else {
+            return Ok(());
+        };
+        let (target_place, target_slots) = self.gs.pi.plan(target_budget);
+        if target_place == self.gs.place {
+            return Ok(());
+        }
+        let old_slots = self
+            .gs
+            .place
+            .iter()
+            .find_map(|p| match *p {
+                Place::DiskCached(s) | Place::Host(s) => Some(s),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let t0 = std::time::Instant::now();
+        self.replan(target_budget)?;
+        self.last_vram_replan = std::time::Instant::now();
+        let new_held: u64 = (0..n_l).map(|il| self.held_vram(self.gs.place[il], il)).sum();
+        let action = if new_held < held { "shrunk" } else { "expanded" };
+        eprintln!(
+            "ocak: L1 expert VRAM cache {action} {} -> {} MiB ({old_slots} -> {} slots/layer, free VRAM {} MiB, reserve {} MiB, {:.0} ms)",
+            held >> 20,
+            new_held >> 20,
+            target_slots.unwrap_or(0),
+            free >> 20,
+            reserve >> 20,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(())
     }
 
     /// Raises the token capacity of the KV, indexer and MTP caches to `new_cap`. The expert placement is first re-planned
@@ -1550,10 +2049,19 @@ impl Qwen4VkExec {
             Some(t) => Some(t.vram_total_bytes.saturating_sub(t.vram_used_bytes)),
             None => dgpu_free(&self.ctx),
         };
+        let disk_mode = self.disk_store.is_some();
+        let mut live_cap_budget: Option<u64> = None;
         if let (Some(p), Some(free_now)) = (crate::qwen4_exec::Qwen4Mem::from_gguf(&self.gguf, self.pb), free_now) {
             let delta_pages = (new_cap.div_ceil(16) - old_cap.div_ceil(16)) as u64;
             let delta = delta_pages * p.page_bytes + (new_cap - old_cap) as u64 * 12;
-            let freed = self.replan_gain(self.plan_budget(new_cap));
+            let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
+            let freed = if disk_mode {
+                // DiskCached layers can shrink down to `min_slots` in VRAM without spilling to GTT/CPU.
+                let min_vram = self.gs.pi.lbytes.len() as u64 * self.gs.pi.min_slots as u64 * self.gs.pi.max_all_expert_bytes;
+                held.saturating_sub(min_vram)
+            } else {
+                self.replan_gain(self.plan_budget(new_cap))
+            };
             let free = free_now + freed;
             if free < delta + (96 << 20) {
                 return Err(EngineError::Backend(format!(
@@ -1561,6 +2069,10 @@ impl Qwen4VkExec {
                     delta >> 20,
                     free >> 20
                 )));
+            }
+            if disk_mode {
+                // Target a live VRAM budget that leaves room for `delta` plus a 256 MiB WDDM headroom right on attempt 0.
+                live_cap_budget = Some((held + free_now).saturating_sub(delta + (256 << 20)));
             }
         }
         // First try the planned budget (experts resident when it fits). If the physical
@@ -1571,6 +2083,9 @@ impl Qwen4VkExec {
         // zero resident. Budget steps down 256MiB from just under the expert total.
         // regrow() is idempotent at equal sizes, so retries after a partial resize converge.
         let mut budget = self.plan_budget(new_cap);
+        if let Some(cap_b) = live_cap_budget {
+            budget = budget.min(cap_b);
+        }
         self.gs.room2 = (self.gs.stage2_room)(new_cap);
         let total_experts: u64 = self.gs.pi.lbytes.iter().sum();
         let saved_cache_off = self.gs.pi.cache_off;
@@ -1590,7 +2105,7 @@ impl Qwen4VkExec {
                             "ocak: grow to {new_cap} tokens did not fit VRAM (attempt {attempt}); retrying same expert budget {} MiB",
                             budget >> 20
                         );
-                    } else if attempt == 2 && !saved_cache_off {
+                    } else if attempt == 2 && !saved_cache_off && !disk_mode {
                         self.gs.pi.cache_off = true;
                         budget = budget.min(total_experts.saturating_sub(256 << 20));
                         eprintln!("ocak: grow to {new_cap} tokens did not fit VRAM (attempt {attempt}); retrying partial-resident with expert budget {} MiB (cache_off={})", budget >> 20, self.gs.pi.cache_off);
@@ -1936,16 +2451,17 @@ impl Qwen4VkExec {
 
     fn log_capacity(&self, old_cap: usize, t0: std::time::Instant) {
         let new_cap = self.cap;
-        let (mut nres, mut nhost, mut ncpu) = (0, 0, 0);
+        let (mut nres, mut nhost, mut ndisk, mut ncpu) = (0, 0, 0, 0);
         for p in &self.gs.place {
             match p {
                 Place::Resident => nres += 1,
                 Place::Host(_) => nhost += 1,
+                Place::DiskCached(_) => ndisk += 1,
                 Place::Cpu => ncpu += 1,
             }
         }
         eprintln!(
-            "ocak: qwen4exp context capacity {old_cap} -> {new_cap} tokens in {:.0} ms (experts: {nres} resident, {nhost} host, {ncpu} CPU)",
+            "ocak: qwen4exp context capacity {old_cap} -> {new_cap} tokens in {:.0} ms (experts: {nres} resident, {nhost} host, {ndisk} disk, {ncpu} CPU)",
             t0.elapsed().as_secs_f64() * 1e3
         );
     }
@@ -1974,7 +2490,10 @@ impl Qwen4VkExec {
             if cur == eff {
                 continue;
             }
-            if matches!((cur, eff), (Place::Host(_), Place::Host(_))) {
+            if matches!(
+                (cur, eff),
+                (Place::Host(_), Place::Host(_)) | (Place::DiskCached(_), Place::DiskCached(_))
+            ) {
                 if let Some(e) = self.layers[il].exp.as_mut() {
                     e.cache = None;
                 }
@@ -1989,8 +2508,15 @@ impl Qwen4VkExec {
                 continue;
             }
             let f = &lw[il].ffn;
-            if matches!((cur, eff), (Place::Host(_), Place::Host(_))) {
-                if let (Some(e), Place::Host(b)) = (self.layers[il].exp.as_mut(), eff) {
+            if matches!(
+                (cur, eff),
+                (Place::Host(_), Place::Host(_)) | (Place::DiskCached(_), Place::DiskCached(_))
+            ) {
+                let b = match eff {
+                    Place::Host(b) | Place::DiskCached(b) => b,
+                    _ => 0,
+                };
+                if let Some(e) = self.layers[il].exp.as_mut() {
                     if b > 0 {
                         e.cache = crate::expert_cache::ExpertCache::new(&ctx, &[e.g_slice, e.u_slice, e.d_slice], n_exp_total, b);
                     }
@@ -2000,17 +2526,20 @@ impl Qwen4VkExec {
             }
             self.gs.place[il] = eff;
         }
-        // The staging buffers hold one host layer; a resident layer that moved to host memory may be larger.
+        // The staging buffers hold one host layer; pure DiskCached manages `self.stage` on demand for prefill.
         let mut need = [0u64; 3];
+        let mut any_gtt = false;
         for (il, l) in self.layers.iter().enumerate() {
-            if !self.direct_host && l.exp.as_ref().is_some_and(|e| e.in_gtt) {
+            if !self.direct_host && l.exp.as_ref().is_some_and(|e| e.in_gtt()) {
+                any_gtt = true;
                 let f = &lw[il].ffn;
                 for (m, t) in need.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
                     *m = (*m).max(t.info.n_bytes);
                 }
             }
         }
-        let fits = need.iter().all(|&n| n == 0)
+        let fits = !any_gtt
+            || need.iter().all(|&n| n == 0)
             || self
                 .stage
                 .as_ref()
@@ -2021,7 +2550,7 @@ impl Qwen4VkExec {
             self.stage = Some([mk(need[0])?, mk(need[1])?, mk(need[2])?]);
         }
         // The second set follows the first (dropped while no layer is host-resident or some run on the CPU).
-        let want2 = self.gs.room2 && need.iter().any(|&n| n > 0) && self.layers.iter().all(|l| l.exp.is_some());
+        let want2 = self.gs.room2 && any_gtt && need.iter().any(|&n| n > 0) && self.layers.iter().all(|l| l.exp.is_some());
         let fits2 = self
             .stage2
             .as_ref()
@@ -2112,13 +2641,18 @@ impl Qwen4VkExec {
         let layer = GLayer {
             ple: None,
             exp: Some(GExp {
+                gate: GMatMeta::from_gmat(&gate),
+                up: GMatMeta::from_gmat(&up),
+                down: GMatMeta::from_gmat(&down),
+                backing: ExpBacking::Buffers {
+                    gate: gate.buf,
+                    up: up.buf,
+                    down: down.buf,
+                    in_gtt: true,
+                },
                 g_slice,
                 u_slice,
                 d_slice,
-                gate,
-                up,
-                down,
-                in_gtt: true,
                 cache,
             }),
             hc_attn: upload_hc(&ctx, mg, &l.hc_attn)?,
@@ -3173,13 +3707,13 @@ impl Qwen4VkExec {
     /// Whether a prompt chunk of `bt` tokens copies this layer's experts to VRAM before its matmuls.
     fn copies_experts(&self, e: &GExp, bt: u32) -> bool {
         let types = [e.gate.ty, e.up.ty, e.down.ty];
-        e.in_gtt && Self::grouped_for(e, bt) && crate::expert_cache::copy_experts_first(&self.ctx, bt, 160, &types)
+        e.in_gtt() && Self::grouped_for(e, bt) && crate::expert_cache::copy_experts_first(&self.ctx, bt, 160, &types)
     }
 
     /// Whether `rec_routed` runs `bt` tokens through the expert-grouped matmuls (host-resident layers then read a
     /// VRAM staging copy of all their experts).
     fn grouped_for(e: &GExp, bt: u32) -> bool {
-        bt >= if e.in_gtt { 32 } else { 8 }
+        bt >= if e.in_gtt() || e.is_disk() { 32 } else { 8 }
             && ocak_vk::has_tiled_qmm(e.gate.ty)
             && ocak_vk::has_tiled_qmm(e.up.ty)
             && ocak_vk::has_tiled_qmm(e.down.ty)
@@ -3233,23 +3767,25 @@ impl Qwen4VkExec {
         if let (Some((buf, _)), 1) = (&self.trace, bt) {
             rec.copy_buf_region(&b.top_ids, 0, buf, (il * 32) as u64, 32);
         }
+        let (eg_buf, eu_buf, ed_buf) = e.buffers().expect("rec_routed requires Buffers-backed GExp");
+        let in_gtt = e.in_gtt();
         if grouped {
             let stage = self.stage.as_ref().filter(|_| self.copies_experts(e, bt));
-            let (wg, wu, wd) = match (pre.or(stage), e.in_gtt) {
+            let (wg, wu, wd) = match (pre.or(stage), in_gtt) {
                 (Some(st), true) if pre.is_some() => (&st[0], &st[1], &st[2]),
                 (Some(st), true) => {
-                    rec.copy_buf_bytes(&e.gate.buf, &st[0], e.g_slice * n_exp as u64);
-                    rec.copy_buf_bytes(&e.up.buf, &st[1], e.u_slice * n_exp as u64);
+                    rec.copy_buf_bytes(eg_buf, &st[0], e.g_slice * n_exp as u64);
+                    rec.copy_buf_bytes(eu_buf, &st[1], e.u_slice * n_exp as u64);
                     (&st[0], &st[1], &st[2])
                 }
-                _ => (&e.gate.buf, &e.up.buf, &e.down.buf),
+                _ => (eg_buf, eu_buf, ed_buf),
             };
             rec.moe_group(&b.top_ids, &b.moe_list, bt * n_used, n_exp, bt);
             rec.barrier();
             let list = Some(&b.moe_list);
             // Stage the down experts alongside the gate/up matmuls; the barrier after gate/up synchronises it.
-            if let (Some(st), true, None) = (stage, e.in_gtt, pre) {
-                rec.copy_buf_bytes(&e.down.buf, &st[2], e.d_slice * n_exp as u64);
+            if let (Some(st), true, None) = (stage, in_gtt, pre) {
+                rec.copy_buf_bytes(ed_buf, &st[2], e.d_slice * n_exp as u64);
             }
             rec.qmm_grouped(
                 e.gate.ty, wg, 0, e.g_slice, &b.mixed, 0, ne, n_used, bt, &b.e_gate, 0, e.gate.k, e.gate.m, n_exp, list, bt,
@@ -3297,7 +3833,7 @@ impl Qwen4VkExec {
             }
             let mut sh_done = false;
             if let Some(c) = cached {
-                let srcs = [&e.gate.buf, &e.up.buf, &e.down.buf];
+                let srcs = [eg_buf, eu_buf, ed_buf];
                 let sizes = [e.g_slice, e.u_slice, e.d_slice];
                 // Gate and up are copied first; the down copy shares the phase of the gate/up matvecs (it is needed
                 // only after the barrier that follows them).
@@ -3335,7 +3871,7 @@ impl Qwen4VkExec {
             }
             let (ids, wg, wu, wd) = match cached {
                 Some(c) => (&b.cache_ids, &c.bufs[0], &c.bufs[1], &c.bufs[2]),
-                None => (&b.top_ids, &e.gate.buf, &e.up.buf, &e.down.buf),
+                None => (&b.top_ids, eg_buf, eu_buf, ed_buf),
             };
             let n_run = if k_active > 0 { k_active } else { n_used };
             let g_dedup = rec.qmv_id_dedup_batch(
@@ -3416,6 +3952,309 @@ impl Qwen4VkExec {
         rec.barrier();
     }
 
+    /// Routed experts for a `Place::DiskCached` layer:
+    /// - Decode & short prompts (`bt < 64` or `multi`): resolves routed expert ids against the L1 VRAM LRU cache,
+    ///   fetches only the missing experts from L2 RAM / L3 NVMe (`DiskExpertStore`) into `miss_stage`, copies them
+    ///   into their VRAM slots, and runs the standard GPU `qmv_id_batch` kernels.
+    /// - Long prefills (`!multi && bt >= 64` with `stage`): streams the layer's 3 stacked expert tensors straight
+    ///   from disk into `self.stage[0..3]` (0 MiB GTT, 0 `mmap` faults) and runs GPU `qmm_grouped`.
+    fn run_disk_routed<'a>(
+        &mut self,
+        ctx: &'a Arc<VkContext>,
+        mut rec: ocak_vk::Recorder<'a>,
+        il: usize,
+        bt: u32,
+        fused: bool,
+        multi: bool,
+        prefetcher: &mut Option<crate::disk_expert_store::PrefillPrefetcher>,
+    ) -> Result<ocak_vk::Recorder<'a>, EngineError> {
+        let (n_exp, n_used) = self.cpu.n_expert_used();
+        let (n, _, _, _, _, _) = self.cpu.dims();
+        let (n_exp, n_used, ne) = (n_exp as u32, n_used as u32, n as u32);
+        let (gate, up, down, g_slice, u_slice, d_slice, cache_slots) = {
+            let e = self.layers[il].exp.as_ref().expect("disk layer exp");
+            let slots = e.cache.as_ref().expect("disk layer L1 cache").slots;
+            (e.gate, e.up, e.down, e.g_slice, e.u_slice, e.d_slice, slots)
+        };
+        let n_ffe = gate.m;
+        let stream_prefill = !multi
+            && bt >= 64
+            && self.stage.is_some()
+            && ocak_vk::has_tiled_qmm(gate.ty)
+            && ocak_vk::has_tiled_qmm(up.ty)
+            && ocak_vk::has_tiled_qmm(down.ty)
+            && gate.k.is_multiple_of(32)
+            && down.k.is_multiple_of(32);
+
+        if fused {
+            let l = &self.layers[il];
+            rec.swiglu(&self.b.sh_g, 0, &self.b.sh_u, 0, &self.b.sh_mid, 0, bt * l.gate_sh.m);
+        }
+
+        let (cache_bias, miss_skip) = cache_routing();
+        let (k_max, k_from) = active_experts();
+        let k_active = if k_max < n_used && il >= k_from && !stream_prefill {
+            k_max
+        } else {
+            0
+        };
+        if (cache_bias > 0.0 || miss_skip > 0.0 || k_active > 0) && !stream_prefill {
+            let c = self.layers[il].exp.as_ref().unwrap().cache.as_ref().unwrap();
+            rec.moe_topk_softmax_cecar_batch(
+                &self.b.router,
+                &self.b.top_ids,
+                &self.b.top_w,
+                n_exp,
+                n_used,
+                1.0,
+                &c.state,
+                cache_bias,
+                miss_skip,
+                k_active,
+                bt,
+            );
+        } else {
+            rec.moe_topk_softmax_batch(&self.b.router, &self.b.top_ids, &self.b.top_w, n_exp, n_used, 1.0, None, bt);
+        }
+        rec.barrier();
+        if let (Some((buf, _)), 1) = (&self.trace, bt) {
+            rec.copy_buf_region(&self.b.top_ids, 0, buf, (il * 32) as u64, 32);
+        }
+
+        if stream_prefill {
+            rec.moe_group(&self.b.top_ids, &self.b.moe_list, bt * n_used, n_exp, bt);
+            rec.barrier();
+            let mut hold_sb: Option<SharedBuffer> = None;
+            if let Some(pf) = prefetcher.as_mut() {
+                let (sb, offs, lens, read_s) = pf.take_layer(il)?;
+                let st = self.stage.as_ref().expect("prefill stage");
+                rec.copy_buf_region(&sb.buf, offs[0], &st[0], 0, lens[0]);
+                rec.copy_buf_region(&sb.buf, offs[1], &st[1], 0, lens[1]);
+                rec.copy_buf_region(&sb.buf, offs[2], &st[2], 0, lens[2]);
+                rec.barrier();
+                if let Some(store) = self.disk_store.as_mut() {
+                    store.record_prefill_stats(lens[0] + lens[1] + lens[2], read_s);
+                }
+                if !pf.is_double_buffered() {
+                    // Single staging buffer: finish the 1-shot PCIe copy now and hand `sb` back immediately
+                    // so NVMe reads layer `il + 1` while the GPU runs `qmm_grouped` on `stage`.
+                    rec.finish_and_wait().map_err(be)?;
+                    pf.recycle(sb);
+                    rec = ctx.try_begin().map_err(be)?;
+                    rec.set_defer_barriers(defer_barriers());
+                } else {
+                    // Double-buffered: keep `sb` alive through this layer's single submit while the other
+                    // buffer is already being filled by the background NVMe thread for layer `il + 1`.
+                    hold_sb = Some(sb);
+                }
+            } else {
+                rec.finish_and_wait().map_err(be)?;
+                let store = self.disk_store.as_mut().expect("disk store");
+                let st = self.stage.as_ref().expect("prefill stage");
+                for which in 0..3 {
+                    store.stream_layer_tensor(il, which, 16 << 20, &mut self.prefill_bounce, |off, chunk| {
+                        ctx.upload(&st[which], off, chunk).map_err(be)
+                    })?;
+                }
+                rec = ctx.try_begin().map_err(be)?;
+                rec.set_defer_barriers(defer_barriers());
+            }
+            let b = &self.b;
+            let st = self.stage.as_ref().expect("prefill stage");
+            let list = Some(&b.moe_list);
+            rec.qmm_grouped(
+                gate.ty, &st[0], 0, g_slice, &b.mixed, 0, ne, n_used, bt, &b.e_gate, 0, gate.k, gate.m, n_exp, list, bt,
+            );
+            rec.qmm_grouped(
+                up.ty, &st[1], 0, u_slice, &b.mixed, 0, ne, n_used, bt, &b.e_up, 0, up.k, up.m, n_exp, list, bt,
+            );
+            rec.barrier();
+            if rec
+                .quantize_swiglu_q8(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, n_ffe, bt * n_used, down.ty, false)
+                .is_none()
+            {
+                rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
+                rec.barrier();
+            }
+            rec.qmm_grouped(
+                down.ty,
+                &st[2],
+                0,
+                d_slice,
+                &b.e_act,
+                0,
+                n_ffe,
+                1,
+                bt * n_used,
+                &b.e_tmp,
+                0,
+                down.k,
+                down.m,
+                n_exp,
+                list,
+                bt,
+            );
+            rec.barrier();
+            rec.add_scaled_id_tokens(&b.moe_up, 0, &b.e_tmp, 0, &b.top_w, ne, 0, n_used, true, bt);
+            rec.barrier();
+            if let Some(sb) = hold_sb {
+                // Single submit per layer: wait for copy+compute, then recycle `sb` to prefetch layer `il + 2`.
+                rec.finish_and_wait().map_err(be)?;
+                if let Some(pf) = prefetcher.as_mut() {
+                    pf.recycle(sb);
+                }
+                rec = ctx.try_begin().map_err(be)?;
+                rec.set_defer_barriers(defer_barriers());
+            }
+            return Ok(rec);
+        }
+
+        // Cached L1 VRAM + L2 RAM + L3 NVMe path (decode, MTP verify, multi-slot, and short prompts < 64 tokens).
+        let max_ids = (crate::expert_cache::MAX_IDS as u32).min(cache_slots);
+        let group_tokens = (max_ids / n_used.max(1)).max(1);
+        let n_run = if k_active > 0 { k_active } else { n_used };
+        let mut miss_words = [0u32; 1 + 2 * crate::expert_cache::MAX_IDS_LIMIT];
+
+        if fused {
+            let l = &self.layers[il];
+            Self::mm(&mut rec, &l.down_sh, 0, l.down_sh.m, &self.b.sh_mid, &self.b.sh_out, bt);
+        }
+
+        let mut t0 = 0u32;
+        while t0 < bt {
+            let gn = (bt - t0).min(group_tokens);
+            let id_off = t0 * n_used;
+            let count = gn * n_used;
+            {
+                let c = self.layers[il].exp.as_ref().unwrap().cache.as_ref().unwrap();
+                rec.moe_cache_resolve_at(
+                    &self.b.top_ids,
+                    id_off,
+                    &c.state,
+                    &self.b.cache_ids,
+                    &self.b.cache_misses,
+                    count,
+                    n_exp,
+                    c.slots,
+                );
+            }
+            if fused && t0 == 0 {
+                let l = &self.layers[il];
+                rec.barrier();
+                rec.mul_head_sigmoid_batch(&self.b.sh_out, &self.b.sg, 1, l.down_sh.m, bt);
+            }
+            let read_len = 1 + 2 * count as usize;
+            rec.finish_and_read(&mut [(&self.b.cache_misses, 0, bytemuck::cast_slice_mut(&mut miss_words[..read_len]))])
+                .map_err(be)?;
+
+            let nm = (miss_words[0] as usize).min(count as usize);
+            rec = ctx.try_begin().map_err(be)?;
+            rec.set_defer_barriers(defer_barriers());
+
+            if nm > 0 {
+                let cap = self.miss_stage_cap.max(1);
+                let stride = self.miss_stage_stride;
+                let mut m0 = 0usize;
+                let mut miss_eids = [0usize; crate::expert_cache::MAX_IDS_LIMIT];
+                while m0 < nm {
+                    let chunk_n = (nm - m0).min(cap);
+                    for j in 0..chunk_n {
+                        miss_eids[j] = miss_words[1 + 2 * (m0 + j)] as usize;
+                    }
+                    {
+                        let store = self.disk_store.as_mut().expect("disk store");
+                        let ms = self.miss_stage.as_mut().expect("miss stage");
+                        store.fetch_experts_batch(il, &miss_eids[..chunk_n], ms.bytes_mut(), stride)?;
+                    }
+                    {
+                        let ms_buf = &self.miss_stage.as_ref().unwrap().buf;
+                        let c = self.layers[il].exp.as_ref().unwrap().cache.as_ref().unwrap();
+                        for j in 0..chunk_n {
+                            let slot = miss_words[2 + 2 * (m0 + j)] as u64;
+                            let base = (j * stride) as u64;
+                            rec.copy_buf_region(ms_buf, base, &c.bufs[0], slot * g_slice, g_slice);
+                            rec.copy_buf_region(ms_buf, base + g_slice, &c.bufs[1], slot * u_slice, u_slice);
+                            rec.copy_buf_region(ms_buf, base + g_slice + u_slice, &c.bufs[2], slot * d_slice, d_slice);
+                        }
+                    }
+                    m0 += chunk_n;
+                    if m0 < nm {
+                        // Flush this staging chunk before overwriting `miss_stage` for the remaining misses.
+                        rec.finish_and_wait().map_err(be)?;
+                        rec = ctx.try_begin().map_err(be)?;
+                        rec.set_defer_barriers(defer_barriers());
+                    }
+                }
+                rec.barrier();
+            }
+
+            let b = &self.b;
+            let c = self.layers[il].exp.as_ref().unwrap().cache.as_ref().unwrap();
+            for t in t0..(t0 + gn) {
+                let y_off = (t * n_used * n_ffe) as u64;
+                let x_off = (t * ne) as u64;
+                rec.qmv_id_batch(
+                    gate.ty,
+                    &c.bufs[0],
+                    &b.cache_ids,
+                    t * n_used,
+                    n_run,
+                    &b.mixed,
+                    x_off,
+                    0,
+                    &b.e_gate,
+                    y_off,
+                    gate.k,
+                    gate.m,
+                    g_slice,
+                );
+                rec.qmv_id_batch(
+                    up.ty,
+                    &c.bufs[1],
+                    &b.cache_ids,
+                    t * n_used,
+                    n_run,
+                    &b.mixed,
+                    x_off,
+                    0,
+                    &b.e_up,
+                    y_off,
+                    up.k,
+                    up.m,
+                    u_slice,
+                );
+            }
+            rec.barrier();
+            let act_off = (t0 * n_used * n_ffe) as u64;
+            let rows = if bt == 1 { n_run } else { gn * n_used };
+            rec.swiglu(&b.e_gate, act_off, &b.e_up, act_off, &b.e_act, act_off, rows * n_ffe);
+            rec.barrier();
+            for t in t0..(t0 + gn) {
+                let a_off = (t * n_used * n_ffe) as u64;
+                rec.qmv_id_batch(
+                    down.ty,
+                    &c.bufs[2],
+                    &b.cache_ids,
+                    t * n_used,
+                    n_run,
+                    &b.e_act,
+                    a_off,
+                    n_ffe,
+                    &b.e_tmp,
+                    (t * n_used * ne) as u64,
+                    down.k,
+                    down.m,
+                    d_slice,
+                );
+            }
+            rec.barrier();
+            t0 += gn;
+        }
+        rec.add_scaled_id_tokens(&self.b.moe_up, 0, &self.b.e_tmp, 0, &self.b.top_w, ne, 0, n_used, true, bt);
+        rec.barrier();
+        Ok(rec)
+    }
+
     /// Runs `tokens` (at most `PB`) starting at position `pos0` through all layers; the logits and the final hidden
     /// state of the last token are produced when `want_logits`.
     fn run(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
@@ -3439,8 +4278,17 @@ impl Qwen4VkExec {
         let multi = !self.rows.is_empty();
         debug_assert!(!multi || (self.rows.len() == inputs.len() && want_logits && self.vbt == 0));
         if self.lent > 0 && inputs.len() <= self.pb_base {
-            self.unlend()?; // the long prompt is done: the expert caches get their VRAM back
+            let keep_stage = !multi && inputs.len() >= 64;
+            self.unlend(keep_stage)?; // the long prompt is done: the expert caches get their VRAM back
         }
+        if !multi && inputs.len() >= 64 {
+            self.ensure_disk_stage()?;
+        } else {
+            self.release_disk_stage()?;
+        }
+        // Check elastic L2 RAM & L1 VRAM safety margins: allow L1 expansion only at fresh request
+        // boundaries (`pos0 == 0`), while allowing defensive shrinks during long runs.
+        self.adapt_memory(pos0 == 0, false)?;
         if !multi {
             self.ensure_cap(pos0 + inputs.len() + 8)?;
         }
@@ -3564,22 +4412,29 @@ impl Qwen4VkExec {
             }
             _ => Vec::new(),
         };
-        let stage_sets: [Option<&[Buffer; 3]>; 2] = [self.stage.as_ref(), self.stage2.as_ref()];
         let base = if host.is_empty() {
             0
         } else {
             ctx.reserve_main_points(host.len() as u64)
         };
         let _points = MainPoints(&ctx, base + host.len() as u64, !host.is_empty());
-        let issue = |k: usize, wait_main: u64| -> Result<u64, EngineError> {
-            let e = self.layers[host[k]].exp.as_ref().expect("host layer");
-            let st = stage_sets[k % 2].expect("staging set");
+        let issue_copy = |ctx: &Arc<VkContext>,
+                          layers: &[GLayer],
+                          stage: Option<&[Buffer; 3]>,
+                          stage2: Option<&[Buffer; 3]>,
+                          il: usize,
+                          set_idx: usize,
+                          wait_main: u64|
+         -> Result<u64, EngineError> {
+            let e = layers[il].exp.as_ref().expect("host layer");
+            let (eg, eu, ed) = e.buffers().expect("host layer buffers");
+            let st = if set_idx % 2 == 0 { stage } else { stage2 }.expect("staging set");
             let ne = n_exp as u64;
             ctx.copy_async(
                 &[
-                    (&e.gate.buf, &st[0], e.g_slice * ne),
-                    (&e.up.buf, &st[1], e.u_slice * ne),
-                    (&e.down.buf, &st[2], e.d_slice * ne),
+                    (eg, &st[0], e.g_slice * ne),
+                    (eu, &st[1], e.u_slice * ne),
+                    (ed, &st[2], e.d_slice * ne),
                 ],
                 wait_main,
             )
@@ -3587,12 +4442,42 @@ impl Qwen4VkExec {
         };
         let mut cvals: Vec<u64> = Vec::with_capacity(host.len());
         for k in 0..host.len().min(2) {
-            cvals.push(issue(k, 0)?);
+            cvals.push(issue_copy(
+                &ctx,
+                &self.layers,
+                self.stage.as_ref(),
+                self.stage2.as_ref(),
+                host[k],
+                k,
+                0,
+            )?);
         }
         let mut host_k = 0usize;
         // True while the previous layer's routed experts came from the CPU and still have to be folded in.
         let mut pending_cpu = false;
         let (nn, st) = (n as u32, streams as u32);
+        // Async NVMe prefetcher for streamed DiskCached prefill chunks (`bt >= 64`): overlaps
+        // sequential `NO_BUFFERING` reads of layer `il + 1` with GPU compute of layer `il`.
+        let mut disk_prefetcher = if !multi && bt >= 64 && self.stage.is_some() {
+            let disk_layers: Vec<usize> = (0..n_layers)
+                .filter(|&il| {
+                    if il + 1 == n_layers && !want_logits && self.collect_from.is_none() {
+                        return false;
+                    }
+                    self.layers[il].exp.as_ref().is_some_and(|e| {
+                        e.is_disk()
+                            && ocak_vk::has_tiled_qmm(e.gate.ty)
+                            && ocak_vk::has_tiled_qmm(e.up.ty)
+                            && ocak_vk::has_tiled_qmm(e.down.ty)
+                            && e.gate.k.is_multiple_of(32)
+                            && e.down.k.is_multiple_of(32)
+                    })
+                })
+                .collect();
+            self.disk_store.as_ref().and_then(|ds| ds.start_prefill_prefetch(&ctx, disk_layers))
+        } else {
+            None
+        };
         let mut lin_idx = 0usize;
         let mut full_idx = 0usize;
         for il in 0..n_layers {
@@ -3650,27 +4535,54 @@ impl Qwen4VkExec {
             } else {
                 self.rec_ffn_dense(&mut rec, l, bt);
             }
-            match &l.exp {
-                Some(e) => {
+            let exp_kind = match &self.layers[il].exp {
+                Some(e) if e.is_disk() => 2u8,
+                Some(_) => 1u8,
+                None => 0u8,
+            };
+            match exp_kind {
+                2 => {
+                    rec = self.run_disk_routed(&ctx, rec, il, bt, fused, multi, &mut disk_prefetcher)?;
+                    rec.hc_combine_add_batch(&self.b.res, &self.b.sh_out, &self.b.moe_up, &self.b.inj_f, nn, st, bt);
+                    rec.barrier();
+                }
+                1 => {
+                    let l = &self.layers[il];
+                    let e = l.exp.as_ref().unwrap();
                     let pre = if host.get(host_k) == Some(&il) {
                         // The part from here waits for this layer's copy and, once done, frees its set.
                         rec.split().map_err(be)?;
                         rec.set_submit_sync(cvals[host_k], base + host_k as u64 + 1);
-                        Some(stage_sets[host_k % 2].expect("staging set"))
+                        Some(
+                            if host_k % 2 == 0 {
+                                self.stage.as_ref()
+                            } else {
+                                self.stage2.as_ref()
+                            }
+                            .expect("staging set"),
+                        )
                     } else {
                         None
                     };
                     self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre, multi);
                     if pre.is_some() {
                         if host_k + 2 < host.len() {
-                            cvals.push(issue(host_k + 2, base + host_k as u64 + 1)?);
+                            cvals.push(issue_copy(
+                                &ctx,
+                                &self.layers,
+                                self.stage.as_ref(),
+                                self.stage2.as_ref(),
+                                host[host_k + 2],
+                                host_k + 2,
+                                base + host_k as u64 + 1,
+                            )?);
                         }
                         host_k += 1;
                     }
                     rec.hc_combine_add_batch(&self.b.res, &self.b.sh_out, &self.b.moe_up, &self.b.inj_f, nn, st, bt);
                     rec.barrier();
                 }
-                None => {
+                _ => {
                     rec.finish_and_read(&mut [
                         (&self.b.mixed, 0, bytemuck::cast_slice_mut(&mut ffn_in)),
                         (&self.b.router, 0, bytemuck::cast_slice_mut(&mut router)),
@@ -3799,6 +4711,23 @@ impl Qwen4VkExec {
                             hits as f64 * 100.0 / (hits + misses) as f64
                         );
                     }
+                    if let Some(ds) = &self.disk_store {
+                        let s = ds.stats();
+                        let l2_tot = s.l2_hits + s.l3_reads;
+                        if l2_tot > 0 {
+                            eprintln!(
+                                "disk store: L2 {:.1}% hits ({} hits, {} L3 NVMe reads, {:.1} MiB, {:.1} ms total; L2={} MiB, +{} grows / -{} shrinks)",
+                                s.l2_hits as f64 * 100.0 / l2_tot as f64,
+                                s.l2_hits,
+                                s.l3_reads,
+                                s.l3_bytes as f64 / (1024.0 * 1024.0),
+                                s.l3_time_s * 1e3,
+                                ds.l2_capacity_bytes() >> 20,
+                                s.l2_grows,
+                                s.l2_shrinks
+                            );
+                        }
+                    }
                     let a = |i: usize| acc[i] / *cnt as f64 * 1e3;
                     let (d, bar) = (
                         ocak_vk::DISPATCHES.swap(0, std::sync::atomic::Ordering::Relaxed),
@@ -3858,12 +4787,23 @@ impl Executor for Qwen4VkExec {
     fn reserve_context(&mut self, tokens: usize, fresh: bool) -> Result<(), EngineError> {
         let want = self.tier_for(tokens + 8);
         if want > self.cap {
-            self.grow(want)
-        } else if fresh && self.shrink_on && want < self.cap && !self.slot_mode() {
-            self.shrink(want)
-        } else {
+            self.grow(want)?;
+            if let Some(ds) = self.disk_store.as_mut() {
+                ds.adapt_memory(true);
+            }
             Ok(())
+        } else if fresh && self.shrink_on && want < self.cap && !self.slot_mode() {
+            self.shrink(want)?;
+            if let Some(ds) = self.disk_store.as_mut() {
+                ds.adapt_memory(true);
+            }
+            Ok(())
+        } else {
+            self.adapt_memory(true, true)
         }
+    }
+    fn adapt_memory_pressure(&mut self) -> Result<(), EngineError> {
+        self.adapt_memory(true, true)
     }
     fn idle_shrink_target(&self) -> Option<(usize, u64)> {
         // close_slot / abort_pending free their sequence state before the batch drains.
@@ -4079,7 +5019,7 @@ impl Executor for Qwen4VkExec {
             at = end;
         }
         if lent && r.is_err() {
-            self.unlend()?;
+            self.unlend(false)?;
         }
         r
     }
@@ -4243,7 +5183,7 @@ impl Executor for Qwen4VkExec {
             at = end;
         }
         if lent && r.is_err() {
-            self.unlend()?;
+            self.unlend(false)?;
         }
         r.map(|()| rows)
     }
@@ -4665,5 +5605,86 @@ mod tests {
         }
         eprintln!("MTP draft acceptance: {hit}/{total}; tokens {text:?}");
         assert!(hit * 10 >= total * 3, "acceptance {hit}/{total} is implausibly low");
+    }
+
+    #[test]
+    fn plan_picks_disk_cached_on_8gb_vram_16gb_ram() {
+        // Simulated Qwen4 GSQ-RCO-IQ3_S: 40 layers x 312 MiB = 12.19 GiB experts, 256 experts/layer.
+        let lbytes = vec![312u64 << 20; 40];
+        let vram_budget = 3622u64 << 20;
+        let gtt_budget = 3500u64 << 20;
+        let pi = PlanInputs::new_with_mode(lbytes.clone(), 256, gtt_budget, DiskCacheMode::Auto, false);
+        let (place, slots) = pi.plan(vram_budget);
+        let slots = slots.expect("DiskCached should pick slots");
+        assert!((70..=80).contains(&slots), "unexpected slots {slots}");
+        assert!(place.iter().all(|&p| p == Place::DiskCached(slots)));
+
+        // Explicit Off preserves legacy Resident + Host(0) + Cpu behavior.
+        let pi_off = PlanInputs::new_with_mode(lbytes, 256, gtt_budget, DiskCacheMode::Off, false);
+        let (place_off, slots_off) = pi_off.plan(vram_budget);
+        assert!(slots_off.is_none());
+        assert!(place_off.contains(&Place::Cpu));
+    }
+
+    #[test]
+    fn vram_adapt_respects_reserve_hysteresis_and_plan_cap() {
+        let mib = 1u64 << 20;
+        let reserve = 512 * mib;
+        let plan_cap = 3200 * mib;
+        let min_vram = 600 * mib;
+
+        // Equilibrium (free = 650 MiB, inside [512, 896] deadband) -> no replan.
+        assert_eq!(vram_adapt_decision(650 * mib, 3200 * mib, plan_cap, min_vram, reserve, true), None);
+
+        // External GPU app takes 400 MiB (free drops to 250 MiB < 512 reserve) -> shrink to restore ~576 MiB free.
+        let shrink_to =
+            vram_adapt_decision(250 * mib, 3200 * mib, plan_cap, min_vram, reserve, false).expect("should shrink under VRAM pressure");
+        assert_eq!(shrink_to, (3200 + 250 - 512 - 64) * mib);
+
+        // App closes while held=2874 MiB (free jumps to 1040 MiB >= 896 threshold) -> regrow when allow_grow=true.
+        assert_eq!(
+            vram_adapt_decision(1040 * mib, 2874 * mib, plan_cap, min_vram, reserve, false),
+            None
+        );
+        let grow_to =
+            vram_adapt_decision(1040 * mib, 2874 * mib, plan_cap, min_vram, reserve, true).expect("should regrow once VRAM is free");
+        assert_eq!(grow_to, ((2874 + 1040 - 512 - 192) * mib).min(plan_cap));
+        assert!(grow_to <= plan_cap);
+
+        // Never shrink below `min_vram` (keeps DiskCached alive instead of spilling to GTT/CPU).
+        let floor = vram_adapt_decision(100 * mib, 900 * mib, plan_cap, min_vram, reserve, false).expect("should shrink down to min_vram");
+        assert_eq!(floor, min_vram);
+    }
+
+    #[test]
+    fn vram_adapt_deadband_boundaries_and_tight_128k_plan() {
+        let mib = 1u64 << 20;
+        let reserve = 512 * mib;
+        let plan_cap = 3200 * mib;
+        let min_vram = 600 * mib;
+
+        // Exact lower deadband boundary (`free == reserve`) -> no shrink.
+        assert_eq!(vram_adapt_decision(512 * mib, 2800 * mib, plan_cap, min_vram, reserve, true), None);
+        // Just below upper deadband boundary (`free == reserve + 384 - 1`) -> no regrow.
+        assert_eq!(vram_adapt_decision(895 * mib, 2400 * mib, plan_cap, min_vram, reserve, true), None);
+        // Gain smaller than `VRAM_ADAPT_MIN_GAIN` (192 MiB) -> ignored to prevent churn.
+        assert_eq!(vram_adapt_decision(900 * mib, 3100 * mib, plan_cap, min_vram, reserve, true), None);
+        // Already at `min_vram` under severe pressure -> no further shrink.
+        assert_eq!(vram_adapt_decision(50 * mib, min_vram, plan_cap, min_vram, reserve, false), None);
+
+        // Tight 64K & 128K VRAM budgets on 8 GB GPU: DiskCached stays active down to `min_slots = 12` (~586 MiB).
+        let lbytes = vec![312u64 << 20; 40];
+        let pi = PlanInputs::new_with_mode(lbytes, 256, 3500 * mib, DiskCacheMode::Auto, false);
+        let (p64, s64) = pi.plan(1800 * mib);
+        assert!(s64.unwrap() >= 30);
+        assert!(p64.iter().all(|p| matches!(p, Place::DiskCached(_))));
+
+        let (p128, s128) = pi.plan(650 * mib);
+        assert!(s128.unwrap() >= 12);
+        assert!(p128.iter().all(|p| matches!(p, Place::DiskCached(_))));
+
+        // Below `min_slots = 12` (~585 MiB), planner exits DiskCached cleanly without panicking.
+        let (_p_tiny, s_tiny) = pi.plan(400 * mib);
+        assert!(s_tiny.is_none());
     }
 }

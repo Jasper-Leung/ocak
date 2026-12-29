@@ -102,6 +102,11 @@ pub trait Executor: Send {
     fn idle_shrink_target(&self) -> Option<(usize, u64)> {
         None
     }
+    /// Checks live host RAM and GPU VRAM pressure and adapts elastic expert caches (L2 RAM / L1 VRAM)
+    /// while preserving safety margins. Safe to call at request boundaries or when idle. Default: no-op.
+    fn adapt_memory_pressure(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
     /// The hidden state the MTP drafter conditions on, from the last forward with `Out::hidden` (default: `hidden()`).
     fn mtp_hidden(&self) -> &[f32] {
         self.hidden()
