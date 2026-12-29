@@ -50,8 +50,10 @@ mod safetensors;
 pub mod sampler;
 #[cfg(feature = "vulkan")]
 mod seq_store;
-pub mod stop;
 #[cfg(feature = "vulkan")]
+#[cfg(feature = "vulkan")]
+pub mod split;
+pub mod stop;
 mod submit_pace;
 pub mod swa_pool;
 pub mod text_encoder;
@@ -136,8 +138,42 @@ pub fn preferred_gpu() -> Option<String> {
     }
 }
 
+/// Set once a single GPU was chosen at run time (Web UI): the list of `--gpus` no longer counts.
+static ONE_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `OCAK_GPUS` / `--gpus`: the cards one model may be split over, as given.
+pub fn gpu_list() -> Option<String> {
+    let list = std::env::var("OCAK_GPUS").ok()?.trim().to_string();
+    (!list.is_empty() && !ONE_GPU.load(std::sync::atomic::Ordering::Relaxed)).then_some(list)
+}
+
+/// Passes the GPU options of the command line on to the engine. Call before other threads run: it sets variables.
+pub fn set_gpu_options(gpu: Option<&str>, gpus: Option<&str>, split: Option<&str>, draft: Option<&str>) -> Result<(), String> {
+    let given = |v: Option<&str>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let (gpu, gpus, split) = (given(gpu), given(gpus), given(split));
+    if gpu.is_some() && gpus.is_some() {
+        return Err("--gpu picks one card and --gpus several: give only one of them (or OCAK_GPU / OCAK_GPUS)".into());
+    }
+    if split.is_some() && gpus.is_none() {
+        return Err("--gpu-split needs --gpus".into());
+    }
+    let vars = [
+        ("OCAK_GPU", gpu),
+        ("OCAK_GPUS", gpus),
+        ("OCAK_GPU_SPLIT", split),
+        ("OCAK_DRAFT_GPU", given(draft)),
+    ];
+    for (name, v) in vars {
+        if let Some(v) = v {
+            std::env::set_var(name, v);
+        }
+    }
+    Ok(())
+}
+
 /// Sets the process-wide preferred GPU for subsequent Vulkan and HIP context creations.
 pub fn set_preferred_gpu(selector: Option<String>) {
+    ONE_GPU.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "vulkan")]
     ocak_vk::set_preferred_gpu(selector.clone());
     #[cfg(feature = "hip")]

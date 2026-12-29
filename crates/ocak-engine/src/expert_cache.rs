@@ -26,6 +26,15 @@ impl CacheTotals {
         self.misses += misses;
         self.fill_bytes += misses * expert_bytes;
     }
+
+    /// Both together: a model split over several cards.
+    pub fn plus(&self, o: &Self) -> Self {
+        Self {
+            hits: self.hits + o.hits,
+            misses: self.misses + o.misses,
+            fill_bytes: self.fill_bytes + o.fill_bytes,
+        }
+    }
 }
 
 /// Word offset of the (hits, misses) counters in a cache's state buffer (after the id map and the slot lists).

@@ -41,7 +41,7 @@ use generate::{token_logprob, SoloState, LOOKUP_MAX_DRAFTS, LOOKUP_MAX_DRAFTS_AD
 use images::ImageSpan;
 pub use images::{audio_pad_token, image_pad_token};
 use json::Gate;
-#[cfg(test)]
+#[cfg(any(test, feature = "vulkan"))]
 pub(crate) use memory::kv_budget_margin;
 use memory::placement_free_vram;
 #[cfg(test)]
@@ -385,6 +385,14 @@ impl NativeEngine {
         let mut opts = opts;
         opts.backend = effective_backend(&g, &cfg, opts.backend, true);
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
+        #[cfg(feature = "vulkan")]
+        let split = crate::split::plan(&g, &cfg, opts.backend, opts.max_ctx, opts.kv_pages)?;
+        #[cfg(feature = "vulkan")]
+        let is_split = split.is_some();
+        #[cfg(feature = "vulkan")]
+        let own_card = crate::preferred_gpu();
+        #[cfg(not(feature = "vulkan"))]
+        let is_split = false;
         // Draft model for speculative decoding: loaded first so it gets its VRAM before the target
         // sizes its own placement (a target that has to spill anyway loses at most a layer).
         let wants_draft = match &draft_choice {
@@ -395,11 +403,19 @@ impl NativeEngine {
         if wants_draft && cfg.is_hybrid {
             eprintln!("ocak: draft model ignored: draft models are not supported on hybrid (recurrent) models yet");
         }
-        let draft = if wants_draft && !cfg.is_hybrid {
+        if wants_draft && is_split {
+            eprintln!("ocak: draft model ignored: a model on several cards does not use drafts yet");
+        }
+        let draft = if wants_draft && !cfg.is_hybrid && !is_split {
             load_draft_model(&draft_choice, &tokenizer, &opts)
         } else {
             None
         };
+        // The draft model picked a card of `--gpus` for itself: back to this model's.
+        #[cfg(feature = "vulkan")]
+        if let (Some(_), Some(_), Some(card)) = (&draft, crate::gpu_list(), own_card) {
+            ocak_vk::set_preferred_gpu(Some(card));
+        }
         let prompt_lookup_on = std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true);
         let draft_cap = if draft.is_some() {
             match &draft_choice {
@@ -415,12 +431,13 @@ impl NativeEngine {
         #[cfg(feature = "vulkan")]
         let draft_gpu = crate::draft_gpu().map_err(EngineError::Backend)?;
         #[cfg(feature = "vulkan")]
-        let has_dflash = draft.is_none() && crate::drafter::supported(&cfg, opts.backend) && crate::dflash::has_dflash_for(&model_path);
+        let has_dflash =
+            !is_split && draft.is_none() && crate::drafter::supported(&cfg, opts.backend) && crate::dflash::has_dflash_for(&model_path);
         #[cfg(not(feature = "vulkan"))]
         let has_dflash = false;
         #[cfg(feature = "vulkan")]
         let self_drafts = match opts.backend {
-            BackendKind::Vulkan => crate::vk_exec::mask_drafts(&cfg),
+            BackendKind::Vulkan if !is_split => crate::vk_exec::mask_drafts(&cfg),
             _ => 0,
         };
         #[cfg(not(feature = "vulkan"))]
@@ -441,6 +458,23 @@ impl NativeEngine {
         } else {
             0
         });
+        #[cfg(feature = "vulkan")]
+        let split_mem = split.as_ref().map(|s| s.mem.clone());
+        #[cfg(not(feature = "vulkan"))]
+        let split_mem: Option<MemPlan> = None;
+        let mem = match split_mem {
+            Some(m) => m,
+            None => plan_memory(
+                &g,
+                &cfg,
+                opts.backend,
+                opts.max_ctx,
+                opts.kv_pages,
+                placement_free_vram(opts.backend),
+                memory::selected_gpu_info(),
+                true,
+            )?,
+        };
         let MemPlan {
             n_cpu_moe,
             hip_kv_mode,
@@ -450,16 +484,7 @@ impl NativeEngine {
             kv_format,
             kv_bytes,
             ..
-        } = plan_memory(
-            &g,
-            &cfg,
-            opts.backend,
-            opts.max_ctx,
-            opts.kv_pages,
-            placement_free_vram(opts.backend),
-            memory::selected_gpu_info(),
-            true,
-        )?;
+        } = mem;
         let vram_bytes = g.file_len() + kv_bytes + 32 * 1024 * 1024;
         // Phi-3 LongRoPE: the factor set follows the context actually used (the clamps above may have shrunk the
         // requested one below the original training context).
@@ -589,7 +614,10 @@ impl NativeEngine {
         } else {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
-                BackendKind::Vulkan => Box::new(VkExec::new(Arc::clone(&g), cfg.clone(), n_pages, n_cpu_moe, swa_plan.clone())?),
+                BackendKind::Vulkan => match split {
+                    Some(plan) => Box::new(crate::split::SplitExec::new(&g, &cfg, plan)?),
+                    None => Box::new(VkExec::new(Arc::clone(&g), cfg.clone(), n_pages, n_cpu_moe, swa_plan.clone())?),
+                },
                 #[cfg(not(feature = "vulkan"))]
                 BackendKind::Vulkan => return Err(EngineError::Backend("vulkan feature disabled".into())),
                 #[cfg(feature = "hip")]
@@ -612,7 +640,7 @@ impl NativeEngine {
             (p, leases)
         });
         let mtp_off = std::env::var_os("OCAK_DISABLE_MTP").is_some();
-        let mut mtp = if matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
+        let mut mtp = if !is_split && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
             match crate::mtp::MtpDrafter::try_load(Arc::clone(&g), cfg.clone(), max_ctx) {
                 // A mixture-of-experts head runs on Vulkan only, and a DFlash drafter drafts more tokens.
                 Ok(m) => m.filter(|m| !m.is_moe() || (matches!(opts.backend, BackendKind::Vulkan) && !has_dflash && !mtp_off)),
@@ -626,7 +654,7 @@ impl NativeEngine {
         };
         // Experimental: borrow the NextN MTP head from another GGUF of the same base model when
         // this file has none (e.g. a quant whose converter dropped blk.{n_layer}).
-        if mtp.is_none() && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
+        if !is_split && mtp.is_none() && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
             if let Ok(path) = std::env::var("OCAK_MTP_FROM") {
                 match load_foreign_mtp(&path, &cfg, max_ctx) {
                     Ok(m) => {

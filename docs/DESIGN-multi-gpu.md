@@ -1,6 +1,6 @@
 # Design: one model on several GPUs
 
-Status: accepted 2026-12-29. Steps 0 and 1 are done (step 1 is untested on two real cards), the rest is not implemented.
+Status: accepted 2026-12-29. Steps 0 to 2 are done (1 and 2 are untested on two real cards), the rest is not implemented.
 
 ## Goal
 
@@ -45,7 +45,7 @@ Sharing memory directly between cards could come later; it saves little for repl
 | 23 ms | 23.4 ms | 26.4 to 27.4 ms (+13 to 17 %) | 26.0 ms (+11 %) |
 
   With pauses three times as long as the work, the tiny jobs did not help reliably. They also cost power. So: keep-awake
-  jobs only during a reply, and testers measure with and without.
+  jobs only during a reply, and testers measure with and without. Not built yet.
 
 ## Structure
 
@@ -82,7 +82,7 @@ would have to exist per card, in code that all single-card users run.
 ### Where a model may be cut
 
 - Between any two layers for most models.
-- Gemma 4 E2B / E4B: only before the layers that others read KV from. These models fit on one card anyway.
+- Gemma 4 E2B / E4B: not at all. Their last layers read the KV cache of earlier ones, and these models fit on one card.
 - Looped models (Dory, SenseNova Loop): not at all, later rounds use the same weights.
 
 A model that cannot be split loads on one card, with a message that says so.
@@ -91,7 +91,8 @@ A model that cannot be split loads on one card, with a message that says so.
 
 By free VRAM of each card after its fixed needs (KV cache, working buffers, reserve), using the real size of every layer.
 If everything fits, the faster card gets as many layers as possible: every layer on the slower card costs time. If it does
-not fit, all cards are filled and the rest goes to system RAM as today.
+not fit, all cards are filled and the rest goes to system RAM as today. `split.rs` estimates the time per token of every
+possible division and takes the shortest.
 
 "Faster" needs a measurement at load time (a few matvecs, as `measure_rates` does for the CPU), because Vulkan reports no
 speed.

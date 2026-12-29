@@ -33,6 +33,12 @@ struct Args {
     /// Select GPU by 0-based index (from `ocak hw`) or case-insensitive name substring (e.g. `1` or `RTX 5060`)
     #[arg(long, env = "OCAK_GPU")]
     gpu: Option<String>,
+    /// Split one model over these GPUs, by index or name, in this order: `0,1`, or `all` (experimental)
+    #[arg(long, env = "OCAK_GPUS")]
+    gpus: Option<String>,
+    /// Share of the layers for each GPU in --gpus, such as `3,1` [default: by free memory and speed]
+    #[arg(long, env = "OCAK_GPU_SPLIT")]
+    gpu_split: Option<String>,
     /// Run the DFlash drafter on this GPU (index or name) instead of the model's
     #[arg(long, env = "OCAK_DRAFT_GPU")]
     draft_gpu: Option<String>,
@@ -56,12 +62,13 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let args = Args::parse();
-    if let Some(gpu) = args.gpu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        std::env::set_var("OCAK_GPU", gpu);
-    }
-    if let Some(gpu) = &args.draft_gpu {
-        std::env::set_var("OCAK_DRAFT_GPU", gpu);
-    }
+    ocak_engine::set_gpu_options(
+        args.gpu.as_deref(),
+        args.gpus.as_deref(),
+        args.gpu_split.as_deref(),
+        args.draft_gpu.as_deref(),
+    )
+    .map_err(anyhow::Error::msg)?;
     ocak_engine::configure_apu_defaults();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

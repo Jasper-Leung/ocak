@@ -1518,7 +1518,7 @@ impl AppState {
             ocak_engine::resolve_gpu_index(&self.vk_devices, clean.as_deref())?;
         }
         let prev = ocak_engine::preferred_gpu();
-        if prev == clean {
+        if prev == clean && ocak_engine::gpu_list().is_none() {
             return Ok(false);
         }
         let _load_guard = self.load_lock.lock().await;

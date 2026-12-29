@@ -6,12 +6,26 @@ use crate::engine::{effective_backend, load_free_vram, plan_memory, BackendKind}
 use crate::EngineError;
 use ocak_gguf::{GgufFile, TensorInfo};
 use serde::Serialize;
+use std::ops::Range;
 
 /// Whether `VkExec` leaves this embedding table in host memory: read a row per token, it is not worth its VRAM.
 /// `OCAK_EMBD_VRAM=1` keeps them on the device.
-pub(crate) fn table_in_host(cfg: &ModelConfig, t: &TensorInfo) -> bool {
-    let gathered_only = t.name == "per_layer_token_embd.weight" || (t.name == "token_embd.weight" && !cfg.tied_output);
+/// `layers`: the ones on this card; without the last layer it does not compute the output either.
+pub(crate) fn table_in_host(cfg: &ModelConfig, t: &TensorInfo, layers: &Range<usize>) -> bool {
+    let read_whole = cfg.tied_output && layers.end == cfg.n_layer;
+    let gathered_only = t.name == "per_layer_token_embd.weight" || (t.name == "token_embd.weight" && !read_whole);
     gathered_only && t.n_bytes >= (64 << 20) && std::env::var("OCAK_EMBD_VRAM").is_err()
+}
+
+/// Whether a card with `layers` needs this tensor from outside the layers: the first reads the tokens, the last writes
+/// the output.
+pub(crate) fn table_on_card(cfg: &ModelConfig, name: &str, layers: &Range<usize>) -> bool {
+    let (first, last) = (layers.start == 0, layers.end == cfg.n_layer);
+    match name {
+        "token_embd.weight" => first || (last && cfg.tied_output),
+        n if n.starts_with("per_layer_") => first,
+        _ => last,
+    }
 }
 
 /// Words of one 16-token KV page (same formula as `ocak_vk::kv_page_words`, kept here so non-Vulkan builds compile).
@@ -80,6 +94,19 @@ pub(crate) fn dense_reserve_overhead(total_vram: Option<u64>, discrete: bool) ->
 
 impl DenseLayout {
     pub(crate) fn new(g: &GgufFile, cfg: &ModelConfig, swa: Option<&crate::swa_pool::SwaPlan>, n_pages: usize) -> Self {
+        Self::of_layers(g, cfg, swa, n_pages, 0..cfg.n_layer)
+    }
+
+    /// The same for a card that computes only `span` of the layers (the others count as 0 bytes).
+    pub(crate) fn of_layers(
+        g: &GgufFile,
+        cfg: &ModelConfig,
+        swa: Option<&crate::swa_pool::SwaPlan>,
+        n_pages: usize,
+        span: Range<usize>,
+    ) -> Self {
+        let whole = span == (0..cfg.n_layer);
+        let here = |i: usize| whole || span.contains(&i);
         let mut layers = vec![0; cfg.n_layer_phys];
         let mut ffn = vec![0; cfg.n_layer_phys];
         let mut fixed = 0;
@@ -87,14 +114,14 @@ impl DenseLayout {
             match t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
                 Some((i, name)) => {
                     let i = i.parse().unwrap_or(usize::MAX);
-                    if let Some(l) = layers.get_mut(i) {
+                    if let Some(l) = layers.get_mut(i).filter(|_| here(i)) {
                         *l += t.n_bytes;
                         if matches!(name, "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight") {
                             ffn[i] += t.n_bytes;
                         }
                     }
                 }
-                None if table_in_host(cfg, t) => {}
+                None if !table_on_card(cfg, &t.name, &span) || table_in_host(cfg, t, &span) => {}
                 None => fixed += t.n_bytes,
             }
         }
@@ -104,7 +131,9 @@ impl DenseLayout {
             cfg.kv_layer_dims()
                 .into_iter()
                 .enumerate()
-                .map(|(i, (nkv, hd))| {
+                .zip(cfg.kv_writers())
+                .filter(|(_, layer)| here(*layer))
+                .map(|((i, (nkv, hd)), _)| {
                     let pages = match swa {
                         Some(p) if p.layer_swa.get(i).copied().unwrap_or(false) => p.pool_pages(),
                         _ => n_pages,
@@ -113,6 +142,9 @@ impl DenseLayout {
                 })
                 .sum()
         };
+        if !whole {
+            ffn = ffn[span].to_vec();
+        }
         Self {
             fixed,
             layers,
@@ -130,6 +162,16 @@ impl DenseLayout {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(self.kv + dense_reserve_overhead(total_vram, discrete), |mb| mb << 20)
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn kv_bytes(&self) -> u64 {
+        self.kv
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn largest_layer(&self) -> u64 {
+        self.layers.iter().copied().max().unwrap_or(0)
     }
 
     /// The first layer whose weights stay in host memory; the model's layer count when all fit.

@@ -431,6 +431,24 @@ impl ModelConfig {
         self.n_layer - self.layer_kinds.iter().rev().take_while(|l| reads(l)).count()
     }
 
+    /// The layer that writes each KV cache, indexed by `kv_layer_idx`.
+    pub fn kv_writers(&self) -> Vec<usize> {
+        let mut at = vec![0; self.n_kv_layers];
+        for (i, k) in self.layer_kinds.iter().enumerate() {
+            if let LayerKind::FullAttn {
+                writes_kv: true,
+                kv_layer_idx,
+                ..
+            } = k
+            {
+                if let Some(l) = at.get_mut(*kv_layer_idx) {
+                    *l = i;
+                }
+            }
+        }
+        at
+    }
+
     /// `(n_head_kv, head_dim)` of every KV-writing attention layer, indexed by `kv_layer_idx`. Gemma 4 mixes
     /// 8 x 256 sliding-window layers with 1 x 512 global ones; every other model has one geometry throughout.
     pub fn kv_layer_dims(&self) -> Vec<(usize, usize)> {

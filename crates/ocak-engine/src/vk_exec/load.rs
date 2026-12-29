@@ -189,6 +189,51 @@ fn unused_weight(ctx: &Arc<VkContext>) -> Result<WeightBuf, EngineError> {
     })
 }
 
+/// Stand-in for a layer that another card computes.
+fn elsewhere(ctx: &Arc<VkContext>) -> Result<VkLayer, EngineError> {
+    let mk = || ctx.create_device_buffer(16).map_err(|e| EngineError::Backend(e.to_string()));
+    let w = unused_weight(ctx)?;
+    Ok(VkLayer {
+        cpu_ffn: None,
+        attn_norm: mk()?,
+        ffn_norm: mk()?,
+        post_attn_norm: None,
+        post_ffw_norm: None,
+        routers: None,
+        mixer: VkMixer::FullAttn {
+            wq: w.clone(),
+            wk: w.clone(),
+            wv: w.clone(),
+            wo: w.clone(),
+            bq: None,
+            bk: None,
+            bv: None,
+            bo: None,
+            attn_sinks: None,
+            q_norm: None,
+            k_norm: None,
+            gated_q: false,
+            n_head_kv: 0,
+            head_dim: 0,
+            n_head: 0,
+            n_rot: 0,
+            writes_kv: false,
+            kv_layer_idx: 0,
+            sliding_window: 0,
+            rope_base: 0.0,
+            use_rope_factors: false,
+            head_gate_w: None,
+            attn_gate_w: None,
+        },
+        gate: w.clone(),
+        up: w.clone(),
+        down: w,
+        moe: None,
+        ple: None,
+        out_scale: 1.0,
+    })
+}
+
 /// Like `upload_weight`, but into host-visible memory (read by the GPU over PCIe) when `gtt` is set or the device
 /// allocation fails.
 fn upload_weight_p(
@@ -307,6 +352,22 @@ impl VkExec {
         moe_gtt_layers: usize,
         swa_plan: Option<crate::swa_pool::SwaPlan>,
     ) -> Result<Self, EngineError> {
+        let span = 0..cfg.n_layer;
+        Self::new_part(None, g, cfg, n_pages, moe_gtt_layers, swa_plan, span)
+    }
+
+    /// The layers `span` of a model that is split over several cards (`split::SplitExec`), on `ctx`. Layers keep the
+    /// model's numbers; the others are empty stand-ins. The last `moe_gtt_layers` of `span` keep their experts in host
+    /// memory.
+    pub(crate) fn new_part(
+        ctx: Option<Arc<VkContext>>,
+        g: Arc<GgufFile>,
+        cfg: ModelConfig,
+        n_pages: usize,
+        moe_gtt_layers: usize,
+        swa_plan: Option<crate::swa_pool::SwaPlan>,
+        span: Range<usize>,
+    ) -> Result<Self, EngineError> {
         // Heads above 256 go through `attention_wide` (up to `max_head_dim`).
         let max_hd = cfg.spec().max_head_dim;
         if cfg.head_dim > max_hd {
@@ -316,8 +377,26 @@ impl VkExec {
             )));
         }
         g.prefetch_background();
-        let ctx = VkContext::new().map_err(|e| EngineError::Backend(e.to_string()))?;
-        let moe_fits_512 = cfg.moe.is_some() && moe_gtt_layers == 0 && g.file_len().saturating_add(2048 << 20) <= ctx.vram_bytes();
+        let ctx = match ctx {
+            Some(c) => c,
+            None => VkContext::new().map_err(|e| EngineError::Backend(e.to_string()))?,
+        };
+        let (first, last) = (span.start == 0, span.end == cfg.n_layer);
+        let whole = first && last;
+        // The bytes of the file that this card holds.
+        let own_bytes = if whole {
+            g.file_len()
+        } else {
+            g.tensors
+                .iter()
+                .filter(|t| match t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
+                    Some((i, _)) => i.parse().is_ok_and(|i| span.contains(&i)),
+                    None => crate::fit::table_on_card(&cfg, &t.name, &span),
+                })
+                .map(|t| t.n_bytes)
+                .sum()
+        };
+        let moe_fits_512 = cfg.moe.is_some() && moe_gtt_layers == 0 && own_bytes.saturating_add(2048 << 20) <= ctx.vram_bytes();
         let mk = |elems: usize| -> Result<Buffer, EngineError> {
             ctx.create_device_buffer((elems.max(4) * 4) as u64)
                 .map_err(|e| EngineError::Backend(e.to_string()))
@@ -337,27 +416,29 @@ impl VkExec {
             // A canvas is too many tokens for the cache.
             (Some(m), _) if moe_gtt_layers > 0 && !uma && cfg.canvas.is_none() => {
                 let bytes = |i: usize, n: &str| g.tensor(&format!("blk.{i}.{n}")).map_or(0, |t| t.n_bytes);
-                let layer_bytes: Vec<u64> = (0..cfg.n_layer).map(|i| stage_names.iter().map(|n| bytes(i, n)).sum()).collect();
-                crate::expert_cache::plan_for_host(
-                    cfg.n_layer.saturating_sub(moe_gtt_layers),
+                let layer_bytes: Vec<u64> = span.clone().map(|i| stage_names.iter().map(|n| bytes(i, n)).sum()).collect();
+                let (resident, slots) = crate::expert_cache::plan_for_host(
+                    span.len().saturating_sub(moe_gtt_layers),
                     m,
                     &layer_bytes,
                     crate::gpu_mem::free_host_visible(&ctx),
-                )
+                );
+                (span.start + resident, slots)
             }
-            _ => (cfg.n_layer.saturating_sub(moe_gtt_layers), 0),
+            _ => (span.start + span.len().saturating_sub(moe_gtt_layers), 0),
         };
         if cache_slots > 0 {
             eprintln!(
-                "ocak: expert cache: {} layers with {cache_slots} of {} experts in VRAM, {resident_layers} layers fully resident",
-                cfg.n_layer - resident_layers,
-                cfg.moe.as_ref().map_or(0, |m| m.n_expert)
+                "ocak: expert cache: {} layers with {cache_slots} of {} experts in VRAM, {} layers fully resident",
+                span.end - resident_layers,
+                cfg.moe.as_ref().map_or(0, |m| m.n_expert),
+                resident_layers - span.start
             );
         }
-        let moe_gtt_layers = cfg.n_layer - resident_layers;
+        let moe_gtt_layers = span.end - resident_layers;
         let moe_stage: Option<[Buffer; 3]> = if moe_gtt_layers > 0 && cfg.moe.is_some() && !uma {
             let mx = |name: &str| {
-                (0..cfg.n_layer)
+                span.clone()
                     .filter_map(|i| g.tensor(&format!("blk.{i}.{name}")))
                     .map(|t| t.n_bytes)
                     .max()
@@ -397,16 +478,16 @@ impl VkExec {
         // memory instead of taking 400-550 MiB of VRAM; so does Gemma 4's per-layer token table (1.5-1.8 GiB on
         // E2B / E4B, ~7 KB read per token). `OCAK_EMBD_VRAM=1` keeps both on the device.
         let embd_ti = req_tensor(&g, "token_embd.weight")?;
-        let embd_gtt = crate::fit::table_in_host(&cfg, embd_ti);
+        let embd_gtt = crate::fit::table_in_host(&cfg, embd_ti, &span);
         let ple_gtt = g
             .tensor("per_layer_token_embd.weight")
-            .is_some_and(|t| crate::fit::table_in_host(&cfg, t));
+            .is_some_and(|t| crate::fit::table_in_host(&cfg, t, &span));
         let mut cpu_split = None;
         let mut cpu_pool = None;
         let first_gtt_layer = if cfg.moe.is_some() {
             cfg.n_layer
         } else {
-            let need = crate::fit::DenseLayout::new(&g, &cfg, swa_plan.as_ref(), n_pages);
+            let need = crate::fit::DenseLayout::of_layers(&g, &cfg, swa_plan.as_ref(), n_pages, span.clone());
             let discrete_reserve = need.reserve(Some(ctx.vram_bytes()), !ctx.is_integrated());
             // On an APU / integrated GPU, weights and KV share system RAM: reserve the KV cache + 512 MiB (at least
             // 768 MiB) so weights do not crowd out the KV cache or the desktop compositor.
@@ -463,13 +544,13 @@ impl VkExec {
             if first < cfg.n_layer {
                 eprintln!(
                     "ocak: weights exceed free VRAM: layers {first}.. ({} of {}) stay in host memory (slower)",
-                    cfg.n_layer_phys - first,
+                    if whole { cfg.n_layer_phys - first } else { span.end - first },
                     cfg.n_layer_phys
                 );
             }
             if hint {
                 if let Some(s) = ocak_gguf::shrink::shrunk_header(&g) {
-                    let small = crate::fit::DenseLayout::new(&s, &cfg, swa_plan.as_ref(), n_pages);
+                    let small = crate::fit::DenseLayout::of_layers(&s, &cfg, swa_plan.as_ref(), n_pages, span.clone());
                     if small.first_host_layer(free, reserve) == cfg.n_layer {
                         eprintln!(
                             "ocak: a 3-bit copy would fit in VRAM, for some loss of quality: ocak shrink {}",
@@ -481,6 +562,10 @@ impl VkExec {
             first
         };
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
+            if !span.contains(&i) {
+                layers.push(elsewhere(&ctx)?);
+                continue;
+            }
             let src = cfg.layer_src[i];
             let routers = if cfg.two_streams(i).is_some() {
                 let r = |s: &str| -> Result<_, EngineError> {
@@ -988,7 +1073,11 @@ impl VkExec {
                 out_scale: cfg.layer_out_scale.get(i).copied().unwrap_or(1.0),
             });
         }
-        let embd = upload_weight_p(&ctx, &g, embd_gtt, embd_ti, hdmd)?;
+        let embd = if crate::fit::table_on_card(&cfg, "token_embd.weight", &span) {
+            upload_weight_p(&ctx, &g, embd_gtt, embd_ti, hdmd)?
+        } else {
+            unused_weight(&ctx)?
+        };
         let out_norm = if cfg.logit_scale != 1.0 {
             // Logit multiplier (Muse Glimmer) folded into the final norm: the head is linear.
             let ti = g
@@ -1014,7 +1103,7 @@ impl VkExec {
         } else {
             mk(cfg.head_dim / 2)?
         };
-        let output = if cfg.tied_output {
+        let output = if cfg.tied_output || !last {
             None
         } else {
             Some(upload_weight(&ctx, &g, req_tensor(&g, "output.weight")?, hdmd)?)
@@ -1034,8 +1123,11 @@ impl VkExec {
         let mut kv_page_words: Vec<usize> = Vec::with_capacity(cfg.n_kv_layers);
         let mut kv_is_swa: Vec<bool> = Vec::with_capacity(cfg.n_kv_layers);
         let mut init_kv_bytes = 0u64;
+        let writers = cfg.kv_writers();
         for (i, (nkv, hd)) in cfg.kv_layer_dims().into_iter().enumerate() {
-            let pw = ocak_vk::kv_page_words(nkv, hd);
+            // The KV cache of another card's layer takes no room here.
+            let here = whole || span.contains(&writers[i]);
+            let pw = if here { ocak_vk::kv_page_words(nkv, hd) } else { 0 };
             let is_swa = swa_plan.as_ref().is_some_and(|p| p.layer_swa.get(i).copied().unwrap_or(false));
             let pages = if is_swa {
                 swa_plan.as_ref().map_or(kv_cap_pages, |p| p.pool_pages())
@@ -1098,7 +1190,7 @@ impl VkExec {
                     pb
                 }
             }
-            _ if g.file_len() <= ctx.vram_bytes() / 2 || moe_fits_512 => PREFILL_BATCH,
+            _ if own_bytes <= ctx.vram_bytes() / 2 || moe_fits_512 => PREFILL_BATCH,
             _ => PREFILL_BATCH_TIGHT,
         };
         let head_gate_buf = mk(pb * cfg.n_head)?;
@@ -1147,7 +1239,7 @@ impl VkExec {
             .filter(|t| t.name.starts_with("blk.") && t.n_dims >= 2)
             .all(|t| WType::from_ggml(t.ty).map(ocak_vk::has_tiled_qmm).unwrap_or(false));
         let prefill_chunk = if all_tiled { pb } else { SLOW_PREFILL_CHUNK };
-        let expert_trace = ExpertTrace::from_env(&ctx, &cfg);
+        let expert_trace = ExpertTrace::from_env(&ctx, &cfg).filter(|_| whole);
         // Slot ids of a whole cached batch (fewer than 32 tokens, see `record_moe_ffn`), looked up in groups.
         let cache_slot_ids = ctx
             .create_device_buffer((32 * crate::expert_cache::MAX_IDS * 4) as u64)
@@ -1183,8 +1275,10 @@ impl VkExec {
             ctx.upload_flush();
             g.unmap_pages();
         }
-        let mask_lora = (mask_drafts(&cfg) > 0).then(|| MaskLora::load(&ctx, &g, &cfg)).flatten();
+        let mask_lora = (whole && mask_drafts(&cfg) > 0).then(|| MaskLora::load(&ctx, &g, &cfg)).flatten();
         Ok(Self {
+            span,
+            hand_over: Vec::new(),
             stats_every,
             stats_tokens: 0,
             expert_trace,

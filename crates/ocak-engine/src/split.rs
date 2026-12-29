@@ -1,0 +1,870 @@
+//! One model on several cards (`--gpus`): each computes a range of the layers and hands the residual stream over through
+//! system RAM. See `docs/DESIGN-multi-gpu.md`.
+
+use crate::config::{BothWays, ModelConfig};
+use crate::engine::{kv_budget_margin, plan_memory, BackendKind, MemPlan};
+use crate::exec::{EngineError, Executor, Out};
+use crate::fit::DenseLayout;
+use crate::vk_exec::VkExec;
+use ocak_gguf::GgufFile;
+use ocak_vk::{VkContext, VkDeviceInfo, WType};
+use std::ops::Range;
+use std::sync::Arc;
+
+/// Weights a card reads from its VRAM per second, where only the relation to host memory matters.
+const VRAM_RATE: f64 = 300e9;
+/// The same for weights that stay in host memory.
+const HOST_RATE: f64 = 14e9;
+/// What another card costs per token: the hand-over, and that every card idles, and clocks down, while another works.
+const EXTRA_CARD: f64 = 1e-3;
+
+/// The cards of `--gpus`, in this order. `None`: one card, as without the option.
+fn listed_cards() -> Result<Option<Vec<VkDeviceInfo>>, EngineError> {
+    let Some(list) = crate::gpu_list() else { return Ok(None) };
+    let devs = VkContext::list_devices().map_err(|e| EngineError::Backend(e.to_string()))?;
+    let cards = pick_cards(&devs, &list).map_err(EngineError::Backend)?;
+    if let [one] = &cards[..] {
+        ocak_vk::set_preferred_gpu(Some(one.index.to_string()));
+    }
+    Ok((cards.len() > 1).then_some(cards))
+}
+
+fn pick_cards(devs: &[VkDeviceInfo], list: &str) -> Result<Vec<VkDeviceInfo>, String> {
+    if list.eq_ignore_ascii_case("all") {
+        return Ok(devs.iter().filter(|d| d.discrete).cloned().collect());
+    }
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let i = VkContext::resolve_device_index(devs, Some(s))
+                .map_err(|e| format!("--gpus: {}", e.to_string().replace("OCAK_GPU", "OCAK_GPUS")))?;
+            Ok(devs[i].clone())
+        })
+        .collect()
+}
+
+/// `--gpu-split 3,1`: the share of the layers for each card.
+fn shares(text: &str, cards: usize) -> Result<Option<Vec<f64>>, String> {
+    let text = text.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let v: Vec<f64> = text
+        .split(',')
+        .map(|s| s.trim().parse().ok().filter(|x: &f64| x.is_finite() && *x >= 0.0))
+        .collect::<Option<_>>()
+        .ok_or_else(|| format!("--gpu-split: {text:?} is not a list of numbers such as 3,1"))?;
+    if v.len() != cards || v.iter().sum::<f64>() <= 0.0 {
+        return Err(format!(
+            "--gpu-split: {text:?} needs one number for each of the {cards} cards in --gpus"
+        ));
+    }
+    Ok(Some(v))
+}
+
+/// Why this model has to stay on one card.
+fn one_card_only(cfg: &ModelConfig) -> Option<&'static str> {
+    if cfg.spec().custom_exec {
+        Some("this kind of model cannot be split yet")
+    } else if cfg.n_layer != cfg.n_layer_phys || cfg.mhc.is_some() {
+        Some("its layers run several times")
+    } else if cfg.per_layer_dim > 0 || cfg.first_kv_reader() < cfg.n_layer {
+        Some("its last layers read what the first ones wrote")
+    } else if cfg.canvas.is_some() || cfg.both_ways != BothWays::No {
+        Some("it does not read its text in one direction")
+    } else {
+        None
+    }
+}
+
+/// Free memory of `d`, as `placement_free_vram` reads it for the selected card.
+fn free_on(d: &VkDeviceInfo) -> u64 {
+    if d.vendor_id == 0x1002 {
+        let tel = ocak_sysfs::amdgpu::amd_gpu_at(d.pci.as_deref()).map(|g| g.telemetry());
+        if let Some(t) = tel.filter(|t| t.vram_total_bytes > 0) {
+            return t.effective_free_bytes();
+        }
+    }
+    let free = d.vram_free.unwrap_or_else(|| d.vram_bytes.saturating_sub(768 << 20));
+    if d.discrete {
+        free
+    } else {
+        crate::gpu_mem::clamp_to_host(free)
+    }
+}
+
+/// What the division needs to know of a card.
+#[derive(Clone, Copy, Debug)]
+struct Card {
+    free: u64,
+    /// Kept free next to weights and KV cache.
+    reserve: u64,
+    /// Weight bytes it reads from its VRAM per second.
+    rate: f64,
+}
+
+/// What a layer takes.
+#[derive(Clone, Copy, Debug, Default)]
+struct Layer {
+    /// Weights a token uses, all in all.
+    dense: u64,
+    /// Routed experts, of which a token uses the part `Model::used`.
+    experts: u64,
+    kv: u64,
+}
+
+struct Model {
+    layers: Vec<Layer>,
+    /// Tables of the first card, and of the last one.
+    first: u64,
+    last: u64,
+    /// Those of a card that is both.
+    both: u64,
+    used: f64,
+}
+
+impl Model {
+    fn new(g: &GgufFile, cfg: &ModelConfig, plan: &MemPlan) -> Self {
+        let n = cfg.n_layer;
+        let mut layers = vec![Layer::default(); n];
+        let kv = |i: usize| DenseLayout::of_layers(g, cfg, plan.swa_plan.as_ref(), plan.n_pages, i..i + 1).kv_bytes();
+        for (i, l) in layers.iter_mut().enumerate() {
+            l.kv = kv(i);
+        }
+        let (mut first, mut last, mut both) = (0, 0, 0);
+        for t in &g.tensors {
+            if let Some((i, name)) = t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
+                if let Some(l) = i.parse().ok().and_then(|i: usize| layers.get_mut(i)) {
+                    if name.contains("_exps.") {
+                        l.experts += t.n_bytes;
+                    } else {
+                        l.dense += t.n_bytes;
+                    }
+                }
+                continue;
+            }
+            for (sum, span) in [(&mut first, 0..n - 1), (&mut last, 1..n), (&mut both, 0..n)] {
+                if crate::fit::table_on_card(cfg, &t.name, &span) && !crate::fit::table_in_host(cfg, t, &span) {
+                    *sum += t.n_bytes;
+                }
+            }
+        }
+        Self {
+            layers,
+            first,
+            last,
+            both,
+            used: cfg.moe.map_or(1.0, |m| m.n_used as f64 / m.n_expert.max(1) as f64),
+        }
+    }
+
+    /// Bytes that do not fit when `card` takes `span`.
+    fn over(&self, card: &Card, span: &Range<usize>) -> u64 {
+        let tables = match (span.start == 0, span.end == self.layers.len()) {
+            (true, true) => self.both,
+            (true, false) => self.first,
+            (false, true) => self.last,
+            (false, false) => 0,
+        };
+        let own: u64 = self.layers[span.clone()].iter().map(|l| l.dense + l.experts + l.kv).sum();
+        (tables + own + card.reserve).saturating_sub(card.free)
+    }
+
+    /// Seconds per token of `card` with `span`, roughly.
+    fn cost(&self, card: &Card, span: &Range<usize>) -> f64 {
+        if span.is_empty() {
+            return 0.0;
+        }
+        let ls = &self.layers[span.clone()];
+        let (dense, experts) = ls.iter().fold((0, 0), |(d, e), l| (d + l.dense, e + l.experts));
+        let over = self.over(card, span);
+        // Experts go to host memory first. Only the used ones are read from there, and the more of them are in VRAM, the
+        // more often the caches have them.
+        let (cold, rest) = (over.min(experts) as f64, over.saturating_sub(experts) as f64);
+        let missed = cold * self.used * (cold / experts.max(1) as f64);
+        (dense as f64 + experts as f64 * self.used) / card.rate + (missed + rest) / HOST_RATE + EXTRA_CARD
+    }
+
+    /// The cheapest division: a range of layers for every card, in order, some of them empty.
+    fn divide(&self, cards: &[Card]) -> Vec<Range<usize>> {
+        let n = self.layers.len();
+        // best[c][l]: the first `l` layers on the first `c` cards, as (cost, where card `c - 1` starts).
+        let mut best = vec![vec![(f64::INFINITY, 0); n + 1]; cards.len() + 1];
+        best[0][0].0 = 0.0;
+        for (c, card) in cards.iter().enumerate() {
+            for end in 0..=n {
+                // With equal costs the cards listed first take the layers.
+                for start in (0..=end).rev() {
+                    let cost = best[c][start].0 + self.cost(card, &(start..end));
+                    if cost < best[c + 1][end].0 {
+                        best[c + 1][end] = (cost, start);
+                    }
+                }
+            }
+        }
+        let mut end = n;
+        let mut spans = vec![0..0; cards.len()];
+        for c in (0..cards.len()).rev() {
+            let start = best[c + 1][end].1;
+            spans[c] = start..end;
+            end = start;
+        }
+        spans
+    }
+
+    /// MoE layers at the end of `span` whose experts have to stay in host memory.
+    fn host_experts(&self, card: &Card, span: &Range<usize>) -> usize {
+        let mut over = self.over(card, span);
+        let mut n = 0;
+        for l in self.layers[span.clone()].iter().rev().take_while(|l| l.experts > 0) {
+            if over == 0 {
+                break;
+            }
+            over = over.saturating_sub(l.experts);
+            n += 1;
+        }
+        n
+    }
+}
+
+/// `shares` of `n` layers; every card with a share gets at least one while there are enough.
+fn divide_by_shares(n: usize, shares: &[f64]) -> Vec<Range<usize>> {
+    let total: f64 = shares.iter().sum();
+    let (mut spans, mut start, mut sum) = (Vec::new(), 0, 0.0);
+    for (i, s) in shares.iter().enumerate() {
+        sum += s;
+        let later = shares[i + 1..].iter().filter(|s| **s > 0.0).count();
+        let end = (sum / total * n as f64).round() as usize;
+        let end = if *s > 0.0 {
+            end.max(start + 1).min(n.saturating_sub(later)).max(start)
+        } else {
+            start
+        };
+        spans.push(start..end);
+        start = end;
+    }
+    spans
+}
+
+/// How fast `ctx` reads weights: the best of a few rounds over 300 MB of them, more than any GPU's cache holds, after
+/// some to raise the clock.
+fn measure(ctx: &Arc<VkContext>) -> Option<f64> {
+    const K: u32 = 4096;
+    const M: u32 = 16384;
+    let bytes = (K / 256 * 144) as u64 * M as u64;
+    let mats = (0..8)
+        .map(|_| ctx.create_device_buffer(bytes).ok().filter(|b| ctx.zero_buffer(b).is_ok()))
+        .collect::<Option<Vec<_>>>()?;
+    let x = ctx.create_device_buffer(K as u64 * 4).ok()?;
+    ctx.zero_buffer(&x).ok()?;
+    let y = ctx.create_device_buffer(M as u64 * 4).ok()?;
+    let begin = std::time::Instant::now();
+    let mut secs = f64::MAX;
+    for i in 0.. {
+        let mut rec = ctx.try_begin().ok()?;
+        for w in &mats {
+            rec.qmv(WType::Q4K, w, 0, &x, 0, &y, 0, K, M);
+            rec.barrier();
+        }
+        let t0 = std::time::Instant::now();
+        rec.finish_and_wait().ok()?;
+        secs = secs.min(t0.elapsed().as_secs_f64());
+        if i >= 8 && begin.elapsed().as_millis() > 60 {
+            break;
+        }
+    }
+    Some((mats.len() as u64 * bytes) as f64 / secs)
+}
+
+struct PartPlan {
+    ctx: Arc<VkContext>,
+    layers: Range<usize>,
+    host_experts: usize,
+}
+
+pub(crate) struct SplitPlan {
+    pub mem: MemPlan,
+    parts: Vec<PartPlan>,
+}
+
+/// The division of this model over the cards of `--gpus`; `None` for a model that goes to one card (then that card is
+/// the preferred one from here on).
+pub(crate) fn plan(
+    g: &GgufFile,
+    cfg: &ModelConfig,
+    backend: BackendKind,
+    max_ctx: usize,
+    kv_pages: usize,
+) -> Result<Option<SplitPlan>, EngineError> {
+    if !matches!(backend, BackendKind::Vulkan) {
+        return Ok(None);
+    }
+    let Some(cards) = listed_cards()? else { return Ok(None) };
+    // What is not split runs on the first card.
+    ocak_vk::set_preferred_gpu(Some(cards[0].index.to_string()));
+    let given = shares(&std::env::var("OCAK_GPU_SPLIT").unwrap_or_default(), cards.len()).map_err(EngineError::Backend)?;
+    if let Some(why) = one_card_only(cfg) {
+        eprintln!("ocak: {} runs on one card, {}: {why}", cfg.arch, cards[0].name);
+        return Ok(None);
+    }
+    let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
+    let ctxs = cards
+        .iter()
+        .map(|d| VkContext::new_on(d.index).map_err(be))
+        .collect::<Result<Vec<_>, _>>()?;
+    let same = cards.iter().all(|d| d.name == cards[0].name);
+    let mut infos: Vec<Card> = Vec::new();
+    for (d, ctx) in cards.iter().zip(&ctxs) {
+        // The same card listed twice (for tests) shares its memory.
+        let twins = cards.iter().filter(|o| o.index == d.index).count() as u64;
+        infos.push(Card {
+            free: free_on(d) / twins,
+            reserve: 0,
+            rate: if same { VRAM_RATE } else { measure(ctx).unwrap_or(VRAM_RATE) },
+        });
+    }
+    // The context is planned as if the cards were one, less what each needs for itself and what is left over where a
+    // layer does not fit any more.
+    let margin = |d: &VkDeviceInfo| kv_budget_margin(Some(d.vram_bytes), d.discrete, !d.discrete, false);
+    let largest = DenseLayout::new(g, cfg, None, 0).largest_layer();
+    let extra: u64 = cards[1..].iter().map(|d| margin(d) + largest).sum();
+    let free = infos.iter().map(|c| c.free).sum::<u64>().saturating_sub(extra);
+    let widest = cards.iter().map(|d| d.vram_bytes).max().unwrap_or(0);
+    let mem = plan_memory(g, cfg, backend, max_ctx, kv_pages, Some(free), Some((widest, true)), false)?;
+    if mem.max_ctx < max_ctx.min(cfg.n_ctx_train) {
+        eprintln!(
+            "ocak: requested max_ctx {max_ctx} does not fit on these cards; using {}",
+            mem.max_ctx
+        );
+    }
+    let model = Model::new(g, cfg, &mem);
+    for (c, d) in infos.iter_mut().zip(&cards) {
+        c.reserve = margin(d);
+        if cfg.moe.is_some() {
+            // Prompts need room to copy the experts from host memory.
+            c.reserve = c.reserve.max(1 << 30);
+        }
+    }
+    let spans = match &given {
+        Some(s) => divide_by_shares(cfg.n_layer, s),
+        None => model.divide(&infos),
+    };
+    let used: Vec<usize> = (0..cards.len()).filter(|&i| !spans[i].is_empty()).collect();
+    if let [one] = used[..] {
+        eprintln!(
+            "ocak: the model fits on {}, which is faster than a split (--gpu-split divides it all the same)",
+            cards[one].name
+        );
+        ocak_vk::set_preferred_gpu(Some(cards[one].index.to_string()));
+        return Ok(None);
+    }
+    eprintln!("ocak: one model on {} cards (experimental, no drafts yet):", used.len());
+    let mut parts = Vec::new();
+    for (i, (d, ctx)) in cards.iter().zip(ctxs).enumerate() {
+        let span = spans[i].clone();
+        if span.is_empty() {
+            eprintln!("ocak:   [{}] {}: not needed", d.index, d.name);
+            continue;
+        }
+        let host_experts = if cfg.moe.is_some() {
+            model.host_experts(&infos[i], &span)
+        } else {
+            0
+        };
+        let bytes: u64 = model.layers[span.clone()].iter().map(|l| l.dense + l.experts).sum();
+        eprintln!(
+            "ocak:   [{}] {}: layers {}-{} ({:.1} GiB, {:.1} GiB free){}",
+            d.index,
+            d.name,
+            span.start,
+            span.end - 1,
+            bytes as f64 / (1u64 << 30) as f64,
+            infos[i].free as f64 / (1u64 << 30) as f64,
+            if host_experts > 0 {
+                format!(", the experts of {host_experts} in system RAM")
+            } else {
+                String::new()
+            }
+        );
+        parts.push(PartPlan {
+            ctx,
+            layers: span,
+            host_experts,
+        });
+    }
+    Ok(Some(SplitPlan { mem, parts }))
+}
+
+/// One `VkExec` per card, run one after the other.
+pub struct SplitExec {
+    parts: Vec<VkExec>,
+}
+
+impl SplitExec {
+    pub(crate) fn new(g: &Arc<GgufFile>, cfg: &ModelConfig, plan: SplitPlan) -> Result<Self, EngineError> {
+        let mem = plan.mem;
+        let parts = plan
+            .parts
+            .into_iter()
+            .map(|p| {
+                VkExec::new_part(
+                    Some(p.ctx),
+                    Arc::clone(g),
+                    cfg.clone(),
+                    mem.n_pages,
+                    p.host_experts,
+                    mem.swa_plan.clone(),
+                    p.layers,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { parts })
+    }
+
+    fn last(&self) -> &VkExec {
+        self.parts.last().expect("a split has parts")
+    }
+
+    /// One batch through every card but the last; returns the rows that one starts from.
+    fn up_to_last(&mut self, tokens: &[u32], pos: usize, page_table: &[u32]) -> Result<Vec<f32>, EngineError> {
+        let none = Out {
+            logits: false,
+            hidden: false,
+        };
+        let mut rows: Option<Vec<f32>> = None;
+        let n = self.parts.len() - 1;
+        for i in 0..n {
+            self.parts[i].run_part(tokens, rows.as_deref(), pos, page_table, none, false, None)?;
+            // Each card keeps a buffer: the one it was given goes back to the card before.
+            let next = std::mem::take(self.parts[i].hand_over());
+            if let (Some(r), Some(before)) = (rows.replace(next), i.checked_sub(1)) {
+                *self.parts[before].hand_over() = r;
+            }
+        }
+        Ok(rows.unwrap_or_default())
+    }
+
+    fn step(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        page_table: &[u32],
+        out: Out,
+        argmax: bool,
+        collect: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<Option<u32>, EngineError> {
+        let rows = self.up_to_last(tokens, pos, page_table)?;
+        let n = self.parts.len();
+        let r = self.parts[n - 1].run_part(tokens, Some(&rows), pos, page_table, out, argmax, collect);
+        *self.parts[n - 2].hand_over() = rows;
+        r
+    }
+
+    /// The prompt in batches that every card can take: `f(self, batch, position, is_last)`.
+    fn batches(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        mut f: impl FnMut(&mut Self, &[u32], usize, bool) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let mut at = 0;
+        while at < tokens.len() {
+            let rows = self.parts.iter().map(|p| p.batch_rows(pos0 + at)).min().unwrap_or(1).max(1);
+            let end = (at + rows).min(tokens.len());
+            f(self, &tokens[at..end], pos0 + at, end == tokens.len())?;
+            at = end;
+        }
+        Ok(())
+    }
+
+    fn part_of_kv(&self, layer: usize) -> Result<usize, EngineError> {
+        self.parts
+            .iter()
+            .position(|p| p.has_kv(layer))
+            .ok_or_else(|| EngineError::Backend(format!("no card has KV layer {layer}")))
+    }
+}
+
+impl Executor for SplitExec {
+    fn name(&self) -> String {
+        let names: Vec<String> = self.parts.iter().map(|p| p.device_name()).collect();
+        format!("vulkan ({})", names.join(" + "))
+    }
+
+    fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        self.parts.iter().filter_map(|p| p.expert_cache_totals()).reduce(|a, b| a.plus(&b))
+    }
+
+    fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+        self.parts.iter_mut().try_for_each(|p| p.reset_recurrent())
+    }
+
+    fn forward(&mut self, token: u32, pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        self.step(&[token], pos, page_table, out, false, None).map(|_| ())
+    }
+
+    fn forward_argmax(&mut self, token: u32, pos: usize, page_table: &[u32]) -> Result<Option<u32>, EngineError> {
+        let out = Out {
+            logits: true,
+            hidden: false,
+        };
+        self.step(&[token], pos, page_table, out, true, None)
+    }
+
+    fn forward_batch(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        self.batches(tokens, pos0, |s, batch, pos, last| {
+            let out = Out {
+                logits: last && out.logits,
+                hidden: last && out.hidden,
+            };
+            s.step(batch, pos, page_table, out, false, None).map(|_| ())
+        })
+    }
+
+    fn forward_batch_logits(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+        f: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<(), EngineError> {
+        self.batches(tokens, pos0, |s, batch, pos, _| {
+            let rows = s.up_to_last(batch, pos, page_table)?;
+            let n = s.parts.len();
+            let r = s.parts[n - 1].part_logits(batch, &rows, pos, page_table, f);
+            *s.parts[n - 2].hand_over() = rows;
+            r
+        })
+    }
+
+    fn collects_hiddens(&self) -> bool {
+        true
+    }
+
+    fn forward_batch_collect_hiddens(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        let mut all = Vec::with_capacity(tokens.len());
+        self.batches(tokens, pos0, |s, batch, pos, last| {
+            let out = Out {
+                logits: last && out.logits,
+                hidden: last && out.hidden,
+            };
+            s.step(batch, pos, page_table, out, false, Some(&mut all)).map(|_| ())
+        })?;
+        Ok(all)
+    }
+
+    fn prefill_chunk_tokens(&self) -> usize {
+        self.parts.iter().map(|p| p.prefill_chunk_tokens()).min().unwrap_or(1)
+    }
+
+    fn snapshot_recurrent(&mut self) -> Result<(), EngineError> {
+        self.parts.iter_mut().try_for_each(|p| p.snapshot_recurrent())
+    }
+
+    fn restore_recurrent(&mut self) -> Result<(), EngineError> {
+        self.parts.iter_mut().try_for_each(|p| p.restore_recurrent())
+    }
+
+    /// Drafts on a split model are not implemented yet.
+    fn max_verify_drafts(&self) -> usize {
+        0
+    }
+
+    fn supports_recurrent_export(&self) -> bool {
+        true
+    }
+
+    /// The parts' states one after the other, each behind its length.
+    fn export_recurrent(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        let mut all = Vec::new();
+        for p in &mut self.parts {
+            let Some(state) = p.export_recurrent()? else { return Ok(None) };
+            all.extend_from_slice(&(state.len() as u64).to_le_bytes());
+            all.extend_from_slice(&state);
+        }
+        Ok(Some(all))
+    }
+
+    fn import_recurrent(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+        let Some(states) = cut_states(data, self.parts.len()) else {
+            return Ok(false);
+        };
+        for (p, s) in self.parts.iter_mut().zip(states) {
+            if !p.import_recurrent(s)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn swa_plan(&self) -> Option<&crate::swa_pool::SwaPlan> {
+        self.last().swa_plan()
+    }
+
+    fn set_swa_lease(&mut self, lease: usize) {
+        self.parts.iter_mut().for_each(|p| p.set_swa_lease(lease));
+    }
+
+    fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
+        self.parts.iter_mut().try_for_each(|p| p.set_rope_delta(delta))
+    }
+
+    fn export_kv_page(&self, layer: usize, page: u32, kv_dim: usize, out: &mut [f32]) -> Result<(), EngineError> {
+        self.parts[self.part_of_kv(layer)?].export_kv_page(layer, page, kv_dim, out)
+    }
+
+    fn import_kv_page(&mut self, layer: usize, page: u32, kv_dim: usize, data: &[f32]) -> Result<(), EngineError> {
+        let i = self.part_of_kv(layer)?;
+        self.parts[i].import_kv_page(layer, page, kv_dim, data)
+    }
+
+    fn forward_image_embd(
+        &mut self,
+        _embd: &[f32],
+        _deepstack: &[&[f32]],
+        _pos: usize,
+        _rope: [i32; 3],
+        _page_table: &[u32],
+        _out: Out,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::Unsupported(
+            "pictures and audio do not work yet on a model split over several GPUs (--gpus)".into(),
+        ))
+    }
+
+    fn cpu_share(&self) -> bool {
+        self.parts.iter().any(|p| p.cpu_share())
+    }
+
+    fn logits(&self) -> &[f32] {
+        self.last().logits()
+    }
+
+    fn hidden(&self) -> &[f32] {
+        self.last().hidden()
+    }
+}
+
+/// Cuts what `export_recurrent` made into its `n` states.
+fn cut_states(mut data: &[u8], n: usize) -> Option<Vec<&[u8]>> {
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (len, rest) = data.split_first_chunk::<8>()?;
+        let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
+        v.push(rest.get(..len)?);
+        data = &rest[len..];
+    }
+    data.is_empty().then_some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(n: usize, dense: u64, experts: u64, used: f64) -> Model {
+        let gb = |x: u64| x << 20;
+        Model {
+            layers: vec![
+                Layer {
+                    dense: gb(dense),
+                    experts: gb(experts),
+                    kv: gb(20),
+                };
+                n
+            ],
+            first: 0,
+            last: gb(400),
+            both: gb(400),
+            used,
+        }
+    }
+
+    fn card(free_gib: f64, rate: f64) -> Card {
+        Card {
+            free: (free_gib * (1u64 << 30) as f64) as u64,
+            reserve: 512 << 20,
+            rate: rate * 1e9,
+        }
+    }
+
+    #[test]
+    fn a_model_that_fits_stays_on_the_fastest_card() {
+        let m = model(32, 150, 0, 1.0);
+        assert_eq!(m.divide(&[card(11.0, 300.0), card(11.0, 300.0)]), [0..32, 32..32]);
+        assert_eq!(m.divide(&[card(11.0, 200.0), card(11.0, 500.0)]), [0..0, 0..32]);
+    }
+
+    #[test]
+    fn a_large_model_fills_the_faster_card_first() {
+        // 15 GiB of layers.
+        let m = model(48, 320, 0, 1.0);
+        let cards = [card(11.0, 500.0), card(11.0, 200.0)];
+        let s = m.divide(&cards);
+        assert_eq!(s[0].end, s[1].start);
+        assert_eq!(s[1].end, 48);
+        assert_eq!(m.over(&cards[0], &s[0]), 0);
+        assert!(m.over(&cards[0], &(0..s[0].end + 1)) > 0, "the first card takes all it can: {s:?}");
+        assert_eq!(m.over(&cards[1], &s[1]), 0);
+        // A third card is not needed.
+        let s = m.divide(&[card(11.0, 300.0), card(11.0, 300.0), card(11.0, 300.0)]);
+        assert_eq!(s.iter().filter(|r| !r.is_empty()).count(), 2, "{s:?}");
+    }
+
+    #[test]
+    fn experts_leave_the_card_only_as_far_as_needed() {
+        let m = model(48, 30, 400, 0.0625);
+        let cards = [card(8.0, 300.0), card(8.0, 300.0)];
+        let s = m.divide(&cards);
+        let host: Vec<usize> = s.iter().zip(&cards).map(|(r, c)| m.host_experts(c, r)).collect();
+        assert!(
+            host.iter().sum::<usize>() > 0 && host.iter().zip(&s).all(|(h, r)| *h < r.len()),
+            "{s:?} {host:?}"
+        );
+        assert!(host[0].abs_diff(host[1]) <= 2, "equal cards share the lack of room: {s:?} {host:?}");
+        let big = [card(16.0, 300.0), card(16.0, 300.0)];
+        let s = m.divide(&big);
+        assert_eq!(s.iter().zip(&big).map(|(r, c)| m.host_experts(c, r)).sum::<usize>(), 0);
+    }
+
+    #[test]
+    fn shares_give_every_card_its_layers() {
+        assert_eq!(divide_by_shares(32, &[3.0, 1.0]), [0..24, 24..32]);
+        assert_eq!(divide_by_shares(32, &[1.0, 0.0, 1.0]), [0..16, 16..16, 16..32]);
+        assert_eq!(divide_by_shares(32, &[1000.0, 1.0]), [0..31, 31..32]);
+        assert_eq!(divide_by_shares(32, &[1.0, 1000.0]), [0..1, 1..32]);
+        assert_eq!(divide_by_shares(3, &[1.0, 1.0, 1.0]), [0..1, 1..2, 2..3]);
+        assert_eq!(shares("3, 1", 2).unwrap(), Some(vec![3.0, 1.0]));
+        assert_eq!(shares("auto", 2).unwrap(), None);
+        assert!(shares("3", 2).is_err() && shares("a,b", 2).is_err() && shares("-1,2", 2).is_err() && shares("0,0", 2).is_err());
+    }
+
+    #[test]
+    fn cards_are_picked_by_number_and_name() {
+        let dev = |index: usize, name: &str, discrete: bool| VkDeviceInfo {
+            index,
+            name: name.into(),
+            vendor_id: 0x1002,
+            subgroup_size: 32,
+            vram_bytes: 12 << 30,
+            vram_free: None,
+            discrete,
+            pci: None,
+        };
+        let devs = [dev(0, "RX 9070", true), dev(1, "Raphael iGPU", false), dev(2, "RX 6700 XT", true)];
+        let pick = |l: &str| pick_cards(&devs, l).map(|v| v.iter().map(|d| d.index).collect::<Vec<_>>());
+        assert_eq!(pick("2,0").unwrap(), [2, 0]);
+        assert_eq!(pick("all").unwrap(), [0, 2]);
+        assert_eq!(pick("6700, 9070").unwrap(), [2, 0]);
+        assert!(pick("0,7").unwrap_err().contains("--gpus"));
+    }
+
+    #[test]
+    fn recurrent_states_are_cut_where_they_were_joined() {
+        let mut all = Vec::new();
+        for s in [&b"abc"[..], b"", b"defg"] {
+            all.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            all.extend_from_slice(s);
+        }
+        assert_eq!(cut_states(&all, 3).unwrap(), [&b"abc"[..], b"", b"defg"]);
+        assert!(cut_states(&all, 2).is_none() && cut_states(&all, 4).is_none() && cut_states(&all[..5], 1).is_none());
+        assert!(cut_states(&u64::MAX.to_le_bytes(), 1).is_none());
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn cards_can_be_measured() {
+        let ctx = VkContext::new().unwrap();
+        let t0 = std::time::Instant::now();
+        let r: Vec<f64> = (0..3).map(|_| measure(&ctx).unwrap() / 1e9).collect();
+        eprintln!("{r:.0?} GB/s, {:?} each", t0.elapsed() / 3);
+        assert!(
+            r.iter().all(|x| (1.0..5000.0).contains(x) && (x / r[0] - 1.0).abs() < 0.15),
+            "{r:?}"
+        );
+    }
+
+    /// Two and three parts on the same card compute what the whole model does, bit for bit:
+    /// `OCAK_SPLIT_MODEL=file.gguf cargo test --release -p ocak-engine split_matches -- --ignored --nocapture`.
+    /// The model must fit in VRAM; nearly full, it needs `OCAK_PREFILL_CHUNK=128`, as its parts would use larger batches
+    /// than the whole model, which round differently. For MoE models also with experts in host memory: `OCAK_SPLIT_HOST=n` layers.
+    #[test]
+    #[ignore = "needs a Vulkan GPU and a model"]
+    fn split_matches_the_whole_model_bitwise() {
+        let Ok(path) = std::env::var("OCAK_SPLIT_MODEL") else { return };
+        let host: usize = std::env::var("OCAK_SPLIT_HOST").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let g = Arc::new(GgufFile::open(&path).unwrap());
+        let cfg = ModelConfig::from_gguf(&g).unwrap();
+        assert_eq!(one_card_only(&cfg), None);
+        let swa = crate::swa_pool::SwaPlan::for_model(&cfg, 4096, true);
+        let (n, n_pages) = (cfg.n_layer, 256);
+        let toks: Vec<u32> = (0..3000u32).map(|i| 1000 + (i * 7919) % 20000).collect();
+        let pt: Vec<u32> = (0..n_pages as u32).rev().collect();
+        // Everything a request does: a prompt, single steps, greedy steps, going back to a state, all rows.
+        let run = |e: &mut dyn Executor| {
+            let both = Out {
+                logits: true,
+                hidden: true,
+            };
+            let mut seen: Vec<Vec<f32>> = Vec::new();
+            e.reset_recurrent().unwrap();
+            e.forward_batch(&toks[..2100], 0, &pt, both).unwrap();
+            seen.extend([e.logits().to_vec(), e.hidden().to_vec()]);
+            let state = e.export_recurrent().unwrap().unwrap();
+            for i in 2100..2104 {
+                e.forward(toks[i], i, &pt, both).unwrap();
+                seen.extend([e.logits().to_vec(), e.hidden().to_vec()]);
+            }
+            let greedy = e.forward_argmax(toks[2104], 2104, &pt).unwrap().unwrap();
+            assert!(e.import_recurrent(&state).unwrap());
+            e.forward_batch(&toks[2100..2110], 2100, &pt, both).unwrap();
+            seen.extend([e.logits().to_vec(), vec![greedy as f32]]);
+            seen.extend(e.forward_batch_collect_hiddens(&toks[2110..2400], 2110, &pt, both).unwrap());
+            e.forward_batch_logits(&toks[2400..2440], 2400, &pt, &mut |_, l| seen.push(l.to_vec()))
+                .unwrap();
+            seen
+        };
+        let whole = {
+            let mut e = VkExec::new(Arc::clone(&g), cfg.clone(), n_pages, host, swa.clone()).unwrap();
+            run(&mut e)
+        };
+        for cuts in [vec![n / 2], vec![1], vec![n - 1], vec![n / 3, n * 2 / 3]] {
+            let ends = cuts.iter().copied().chain([n]);
+            let starts = [0].into_iter().chain(cuts.iter().copied());
+            let parts = starts
+                .zip(ends)
+                .map(|(a, b)| {
+                    let ctx = VkContext::new().unwrap();
+                    VkExec::new_part(
+                        Some(ctx),
+                        Arc::clone(&g),
+                        cfg.clone(),
+                        n_pages,
+                        (host * (b - a)).div_ceil(n),
+                        swa.clone(),
+                        a..b,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let split = run(&mut SplitExec { parts });
+            assert_eq!(split.len(), whole.len());
+            let bad = split.iter().zip(&whole).filter(|(a, b)| a != b).count();
+            let far = split
+                .iter()
+                .zip(&whole)
+                .flat_map(|(a, b)| a.iter().zip(b))
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            eprintln!("{path}: cut at {cuts:?}: {bad} of {} rows differ, by up to {far}", whole.len());
+            if host == 0 {
+                assert_eq!(bad, 0);
+            }
+        }
+    }
+}

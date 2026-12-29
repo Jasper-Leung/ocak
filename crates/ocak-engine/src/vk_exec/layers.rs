@@ -347,7 +347,7 @@ impl VkExec {
             for b in 0..rows {
                 pre_norm(rec, c, &self.x, row(b), &self.layers[li + 1].attn_norm, &self.xn, row(b), ne, 1);
             }
-        } else if li + 1 < self.layers.len() {
+        } else if li + 1 < self.span.end {
             for b in 0..rows {
                 add_pre_norm(
                     rec,
@@ -459,17 +459,13 @@ impl VkExec {
             };
             self.forward_batch_chunk(&[tok], pos, out, None)?;
             if gpu_argmax {
-                let best = self
-                    .logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map(|(i, _)| i as u32);
-                return Ok(best);
+                return Ok(self.logits_argmax());
             }
             return Ok(None);
         }
-        if let Some(e) = embd {
+        // Rows from another card go into the step's own submission.
+        let handed = embd.filter(|_| self.span.start > 0);
+        if let Some(e) = embd.filter(|_| handed.is_none()) {
             self.ctx
                 .upload(&self.x, 0, bytemuck::cast_slice(e))
                 .map_err(|er| EngineError::Backend(er.to_string()))?;
@@ -497,6 +493,9 @@ impl VkExec {
         let ctx = Arc::clone(&self.ctx);
         let mut rec = ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         self.setup_step(&mut rec);
+        if let Some(row) = handed {
+            rec.update(&self.x, 0, bytemuck::cast_slice(row));
+        }
         if let Some(tok) = token {
             rec.embed(self.embd.ty, &self.embd.buf, tok, &self.x, 0, self.cfg.n_embd as u32);
             rec.barrier();
@@ -564,6 +563,10 @@ impl VkExec {
         let mut idx = [0u32; 1];
         {
             let mut reads: Vec<(&Buffer, u64, &mut [u8])> = Vec::with_capacity(2);
+            if self.span.end < c.n_layer {
+                self.hand_over.resize(c.n_embd, 0.0);
+                reads.push((&self.x, 0, bytemuck::cast_slice_mut(&mut self.hand_over)));
+            }
             if out.hidden {
                 reads.push((&self.hidden_buf, 0, bytemuck::cast_slice_mut(&mut self.hidden)));
             }
@@ -656,8 +659,9 @@ impl VkExec {
         let c = &self.cfg;
         let ne = c.n_embd as u32;
         let n_ds = image.map_or(0, |(_, ds)| ds.len() / c.n_embd.max(1));
-        if !self.layers.is_empty() {
-            pre_norm(rec, c, &self.x, 0, &self.layers[0].attn_norm, &self.xn, 0, ne, 1);
+        let span = self.span.clone();
+        if !span.is_empty() {
+            pre_norm(rec, c, &self.x, 0, &self.layers[span.start].attn_norm, &self.xn, 0, ne, 1);
             rec.barrier();
         }
 
@@ -665,17 +669,19 @@ impl VkExec {
         // dense models (recording is 5-9% of a token, and the early submit also hides some submit latency). Layer 4 by
         // default, `OCAK_VK_SPLIT=<layer>` picks another, `OCAK_VK_SPLIT=0` switches it off.
         // The CPU's share of the FFNs (`cpu_dense_ffn`) cuts the recording at every layer already.
-        let split_at = vk_split_layer(self.layers.len()).filter(|_| may_split && self.o_host.is_none());
+        let split_at = vk_split_layer(span.len())
+            .map(|l| span.start + l)
+            .filter(|_| may_split && self.o_host.is_none());
         if let Some(io) = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             io.due = None;
         }
         let mut last_split = None;
         let taps = self.step_taps();
-        for (li, l) in self.layers.iter().enumerate() {
+        for (li, l) in self.layers.iter().enumerate().take(span.end).skip(span.start) {
             // Later on, submit again whenever the GPU has run out of work before the recording is done: many small layers
             // (Bienenelfe's 50: 200 -> 230 tok/s). Where the GPU is still busy, another submit only costs time (about 1%).
             let dry = |rec: &Recorder<'_>, at: usize| li >= at + 4 && rec.can_split() && !rec.split_running().unwrap_or(true);
-            if li > 0 && (split_at == Some(li) || last_split.is_some_and(|at| dry(rec, at))) {
+            if li > span.start && (split_at == Some(li) || last_split.is_some_and(|at| dry(rec, at))) {
                 rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
                 last_split = Some(li);
             }

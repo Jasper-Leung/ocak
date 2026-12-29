@@ -16,6 +16,8 @@
 | `--vision-max-tokens N` | 512 | Most decoder tokens one image may take (Gemma 4: at least 70; Gemma 3 and Gemma 4 12B+ at most 256). Also `OCAK_VISION_MAX_TOKENS`. |
 | `--kv-pages N` | twice the context (`1× + 16` on `<= 16 GiB` APUs) | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). On AMD APUs with `<= 16 GiB` of RAM, `ocakd` defaults to one context window plus 16 pages instead of two. Also `OCAK_KV_PAGES`. |
 | `--gpu GPU` | the first discrete GPU | Which GPU to use: its number in `ocak hw`, or a part of its name (`RTX 5060`). Also `OCAK_GPU`. |
+| `--gpus 0,1` | one GPU | Experimental, Vulkan: split one model over these GPUs (numbers from `ocak hw`, or parts of their names, or `all` for every discrete one) when it does not fit on one. Each computes a part of the layers, in this order. A model that fits on one GPU stays there, because that is faster. Not together with `--gpu`. Also `OCAK_GPUS`. See [Several GPUs](#several-gpus). |
+| `--gpu-split 3,1` | by free memory and speed | Share of the layers for each GPU in `--gpus`. Uses all of them, even for a model that fits on one. Also `OCAK_GPU_SPLIT`. |
 | `--draft-gpu GPU` | the model's GPU | With two or more GPUs: run the DFlash drafter on this one (Vulkan). It needs room there for the drafter and a copy of the model's token table and output matrix; what does not fit stays in host memory. Helps when the model leaves no VRAM for the drafter on its own card. For models with a [DFlash drafter](MODELS.md) only. Also `OCAK_DRAFT_GPU`, and `ocak` takes the same option. |
 | `--backend vk\|hip\|cpu` | `vk` | GPU backend: Vulkan, HIP (needs the ROCm runtime at run time), or the CPU fallback. |
 | `--api-key KEY` | — | Require this key on every route except the web page (`/`, `/ui`) and `/health`. Also `OCAK_API_KEY`. |
@@ -126,6 +128,28 @@ temperature 0.7, top-p 0.95, top-k 40, the rest off. Models served through the l
 additionally get `ctx-size` (or `c`), `cache-type-k`, `cache-type-v`, `fa`, `n-gpu-layers`, `n-cpu-moe` and `ub`
 passed to `llama-server`.
 
+## Several GPUs
+
+For a model that is too large for one GPU (experimental, Vulkan):
+
+```sh
+ocakd --gpus 0,1            # or --gpus all
+ocakd --gpus 0,1 --gpu-split 3,1
+```
+
+Each GPU computes a part of the layers, one after the other, and hands its result over through system RAM. This makes room,
+not speed: weights that would otherwise be read from system RAM are in VRAM. While one GPU works the others wait, so a
+model that fits on one GPU stays there, and a listed GPU that is not needed is left out. The division is printed when a
+model is loaded. `--gpu-split` sets it by hand and uses every GPU with a share above 0.
+
+What does not work yet on a split model: drafts (MTP heads, DFlash, draft models, prompt lookup), pictures and audio, and
+decoding several chats in one step (they take turns). These models stay on the first GPU of the list: Gemma 4 E2B / E4B,
+looped models, diffusion models, and all with an executor of their own (Qwen4, Nemotron-H, NemoChonk, ZAYA1, Xing, GLM-4.7-Flash,
+Inkling, GigaChat 4, Ling, Dory). `ocak assess` and the Web UI's advice count one GPU only.
+
+It has been checked with several parts on one GPU, where the results are bit-identical to the whole model, but not yet on
+two real ones. Reports are welcome, with `ocak hw` and the lines printed at load.
+
 ## Environment variables
 
 ### Common
@@ -135,6 +159,7 @@ passed to `llama-server`.
 | `OCAK_MODELS_DIR` | Models directory (default `~/models`). |
 | `OCAK_API_KEY` | API key (same as `--api-key`). |
 | `OCAK_GPU` | Which GPU to use (same as `--gpu`, for `ocak` and `ocakd`). |
+| `OCAK_GPUS`, `OCAK_GPU_SPLIT` | GPUs to split one model over, and the share of each (same as `--gpus` and `--gpu-split`). |
 | `OCAK_DRAFT_GPU` | GPU for the DFlash drafter (same as `--draft-gpu`). |
 | `OCAK_DRAFT_GPU_FORCE` | For tests on a machine with one GPU: `1` gives the drafter its own context and copies even when `OCAK_DRAFT_GPU` is the model's own GPU. |
 | `OCAK_ALLOW_REMOTE_HOST=1` | Accept non-loopback `Host` headers while bound to loopback (e.g. behind a reverse proxy). |

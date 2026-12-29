@@ -6,6 +6,7 @@ use crate::fit::{CpuSplit, Rates};
 use ocak_gguf::{GgufFile, TensorInfo};
 use ocak_vk::{Buffer, Recorder, VkContext, WType};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -408,6 +409,10 @@ impl ExpertTrace {
 }
 
 pub struct VkExec {
+    /// The layers this card computes: all of them, unless the model is split over several (`split::SplitExec`).
+    span: Range<usize>,
+    /// The residual stream after the last of them, row by row, when another card goes on from there.
+    hand_over: Vec<f32>,
     ctx: Arc<VkContext>,
     expert_trace: Option<ExpertTrace>,
     /// `OCAK_EXPERT_STATS=N`: print the expert cache's hit/miss totals every N decoded tokens.
@@ -660,15 +665,7 @@ impl Executor for VkExec {
             return Err(EngineError::Context("page table exceeds GPU capacity".into()));
         }
         self.upload_pt(page_table)?;
-        if self.batch_logits_buf.is_none() {
-            let row = self.cfg.n_vocab * 4;
-            let rows = (BATCH_LOGITS_BYTES / row).clamp(1, self.prefill_max);
-            let buf = self
-                .ctx
-                .create_device_buffer((rows * row) as u64)
-                .map_err(|e| EngineError::Backend(e.to_string()))?;
-            self.batch_logits_buf = Some((rows, buf));
-        }
+        self.ensure_batch_logits()?;
         let mut host = Vec::new();
         let mut offset = 0;
         while offset < tokens.len() {
@@ -1814,6 +1811,97 @@ impl Executor for VkExec {
     }
 }
 
+/// One card's part of a model split over several (`split::SplitExec`).
+impl VkExec {
+    /// Runs this card's layers for `tokens` at `pos`, one batch. The first card starts from the tokens, the others from
+    /// `rows`: what the card before left in `hand_over`. `out` and `collect` are for the last card.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_part(
+        &mut self,
+        tokens: &[u32],
+        rows: Option<&[f32]>,
+        pos: usize,
+        page_table: &[u32],
+        out: Out,
+        argmax: bool,
+        collect: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<Option<u32>, EngineError> {
+        if let ([tok], false, None) = (tokens, self.cfg.spec().batched_decode, &collect) {
+            return self.forward_inner(rows.is_none().then_some(*tok), rows, pos, page_table, out, argmax);
+        }
+        self.start_part(tokens, rows, page_table)?;
+        self.forward_batch_chunk(tokens, pos, out, collect)?;
+        Ok(if argmax { self.logits_argmax() } else { None })
+    }
+
+    /// `forward_batch_logits` for one batch, on the last card.
+    pub(crate) fn part_logits(
+        &mut self,
+        tokens: &[u32],
+        rows: &[f32],
+        pos: usize,
+        page_table: &[u32],
+        f: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<(), EngineError> {
+        self.start_part(tokens, Some(rows), page_table)?;
+        self.ensure_batch_logits()?;
+        self.batch_logits_chunk(tokens, pos, &mut Vec::new(), f)
+    }
+
+    fn start_part(&mut self, tokens: &[u32], rows: Option<&[f32]>, page_table: &[u32]) -> Result<(), EngineError> {
+        if page_table.len() > self.max_pages || tokens.len() > self.prefill_max {
+            return Err(EngineError::Context("batch or page table exceeds GPU capacity".into()));
+        }
+        self.upload_pt(page_table)?;
+        if let Some(r) = rows {
+            self.ctx
+                .upload(&self.x, 0, bytemuck::cast_slice(r))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// The residual stream after this card's last layer, a row per token of the last batch.
+    pub(crate) fn hand_over(&mut self) -> &mut Vec<f32> {
+        &mut self.hand_over
+    }
+
+    /// Rows for the next prompt batch at `pos`.
+    pub(crate) fn batch_rows(&self, pos: usize) -> usize {
+        self.pacer.rows(self.prefill_chunk_tokens(), pos)
+    }
+
+    pub(crate) fn device_name(&self) -> String {
+        self.ctx.device_name().to_string()
+    }
+
+    /// Whether this card keeps the KV cache of KV layer `layer`.
+    pub(crate) fn has_kv(&self, layer: usize) -> bool {
+        self.kv_page_words[layer] > 0
+    }
+
+    fn logits_argmax(&self) -> Option<u32> {
+        self.logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+    }
+
+    fn ensure_batch_logits(&mut self) -> Result<(), EngineError> {
+        if self.batch_logits_buf.is_none() {
+            let row = self.cfg.n_vocab * 4;
+            let rows = (BATCH_LOGITS_BYTES / row).clamp(1, self.prefill_max);
+            let buf = self
+                .ctx
+                .create_device_buffer((rows * row) as u64)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            self.batch_logits_buf = Some((rows, buf));
+        }
+        Ok(())
+    }
+}
+
 impl VkExec {
     /// Copies the working recurrent state to (`to_slot`) or from slot `id`'s state buffers.
     fn copy_slot_state(&self, id: usize, to_slot: bool) -> Result<(), EngineError> {
@@ -1977,12 +2065,13 @@ impl VkExec {
     ) -> Result<(), EngineError> {
         let c = &self.cfg;
         let ne = c.n_embd as u32;
-        let n_layer = self.layers.len();
-        let mut l0 = 0usize;
+        let n_layer = self.span.end;
+        let mut l0 = self.span.start;
+        let hands_over = n_layer < self.layers.len();
         // OCAK_VK_TRACE_LAYERS=1: one submit per layer, printing the residual stream's statistics of the last token.
         if std::env::var_os("OCAK_VK_TRACE_LAYERS").is_some() {
             let last = chunk.len() - 1;
-            for li in 0..n_layer {
+            for li in l0..n_layer {
                 let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                 rec.set_attn_softcap(self.cfg.attn_softcap);
                 rec.set_attn_vis_end(self.image_vis_end);
@@ -2006,7 +2095,7 @@ impl VkExec {
         // Gemma 4 E2B / E4B: the last layers only read the KV cache of earlier ones, so they run for the prompt's last token
         // alone, and not at all when nothing reads this chunk's output.
         let readers = self.cfg.first_kv_reader();
-        let last_alone = l0 == 0
+        let last_alone = l0 == self.span.start
             && readers < n_layer
             && chunk.len() > 1
             && collect_hiddens.is_none()
@@ -2020,7 +2109,7 @@ impl VkExec {
         rec.set_defer_barriers(true);
         // Batched-decode architectures decode through this path with batch 1: keep split-K attention for long contexts.
         rec.set_attn_split(chunk.len() == 1 && self.cfg.spec().batched_decode);
-        let last_ffn = if collect_hiddens.is_some() || chunk.len() < 2 || c.spec().batched_decode {
+        let last_ffn = if hands_over || collect_hiddens.is_some() || chunk.len() < 2 || c.spec().batched_decode {
             LastFfn::All
         } else if out.logits || out.hidden {
             LastFfn::LastRow
@@ -2028,7 +2117,8 @@ impl VkExec {
             LastFfn::Skip
         };
         // A one-token batched decode step submits the first layers early, like `forward_inner`.
-        match vk_split_layer(n_layer).filter(|&sp| chunk.len() == 1 && c.spec().batched_decode && sp > l0 && sp < n_layer) {
+        let early = vk_split_layer(self.span.len()).map(|l| self.span.start + l);
+        match early.filter(|&sp| chunk.len() == 1 && c.spec().batched_decode && sp > l0 && sp < n_layer) {
             Some(sp) => {
                 self.record_batch_layers(&mut rec, chunk, pos0, false, l0..sp, last_ffn)?;
                 rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -2047,6 +2137,13 @@ impl VkExec {
         }
 
         let last_off = if last_alone { 0 } else { ((chunk.len() - 1) * c.n_embd) as u64 };
+        if hands_over {
+            let rows = chunk.len() * c.n_embd;
+            self.hand_over.resize(rows, 0.0);
+            rec.finish_and_read(&mut [(&self.x, 0, bytemuck::cast_slice_mut(&mut self.hand_over))])
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            return Ok(());
+        }
         if collect_hiddens.is_some() {
             rec.rms_norm_batch(&self.x, 0, &self.out_norm, 0, &self.xn, 0, ne, c.eps, chunk.len() as u32);
             rec.barrier();
@@ -2105,7 +2202,7 @@ impl VkExec {
         f: &mut dyn FnMut(usize, &[f32]),
     ) -> Result<(), EngineError> {
         let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
-        let l0 = self.submit_layers(chunk, pos0, 0, self.layers.len())?;
+        let l0 = self.submit_layers(chunk, pos0, self.span.start, self.layers.len())?;
         let (ne, nv) = (self.cfg.n_embd, self.cfg.n_vocab);
         let (cap, buf) = self.batch_logits_buf.as_ref().expect("made by forward_batch_logits");
         host.resize(chunk.len().min(*cap) * nv, 0.0);
