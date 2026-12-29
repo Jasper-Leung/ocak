@@ -1013,7 +1013,7 @@ pub struct Qwen4HipExec {
     cache_misses: HipBuffer,
     /// Double-buffered GTT->VRAM staging for batched prefill (Stage 2B); None when staging is off.
     stage: Option<HipPrefillStage>,
-    /// Minimum batch size that takes the staging path (OCAK_QWEN4_STAGE_MIN, default 64).
+    /// Minimum batch size that takes the opt-in staging path (OCAK_QWEN4_STAGE_MIN; staging off when unset).
     stage_min: usize,
     /// Stage 3E device sparse-indexer scratch (only allocated when `max_ctx > indexer.top_k`).
     idx_scratch: Option<HipBuffer>,
@@ -2041,15 +2041,33 @@ impl Qwen4HipExec {
                 (f.gate_exps.info.n_bytes + f.up_exps.info.n_bytes + f.down_exps.info.n_bytes) as usize
             })
             .sum();
-        let cache_budget = env_mb("OCAK_QWEN4_EXPERT_CACHE_MB").unwrap_or_else(|| {
-            if total_vram >= (10 << 30) && experts_total.saturating_add(1024 << 20) > free_vram {
-                640 << 20
-            } else {
-                0
-            }
-        });
         let vram_override = env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB");
         let reserve = if output_gpu.is_some() { 1536usize << 20 } else { 1024 << 20 };
+        // Default cache: keep ~35 expert slots per GTT layer (the old sweep saturated there), so a model
+        // with large experts and many GTT layers (UD-IQ4_XS) gets more cache while a smaller one stays near
+        // 640 MiB. GTT layer count depends on the cache budget, so iterate the fixed point a few times.
+        let cache_budget = env_mb("OCAK_QWEN4_EXPERT_CACHE_MB").unwrap_or_else(|| {
+            if total_vram < (10 << 30) || experts_total.saturating_add(1024 << 20) <= free_vram {
+                return 0;
+            }
+            let avg_layer = (experts_total / layers.len().max(1)) as u64;
+            let avg_expert = (avg_layer / n_expert.max(1) as u64).max(1);
+            let target_slots = 35u64;
+            let mut cache = 640usize << 20;
+            for _ in 0..4 {
+                let vb = free_vram.saturating_sub(reserve).saturating_sub(cache);
+                let n_vram = ((vb as u64) / avg_layer.max(1)).min(layers.len() as u64);
+                let n_gtt = (layers.len() as u64).saturating_sub(n_vram).max(1);
+                let need = n_gtt * target_slots * avg_expert;
+                let next = (need as usize).clamp(640 << 20, 1536 << 20);
+                let aligned = (next + ((1 << 20) - 1)) & !((1 << 20) - 1);
+                if aligned == cache {
+                    break;
+                }
+                cache = aligned;
+            }
+            cache
+        });
         let mut vram_budget = if exps_on {
             // amdgpu happily overcommits VRAM and then migrates live buffers to GTT, which is 20-40x
             // slower for every weight touched; a hard hipMalloc failure at load is the good case.
@@ -2131,10 +2149,13 @@ impl Qwen4HipExec {
         let mut arena_budget = cache_budget;
         let mut set_bytes = 0usize;
         let (mut gm, mut um, mut dm) = (0usize, 0usize, 0usize);
+        // Direct GTT reads beat the copy pipeline on the current grouped Q8 kernels (IQ4 and IQ3 models,
+        // 745/2048-token prompts), so staging is opt-in through `OCAK_QWEN4_STAGE_MIN`.
         let mut stage_on = exps_on
             && cache_budget > 0
             && !gtt_pick.is_empty()
             && vram_override.is_none()
+            && std::env::var("OCAK_QWEN4_STAGE_MIN").is_ok()
             && !std::env::var("OCAK_QWEN4_NO_STAGE").is_ok_and(|v| v == "1" || v == "true");
         if stage_on {
             for &il in &gtt_pick {

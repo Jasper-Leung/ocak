@@ -18,8 +18,9 @@ tuning, and the opt-in wide BF16 matvec for Phase 2 (see commit list below).
 ## Key points
 
 - **12 GB budget, 35B MoE**: 26/40 routed-expert layers in VRAM (6928 MiB), 14 in pinned GTT
-  (4620 MiB), 0 on CPU, with a 640 MiB VRAM expert cache (35 slots in each GTT layer), and
-  double-buffered `2 x 330 MiB` GTT-to-VRAM prefill staging. The model directory is read-only; the
+  (4620 MiB), 0 on CPU, with a model-aware VRAM expert cache (default target 35 slots per GTT
+  layer, 640..1536 MiB; IQ4 gets 1479 MiB) and opt-in `2 x 330 MiB` GTT-to-VRAM prefill staging
+  (`OCAK_QWEN4_STAGE_MIN=N`; direct GTT is faster by default). The model directory is read-only; the
   PLE n-gram table stays host-mmap.
 - **Native HIP executor**: device-resident 4-stream residual pipeline, full decode hipGraph, cached
   batched verify graph for both greedy and sampled verify, a growable device sparse indexer/attention
@@ -566,12 +567,27 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   `hip_qmvid_row_packed_matches_legacy_bitwise` covers IQ4_XS row-packed vs legacy geometry
   bitwise. The decode microbenchmark covers IQ4_XS and Q5_K (IQ4_XS `k=2048,m=512`: 9.3 us/call;
   `k=512,m=2048`: 11.8 us/call).
-- Measured on `UD-IQ4_XS` (RX 6700 XT, 15/40 VRAM + 25 GTT, 640 MiB cache, MTP 74/74):
+- Measured on `UD-IQ4_XS` (RX 6700 XT, 14/40 VRAM + 26 GTT, 1479 MiB cache, MTP 74/74):
   - `qwen4_hip_parity`: `PARITY OK (text match)` against Vulkan.
-  - default 512/128 warm: **592-620 prefill / 51-52 decode tok/s** (median ~592 / 51.7;
-    Vulkan same run 1036.7 / 107.1).
+  - default 512/128 warm (3 runs): prefill 610.2 / 631.5 / 562.6, decode 66.7 / 71.4 / 62.9
+    (median **610.2 / 66.7**; Vulkan same run 1036.7 / 107.1). Before the cache/staging/Q5_K
+    follow-up this was ~592-620 / 51-52.
   - isolated 745-token prefill profile: total ~785 ms; `qmmg_iq4_xs` 121.2 ms / 160 calls,
     `qmmg_q4_k` 98.7 ms / 80 calls, `qmm_q8_0` 90.3 ms / 604 calls.
   - 16/64 eager decode profile: total ~2384 ms; `moe_cache_fill` 397 ms, `qmv1_q8_0` 300 ms,
     `qmv1_q6_k` 214 ms, `qmv1_q5_k` 143 ms, `qmvid_q8_iq4_xs_b32` 124 ms / 5040 calls,
     `qmvid_q8_q4_k_b32` 92 ms / 2520 calls.
+
+### Gap follow-up (staging, cache, Q5_K)
+
+- **Staging now opt-in**: direct GTT reads beat the double-buffered copy pipeline on the current
+  grouped Q8 kernels. `OCAK_QWEN4_STAGE_MIN=N` enables staging; default is off (`OCAK_QWEN4_NO_STAGE=1`
+  still forces it off). On UD-IQ4_XS 745-token prefill: direct 590.8 vs staged 464.9 tok/s; 2111-token
+  prefill: 517.5 vs 459.5. Staged vs direct still bitwise-identical (`qwen4_hip_stage_ab` n=64 on
+  IQ4: `STAGE_AB_MATCH`).
+- **Model-aware expert cache default**: target ~35 slots per GTT layer (the IQ3 sweep saturated
+  there), capped at 1536 MiB; GTT layer count is solved by a short fixed-point iteration. UD-IQ4_XS:
+  1479 MiB, 35 slots in 26 GTT layers, 14 VRAM layers; IQ3: 672 MiB, 34 slots in 15 GTT layers,
+  25 VRAM layers. Cache fill bandwidth is ~25 GiB/s (PCIe-limited); larger cache cuts missed bytes.
+- **Q5_K `k=512` path**: aligned `w32` qh loads and 16-lane row-packed decode. Microbench
+  `k=512,m=2048`: 62.2 -> 10.9 us/call; `k=2048,m=512`: 10.4 -> 8.4 us/call.

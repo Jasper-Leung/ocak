@@ -2654,7 +2654,7 @@ __device__ __forceinline__ void dqi32_moe_q5_k(
     u32 qo = (b + 48u + (j >> 1) * 32u) >> 2;
     #pragma unroll
     for (int i = 0; i < 8; i++) {
-        u32 qh = bytes4(w32, b + 16u + (u32)i * 4u);
+        u32 qh = w32[(b >> 2) + 4u + (u32)i];
         u32 hi = (((qh >> j) & 0x01010101u) << 4);
         q[i] = ((w32[qo + i] >> sh) & 0x0F0F0F0Fu) | hi;
     }
@@ -2668,30 +2668,58 @@ void qmvid_q8_q5_k_b32(
 ) {
     (void)tbl;
     u32 tid = threadIdx.x;
-    u32 row = blockIdx.x * 4u + threadIdx.y;
     u32 s = blockIdx.y;
+    u32 kblocks = k >> 5;
     float acc = 0.0f;
-    if (row < m) {
-        const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
-        u32 rb = row * row_bytes;
-        u32 kblocks = k >> 5;
-        u32 xb0 = s * x_stride_blk;
-        for (u32 blk = tid; blk < kblocks; blk += 32u) {
-            u32 q[8]; float d, mn;
-            dqi32_moe_q5_k(w32, rb, blk, q, d, mn);
-            u32x4 xa = xq4[(xb0 + blk) * 2u];
-            u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
-            i32 sd = sdot4_zero(q[0], xa.x);
-            sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
-            sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
-            f32x4 xs = xsc[xb0 + blk];
-            acc = __fmaf_rn(d * xs.x, (float)sd, acc);
-            acc = __fmaf_rn(-mn, xs.y + xs.z, acc);
+    if (kblocks <= 16u) {
+        u32 half = tid >> 4;
+        u32 slane = tid & 15u;
+        u32 row = (blockIdx.x * 4u + threadIdx.y) * 2u + half;
+        if (row < m) {
+            const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
+            u32 rb = row * row_bytes;
+            u32 xb0 = s * x_stride_blk;
+            for (u32 blk = slane; blk < kblocks; blk += 16u) {
+                u32 q[8]; float d, mn;
+                dqi32_moe_q5_k(w32, rb, blk, q, d, mn);
+                u32x4 xa = xq4[(xb0 + blk) * 2u];
+                u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+                i32 sd = sdot4_zero(q[0], xa.x);
+                sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+                sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+                f32x4 xs = xsc[xb0 + blk];
+                acc = __fmaf_rn(d * xs.x, (float)sd, acc);
+                acc = __fmaf_rn(-mn, xs.y + xs.z, acc);
+            }
         }
+        if (half == 0u) {
+            if (tid < 16u) for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 16);
+        } else {
+            if (tid >= 16u) for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 16);
+        }
+        if ((tid == 0u || tid == 16u) && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
+    } else {
+        u32 row = blockIdx.x * 4u + threadIdx.y;
+        if (row < m) {
+            const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
+            u32 rb = row * row_bytes;
+            u32 xb0 = s * x_stride_blk;
+            for (u32 blk = tid; blk < kblocks; blk += 32u) {
+                u32 q[8]; float d, mn;
+                dqi32_moe_q5_k(w32, rb, blk, q, d, mn);
+                u32x4 xa = xq4[(xb0 + blk) * 2u];
+                u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+                i32 sd = sdot4_zero(q[0], xa.x);
+                sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+                sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+                f32x4 xs = xsc[xb0 + blk];
+                acc = __fmaf_rn(d * xs.x, (float)sd, acc);
+                acc = __fmaf_rn(-mn, xs.y + xs.z, acc);
+            }
+        }
+        acc = wave32_sum_f32_shfl_order(acc);
+        if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
     }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
-    if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
 }
 
 extern "C" __global__ __launch_bounds__(128)
@@ -7010,9 +7038,10 @@ impl HipMoeOps {
             .map(|_| true);
         }
         if ty == HipWType::Q5K && k.is_multiple_of(256) && slice_bytes.is_multiple_of(4) {
+            let grid_x = if k <= 512 { m.div_ceil(8) } else { m.div_ceil(4) };
             return unsafe {
                 self.qmvid_q8_q5_k_b32
-                    .launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params)
+                    .launch(stream, (grid_x, count, 1), (32, 4, 1), 0, &mut params)
             }
             .map(|_| true);
         }
