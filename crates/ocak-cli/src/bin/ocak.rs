@@ -452,9 +452,10 @@ async fn async_main(cli: Cli) -> Result<()> {
                 mem.available_bytes as f64 / (1u64 << 30) as f64,
                 mem.total_bytes as f64 / (1u64 << 30) as f64
             );
-            if let Some(g) = discover_amd_gpu() {
+            if let Some(g) = ocak_engine::amd_gpu_in_use(BackendKind::Vulkan).or_else(discover_amd_gpu) {
                 let t = g.telemetry();
-                println!("AMD GPU ({} {:04x}:{:04x}):", g.card, g.vendor_id, g.device_id);
+                let pci = g.pci_address().map(|p| format!(", PCI {p}")).unwrap_or_default();
+                println!("AMD GPU ({} {:04x}:{:04x}{pci}):", g.card, g.vendor_id, g.device_id);
                 println!(
                     "  VRAM: {:.2} / {:.2} GiB",
                     t.vram_used_bytes as f64 / (1u64 << 30) as f64,
@@ -1093,7 +1094,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             let mut failed = 0usize;
             let mut fell_back = 0usize;
             let vram_free = || {
-                ocak_sysfs::amdgpu::discover_amd_gpu()
+                ocak_engine::amd_gpu_in_use(bk)
                     .map(|d| d.telemetry())
                     .map_or(0, |t| t.effective_free_bytes())
             };

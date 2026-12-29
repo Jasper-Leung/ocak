@@ -65,6 +65,21 @@ mod tests {
     use half::f16;
     use ocak_gguf::GgmlType;
 
+    /// HIP's address has the form the kernel uses, or the card would not be found among several.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_pci_names_an_amd_card() {
+        let Ok(mut cards) = std::fs::read_dir("/sys/bus/pci/drivers/amdgpu") else {
+            return;
+        };
+        if HipContext::new_default().is_err() {
+            return;
+        }
+        let pci = HipContext::selected_pci().expect("PCI address");
+        let known = cards.any(|e| e.is_ok_and(|e| e.file_name() == *pci));
+        assert!(known, "{pci} is not an amdgpu card");
+    }
+
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> u32 {

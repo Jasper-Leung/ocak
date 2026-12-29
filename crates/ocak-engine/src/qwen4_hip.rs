@@ -434,7 +434,7 @@ fn gemv_serial(ty: ocak_gguf::quant::GgmlType, w: &[u8], x: &[f32], y: &mut [f32
 /// Default budget for routed experts pinned in host-mapped GTT memory: free GTT (if amdgpu telemetry is
 /// available), capped so ~6 GiB of RAM stay free for the PLE shard's page cache, the process and host KV.
 fn default_gtt_budget() -> usize {
-    let gtt_free = ocak_sysfs::amdgpu::discover_amd_gpu()
+    let gtt_free = crate::amd_gpu_in_use(crate::BackendKind::Hip)
         .map(|d| d.telemetry())
         .map(|t| t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes))
         .unwrap_or(0);

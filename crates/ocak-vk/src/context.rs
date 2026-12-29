@@ -50,6 +50,7 @@ pub struct VkContext {
     pub(crate) queue: vk::Queue,
     pub(crate) mem_props: vk::PhysicalDeviceMemoryProperties,
     pub(crate) device_name: String,
+    pub(crate) pci: Option<String>,
     pub(crate) subgroup_size: u32,
     pub(crate) vram_bytes: u64,
     pub(crate) discrete: bool,
@@ -398,6 +399,8 @@ pub struct VkDeviceInfo {
     /// largest device-local heap), when the driver reports it.
     pub vram_free: Option<u64>,
     pub discrete: bool,
+    /// PCI address as Linux writes it ("0000:0d:00.0"), when the driver reports it (`VK_EXT_pci_bus_info`).
+    pub pci: Option<String>,
 }
 
 fn select_device_index(devices: &[VkDeviceInfo], selector: Option<&str>) -> Result<usize, VkError> {
@@ -458,14 +461,30 @@ struct EligibleDev {
     info: VkDeviceInfo,
 }
 
+unsafe fn has_extension(instance: &ash::Instance, pd: vk::PhysicalDevice, name: &CStr) -> bool {
+    instance
+        .enumerate_device_extension_properties(pd)
+        .is_ok_and(|exts| exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == name))
+}
+
+/// See [`VkDeviceInfo::pci`] (a physical-device query: the extension only has to be supported, not enabled).
+unsafe fn pci_address(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> {
+    if !has_extension(instance, pd, ash::ext::pci_bus_info::NAME) {
+        return None;
+    }
+    let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pci);
+    instance.get_physical_device_properties2(pd, &mut props2);
+    Some(format!(
+        "{:04x}:{:02x}:{:02x}.{:x}",
+        pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function
+    ))
+}
+
 /// Free bytes of the largest device-local heap per `VK_EXT_memory_budget` (a physical-device query: the extension
 /// only has to be supported, not enabled). `None` without the extension or a budget.
 unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<u64> {
-    let exts = instance.enumerate_device_extension_properties(pd).ok()?;
-    if !exts
-        .iter()
-        .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::memory_budget::NAME)
-    {
+    if !has_extension(instance, pd, ash::ext::memory_budget::NAME) {
         return None;
     }
     let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
@@ -542,6 +561,7 @@ unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<El
                 vram_bytes: vram,
                 vram_free,
                 discrete: props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
+                pci: pci_address(instance, pd),
             },
         });
     }
@@ -1005,6 +1025,7 @@ impl VkContext {
                 queue,
                 mem_props,
                 device_name,
+                pci: chosen.info.pci.clone(),
                 subgroup_size,
                 vram_bytes,
                 discrete,
@@ -1071,6 +1092,11 @@ impl VkContext {
     /// Whether the device supports `shaderFloat16` compute arithmetic.
     pub fn has_fp16(&self) -> bool {
         self.has_fp16
+    }
+
+    /// PCI address of the device ("0000:0d:00.0"), when the driver reports it.
+    pub fn pci(&self) -> Option<&str> {
+        self.pci.as_deref()
     }
 
     /// PCI vendor id of the device (0x1002 AMD, 0x10de NVIDIA, 0x8086 Intel).
@@ -1610,6 +1636,7 @@ mod device_select_tests {
                 vram_bytes: 4 << 30,
                 vram_free: None,
                 discrete: false,
+                pci: None,
             },
             VkDeviceInfo {
                 index: 1,
@@ -1619,6 +1646,7 @@ mod device_select_tests {
                 vram_bytes: 8 << 30,
                 vram_free: None,
                 discrete: true,
+                pci: None,
             },
             VkDeviceInfo {
                 index: 2,
@@ -1628,6 +1656,7 @@ mod device_select_tests {
                 vram_bytes: 16 << 30,
                 vram_free: None,
                 discrete: true,
+                pci: None,
             },
         ]
     }

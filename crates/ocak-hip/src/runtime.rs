@@ -101,16 +101,31 @@ impl HipContext {
     /// Initializes HIP on the device selected by [`set_preferred_gpu`] / `OCAK_GPU` (0-based index or
     /// case-insensitive name substring), defaulting to device `0` when unset.
     pub fn new_default() -> Result<Arc<Self>, HipError> {
+        let api = HipApi::load()?;
+        Self::new(Self::selected_device(&api)?)
+    }
+
+    /// PCI address ("0000:0d:00.0") of the device [`Self::new_default`] would take.
+    pub fn selected_pci() -> Option<String> {
+        let api = HipApi::load().ok()?;
+        let get = api.device_get_pci_bus_id?;
+        let device = Self::selected_device(&api).ok()?;
+        let mut buf = [0u8; 64];
+        api.check(unsafe { get(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int, device) })
+            .ok()?;
+        Some(CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok()?.to_ascii_lowercase())
+    }
+
+    fn selected_device(api: &HipApi) -> Result<c_int, HipError> {
         let sel = preferred_gpu();
         let Some(sel) = sel.as_deref() else {
-            return Self::new(0);
+            return Ok(0);
         };
-        let api = HipApi::load()?;
         let mut count: c_int = 0;
         api.check(unsafe { (api.get_device_count)(&mut count) })?;
         if let Ok(idx) = sel.parse::<i32>() {
             if idx >= 0 && idx < count {
-                return Self::new(idx);
+                return Ok(idx);
             }
             if sel.len() < 3 {
                 return Err(HipError::InvalidArg(format!(
@@ -121,9 +136,9 @@ impl HipContext {
         let needle = sel.to_ascii_lowercase();
         let mut names = Vec::with_capacity(count.max(0) as usize);
         for i in 0..count {
-            if let Ok(info) = query_device_info(&api, i) {
+            if let Ok(info) = query_device_info(api, i) {
                 if info.name.to_ascii_lowercase().contains(&needle) {
-                    return Self::new(i);
+                    return Ok(i);
                 }
                 names.push(format!("[{i}] {}", info.name));
             }

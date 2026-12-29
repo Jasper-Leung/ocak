@@ -1,6 +1,6 @@
 # Design: one model on several GPUs
 
-Status: accepted 2026-12-29. Step 0 is in progress, the rest is not implemented.
+Status: accepted 2026-12-29. Step 0 is done, the rest is not implemented.
 
 ## Goal
 
@@ -118,6 +118,11 @@ system RAM.
 | `--draft-gpu 1` / `OCAK_DRAFT_GPU` | Run the draft model (DFlash, DFlash-2) on this card, with or without a split |
 
 `ocak` and `ocakd` print the division when they load a model. The existing `--gpu` stays as it is; giving both is an error.
+
+**Three and more cards** work the same way: one part per card in `--gpus`, sized by its free memory. The cards take turns
+in a reply, so a card more than the model needs costs speed (another hand-over, longer pauses for every card). The
+automatic division therefore uses the fewest of the listed cards that hold the model with its context, and says which
+ones it left out; `--gpu-split` uses them all. Testable here with three parts on the same card.
 
 ## A bug to fix first
 

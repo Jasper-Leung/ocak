@@ -185,15 +185,55 @@ pub fn discover_amd_gpu() -> Option<GpuDevice> {
 }
 
 pub fn discover_amd_gpu_in(root: &Path) -> Option<GpuDevice> {
-    let mut cards: Vec<_> = fs::read_dir(root)
-        .ok()?
+    most_vram(amd_gpus_in(root))
+}
+
+/// The AMD card at PCI address `pci` ("0000:0d:00.0"), for machines with several of them. With only one AMD card, or
+/// when the address is not known, the same as [`discover_amd_gpu`]. `None` when several cards are there and none of
+/// them has this address: the figures of another card would be wrong.
+pub fn amd_gpu_at(pci: Option<&str>) -> Option<GpuDevice> {
+    amd_gpu_at_in(Path::new("/sys/class/drm"), pci)
+}
+
+pub fn amd_gpu_at_in(root: &Path, pci: Option<&str>) -> Option<GpuDevice> {
+    let mut cards = amd_gpus_in(root);
+    let Some(pci) = pci.filter(|_| cards.len() > 1) else {
+        return most_vram(cards);
+    };
+    let addresses: Vec<_> = cards.iter().map(|(_, c)| c.pci_address()).collect();
+    match addresses
+        .iter()
+        .position(|a| a.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(pci)))
+    {
+        Some(i) => Some(cards.swap_remove(i).1),
+        None if addresses.iter().all(|a| a.is_some()) => None,
+        None => most_vram(cards),
+    }
+}
+
+/// How many AMD cards the kernel lists.
+pub fn amd_gpu_count() -> usize {
+    amd_gpus_in(Path::new("/sys/class/drm")).len()
+}
+
+/// The first of the cards with the most VRAM.
+fn most_vram(cards: Vec<(u64, GpuDevice)>) -> Option<GpuDevice> {
+    cards.into_iter().rev().max_by_key(|(total, _)| *total).map(|(_, c)| c)
+}
+
+/// All AMD cards with their VRAM size, in card order.
+fn amd_gpus_in(root: &Path) -> Vec<(u64, GpuDevice)> {
+    let Ok(dir) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut cards: Vec<_> = dir
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter(|n| n.starts_with("card") && n.len() > 4 && n[4..].chars().all(|c| c.is_ascii_digit()))
         .collect();
     // Numeric order (card2 before card10), so ties keep the lowest card.
     cards.sort_by_key(|n| n[4..].parse::<u64>().unwrap_or(u64::MAX));
-    let mut best: Option<(u64, String)> = None;
+    let mut found = Vec::new();
     for card in cards {
         let dev = root.join(&card).join("device");
         if read_hex(dev.join("vendor")) != Some(0x1002) {
@@ -202,25 +242,28 @@ pub fn discover_amd_gpu_in(root: &Path) -> Option<GpuDevice> {
         let Some(total) = read_u64(dev.join("mem_info_vram_total")) else {
             continue;
         };
-        if best.as_ref().is_none_or(|(b, _)| total > *b) {
-            best = Some((total, card));
-        }
+        let hwmon_path = fs::read_dir(dev.join("hwmon"))
+            .ok()
+            .and_then(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).min());
+        let gpu = GpuDevice {
+            device_id: read_hex(dev.join("device")).unwrap_or(0),
+            vendor_id: 0x1002,
+            card,
+            device_path: dev,
+            hwmon_path,
+        };
+        found.push((total, gpu));
     }
-    let (_, card) = best?;
-    let dev = root.join(&card).join("device");
-    let hwmon_path = fs::read_dir(dev.join("hwmon"))
-        .ok()
-        .and_then(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).min());
-    Some(GpuDevice {
-        device_id: read_hex(dev.join("device")).unwrap_or(0),
-        vendor_id: 0x1002,
-        card,
-        device_path: dev,
-        hwmon_path,
-    })
+    found
 }
 
 impl GpuDevice {
+    /// PCI address as the kernel writes it ("0000:0d:00.0").
+    pub fn pci_address(&self) -> Option<String> {
+        let uevent = read_trim(self.device_path.join("uevent"))?;
+        uevent.lines().find_map(|l| l.strip_prefix("PCI_SLOT_NAME=")).map(str::to_string)
+    }
+
     pub fn telemetry(&self) -> GpuTelemetry {
         let d = &self.device_path;
         let (mut power, mut temp) = (0.0, 0.0);
@@ -431,6 +474,40 @@ mod tests {
             fs::write(dev.join("mem_info_vram_total"), format!("{total}\n")).unwrap();
         }
         assert_eq!(discover_amd_gpu_in(&root).unwrap().card, "card10");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Two AMD cards: the address decides, not the size.
+    #[test]
+    fn lookup_by_pci_address() {
+        let root = std::env::temp_dir().join(format!("ocak-sysfs-test3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let add = |card: &str, total: &str, pci: Option<&str>| {
+            let dev = root.join(card).join("device");
+            fs::create_dir_all(&dev).unwrap();
+            fs::write(dev.join("vendor"), "0x1002\n").unwrap();
+            fs::write(dev.join("mem_info_vram_total"), format!("{total}\n")).unwrap();
+            if let Some(p) = pci {
+                fs::write(dev.join("uevent"), format!("DRIVER=amdgpu\nPCI_SLOT_NAME={p}\n")).unwrap();
+            }
+        };
+        let at = |pci: Option<&str>| amd_gpu_at_in(&root, pci).map(|g| g.card);
+        assert_eq!(at(Some("0000:03:00.0")), None);
+        // One card: its address does not matter.
+        add("card1", "8000", Some("0000:03:00.0"));
+        assert_eq!(at(Some("0000:0d:00.0")).as_deref(), Some("card1"));
+        add("card2", "16000", Some("0000:0d:00.0"));
+        assert_eq!(at(Some("0000:03:00.0")).as_deref(), Some("card1"));
+        assert_eq!(at(Some("0000:0D:00.0")).as_deref(), Some("card2"));
+        assert_eq!(at(None).as_deref(), Some("card2"));
+        assert_eq!(at(Some("0000:44:00.0")), None);
+        // Same size: the first card without an address, the right one with it.
+        add("card3", "16000", Some("0000:0e:00.0"));
+        assert_eq!(at(None).as_deref(), Some("card2"));
+        assert_eq!(at(Some("0000:0e:00.0")).as_deref(), Some("card3"));
+        // A card whose address cannot be read could be the one.
+        add("card4", "1000", None);
+        assert_eq!(at(Some("0000:44:00.0")).as_deref(), Some("card2"));
         let _ = fs::remove_dir_all(root);
     }
 

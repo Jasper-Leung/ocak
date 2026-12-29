@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const AMD: u32 = 0x1002;
 
-/// amdgpu telemetry, only when `ctx` is an AMD device.
+/// amdgpu telemetry of the card `ctx` runs on, only when that is an AMD device.
 pub fn amd_telemetry(ctx: &VkContext) -> Option<GpuTelemetry> {
     if ctx.vendor_id() != AMD {
         return None;
     }
-    ocak_sysfs::amdgpu::discover_amd_gpu()
+    ocak_sysfs::amdgpu::amd_gpu_at(ctx.pci())
         .map(|d| d.telemetry())
         .filter(|t| t.vram_total_bytes > 0)
 }
@@ -76,7 +76,7 @@ fn extra_after_loss(extra_mb: u64, left: u64) -> u64 {
 /// Call before the engine is dropped after a lost device: if host memory for the GPU was nearly used up, the next load
 /// leaves 1 GiB more of it free (at most 4). True in that case: the same request has a better chance then.
 pub fn note_device_lost() -> bool {
-    let tel = ocak_sysfs::amdgpu::discover_amd_gpu().map(|d| d.telemetry());
+    let tel = crate::amd_gpu_in_use(crate::BackendKind::Vulkan).map(|d| d.telemetry());
     let Some(t) = tel.filter(|t| !t.is_apu() && t.gtt_total_bytes > 0) else {
         return false;
     };

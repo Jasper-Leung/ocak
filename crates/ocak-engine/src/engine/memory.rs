@@ -8,8 +8,7 @@ pub(super) const HIP_MTP_MARGIN: u64 = 128 * 1024 * 1024;
 
 #[cfg(feature = "hip")]
 pub(super) fn vram_free_bytes() -> Option<u64> {
-    let tel = ocak_sysfs::amdgpu::discover_amd_gpu()?.telemetry();
-    (tel.vram_total_bytes > 0).then(|| tel.effective_free_bytes())
+    vram_total_free(BackendKind::Hip)
 }
 
 /// The backend a load really uses: HIP falls back to Vulkan for architectures without a HIP path, and for models
@@ -28,7 +27,7 @@ pub(crate) fn effective_backend(g: &GgufFile, cfg: &ModelConfig, backend: Backen
         return BackendKind::Vulkan;
     }
     let spills = spec.hip_spills_experts || cfg.moe.is_some_and(|m| m.gemma4);
-    if !spills && vram_total_free().is_some_and(|free| g.file_len() + (1536 << 20) > free) {
+    if !spills && vram_total_free(BackendKind::Hip).is_some_and(|free| g.file_len() + (1536 << 20) > free) {
         note!(log, "ocak: {} runs on Vulkan (weights exceed free VRAM)", cfg.arch);
         return BackendKind::Vulkan;
     }
@@ -232,7 +231,7 @@ fn plan_memory_with(
         let (global, swa) = kv_page_bytes_split(cfg, kv_q8, kv_pair_words, &plan.layer_swa);
         // Room for the rings once the requested context has its pages, and (dense Vulkan models, see
         // `VkExec`'s placement) without pushing layers to host memory.
-        if let (Some(free), Some(budget)) = (free_vram, vram_kv_budget(free_vram, weight_bytes, vram_info, spills)) {
+        if let (Some(free), Some(budget)) = (free_vram, vram_kv_budget(backend, free_vram, weight_bytes, vram_info, spills)) {
             let pages = (max_ctx.div_ceil(PAGE_TOKENS) as u64 + 16) * global;
             let mut room = budget.saturating_sub(pages);
             if matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() {
@@ -284,7 +283,7 @@ fn plan_memory_with(
         let budget = if host_budget {
             host_kv_budget()
         } else {
-            vram_kv_budget(free_vram, weight_bytes, vram_info, spills)
+            vram_kv_budget(backend, free_vram, weight_bytes, vram_info, spills)
         };
         if let Some(budget) = budget {
             let budget = budget.saturating_sub(budget_offset);
@@ -459,7 +458,7 @@ pub(super) fn placement_free_vram(backend: BackendKind) -> Option<u64> {
         let devs = ocak_vk::VkContext::list_devices().ok()?;
         let d = devs.get(ocak_vk::VkContext::selected_device_index(&devs).ok()?)?;
         if d.vendor_id == 0x1002 {
-            if let Some(f) = vram_total_free() {
+            if let Some(f) = vram_total_free(backend) {
                 return Some(f);
             }
         }
@@ -467,14 +466,13 @@ pub(super) fn placement_free_vram(backend: BackendKind) -> Option<u64> {
         // An integrated GPU's heap is system RAM.
         return Some(if d.discrete { free } else { crate::gpu_mem::clamp_to_host(free) });
     }
-    let _ = backend;
-    vram_total_free()
+    vram_total_free(backend)
 }
 
-/// Free GPU-usable memory (bytes) on the AMD GPU (VRAM on discrete cards, VRAM + GTT clamped by
+/// Free GPU-usable memory (bytes) on the AMD GPU that `backend` runs on (VRAM on discrete cards, VRAM + GTT clamped by
 /// available host RAM on APUs), if telemetry is available.
-pub(super) fn vram_total_free() -> Option<u64> {
-    let tel = ocak_sysfs::amdgpu::discover_amd_gpu()?.telemetry();
+pub(super) fn vram_total_free(backend: BackendKind) -> Option<u64> {
+    let tel = crate::amd_gpu_in_use(backend)?.telemetry();
     (tel.vram_total_bytes > 0).then(|| tel.effective_free_bytes())
 }
 
@@ -688,29 +686,15 @@ pub(crate) fn kv_budget_margin(total_vram: Option<u64>, discrete: bool, apu: boo
     }
 }
 
-/// Total device-local VRAM and whether the selected Vulkan device is discrete (cached per GPU preference so planning
-/// loops do not repeatedly create and destroy Vulkan instances).
+/// Total device-local VRAM and whether the selected Vulkan device is discrete.
 pub(crate) fn selected_gpu_info() -> Option<(u64, bool)> {
-    type Cached = Option<(Option<String>, Option<(u64, bool)>)>;
-    static LAST: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
-    let want = crate::preferred_gpu();
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, r)) = last.as_ref().filter(|(w, _)| *w == want) {
-        return *r;
-    }
-    let devs = crate::list_gpu_devices();
-    let r = crate::resolve_gpu_index(&devs, want.as_deref())
-        .ok()
-        .and_then(|i| devs.iter().find(|d| d.index == i))
-        .map(|d| (d.vram_bytes, d.discrete));
-    *last = Some((want, r));
-    r
+    crate::selected_gpu().map(|d| (d.vram_bytes, d.discrete))
 }
 
 /// KV budget: the free GPU memory at load (`placement_free_vram`) less the weights and a margin.
-fn vram_kv_budget(free: Option<u64>, weight_bytes: u64, vram_info: Option<(u64, bool)>, spills: bool) -> Option<u64> {
+fn vram_kv_budget(backend: BackendKind, free: Option<u64>, weight_bytes: u64, vram_info: Option<(u64, bool)>, spills: bool) -> Option<u64> {
     let free = free?;
-    let apu = ocak_sysfs::amdgpu::discover_amd_gpu().is_some_and(|d| d.telemetry().is_apu());
+    let apu = crate::amd_gpu_in_use(backend).is_some_and(|d| d.telemetry().is_apu());
     let (total_vram, discrete) = match vram_info {
         Some((t, d)) => (Some(t), d),
         None => (None, false),

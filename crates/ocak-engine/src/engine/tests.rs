@@ -1519,7 +1519,7 @@ fn n_cpu_moe_derivation_report() {
         let p = format!("{home}/models/{m}.gguf");
         let Ok(g) = ocak_gguf::GgufFile::open(&p) else { continue };
         let cfg = crate::config::ModelConfig::from_gguf(&g).unwrap();
-        let free = vram_total_free();
+        let free = vram_total_free(BackendKind::Hip);
         eprintln!(
             "{m}: free {:?} MiB -> {} (default {})",
             free.map(|f| f >> 20),

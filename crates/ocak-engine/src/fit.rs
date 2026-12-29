@@ -269,13 +269,10 @@ pub struct FreeMem {
 
 impl FreeMem {
     pub fn now(backend: BackendKind) -> Self {
-        // sysfs describes the AMD card, which may not be the selected one.
-        let devs = crate::list_gpu_devices();
-        let selected = crate::resolve_gpu_index(&devs, crate::preferred_gpu().as_deref())
-            .ok()
-            .and_then(|i| devs.iter().find(|d| d.index == i));
+        let selected = crate::selected_gpu();
+        let selected = selected.as_ref();
         let amd = selected.is_none_or(|d| d.vendor_id == 0x1002);
-        let amd_tel = ocak_sysfs::amdgpu::discover_amd_gpu().filter(|_| amd).map(|d| d.telemetry());
+        let amd_tel = crate::amd_gpu_in_use(backend).filter(|_| amd).map(|d| d.telemetry());
         let gtt = amd_tel.and_then(|t| (t.gtt_total_bytes > 0).then(|| t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes)));
         let uma = amd_tel.map_or_else(|| selected.is_some_and(|d| !d.discrete), |t| t.is_apu());
         Self {

@@ -5,8 +5,7 @@ use ocak_federation::{hip_probe, HipProbe, LlamaBridgeHandle, ManagedLlamaBridge
 use ocak_gguf::catalog::{is_encoder_arch, is_speech_arch, is_tts_arch, scan, CatalogEntry};
 use ocak_gguf::preset::Presets;
 use ocak_sysfs::{
-    cpu_info, discover_amd_gpu, host_memory, Admission, CpuInfo, GpuDevice, GpuTelemetry, HostMemory, ModelResidencyState,
-    VramBudgetConfig, VramGovernor,
+    cpu_info, host_memory, Admission, CpuInfo, GpuDevice, GpuTelemetry, HostMemory, ModelResidencyState, VramBudgetConfig, VramGovernor,
 };
 use ocak_tok::template::resolve_template;
 use serde::Serialize;
@@ -26,7 +25,6 @@ pub struct AppState {
     /// The models found in the models directories (replaced by `rescan` after a download).
     catalog: std::sync::RwLock<Arc<Vec<CatalogEntry>>>,
     pub presets: Presets,
-    pub gpu: Option<GpuDevice>,
     pub vk_devices: Vec<ocak_engine::GpuDeviceInfo>,
     pub hip: HipProbe,
     pub strata: StrataBridge,
@@ -555,9 +553,8 @@ impl AppState {
     pub fn new(cfg: ServerConfig) -> Arc<Self> {
         let catalog = scan(&cfg.models_dirs);
         let presets = Presets::load(&cfg.presets_path);
-        let gpu = discover_amd_gpu();
         let vk_devices = ocak_engine::list_gpu_devices();
-        let vram_total = selected_vram_total(&vk_devices, gpu.as_ref(), ocak_engine::preferred_gpu().as_deref());
+        let vram_total = selected_vram_total(&vk_devices, amd_gpu().as_ref(), ocak_engine::preferred_gpu().as_deref());
         let sleep_secs = if cfg.sleep_idle_seconds > 0 {
             cfg.sleep_idle_seconds
         } else {
@@ -576,7 +573,6 @@ impl AppState {
             cfg,
             catalog: std::sync::RwLock::new(Arc::new(catalog)),
             presets,
-            gpu,
             vk_devices,
             hip: hip_probe(),
             strata: StrataBridge::probe(),
@@ -842,7 +838,7 @@ impl AppState {
     /// On an APU (unified memory), the usable budget fluctuates with other desktop apps' RAM usage.
     /// Refresh `vram_total_bytes` to `min(effective_total, host_available + resident)` before planning evictions.
     fn refresh_uma_budget(&self, g: &mut VramGovernor) {
-        let Some(gpu) = self.gpu.as_ref() else { return };
+        let Some(gpu) = amd_gpu() else { return };
         let t = gpu.telemetry();
         if !t.is_apu() || !ocak_engine::amd_apu_selected() {
             return;
@@ -1158,7 +1154,7 @@ impl AppState {
         // Room for two full-length contexts on discrete/large-RAM hosts (prefix cache + concurrent slots).
         // On <= 16 GiB APUs or <= 4 GiB discrete GPUs, default to one full context (+ 16 pages) to avoid reserving
         // ~1.4-2.6 GiB of unified RAM or ~720 MiB of scarce VRAM upfront for a second unused context.
-        let low_ram_uma = self.gpu.as_ref().is_some_and(|g| g.telemetry().is_apu())
+        let low_ram_uma = amd_gpu().is_some_and(|g| g.telemetry().is_apu())
             && ocak_engine::amd_apu_selected()
             && ocak_sysfs::amdgpu::host_memory().total_bytes <= (16u64 << 30);
         let low_vram_discrete = ocak_engine::resolve_gpu_index(&self.vk_devices, ocak_engine::preferred_gpu().as_deref())
@@ -1470,11 +1466,9 @@ impl AppState {
             .and_then(|i| self.vk_devices.iter().find(|d| d.index == i));
         match selected {
             Some(d) if d.vendor_id == 0x10de => ocak_sysfs::discover_nvidia_gpu(Some(&d.name)).map(|g| g.telemetry()),
-            Some(d) if d.vendor_id == 0x1002 => self.gpu.as_ref().map(|g| g.telemetry()),
+            Some(d) if d.vendor_id == 0x1002 => amd_gpu().map(|g| g.telemetry()),
             Some(_) => None,
-            None => self
-                .gpu
-                .as_ref()
+            None => amd_gpu()
                 .map(|g| g.telemetry())
                 .or_else(|| ocak_sysfs::discover_nvidia_gpu(None).map(|g| g.telemetry())),
         }
@@ -1536,7 +1530,7 @@ impl AppState {
             unloaded = true;
         }
         ocak_engine::set_preferred_gpu(clean);
-        let vram_total = selected_vram_total(&self.vk_devices, self.gpu.as_ref(), ocak_engine::preferred_gpu().as_deref());
+        let vram_total = selected_vram_total(&self.vk_devices, amd_gpu().as_ref(), ocak_engine::preferred_gpu().as_deref());
         self.governor.lock().await.cfg.vram_total_bytes = vram_total;
         *self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(unloaded)
@@ -1633,6 +1627,11 @@ fn vram_total_for_selected(selected: Option<&ocak_engine::GpuDeviceInfo>, amd_by
     }
 }
 
+/// The AMD card in use. Looked up each time: another GPU can be selected while the server runs.
+fn amd_gpu() -> Option<GpuDevice> {
+    ocak_engine::amd_gpu_in_use(ocak_engine::BackendKind::Vulkan)
+}
+
 fn selected_vram_total(vk_devices: &[ocak_engine::GpuDeviceInfo], amd_gpu: Option<&GpuDevice>, selector: Option<&str>) -> u64 {
     let selected = ocak_engine::resolve_gpu_index(vk_devices, selector)
         .ok()
@@ -1688,6 +1687,7 @@ mod tests {
             subgroup_size: 32,
             vram_bytes,
             discrete: true,
+            pci: None,
         };
         let nv = dev(0x10de, 8 * GIB);
         let amd = dev(0x1002, 12 * GIB);
@@ -1733,6 +1733,7 @@ mod tests {
                 subgroup_size: 16,
                 vram_bytes: 8 * GIB,
                 discrete: true,
+                pci: None,
             },
             GpuDeviceInfo {
                 index: 1,
@@ -1741,6 +1742,7 @@ mod tests {
                 subgroup_size: 16,
                 vram_bytes: 16 * GIB,
                 discrete: true,
+                pci: None,
             },
         ];
         ocak_engine::set_preferred_gpu(Some("0".into()));

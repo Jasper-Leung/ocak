@@ -91,6 +91,8 @@ pub struct GpuDeviceInfo {
     pub subgroup_size: u32,
     pub vram_bytes: u64,
     pub discrete: bool,
+    /// PCI address ("0000:0d:00.0"), when the driver reports it.
+    pub pci: Option<String>,
 }
 
 /// Lists eligible Vulkan 1.3+ compute GPUs in 0-based selection order.
@@ -107,6 +109,7 @@ pub fn list_gpu_devices() -> Vec<GpuDeviceInfo> {
                 subgroup_size: d.subgroup_size,
                 vram_bytes: d.vram_bytes,
                 discrete: d.discrete,
+                pci: d.pci,
             })
             .collect()
     }
@@ -155,6 +158,7 @@ pub fn resolve_gpu_index(devices: &[GpuDeviceInfo], selector: Option<&str>) -> R
                 vram_bytes: d.vram_bytes,
                 vram_free: None,
                 discrete: d.discrete,
+                pci: d.pci.clone(),
             })
             .collect();
         ocak_vk::VkContext::resolve_device_index(&vk_devs, selector).map_err(|e| e.to_string())
@@ -166,29 +170,45 @@ pub fn resolve_gpu_index(devices: &[GpuDeviceInfo], selector: Option<&str>) -> R
     }
 }
 
+/// The Vulkan GPU that will be used (cached per GPU preference, so planning loops and status requests do not create a
+/// Vulkan instance each time).
+pub fn selected_gpu() -> Option<GpuDeviceInfo> {
+    type Cached = Option<(Option<String>, Option<GpuDeviceInfo>)>;
+    static LAST: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
+    let want = preferred_gpu();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, r)) = last.as_ref().filter(|(w, _)| *w == want) {
+        return r.clone();
+    }
+    let mut devs = list_gpu_devices();
+    let r = resolve_gpu_index(&devs, want.as_deref())
+        .ok()
+        .and_then(|i| devs.iter().position(|d| d.index == i))
+        .map(|p| devs.swap_remove(p));
+    *last = Some((want, r.clone()));
+    r
+}
+
+/// The AMD card that `backend` runs on, for its memory figures. With several AMD cards it is found by its PCI address.
+/// `None` when the selected GPU is not an AMD one.
+pub fn amd_gpu_in_use(backend: BackendKind) -> Option<ocak_sysfs::amdgpu::GpuDevice> {
+    use ocak_sysfs::amdgpu::{amd_gpu_at, discover_amd_gpu};
+    match backend {
+        BackendKind::Vulkan => match selected_gpu() {
+            Some(d) if d.vendor_id != 0x1002 => None,
+            Some(d) => amd_gpu_at(d.pci.as_deref()),
+            None => discover_amd_gpu(),
+        },
+        // HIP numbers its devices on its own. Its library is only asked when there is a choice.
+        #[cfg(feature = "hip")]
+        BackendKind::Hip if ocak_sysfs::amdgpu::amd_gpu_count() > 1 => amd_gpu_at(ocak_hip::HipContext::selected_pci().as_deref()),
+        _ => discover_amd_gpu(),
+    }
+}
+
 /// Whether the GPU that will be used is an AMD integrated one. An AMD iGPU next to the discrete GPU in use does not count.
 pub fn amd_apu_selected() -> bool {
-    #[cfg(feature = "vulkan")]
-    {
-        type Cached = Option<(Option<String>, bool)>;
-        static LAST: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
-        let want = preferred_gpu();
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, r)) = last.as_ref().filter(|(w, _)| *w == want) {
-            return *r;
-        }
-        let devs = list_gpu_devices();
-        let r = resolve_gpu_index(&devs, want.as_deref())
-            .ok()
-            .and_then(|i| devs.iter().find(|d| d.index == i))
-            .is_some_and(|d| !d.discrete && d.vendor_id == 0x1002);
-        *last = Some((want, r));
-        r
-    }
-    #[cfg(not(feature = "vulkan"))]
-    {
-        false
-    }
+    selected_gpu().is_some_and(|d| !d.discrete && d.vendor_id == 0x1002)
 }
 
 /// On AMD APUs with at most 16 GiB of RAM or GPUs with at most 4 GiB of VRAM: `hk8v4` instead of `q8` as the default
@@ -203,11 +223,7 @@ pub fn configure_apu_defaults() {
             ocak_vk::set_default_kv_mode(ocak_vk::KvMode::HK8V4);
             return;
         }
-        let devs = list_gpu_devices();
-        let low_vram = resolve_gpu_index(&devs, preferred_gpu().as_deref())
-            .ok()
-            .and_then(|i| devs.iter().find(|d| d.index == i))
-            .is_some_and(|d| d.discrete && d.vram_bytes > 0 && d.vram_bytes <= (4u64 << 30));
+        let low_vram = selected_gpu().is_some_and(|d| d.discrete && d.vram_bytes > 0 && d.vram_bytes <= (4u64 << 30));
         if low_vram {
             ocak_vk::set_default_kv_mode(ocak_vk::KvMode::HK8V4);
         }

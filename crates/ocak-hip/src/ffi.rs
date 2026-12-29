@@ -165,6 +165,8 @@ pub struct HipApi {
     pub device_reset: HipDeviceResetFn,
     pub device_sync: HipDeviceSyncFn,
     pub device_get_name: HipDeviceGetNameFn,
+    /// `hipDeviceGetPCIBusId` (same signature).
+    pub device_get_pci_bus_id: Option<HipDeviceGetNameFn>,
     pub device_get_attr: HipDeviceGetAttrFn,
     pub get_device_props_r0600: Option<HipGetDevicePropsFn>,
     pub mem_get_info: HipMemGetInfoFn,
@@ -245,6 +247,7 @@ impl HipApi {
             device_reset: sym(&lib, b"hipDeviceReset\0")?,
             device_sync: sym(&lib, b"hipDeviceSynchronize\0")?,
             device_get_name: sym(&lib, b"hipDeviceGetName\0")?,
+            device_get_pci_bus_id: opt_sym(&lib, b"hipDeviceGetPCIBusId\0"),
             device_get_attr: sym(&lib, b"hipDeviceGetAttribute\0")?,
             get_device_props_r0600: opt_sym(&lib, b"hipGetDevicePropertiesR0600\0"),
             mem_get_info: sym(&lib, b"hipMemGetInfo\0")?,
