@@ -544,7 +544,10 @@ impl NativeEngine {
         } else if cfg.arch == "qwen4exp" {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
-                BackendKind::Vulkan => Box::new(crate::qwen4_vk::Qwen4VkExec::new(Arc::clone(&g), max_ctx)?),
+                BackendKind::Vulkan => match split {
+                    Some(plan) => Box::new(crate::split::SplitExec::qwen4(&g, max_ctx, plan)?),
+                    None => Box::new(crate::qwen4_vk::Qwen4VkExec::new(Arc::clone(&g), max_ctx)?),
+                },
                 #[cfg(feature = "hip")]
                 BackendKind::Hip => match crate::qwen4_hip::Qwen4HipExec::new(Arc::clone(&g), max_ctx) {
                     Ok(e) => {

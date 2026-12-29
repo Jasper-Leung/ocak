@@ -5,6 +5,7 @@ use crate::config::{BothWays, ModelConfig};
 use crate::engine::{kv_budget_margin, plan_memory, BackendKind, MemPlan};
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::fit::DenseLayout;
+use crate::qwen4_vk::Qwen4VkExec;
 use crate::vk_exec::{ImageRows, Verified, VkExec};
 use ocak_gguf::GgufFile;
 use ocak_vk::{Buffer, VkContext, VkDeviceInfo, WType};
@@ -76,9 +77,13 @@ fn shares(text: &str, cards: usize) -> Result<Option<Vec<f64>>, String> {
     Ok(Some(v))
 }
 
+fn is_qwen4(cfg: &ModelConfig) -> bool {
+    cfg.arch == "qwen4exp"
+}
+
 /// Why this model has to stay on one card.
 fn one_card_only(cfg: &ModelConfig) -> Option<&'static str> {
-    if cfg.spec().custom_exec {
+    if cfg.spec().custom_exec && !is_qwen4(cfg) {
         Some("this kind of model cannot be split yet")
     } else if cfg.n_layer != cfg.n_layer_phys || cfg.mhc.is_some() {
         Some("its layers run several times")
@@ -177,6 +182,32 @@ impl Model {
             both,
             used: cfg.moe.map_or(1.0, |m| m.n_used as f64 / m.n_expert.max(1) as f64),
         }
+    }
+
+    /// Qwen4 with caches for `ctx` tokens: `Qwen4VkExec` has the token tables in system RAM and an MTP head in a file of
+    /// its own. `None` for a file without its sizes.
+    fn qwen4(g: &Arc<GgufFile>, cfg: &ModelConfig, ctx: usize) -> Option<Self> {
+        let n = crate::qwen4_exec::main_layers(g)?;
+        let of = |span| crate::qwen4_exec::Qwen4Mem::of_layers(g, 1024, span);
+        let layers = (0..n)
+            .map(|i| {
+                // Layer 0 to n - 2 alone have no output tables, which the last one takes with it.
+                let m = of(i..i + 1)?;
+                Some(Layer {
+                    dense: m.dense,
+                    experts: m.experts,
+                    kv: (ctx as u64 / 16 + 1) * m.page_bytes,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let last = crate::qwen4_vk::mtp_vram(g);
+        Some(Self {
+            layers,
+            first: 0,
+            last,
+            both: last,
+            used: cfg.moe.map_or(1.0, |m| m.n_used as f64 / m.n_expert.max(1) as f64),
+        })
     }
 
     /// Bytes that do not fit when `card` takes `span`.
@@ -319,7 +350,7 @@ impl SplitPlan {
 /// The division of this model over the cards of `--gpus`; `None` for a model that goes to one card (then that card is
 /// the preferred one from here on). `--gpu-split` is not meant for a draft model (`is_draft`).
 pub(crate) fn plan(
-    g: &GgufFile,
+    g: &Arc<GgufFile>,
     cfg: &ModelConfig,
     backend: BackendKind,
     max_ctx: usize,
@@ -361,7 +392,11 @@ pub(crate) fn plan(
     // The context is planned as if the cards were one, less what each needs for itself and what is left over where a
     // layer does not fit any more.
     let margin = |d: &VkDeviceInfo| kv_budget_margin(Some(d.vram_bytes), d.discrete, !d.discrete, false);
-    let largest = DenseLayout::new(g, cfg, None, 0).largest_layer();
+    let qwen4 = is_qwen4(cfg).then(|| Model::qwen4(g, cfg, max_ctx.min(32768))).flatten();
+    let largest = match &qwen4 {
+        Some(m) => m.layers.iter().map(|l| l.dense).max().unwrap_or(0),
+        None => DenseLayout::new(g, cfg, None, 0).largest_layer(),
+    };
     let extra: u64 = cards[1..].iter().map(|d| margin(d) + largest).sum();
     let free = infos.iter().map(|c| c.free).sum::<u64>().saturating_sub(extra);
     let widest = cards.iter().map(|d| d.vram_bytes).max().unwrap_or(0);
@@ -372,10 +407,18 @@ pub(crate) fn plan(
             mem.max_ctx
         );
     }
-    let model = Model::new(g, cfg, &mem);
+    // Qwen4's executor plans each card's experts itself, with this much for its scratch, staging and margin.
+    let scratch = qwen4.as_ref().and_then(|_| crate::qwen4_exec::Qwen4Mem::from_gguf(g, 1024));
+    let scratch = scratch.map(|m| m.scratch + (768 << 20));
+    let model = match qwen4 {
+        Some(m) => m,
+        None => Model::new(g, cfg, &mem),
+    };
     for (c, d) in infos.iter_mut().zip(&cards) {
         c.reserve = margin(d);
-        if cfg.moe.is_some() {
+        if let Some(s) = scratch {
+            c.reserve = c.reserve.max(s);
+        } else if cfg.moe.is_some() {
             // Prompts need room to copy the experts from host memory.
             c.reserve = c.reserve.max(1 << 30);
         }
@@ -384,6 +427,7 @@ pub(crate) fn plan(
         Some(s) => divide_by_shares(cfg.n_layer, s),
         None => model.divide(&infos),
     };
+    let own_plan = scratch.is_some();
     let used: Vec<usize> = (0..cards.len()).filter(|&i| !spans[i].is_empty()).collect();
     if let [one] = used[..] {
         eprintln!(
@@ -401,7 +445,7 @@ pub(crate) fn plan(
             eprintln!("ocak:   [{}] {}: not needed", d.index, d.name);
             continue;
         }
-        let host_experts = if cfg.moe.is_some() {
+        let host_experts = if cfg.moe.is_some() && !own_plan {
             model.host_experts(&infos[i], &span)
         } else {
             0
@@ -433,13 +477,120 @@ pub(crate) fn plan(
             host_experts,
         });
     }
-    mem.n_cpu_moe = parts.iter().map(|p| p.host_experts).sum();
+    if !own_plan {
+        mem.n_cpu_moe = parts.iter().map(|p| p.host_experts).sum();
+    }
     Ok(Some(SplitPlan { mem, parts }))
 }
 
-/// One `VkExec` per card, run one after the other.
-pub struct SplitExec {
-    parts: Vec<VkExec>,
+/// A token table: its card, buffer, type, columns and rows.
+pub(crate) type Table = (Arc<VkContext>, Arc<Buffer>, WType, u32, u32);
+
+/// An executor that can compute a range of a model's layers, as one card of a `SplitExec`.
+pub(crate) trait Part: Executor {
+    /// Verifies drafts: `tokens` are the current token and the drafts after it, as many as `can_verify` takes.
+    /// `rows` as for `run_part`; what every card but the last returns is empty, its rows are in `hand_over`.
+    fn run_verify(
+        &mut self,
+        tokens: &[u32],
+        rows: Option<&[f32]>,
+        pos0: usize,
+        page_table: &[u32],
+        greedy: bool,
+    ) -> Result<Option<Verified>, EngineError>;
+    /// Whether these are rows of a picture or sound for this model.
+    fn check_image(&self, embds: &[&[f32]], deepstack: &[Vec<&[f32]>], rope: &[[i32; 3]]) -> Result<(), EngineError>;
+    /// How many of an image's `n` rows `run_image` takes at once; a block that looks both ways must be one batch.
+    fn image_rows(&self, n: usize) -> Result<usize, EngineError>;
+    /// The rows `part` of an image, which starts at `pos0`, through this card's layers; `rows` as for `run_part`.
+    /// `out` is for the image's last row.
+    fn run_image(
+        &mut self,
+        img: &ImageRows<'_>,
+        part: Range<usize>,
+        rows: Option<&[f32]>,
+        pos0: usize,
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError>;
+    /// Whether an image's rows have the positions of a text; other models take a lone row by `forward_image_embd`.
+    fn linear_images(&self) -> bool;
+    /// Whether `run_slots` can take these sequences in one step: there is room for the rows, and a hybrid model has a
+    /// state for each of them.
+    fn takes_slots(&self, slots: &[SlotStep<'_>]) -> bool;
+    /// One token of each of several sequences: `Executor::forward_multi_slot` on this card's layers. `rows` as for
+    /// `run_part`, one row per sequence; every card but the last returns no logits, its rows are in `hand_over`.
+    fn run_slots(&mut self, slots: &[SlotStep<'_>], rows: Option<&[f32]>) -> Result<Option<Vec<Vec<f32>>>, EngineError>;
+    /// Whether this card has the token table; the last one does when it is the output matrix too.
+    fn has_token_table(&self) -> bool {
+        false
+    }
+    /// Whether this card has layer `layer`, for `set_layer_taps`.
+    fn has_layer(&self, _layer: usize) -> bool {
+        false
+    }
+    /// The token table and its card, for a drafter: buffer, type, columns, rows.
+    fn token_table(&self) -> Option<Table> {
+        None
+    }
+    /// Runs this card's layers for `tokens` at `pos`, one batch. The first card starts from the tokens, the others from
+    /// `rows`: what the card before left in `hand_over`. `out` and `argmax` are for the last card.
+    fn run_part(
+        &mut self,
+        tokens: &[u32],
+        rows: Option<&[f32]>,
+        pos: usize,
+        page_table: &[u32],
+        out: Out,
+        argmax: bool,
+    ) -> Result<Option<u32>, EngineError>;
+    /// `run_part` for a prompt's batch on the last card; `collect` gets the last `tail` hidden rows and empty ones before.
+    #[allow(clippy::too_many_arguments)]
+    fn run_last(
+        &mut self,
+        tokens: &[u32],
+        rows: &[f32],
+        pos: usize,
+        page_table: &[u32],
+        out: Out,
+        collect: Option<&mut Vec<Vec<f32>>>,
+        tail: usize,
+    ) -> Result<(), EngineError>;
+    /// `forward_batch_logits` for one batch, on the last card.
+    fn part_logits(
+        &mut self,
+        tokens: &[u32],
+        rows: &[f32],
+        pos: usize,
+        page_table: &[u32],
+        f: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<(), EngineError>;
+    /// The residual stream after this card's last layer, a row per token of the last batch.
+    fn hand_over(&mut self) -> &mut Vec<f32>;
+    /// Rows for the next prompt batch at `pos`.
+    fn batch_rows(&self, pos: usize) -> usize;
+    /// The name of the card.
+    fn device_name(&self) -> String;
+    /// Whether this card keeps the KV cache of KV layer `layer`, for `export_kv_page`.
+    fn has_kv(&self, _layer: usize) -> bool {
+        false
+    }
+    /// Whether `run_verify` takes `n` tokens now.
+    fn can_verify(&mut self, n: usize) -> bool;
+    /// Whether steps can pick the most likely token on the card (`argmax`).
+    fn has_argmax(&self) -> bool {
+        true
+    }
+    /// A prompt of `tokens` tokens begins; `failed` when it ended with an error.
+    fn begin_prompt(&mut self, _tokens: usize) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn prompt_failed(&mut self) {}
+}
+
+/// One executor per card, run one after the other.
+pub(crate) struct SplitExec<P> {
+    parts: Vec<P>,
     /// For every layer tap of the drafter: the part that has it, and its place among that part's taps.
     taps: Vec<(usize, usize)>,
     times: Option<Times>,
@@ -471,7 +622,7 @@ impl Times {
     }
 }
 
-impl SplitExec {
+impl SplitExec<VkExec> {
     pub(crate) fn new(g: &Arc<GgufFile>, cfg: &ModelConfig, plan: SplitPlan) -> Result<Self, EngineError> {
         let mem = plan.mem;
         let parts: Vec<VkExec> = plan
@@ -497,8 +648,20 @@ impl SplitExec {
             .collect::<Result<_, _>>()?;
         Ok(Self::of(parts))
     }
+}
 
-    fn of(parts: Vec<VkExec>) -> Self {
+impl SplitExec<Qwen4VkExec> {
+    pub(crate) fn qwen4(g: &Arc<GgufFile>, max_ctx: usize, plan: SplitPlan) -> Result<Self, EngineError> {
+        let mut parts = Vec::new();
+        for p in plan.parts {
+            parts.push(Qwen4VkExec::new_part(p.ctx, Arc::clone(g), max_ctx, Some(p.layers))?);
+        }
+        Ok(Self::of(parts))
+    }
+}
+
+impl<P: Part> SplitExec<P> {
+    fn of(parts: Vec<P>) -> Self {
         let times = (std::env::var("OCAK_SPLIT_TIMING").as_deref() == Ok("1")).then(|| Times {
             secs: vec![0.0; parts.len()],
             steps: 0,
@@ -510,8 +673,12 @@ impl SplitExec {
         }
     }
 
-    fn last(&self) -> &VkExec {
+    fn last(&self) -> &P {
         self.parts.last().expect("a split has parts")
+    }
+
+    fn last_mut(&mut self) -> &mut P {
+        self.parts.last_mut().expect("a split has parts")
     }
 
     /// Notes what card `i` took since `t0`; prompts (no `is_step`) do not count.
@@ -531,33 +698,25 @@ impl SplitExec {
             if verify {
                 p.run_verify(tokens, rows, pos, page_table, true)?;
             } else {
-                p.run_part(tokens, rows, pos, page_table, NOTHING, false, None)?;
+                p.run_part(tokens, rows, pos, page_table, NOTHING, false)?;
             }
             Ok(())
         })
     }
 
-    fn step(
-        &mut self,
-        tokens: &[u32],
-        pos: usize,
-        page_table: &[u32],
-        out: Out,
-        argmax: bool,
-        collect: Option<&mut Vec<Vec<f32>>>,
-    ) -> Result<Option<u32>, EngineError> {
+    fn step(&mut self, tokens: &[u32], pos: usize, page_table: &[u32], out: Out, argmax: bool) -> Result<Option<u32>, EngineError> {
         let rows = self.up_to_last(tokens, pos, page_table, false)?;
         let n = self.parts.len();
         let t0 = Instant::now();
-        let r = self.parts[n - 1].run_part(tokens, Some(&rows), pos, page_table, out, argmax, collect);
+        let r = self.parts[n - 1].run_part(tokens, Some(&rows), pos, page_table, out, argmax);
         self.note_time(n - 1, tokens.len() == 1, t0);
         *self.parts[n - 2].hand_over() = rows;
         r
     }
 
-    /// `VkExec::run_verify` through all cards.
+    /// `Part::run_verify` through all cards.
     fn verify(&mut self, tokens: &[u32], pos: usize, page_table: &[u32], greedy: bool) -> Result<Option<Verified>, EngineError> {
-        if !(2..=crate::vk_exec::max_verify()).contains(&tokens.len()) {
+        if !self.parts.iter_mut().all(|p| p.can_verify(tokens.len())) {
             return Ok(None);
         }
         let rows = self.up_to_last(tokens, pos, page_table, true)?;
@@ -573,7 +732,7 @@ impl SplitExec {
     fn hand_through(
         &mut self,
         is_step: bool,
-        mut f: impl FnMut(&mut VkExec, Option<&[f32]>) -> Result<(), EngineError>,
+        mut f: impl FnMut(&mut P, Option<&[f32]>) -> Result<(), EngineError>,
     ) -> Result<Vec<f32>, EngineError> {
         let mut rows: Option<Vec<f32>> = None;
         for i in 0..self.parts.len() - 1 {
@@ -593,7 +752,7 @@ impl SplitExec {
     fn through_all(
         &mut self,
         is_step: bool,
-        mut f: impl FnMut(&mut VkExec, Option<&[f32]>, bool) -> Result<(), EngineError>,
+        mut f: impl FnMut(&mut P, Option<&[f32]>, bool) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         let rows = self.hand_through(is_step, |p, rows| f(p, rows, false))?;
         let n = self.parts.len();
@@ -612,6 +771,22 @@ impl SplitExec {
         pos0: usize,
         page_table: &[u32],
         out: Out,
+        collect: Option<(&mut Vec<Vec<f32>>, usize)>,
+    ) -> Result<(), EngineError> {
+        self.parts.iter_mut().try_for_each(|p| p.begin_prompt(tokens.len()))?;
+        let r = self.run_prompt(tokens, pos0, page_table, out, collect);
+        if r.is_err() {
+            self.parts.iter_mut().for_each(|p| p.prompt_failed());
+        }
+        r
+    }
+
+    fn run_prompt(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+        out: Out,
         mut collect: Option<(&mut Vec<Vec<f32>>, usize)>,
     ) -> Result<(), EngineError> {
         let n = self.parts.len();
@@ -623,7 +798,7 @@ impl SplitExec {
             at..(at + rows).min(tokens.len())
         };
         let start = Instant::now();
-        let mut last_card = |p: &mut VkExec, b: &Batch| {
+        let mut last_card = |p: &mut P, b: &Batch| {
             let is_last = b.range.end == tokens.len();
             let out = Out {
                 logits: is_last && out.logits,
@@ -682,7 +857,7 @@ impl SplitExec {
                         at = range.end;
                         let t0 = Instant::now();
                         let pos = pos0 + range.start;
-                        part.run_part(&tokens[range.clone()], rows.as_deref(), pos, page_table, NOTHING, false, None)?;
+                        part.run_part(&tokens[range.clone()], rows.as_deref(), pos, page_table, NOTHING, false)?;
                         secs += t0.elapsed().as_secs_f64();
                         limits[i].store(part.batch_rows(pos0 + at), Ordering::Relaxed);
                         if let (Some(rows), Some((_, give_back))) = (rows, &input) {
@@ -753,7 +928,7 @@ impl SplitExec {
     }
 }
 
-impl Executor for SplitExec {
+impl<P: Part> Executor for SplitExec<P> {
     fn name(&self) -> String {
         let names: Vec<String> = self.parts.iter().map(|p| p.device_name()).collect();
         format!("vulkan ({})", names.join(" + "))
@@ -768,15 +943,18 @@ impl Executor for SplitExec {
     }
 
     fn forward(&mut self, token: u32, pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
-        self.step(&[token], pos, page_table, out, false, None).map(|_| ())
+        self.step(&[token], pos, page_table, out, false).map(|_| ())
     }
 
     fn forward_argmax(&mut self, token: u32, pos: usize, page_table: &[u32]) -> Result<Option<u32>, EngineError> {
+        if !self.last().has_argmax() {
+            return Ok(None);
+        }
         let out = Out {
             logits: true,
             hidden: false,
         };
-        self.step(&[token], pos, page_table, out, true, None)
+        self.step(&[token], pos, page_table, out, true)
     }
 
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
@@ -800,7 +978,7 @@ impl Executor for SplitExec {
     }
 
     fn collects_hiddens(&self) -> bool {
-        true
+        self.last().collects_hiddens()
     }
 
     fn forward_batch_collect_hiddens(
@@ -810,8 +988,9 @@ impl Executor for SplitExec {
         page_table: &[u32],
         out: Out,
     ) -> Result<Vec<Vec<f32>>, EngineError> {
-        let mut all = Vec::with_capacity(tokens.len());
-        self.prompt(tokens, pos0, page_table, out, Some((&mut all, 0)))?;
+        let mut all = Vec::new();
+        let collect = self.collects_hiddens().then_some((&mut all, 0));
+        self.prompt(tokens, pos0, page_table, out, collect)?;
         Ok(all)
     }
 
@@ -909,11 +1088,11 @@ impl Executor for SplitExec {
     /// gets a copy in host memory: a drafter only reads a few rows of it.
     fn dflash_gpu_shared(&self) -> Option<(Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32)> {
         let (ctx, out, ty, k, m) = self.last().mtp_gpu_shared()?;
-        let (table, ety, ek, em) = self.parts[0].token_table();
+        let (first, table, ety, ek, em) = self.parts[0].token_table()?;
         let embd = if self.last().has_token_table() {
             Arc::clone(&out)
         } else {
-            match crate::dflash::copy_table(self.parts[0].context(), &table, &ctx, false) {
+            match crate::dflash::copy_table(&first, &table, &ctx, false) {
                 Ok(b) => b,
                 Err(e) => {
                     eprintln!("ocak: no drafter: its copy of the token table failed: {e}");
@@ -947,18 +1126,91 @@ impl Executor for SplitExec {
     }
 
     fn supports_recurrent_export(&self) -> bool {
-        true
+        self.last().supports_recurrent_export()
     }
 
     /// The parts' states one after the other, each behind its length.
     fn export_recurrent(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
-        let mut all = Vec::new();
-        for p in &mut self.parts {
-            let Some(state) = p.export_recurrent()? else { return Ok(None) };
-            all.extend_from_slice(&(state.len() as u64).to_le_bytes());
-            all.extend_from_slice(&state);
+        join_states(&mut self.parts, |p| p.export_recurrent())
+    }
+
+    fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        join_states(&mut self.parts, |p| p.export_linear_state())
+    }
+
+    fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+        let Some(states) = cut_states(data, self.parts.len()) else {
+            return Ok(false);
+        };
+        for (p, s) in self.parts.iter_mut().zip(states) {
+            if !p.import_linear_state(s)? {
+                return Ok(false);
+            }
         }
-        Ok(Some(all))
+        Ok(true)
+    }
+
+    fn kv_capacity(&self) -> Option<usize> {
+        self.parts.iter().filter_map(|p| p.kv_capacity()).min()
+    }
+
+    fn reserve_context(&mut self, tokens: usize, fresh: bool) -> Result<(), EngineError> {
+        self.parts.iter_mut().try_for_each(|p| p.reserve_context(tokens, fresh))
+    }
+
+    fn idle_shrink_target(&self) -> Option<(usize, u64)> {
+        self.parts.iter().filter_map(|p| p.idle_shrink_target()).max()
+    }
+
+    fn adapt_memory_pressure(&mut self) -> Result<(), EngineError> {
+        self.parts.iter_mut().try_for_each(|p| p.adapt_memory_pressure())
+    }
+
+    fn native_mtp(&self) -> bool {
+        self.last().native_mtp()
+    }
+
+    fn mtp_hidden(&self) -> &[f32] {
+        self.last().mtp_hidden()
+    }
+
+    fn mtp_draft(&mut self, h: Option<&[f32]>, token: u32, pos: usize) -> Result<u32, EngineError> {
+        self.last_mut().mtp_draft(h, token, pos)
+    }
+
+    fn mtp_warm(&mut self, hs: &[Vec<f32>], tokens: &[u32], pos0: usize) -> Result<usize, EngineError> {
+        self.last_mut().mtp_warm(hs, tokens, pos0)
+    }
+
+    /// On all cards or on none.
+    fn park_sequence(&mut self, id: usize, len: usize) -> Result<bool, EngineError> {
+        for i in 0..self.parts.len() {
+            let ok = self.parts[i].park_sequence(id, len);
+            if !matches!(ok, Ok(true)) {
+                self.drop_parked(id);
+                return ok;
+            }
+        }
+        Ok(true)
+    }
+
+    fn unpark_sequence(&mut self, id: usize) -> Result<bool, EngineError> {
+        for i in 0..self.parts.len() {
+            let ok = self.parts[i].unpark_sequence(id);
+            if !matches!(ok, Ok(true)) {
+                self.drop_parked(id);
+                return ok;
+            }
+        }
+        Ok(true)
+    }
+
+    fn drop_parked(&mut self, id: usize) {
+        self.parts.iter_mut().for_each(|p| p.drop_parked(id));
+    }
+
+    fn parked_bytes(&self) -> u64 {
+        self.parts.iter().map(|p| p.parked_bytes()).sum()
     }
 
     fn import_recurrent(&mut self, data: &[u8]) -> Result<bool, EngineError> {
@@ -1121,7 +1373,18 @@ fn join_taps(parts: &[Vec<f32>], taps: &[(usize, usize)], n_embd: usize) -> Vec<
     all
 }
 
-/// Cuts what `export_recurrent` made into its `n` states.
+/// What `f` gives for the parts, one after the other, each behind its length.
+fn join_states<P>(parts: &mut [P], f: impl Fn(&mut P) -> Result<Option<Vec<u8>>, EngineError>) -> Result<Option<Vec<u8>>, EngineError> {
+    let mut all = Vec::new();
+    for p in parts {
+        let Some(state) = f(p)? else { return Ok(None) };
+        all.extend_from_slice(&(state.len() as u64).to_le_bytes());
+        all.extend_from_slice(&state);
+    }
+    Ok(Some(all))
+}
+
+/// Cuts what `join_states` made into its `n` states.
 fn cut_states(mut data: &[u8], n: usize) -> Option<Vec<&[u8]>> {
     let mut v = Vec::with_capacity(n);
     for _ in 0..n {
@@ -1281,6 +1544,9 @@ mod tests {
         let g = Arc::new(GgufFile::open(&path).unwrap());
         let cfg = ModelConfig::from_gguf(&g).unwrap();
         assert_eq!(one_card_only(&cfg), None);
+        if is_qwen4(&cfg) {
+            return; // see `split_matches_qwen4_bitwise`
+        }
         let swa = crate::swa_pool::SwaPlan::for_model(&cfg, 4096, true);
         let (n, n_pages) = (cfg.n_layer, 256);
         let toks: Vec<u32> = (0..3000u32).map(|i| 1000 + (i * 7919) % 20000).collect();
@@ -1425,6 +1691,102 @@ mod tests {
             if host == 0 {
                 assert_eq!(bad, 0);
             }
+        }
+    }
+
+    /// The same for Qwen4: `OCAK_SPLIT_MODEL=qwen4.gguf OCAK_QWEN4_VRAM_EXPERTS_MB=2000 cargo test --release -p ocak-engine
+    /// split_matches_qwen4 -- --ignored --nocapture`. Resident, cached and CPU experts round differently, so the limit has
+    /// to keep the experts of all layers in host memory, for the parts too.
+    #[test]
+    #[ignore = "needs a Vulkan GPU and a Qwen4 GGUF"]
+    fn split_matches_qwen4_bitwise() {
+        let Ok(path) = std::env::var("OCAK_SPLIT_MODEL") else { return };
+        let g = Arc::new(GgufFile::open(&path).unwrap());
+        if !is_qwen4(&ModelConfig::from_gguf(&g).unwrap()) {
+            return;
+        }
+        let n = crate::qwen4_exec::main_layers(&g).unwrap();
+        let toks: Vec<u32> = (0..3000u32).map(|i| 1000 + (i * 7919) % 20000).collect();
+        let run = |e: &mut dyn Executor| {
+            let both = Out {
+                logits: true,
+                hidden: true,
+            };
+            let mut seen: Vec<Vec<f32>> = Vec::new();
+            e.reset_recurrent().unwrap();
+            e.forward_batch(&toks[..2100], 0, &[], both).unwrap();
+            seen.extend([e.logits().to_vec(), e.hidden().to_vec(), e.mtp_hidden().to_vec()]);
+            let state = e.export_linear_state().unwrap().unwrap();
+            for i in 2100..2103 {
+                e.forward(toks[i], i, &[], both).unwrap();
+                seen.extend([e.logits().to_vec(), e.mtp_hidden().to_vec()]);
+            }
+            assert!(e.import_linear_state(&state).unwrap());
+            seen.extend(e.forward_batch_collect_hiddens_tail(&toks[2100..2400], 2100, &[], 100).unwrap());
+            let n_drafts = e.reserve_verify_state(3);
+            assert!(n_drafts > 0);
+            for (i, greedy) in [(2400, true), (2410, false)] {
+                e.forward_batch(&toks[i..i + 5], i, &[], both).unwrap();
+                let t = &toks[i + 5..i + 6 + n_drafts];
+                if greedy {
+                    let (best, hs) = e.forward_verify_argmax(t, i + 5, &[]).unwrap().unwrap();
+                    seen.push(best.iter().map(|&b| b as f32).collect());
+                    seen.extend(hs);
+                } else {
+                    let (ls, hs) = e.forward_verify_logits(t, i + 5, &[]).unwrap().unwrap();
+                    seen.extend(ls.into_iter().chain(hs));
+                }
+                e.restore_recurrent_to(0).unwrap();
+                e.forward_batch(&toks[i + 6..i + 10], i + 6, &[], both).unwrap();
+                seen.push(e.logits().to_vec());
+            }
+            if e.native_mtp() {
+                let h = e.mtp_hidden().to_vec();
+                let first = e.mtp_draft(Some(&h), 1000, 2419).unwrap();
+                seen.push(vec![first as f32, e.mtp_draft(None, first, 2420).unwrap() as f32]);
+            }
+            // Another chat takes the caches, the first one comes back.
+            assert!(e.park_sequence(0, 2420).unwrap());
+            let lens = [90, 41, 17];
+            for (id, len) in lens.into_iter().enumerate() {
+                assert!(e.slot_state_alloc(id).unwrap());
+                e.reset_recurrent().unwrap();
+                e.forward_batch(&toks[id * 100..id * 100 + len], 0, &[], both).unwrap();
+                e.slot_state_save(id).unwrap();
+            }
+            for i in 0..5 {
+                let ids = if i < 3 { 0..3 } else { 1..3 };
+                let steps: Vec<SlotStep<'_>> = ids
+                    .map(|id| SlotStep {
+                        token: toks[500 + id * 10 + i],
+                        pos: lens[id] + i,
+                        page_table: &[],
+                        rec_slot: id,
+                        rope_delta: 0,
+                        swa_lease: 0,
+                    })
+                    .collect();
+                seen.extend(e.forward_multi_slot(&steps).unwrap().expect("several chats in one step"));
+            }
+            (0..lens.len()).for_each(|id| e.slot_state_free(id));
+            assert!(e.unpark_sequence(0).unwrap());
+            e.forward(toks[2420], 2420, &[], both).unwrap();
+            seen.push(e.logits().to_vec());
+            seen
+        };
+        let whole = run(&mut Qwen4VkExec::new(Arc::clone(&g), 8192).unwrap());
+        for cuts in [vec![n / 2], vec![n / 3, n * 2 / 3]] {
+            let ends = cuts.iter().copied().chain([n]);
+            let starts = [0].into_iter().chain(cuts.iter().copied());
+            let parts = starts
+                .zip(ends)
+                .map(|(a, b)| Qwen4VkExec::new_part(VkContext::new().unwrap(), Arc::clone(&g), 8192, Some(a..b)).unwrap())
+                .collect();
+            let split = run(&mut SplitExec::of(parts));
+            assert_eq!(split.len(), whole.len());
+            let bad: Vec<usize> = (0..whole.len()).filter(|&i| split[i] != whole[i]).collect();
+            eprintln!("{path}: cut at {cuts:?}: {} of {} rows differ: {bad:?}", bad.len(), whole.len());
+            assert!(bad.is_empty());
         }
     }
 }

@@ -3,6 +3,7 @@ use crate::config::{BothWays, LayerKind, ModelConfig, PrismHadamardConfig};
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::expert_cache::copy_experts_first;
 use crate::fit::{CpuSplit, Rates};
+use crate::split::{Part, Table};
 use ocak_gguf::{GgufFile, TensorInfo};
 use ocak_vk::{Buffer, Recorder, VkContext, WType};
 use std::collections::HashMap;
@@ -1333,10 +1334,8 @@ pub(crate) struct Verified {
 }
 
 /// One card's part of a model split over several (`split::SplitExec`).
-impl VkExec {
-    /// Verifies drafts: `tokens` are the current token and the drafts after it, 2..=`max_verify()` in all (else `None`).
-    /// `rows` as for `run_part`; what every card but the last returns is empty, its rows are in `hand_over`.
-    pub(crate) fn run_verify(
+impl Part for VkExec {
+    fn run_verify(
         &mut self,
         tokens: &[u32],
         rows: Option<&[f32]>,
@@ -1405,9 +1404,88 @@ impl VkExec {
         Ok(Some(Verified { best, logits, hiddens }))
     }
 
-    /// One token of each of several sequences: `Executor::forward_multi_slot` on this card's layers. `rows` as for
-    /// `run_part`, one row per sequence; every card but the last returns no logits, its rows are in `hand_over`.
-    pub(crate) fn run_slots(&mut self, slots: &[SlotStep<'_>], rows: Option<&[f32]>) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
+    fn check_image(&self, embds: &[&[f32]], deepstack: &[Vec<&[f32]>], rope: &[[i32; 3]]) -> Result<(), EngineError> {
+        let (ne, n_ds) = (self.cfg.n_embd, self.cfg.n_deepstack);
+        if (self.cfg.rope_sections.is_none() && !self.cfg.image_linear_positions())
+            || embds.len() != rope.len()
+            || embds.len() != deepstack.len()
+            || embds.iter().any(|e| e.len() != ne)
+            || deepstack.iter().any(|d| d.len() != n_ds || d.iter().any(|v| v.len() != ne))
+        {
+            return Err(EngineError::Unsupported("image batch does not fit this model".into()));
+        }
+        Ok(())
+    }
+
+    fn image_rows(&self, n: usize) -> Result<usize, EngineError> {
+        if !self.image_both_ways() {
+            return Ok(self.prefill_chunk.min(self.prefill_max).max(1));
+        }
+        if n > self.prefill_max {
+            return Err(EngineError::Context(format!(
+                "image of {n} tokens exceeds this model's image limit of {} tokens",
+                self.prefill_max
+            )));
+        }
+        Ok(self.prefill_max)
+    }
+
+    fn run_image(
+        &mut self,
+        img: &ImageRows<'_>,
+        part: Range<usize>,
+        rows: Option<&[f32]>,
+        pos0: usize,
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
+        if page_table.len() > self.max_pages {
+            return Err(EngineError::Context("page table exceeds GPU capacity".into()));
+        }
+        self.upload_pt(page_table)?;
+        let (ne, n_ds, n) = (self.cfg.n_embd, self.cfg.n_deepstack, part.len());
+        let last = part.end == img.embds.len();
+        let flat;
+        let x = match rows {
+            Some(r) => r,
+            None => {
+                flat = img.embds[part.clone()].concat();
+                &flat
+            }
+        };
+        self.ctx.upload(&self.x, 0, bytemuck::cast_slice(x)).map_err(be)?;
+        for k in 0..n_ds {
+            let layer: Vec<f32> = img.deepstack[part.clone()].iter().flat_map(|d| d[k].iter().copied()).collect();
+            let at = (k * self.prefill_max * ne * 4) as u64;
+            self.ctx.upload(&self.ds_batch_buf, at, bytemuck::cast_slice(&layer)).map_err(be)?;
+        }
+        let ids: Vec<i32> = img.rope[part.clone()].iter().flatten().copied().collect();
+        self.ctx.upload(&self.img_pos_buf, 0, bytemuck::cast_slice(&ids)).map_err(be)?;
+        self.image_batch = Some(n_ds);
+        if self.image_both_ways() {
+            self.image_vis_end = (pos0 + part.end) as u32;
+        }
+        let out = Out {
+            logits: last && out.logits,
+            hidden: last && out.hidden,
+        };
+        let r = self.forward_batch_chunk(&vec![0u32; n], pos0 + part.start, out, None);
+        self.image_batch = None;
+        self.image_vis_end = 0;
+        r
+    }
+
+    fn linear_images(&self) -> bool {
+        self.cfg.image_linear_positions()
+    }
+
+    fn takes_slots(&self, slots: &[SlotStep<'_>]) -> bool {
+        let has_state = |s: &SlotStep<'_>| matches!(self.slot_states.get(s.rec_slot), Some(Some(_)));
+        slots.len() <= self.prefill_max && (!self.cfg.is_hybrid || (self.slot_scratch.is_some() && slots.iter().all(has_state)))
+    }
+
+    fn run_slots(&mut self, slots: &[SlotStep<'_>], rows: Option<&[f32]>) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
         if slots.is_empty() || !self.takes_slots(slots) {
             return Ok(None);
         }
@@ -1755,120 +1833,20 @@ impl VkExec {
         Ok(Some(out))
     }
 
-    pub(crate) fn check_image(&self, embds: &[&[f32]], deepstack: &[Vec<&[f32]>], rope: &[[i32; 3]]) -> Result<(), EngineError> {
-        let (ne, n_ds) = (self.cfg.n_embd, self.cfg.n_deepstack);
-        if (self.cfg.rope_sections.is_none() && !self.cfg.image_linear_positions())
-            || embds.len() != rope.len()
-            || embds.len() != deepstack.len()
-            || embds.iter().any(|e| e.len() != ne)
-            || deepstack.iter().any(|d| d.len() != n_ds || d.iter().any(|v| v.len() != ne))
-        {
-            return Err(EngineError::Unsupported("image batch does not fit this model".into()));
-        }
-        Ok(())
-    }
-
-    /// Whether an image's rows have the positions of a text; other models take a lone row by `forward_image_embd`.
-    pub(crate) fn linear_images(&self) -> bool {
-        self.cfg.image_linear_positions()
-    }
-
-    /// Image rows look both ways: every one attends to keys written by the same pass.
-    fn image_both_ways(&self) -> bool {
-        self.cfg.image_bidirectional() && !self.media_audio
-    }
-
-    /// How many of an image's `n` rows `run_image` takes at once; a block that looks both ways must be one batch.
-    pub(crate) fn image_rows(&self, n: usize) -> Result<usize, EngineError> {
-        if !self.image_both_ways() {
-            return Ok(self.prefill_chunk.min(self.prefill_max).max(1));
-        }
-        if n > self.prefill_max {
-            return Err(EngineError::Context(format!(
-                "image of {n} tokens exceeds this model's image limit of {} tokens",
-                self.prefill_max
-            )));
-        }
-        Ok(self.prefill_max)
-    }
-
-    /// The rows `part` of an image, which starts at `pos0`, through this card's layers; `rows` as for `run_part`.
-    /// `out` is for the image's last row.
-    pub(crate) fn run_image(
-        &mut self,
-        img: &ImageRows<'_>,
-        part: Range<usize>,
-        rows: Option<&[f32]>,
-        pos0: usize,
-        page_table: &[u32],
-        out: Out,
-    ) -> Result<(), EngineError> {
-        let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
-        if page_table.len() > self.max_pages {
-            return Err(EngineError::Context("page table exceeds GPU capacity".into()));
-        }
-        self.upload_pt(page_table)?;
-        let (ne, n_ds, n) = (self.cfg.n_embd, self.cfg.n_deepstack, part.len());
-        let last = part.end == img.embds.len();
-        let flat;
-        let x = match rows {
-            Some(r) => r,
-            None => {
-                flat = img.embds[part.clone()].concat();
-                &flat
-            }
-        };
-        self.ctx.upload(&self.x, 0, bytemuck::cast_slice(x)).map_err(be)?;
-        for k in 0..n_ds {
-            let layer: Vec<f32> = img.deepstack[part.clone()].iter().flat_map(|d| d[k].iter().copied()).collect();
-            let at = (k * self.prefill_max * ne * 4) as u64;
-            self.ctx.upload(&self.ds_batch_buf, at, bytemuck::cast_slice(&layer)).map_err(be)?;
-        }
-        let ids: Vec<i32> = img.rope[part.clone()].iter().flatten().copied().collect();
-        self.ctx.upload(&self.img_pos_buf, 0, bytemuck::cast_slice(&ids)).map_err(be)?;
-        self.image_batch = Some(n_ds);
-        if self.image_both_ways() {
-            self.image_vis_end = (pos0 + part.end) as u32;
-        }
-        let out = Out {
-            logits: last && out.logits,
-            hidden: last && out.hidden,
-        };
-        let r = self.forward_batch_chunk(&vec![0u32; n], pos0 + part.start, out, None);
-        self.image_batch = None;
-        self.image_vis_end = 0;
-        r
-    }
-
-    /// Whether `run_slots` can take these sequences in one step: there is room for the rows, and a hybrid model has a
-    /// state for each of them.
-    pub(crate) fn takes_slots(&self, slots: &[SlotStep<'_>]) -> bool {
-        let has_state = |s: &SlotStep<'_>| matches!(self.slot_states.get(s.rec_slot), Some(Some(_)));
-        slots.len() <= self.prefill_max && (!self.cfg.is_hybrid || (self.slot_scratch.is_some() && slots.iter().all(has_state)))
-    }
-
-    /// Whether this card has the token table; the last one does when it is the output matrix too.
-    pub(crate) fn has_token_table(&self) -> bool {
+    fn has_token_table(&self) -> bool {
         self.span.start == 0 || self.output.is_none()
     }
 
-    pub(crate) fn has_layer(&self, layer: usize) -> bool {
+    fn has_layer(&self, layer: usize) -> bool {
         self.span.contains(&layer)
     }
 
-    /// The token table: buffer, type, columns, rows.
-    pub(crate) fn token_table(&self) -> (Arc<Buffer>, WType, u32, u32) {
-        (Arc::clone(&self.embd.buf), self.embd.ty, self.embd.k, self.embd.m)
+    fn token_table(&self) -> Option<Table> {
+        let e = &self.embd;
+        Some((Arc::clone(&self.ctx), Arc::clone(&e.buf), e.ty, e.k, e.m))
     }
 
-    pub(crate) fn context(&self) -> &Arc<VkContext> {
-        &self.ctx
-    }
-
-    /// Runs this card's layers for `tokens` at `pos`, one batch. The first card starts from the tokens, the others from
-    /// `rows`: what the card before left in `hand_over`. `out` and `collect` are for the last card.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_part(
+    fn run_part(
         &mut self,
         tokens: &[u32],
         rows: Option<&[f32]>,
@@ -1876,19 +1854,16 @@ impl VkExec {
         page_table: &[u32],
         out: Out,
         argmax: bool,
-        collect: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<Option<u32>, EngineError> {
-        if let ([tok], false, None) = (tokens, self.cfg.spec().batched_decode, &collect) {
+        if let ([tok], false) = (tokens, self.cfg.spec().batched_decode) {
             return self.forward_inner(rows.is_none().then_some(*tok), rows, pos, page_table, out, argmax);
         }
         self.start_part(tokens, rows, page_table)?;
-        self.forward_batch_chunk(tokens, pos, out, collect)?;
+        self.forward_batch_chunk(tokens, pos, out, None)?;
         Ok(if argmax { self.logits_argmax() } else { None })
     }
 
-    /// `run_part` for a prompt's batch on the last card; `collect` gets the last `tail` hidden rows and empty ones before.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_last(
+    fn run_last(
         &mut self,
         tokens: &[u32],
         rows: &[f32],
@@ -1898,14 +1873,17 @@ impl VkExec {
         collect: Option<&mut Vec<Vec<f32>>>,
         tail: usize,
     ) -> Result<(), EngineError> {
-        self.hidden_tail = (collect.is_some() && tail < tokens.len()).then_some(tail);
-        let r = self.run_part(tokens, Some(rows), pos, page_table, out, false, collect);
+        if collect.is_none() {
+            return self.run_part(tokens, Some(rows), pos, page_table, out, false).map(|_| ());
+        }
+        self.start_part(tokens, Some(rows), page_table)?;
+        self.hidden_tail = (tail < tokens.len()).then_some(tail);
+        let r = self.forward_batch_chunk(tokens, pos, out, collect);
         self.hidden_tail = None;
-        r.map(|_| ())
+        r
     }
 
-    /// `forward_batch_logits` for one batch, on the last card.
-    pub(crate) fn part_logits(
+    fn part_logits(
         &mut self,
         tokens: &[u32],
         rows: &[f32],
@@ -1916,6 +1894,33 @@ impl VkExec {
         self.start_part(tokens, Some(rows), page_table)?;
         self.ensure_batch_logits()?;
         self.batch_logits_chunk(tokens, pos, &mut Vec::new(), f)
+    }
+
+    fn hand_over(&mut self) -> &mut Vec<f32> {
+        &mut self.hand_over
+    }
+
+    fn batch_rows(&self, pos: usize) -> usize {
+        self.pacer.rows(self.prefill_chunk_tokens(), pos)
+    }
+
+    fn device_name(&self) -> String {
+        self.ctx.device_name().to_string()
+    }
+
+    fn has_kv(&self, layer: usize) -> bool {
+        self.kv_page_words[layer] > 0
+    }
+
+    fn can_verify(&mut self, n: usize) -> bool {
+        (2..=max_verify()).contains(&n)
+    }
+}
+
+impl VkExec {
+    /// Image rows look both ways: every one attends to keys written by the same pass.
+    fn image_both_ways(&self) -> bool {
+        self.cfg.image_bidirectional() && !self.media_audio
     }
 
     fn start_part(&mut self, tokens: &[u32], rows: Option<&[f32]>, page_table: &[u32]) -> Result<(), EngineError> {
@@ -1929,25 +1934,6 @@ impl VkExec {
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
         }
         Ok(())
-    }
-
-    /// The residual stream after this card's last layer, a row per token of the last batch.
-    pub(crate) fn hand_over(&mut self) -> &mut Vec<f32> {
-        &mut self.hand_over
-    }
-
-    /// Rows for the next prompt batch at `pos`.
-    pub(crate) fn batch_rows(&self, pos: usize) -> usize {
-        self.pacer.rows(self.prefill_chunk_tokens(), pos)
-    }
-
-    pub(crate) fn device_name(&self) -> String {
-        self.ctx.device_name().to_string()
-    }
-
-    /// Whether this card keeps the KV cache of KV layer `layer`.
-    pub(crate) fn has_kv(&self, layer: usize) -> bool {
-        self.kv_page_words[layer] > 0
     }
 
     fn logits_argmax(&self) -> Option<u32> {

@@ -151,8 +151,9 @@ a split.
 Several chats at once share every step, as on one GPU, and pictures and audio work too; their encoder runs on the first GPU
 of the list.
 
-These models stay on the first GPU of the list: Gemma 4 E2B / E4B, looped models, diffusion models, and all with an executor of their own (Qwen4, Nemotron-H, NemoChonk, ZAYA1, Xing, GLM-4.7-Flash,
-Inkling, GigaChat 4, Ling, Dory). `ocak assess` and the Web UI's advice count one GPU only.
+These models stay on the first GPU of the list: Gemma 4 E2B / E4B, looped models, diffusion models, and all with an
+executor of their own but Qwen4 (Nemotron-H, NemoChonk, ZAYA1, Xing, GLM-4.7-Flash, Inkling, GigaChat 4, Ling, Dory).
+For Qwen4, each GPU keeps as many experts of its own layers in VRAM as fit; `OCAK_QWEN4_VRAM_EXPERTS_MB` counts per GPU. `ocak assess` and the Web UI's advice count one GPU only.
 
 It has been checked with several parts on one GPU, where the results are bit-identical to the whole model, and it ran on a
 Windows laptop with an RTX 4060 and an AMD integrated GPU. There, on battery power, a 14B model was slower split (8 tok/s)

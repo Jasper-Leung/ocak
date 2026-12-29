@@ -6,8 +6,11 @@
 use crate::disk_expert_store::DiskExpertStore;
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::qwen4_exec::{Hc, Mat, Mixer, Qwen4Exec};
+use crate::split::Part;
+use crate::vk_exec::{ImageRows, Verified};
 use ocak_gguf::GgufFile;
 use ocak_vk::{Buffer, SharedBuffer, VkContext, WType};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// `(OCAK_EXPERT_K_ACTIVE, OCAK_EXPERT_K_ACTIVE_MIN_LAYER)`: from that layer on, only the first so many of a token's
@@ -786,9 +789,14 @@ pub struct Qwen4VkExec {
     /// Token capacity the capacity-sized scratch (`idx_score`, the identity page table) is allocated for: the largest
     /// capacity of the working set and every slot set.
     scratch_cap: usize,
+    /// The model's number of `layers[0]`, and whether its last layer is here: a part of a split model (`Part`).
+    first: usize,
+    is_last: bool,
+    /// The residuals after this part's last layer, for the next card.
+    handed: Vec<f32>,
 }
 
-/// One input position: its embedding (token or image), the token the PLE hash sees, and its RoPE triple.
+/// One input position: its embedding (token or image; on every card but the first the residuals of all streams), the token the PLE hash sees, and its RoPE triple.
 struct Inp {
     emb: Vec<f32>,
     hist_tok: u32,
@@ -1278,6 +1286,19 @@ impl PlanInputs {
     }
 }
 
+/// The file of the MTP head that goes with `g`, unless drafting is off.
+fn mtp_file(g: &Arc<GgufFile>) -> Option<Arc<GgufFile>> {
+    if std::env::var_os("OCAK_DISABLE_MTP").is_some() || std::env::var("OCAK_QWEN4_MTP").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    find_mtp_file(g).and_then(|p| GgufFile::open(p).ok()).map(Arc::new)
+}
+
+/// VRAM for the MTP head on the card with the last layer.
+pub(crate) fn mtp_vram(g: &Arc<GgufFile>) -> u64 {
+    mtp_file(g).map_or(0, |m| mtp_memory(&m, MTP_CAP0).0)
+}
+
 /// `(VRAM, host-visible bytes)` the MTP head needs: dense weights, KV and indexer caches, a 48-expert cache and the
 /// verify snapshots in VRAM; its routed experts in host memory.
 fn mtp_memory(m: &GgufFile, max_ctx: usize) -> (u64, u64) {
@@ -1299,7 +1320,19 @@ fn mtp_memory(m: &GgufFile, max_ctx: usize) -> (u64, u64) {
 impl Qwen4VkExec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
         let ctx = VkContext::new().map_err(be)?;
-        let cpu = Qwen4Exec::new(Arc::clone(&g), max_ctx)?;
+        Self::new_part(ctx, g, max_ctx, None)
+    }
+
+    /// The layers `span` of a model that is split over several cards (`split::SplitExec`), on `ctx`; `None`: all.
+    /// Everything here numbers them from 0.
+    pub(crate) fn new_part(ctx: Arc<VkContext>, g: Arc<GgufFile>, max_ctx: usize, span: Option<Range<usize>>) -> Result<Self, EngineError> {
+        let mut cpu = Qwen4Exec::new(Arc::clone(&g), max_ctx)?;
+        let n_all = cpu.weights().0.len();
+        let span = span.unwrap_or(0..n_all);
+        let is_last = span.end == n_all;
+        if !cpu.weights().0[span.clone()].iter().any(|l| l.ple.is_some()) {
+            cpu.set_ple_elsewhere();
+        }
         let (n, hc, n_head, n_kv, hd, _n_rot) = cpu.dims();
         let (kh, vh, sd, k_conv) = cpu.ssm_dims();
         let (idx_heads, idx_dim, idx_top_k, idx_kpool) = cpu.idx_params();
@@ -1315,7 +1348,8 @@ impl Qwen4VkExec {
                 "qwen4exp sparse attention supports head_dim 256 with 8 query heads per KV head (got head_dim {hd}, {n_head} heads, {n_kv} KV heads)"
             )));
         }
-        let (layers_w, output_w, head_w) = cpu.weights();
+        let (all_layers, output_w, head_w) = cpu.weights();
+        let layers_w = &all_layers[span.clone()];
         let page_words = ocak_vk::kv_page_words(n_kv, hd);
         let mut layers = Vec::with_capacity(layers_w.len());
         let mut ple_layer = None;
@@ -1326,22 +1360,21 @@ impl Qwen4VkExec {
         // included, so a lend never has to resize them.
         let pb_lend = qwen4_pb_lend(pb);
         let pb_pad = pb.max(pb_lend);
-        let plan = crate::qwen4_exec::Qwen4Mem::from_gguf(&g, pb);
+        let plan = crate::qwen4_exec::Qwen4Mem::of_layers(&g, pb, span.clone());
         let tel = crate::gpu_mem::amd_telemetry(&ctx);
         let direct_host = direct_host_experts(&ctx, tel.as_ref());
+        // The encoder of pictures runs on the first card.
+        let vision = if span.start == 0 {
+            crate::qwen4_exec::Qwen4Mem::vision_reserve(&g)
+        } else {
+            0
+        };
         let env_mb = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v << 20);
         // MTP head: a sibling `mtp-<model>.gguf` (or OCAK_MTP_FROM). Its experts take host-visible memory and its dense
         // weights, KV, expert cache and the verify snapshots VRAM, so both budgets shrink by that much.
         // On by default with one draft per step (OCAK_QWEN4_MTP=0 turns it off): every extra verified token needs its own
         // routed experts, so more drafts cost more than they win (see docs/DESIGN-qwen4exp.md).
-        let mtp_file = if std::env::var_os("OCAK_DISABLE_MTP").is_some() || std::env::var("OCAK_QWEN4_MTP").is_ok_and(|v| v == "0") {
-            None
-        } else {
-            find_mtp_file(&g)
-                .and_then(|p| GgufFile::open(p).ok())
-                .map(Arc::new)
-                .filter(|m| cpu.load_mtp(m).is_some())
-        };
+        let mtp_file = mtp_file(&g).filter(|m| is_last && cpu.load_mtp(m).is_some());
         // Growth: the KV and indexer caches start at `cap` tokens (not `max_ctx`) and are reallocated when a request reaches
         // further (`grow`); see docs/DESIGN-kv-grow.md. OCAK_QWEN4_GROW=0 allocates `max_ctx` up front as before,
         // OCAK_QWEN4_CAP0 sets the first capacity (tests use a small one to force tier crossings).
@@ -1373,7 +1406,7 @@ impl Qwen4VkExec {
                 (_, Some(t)) if t.is_apu() => Box::new(|_| 0),
                 (Some(p), Some(t)) => {
                     let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes);
-                    let fixed = (512 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + mtp_vram;
+                    let fixed = (512 << 20) + vision + p.min_resident() + mtp_vram;
                     let page = p.page_bytes;
                     Box::new(move |c| free.saturating_sub(fixed + (c as u64 / 16 + 1) * page))
                 }
@@ -1387,7 +1420,7 @@ impl Qwen4VkExec {
                         Some(f) => (f, 512u64 << 20),
                         None => (vk_vram.saturating_sub(768 << 20), 256 << 20),
                     };
-                    let fixed = margin + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + mtp_vram;
+                    let fixed = margin + vision + p.min_resident() + mtp_vram;
                     let page = p.page_bytes;
                     Box::new(move |c| free.saturating_sub(fixed + (c as u64 / 16 + 1) * page))
                 }
@@ -1436,9 +1469,8 @@ impl Qwen4VkExec {
                     0
                 };
                 let ctx = (cap as u64 / 16 + 1) * (p.page_bytes + raw_extra);
-                t.effective_free_bytes().saturating_sub(
-                    (512 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + ctx + mtp_vram + mtp_gtt,
-                )
+                t.effective_free_bytes()
+                    .saturating_sub((512 << 20) + vision + p.min_resident() + ctx + mtp_vram + mtp_gtt)
             }
             (Some(p), Some(t)) if t.gtt_total_bytes > 0 => {
                 let raw_gtt = if crate::qwen4_exec::qwen4_raw_in_gtt() {
@@ -1683,8 +1715,18 @@ impl Qwen4VkExec {
             cached_plan.unwrap_or(0)
         );
         let head = upload_hc(&ctx, &g, head_w)?;
-        let output = upload_mat(&ctx, &g, output_w)?;
-        let n_vocab = output.m as usize;
+        let n_vocab = output_w.info.ne[1] as usize;
+        let output = if is_last {
+            upload_mat(&ctx, &g, output_w)?
+        } else {
+            GMat {
+                buf: zeros(&ctx, 4)?,
+                ty: WType::F32,
+                k: 0,
+                m: 0,
+                row_bytes: 0,
+            }
+        };
         let pt: Vec<u32> = (0..n_pages as u32).collect();
         let pt_buf = ctx.create_device_buffer((n_pages * 4).max(16) as u64).map_err(be)?;
         ctx.upload(&pt_buf, 0, bytemuck::cast_slice(&pt)).map_err(be)?;
@@ -1817,6 +1859,9 @@ impl Qwen4VkExec {
             row_logits_buf: None,
             row_logits: Vec::new(),
             scratch_cap: cap,
+            first: span.start,
+            is_last,
+            handed: Vec::new(),
         };
         if let Some(m) = &mtp_file {
             match ex.attach_mtp(m) {
@@ -1978,9 +2023,14 @@ impl Qwen4VkExec {
         Ok(())
     }
 
+    /// The memory this card's layers take, with prefill chunks of `p` tokens.
+    fn mem_plan(&self, p: usize) -> Option<crate::qwen4_exec::Qwen4Mem> {
+        crate::qwen4_exec::Qwen4Mem::of_layers(&self.gguf, p, self.first..self.first + self.layers.len())
+    }
+
     /// Activation scratch of prefill chunks of `p` tokens, as the load-time plan counts it.
     fn scratch_bytes(&self, p: usize) -> u64 {
-        crate::qwen4_exec::Qwen4Mem::from_gguf(&self.gguf, p).map_or(0, |m| m.scratch)
+        self.mem_plan(p).map_or(0, |m| m.scratch)
     }
 
     /// A prompt of `n` tokens that needs fewer chunks at `pb_lend` borrows the bigger chunk's scratch from the expert
@@ -2258,7 +2308,7 @@ impl Qwen4VkExec {
         };
         let disk_mode = self.disk_store.is_some();
         let mut live_cap_budget: Option<u64> = None;
-        if let (Some(p), Some(free_now)) = (crate::qwen4_exec::Qwen4Mem::from_gguf(&self.gguf, self.pb), free_now) {
+        if let (Some(p), Some(free_now)) = (self.mem_plan(self.pb), free_now) {
             let delta_pages = (new_cap.div_ceil(16) - old_cap.div_ceil(16)) as u64;
             let delta = delta_pages * p.page_bytes + (new_cap - old_cap) as u64 * 12;
             let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
@@ -2688,7 +2738,7 @@ impl Qwen4VkExec {
         let ctx = Arc::clone(&self.ctx);
         let g = Arc::clone(&self.gguf);
         let n_exp_total = self.cpu.n_expert_used().0;
-        let (lw, _, _) = self.cpu.weights();
+        let lw = &self.cpu.weights().0[self.first..];
         let before = self.gs.place.clone();
         // Release first, then allocate: what a layer gives up pays for what another takes. A layer whose build fails
         // stays on the CPU, which is always valid.
@@ -3242,18 +3292,15 @@ impl Qwen4VkExec {
 
     /// Runs a verify chunk (2..=4 tokens); false when verification is unavailable.
     fn verify(&mut self, tokens: &[u32], pos0: usize, logits: bool) -> Result<bool, EngineError> {
-        if !(2..=self.ver_cap + 1).contains(&tokens.len()) || self.ensure_ver(self.ver_cap).is_err() {
+        self.verify_from(tokens, None, pos0, logits)
+    }
+
+    /// `rows` as for `run_from`.
+    fn verify_from(&mut self, tokens: &[u32], rows: Option<&[f32]>, pos0: usize, logits: bool) -> Result<bool, EngineError> {
+        if !self.can_verify(tokens.len()) {
             return Ok(false);
         }
-        let inputs: Vec<Inp> = tokens
-            .iter()
-            .enumerate()
-            .map(|(i, &t)| Inp {
-                emb: self.cpu.embed_row(t),
-                hist_tok: t,
-                rope: [(pos0 as i64 + i as i64 + self.delta) as i32; 3],
-            })
-            .collect();
+        let inputs = self.text_inputs(tokens, rows, pos0)?;
         self.vbt = tokens.len();
         self.vlogits_out = logits;
         let r = self.run_inputs(&inputs, pos0, true);
@@ -4037,7 +4084,7 @@ impl Qwen4VkExec {
                 cache_bias = mb;
             }
         }
-        let k_active = if k_max > 0 && k_max < n_used && il >= k_from && !grouped && e.cache.is_some() {
+        let k_active = if k_max > 0 && k_max < n_used && self.first + il >= k_from && !grouped && e.cache.is_some() {
             k_max
         } else {
             0
@@ -4292,7 +4339,7 @@ impl Qwen4VkExec {
 
         let (cache_bias, miss_skip) = cache_routing();
         let (k_max, k_from) = active_experts();
-        let k_active = if k_max < n_used && il >= k_from && !stream_prefill {
+        let k_active = if k_max < n_used && self.first + il >= k_from && !stream_prefill {
             k_max
         } else {
             0
@@ -4557,16 +4604,37 @@ impl Qwen4VkExec {
     /// Runs `tokens` (at most `PB`) starting at position `pos0` through all layers; the logits and the final hidden
     /// state of the last token are produced when `want_logits`.
     fn run(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
-        let inputs: Vec<Inp> = tokens
-            .iter()
-            .enumerate()
-            .map(|(i, &t)| Inp {
-                emb: self.cpu.embed_row(t),
+        self.run_from(tokens, None, pos0, want_logits)
+    }
+
+    /// `rows`: what the card before made of the tokens (`Part::run_part`).
+    fn run_from(&mut self, tokens: &[u32], rows: Option<&[f32]>, pos0: usize, want_logits: bool) -> Result<(), EngineError> {
+        let inputs = self.text_inputs(tokens, rows, pos0)?;
+        self.run_inputs(&inputs, pos0, want_logits)
+    }
+
+    fn text_inputs(&self, tokens: &[u32], rows: Option<&[f32]>, pos0: usize) -> Result<Vec<Inp>, EngineError> {
+        let mut inputs = Vec::with_capacity(tokens.len());
+        for (i, &t) in tokens.iter().enumerate() {
+            inputs.push(Inp {
+                emb: match rows {
+                    Some(r) => self.handed_row(r, i)?,
+                    None => self.cpu.embed_row(t),
+                },
                 hist_tok: t,
                 rope: [(pos0 as i64 + i as i64 + self.delta) as i32; 3],
-            })
-            .collect();
-        self.run_inputs(&inputs, pos0, want_logits)
+            });
+        }
+        Ok(inputs)
+    }
+
+    /// Row `i` of what the card before handed over: the residuals of all streams.
+    fn handed_row(&self, rows: &[f32], i: usize) -> Result<Vec<f32>, EngineError> {
+        let (n, streams, _, _, _, _) = self.cpu.dims();
+        let hw = n * streams;
+        let row = rows.get(i * hw..(i + 1) * hw);
+        row.map(<[f32]>::to_vec)
+            .ok_or_else(|| EngineError::Backend("a row from the card before is missing".into()))
     }
 
     /// Runs up to `PB` inputs (token embeddings or image embeddings) starting at cache position `pos0` through all
@@ -4609,6 +4677,10 @@ impl Qwen4VkExec {
                 let e = self.cpu.begin_input(inp.hist_tok, row.pos, inp.rope);
                 self.cpu.swap_state(&mut set.cpu);
                 ple_embs.push(e?);
+            }
+            if self.first > 0 && inp.emb.len() == n * streams {
+                res.extend_from_slice(&inp.emb);
+                continue;
             }
             if inp.emb.len() != n {
                 return Err(EngineError::Unsupported("input embedding width does not match the model".into()));
@@ -4660,6 +4732,8 @@ impl Qwen4VkExec {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(usize::MAX);
         let n_layers = self.layers.len().min(lim);
+        // Nothing reads what comes after the last mixer.
+        let no_reader = self.is_last && !want_logits && self.collect_from.is_none();
         let n_exp = self.cpu.n_expert_used().0;
         let mut ffn_in = vec![0f32; tokens.len() * n];
         let mut router = vec![0f32; tokens.len() * n_exp];
@@ -4700,11 +4774,7 @@ impl Qwen4VkExec {
                 if !small && !multi && ctx.has_copy_queue() && rec.can_split() && self.layers.iter().all(|l| l.exp.is_some()) =>
             {
                 // A chunk that stops after the last mixer never runs that layer's experts: no copy for it.
-                let ffn_layers = if !want_logits && self.collect_from.is_none() {
-                    n_layers - 1
-                } else {
-                    n_layers
-                };
+                let ffn_layers = if no_reader { n_layers - 1 } else { n_layers };
                 (0..ffn_layers)
                     .filter(|&il| self.layers[il].exp.as_ref().is_some_and(|e| self.copies_experts(e, bt)))
                     .collect()
@@ -4760,7 +4830,7 @@ impl Qwen4VkExec {
         let mut disk_prefetcher = if !multi && bt >= 64 && self.stage.is_some() {
             let disk_layers: Vec<usize> = (0..n_layers)
                 .filter(|&il| {
-                    if il + 1 == n_layers && !want_logits && self.collect_from.is_none() {
+                    if il + 1 == n_layers && no_reader {
                         return false;
                     }
                     self.layers[il].exp.as_ref().is_some_and(|e| {
@@ -4824,7 +4894,7 @@ impl Qwen4VkExec {
             }
             rec.hc_combine_batch(&self.b.res, &self.b.block, &self.b.inj_a, nn, st, bt);
             rec.barrier();
-            if il + 1 == n_layers && !want_logits && self.collect_from.is_none() {
+            if il + 1 == n_layers && no_reader {
                 break; // nothing after the last mixer feeds the state
             }
             self.rec_hc_mix(&mut rec, &l.hc_ffn, &self.b.inj_f, bt);
@@ -4887,7 +4957,7 @@ impl Qwen4VkExec {
                         (&self.b.router, 0, bytemuck::cast_slice_mut(&mut router)),
                     ])
                     .map_err(be)?;
-                    let moe = self.cpu.ffn_routed_batch(il, &ffn_in, &router, tokens.len());
+                    let moe = self.cpu.ffn_routed_batch(self.first + il, &ffn_in, &router, tokens.len());
                     ctx.upload(&self.b.moe_up, 0, bytemuck::cast_slice(&moe)).map_err(be)?;
                     rec = ctx.try_begin().map_err(be)?;
                     rec.set_defer_barriers(defer_barriers());
@@ -4900,6 +4970,15 @@ impl Qwen4VkExec {
             rec.barrier();
         }
         let hw = (st * nn) as usize; // floats of one 4-stream residual row
+        if !self.is_last {
+            // The next card goes on from the residuals.
+            self.handed.resize(bt as usize * hw, 0.0);
+            rec.finish_and_read(&mut [(&self.b.res, 0, bytemuck::cast_slice_mut(&mut self.handed))])
+                .map_err(be)?;
+            // `restore_recurrent_to` needs the number of verified tokens.
+            self.vout = (Vec::new(), vec![0; if self.vbt >= 2 { bt as usize } else { 0 }], Vec::new());
+            return Ok(());
+        }
         if multi {
             // Multi-slot step: head and logits for every row.
             let nv = self.n_vocab;
@@ -5224,52 +5303,7 @@ impl Executor for Qwen4VkExec {
     }
 
     fn forward_multi_slot(&mut self, steps: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
-        if steps.is_empty() || steps.iter().any(|s| !matches!(self.slots.get(s.rec_slot), Some(Some(_)))) {
-            return Ok(None);
-        }
-        for s in steps {
-            self.ensure_slot_cap(s.rec_slot, s.pos + 8)?;
-        }
-        self.ensure_row_scratch()?;
-        let nv = self.n_vocab;
-        let mut out = Vec::with_capacity(steps.len());
-        // The VRAM expert caches of host-resident layers serve up to `MAX_IDS_LIMIT` routed ids per step, limited by
-        // the smallest cache's slot count: a group wider than that would read those layers' experts over PCIe
-        // (8 rows uncached: ~170 ms per step instead of ~2 x 22 ms). Without any cache, keep the 32-id grouping.
-        let n_used = self.cpu.n_expert_used().1.max(1);
-        let cache_slots = self
-            .layers
-            .iter()
-            .filter_map(|l| l.exp.as_ref()?.cache.as_ref())
-            .map(|c| c.slots as usize)
-            .min()
-            .unwrap_or(crate::expert_cache::MAX_IDS);
-        let max_ids = crate::expert_cache::MAX_IDS_LIMIT.min(cache_slots);
-        let group_rows = (max_ids / n_used).clamp(1, MAX_ROWS.min(self.pb));
-        for group in steps.chunks(group_rows) {
-            self.rows = group
-                .iter()
-                .map(|s| RowSeq {
-                    slot: s.rec_slot,
-                    pos: s.pos,
-                    rope: (s.pos as i64 + s.rope_delta) as i32,
-                })
-                .collect();
-            let inputs: Vec<Inp> = group
-                .iter()
-                .zip(&self.rows)
-                .map(|(s, r)| Inp {
-                    emb: self.cpu.embed_row(s.token),
-                    hist_tok: s.token,
-                    rope: [r.rope; 3],
-                })
-                .collect();
-            let r = self.run_inputs(&inputs, 0, true);
-            self.rows.clear();
-            r?;
-            out.extend(self.row_logits.chunks_exact(nv).take(group.len()).map(<[f32]>::to_vec));
-        }
-        Ok(Some(out))
+        self.run_slots(steps, None)
     }
 
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
@@ -5522,27 +5556,18 @@ impl Executor for Qwen4VkExec {
     fn forward_image_batch(
         &mut self,
         embds: &[&[f32]],
-        _deepstack: &[Vec<&[f32]>],
+        deepstack: &[Vec<&[f32]>],
         pos0: usize,
         rope: &[[i32; 3]],
-        _page_table: &[u32],
+        page_table: &[u32],
         out: Out,
     ) -> Result<(), EngineError> {
-        if embds.len() != rope.len() || embds.is_empty() {
-            return Err(EngineError::Unsupported("image batch does not fit this model".into()));
-        }
-        let hist = self.cpu.image_token();
+        let img = ImageRows { embds, deepstack, rope };
+        self.check_image(embds, deepstack, rope)?;
         let mut at = 0;
         while at < embds.len() {
             let end = (at + self.pb).min(embds.len());
-            let inputs: Vec<Inp> = (at..end)
-                .map(|i| Inp {
-                    emb: embds[i].to_vec(),
-                    hist_tok: hist,
-                    rope: rope[i],
-                })
-                .collect();
-            self.run_inputs(&inputs, pos0 + at, end == embds.len() && out.logits)?;
+            self.run_image(&img, at..end, None, pos0, page_table, out)?;
             at = end;
         }
         Ok(())
@@ -5636,6 +5661,219 @@ impl Executor for Qwen4VkExec {
 
     fn hidden(&self) -> &[f32] {
         &self.hidden
+    }
+}
+
+/// One card's part of a model split over several (`split::SplitExec`).
+impl Part for Qwen4VkExec {
+    fn run_verify(
+        &mut self,
+        tokens: &[u32],
+        rows: Option<&[f32]>,
+        pos0: usize,
+        _page_table: &[u32],
+        greedy: bool,
+    ) -> Result<Option<Verified>, EngineError> {
+        if !self.verify_from(tokens, rows, pos0, !greedy)? {
+            return Ok(None);
+        }
+        if !self.is_last {
+            return Ok(Some(Verified::default()));
+        }
+        let (logits, hiddens) = self.verify_rows();
+        Ok(Some(Verified {
+            best: self.vout.1.clone(),
+            logits,
+            hiddens,
+        }))
+    }
+
+    fn can_verify(&mut self, n: usize) -> bool {
+        (2..=self.ver_cap + 1).contains(&n) && self.ensure_ver(self.ver_cap).is_ok()
+    }
+
+    fn check_image(&self, embds: &[&[f32]], _deepstack: &[Vec<&[f32]>], rope: &[[i32; 3]]) -> Result<(), EngineError> {
+        if embds.len() != rope.len() || embds.is_empty() {
+            return Err(EngineError::Unsupported("image batch does not fit this model".into()));
+        }
+        Ok(())
+    }
+
+    fn image_rows(&self, _n: usize) -> Result<usize, EngineError> {
+        Ok(self.pb)
+    }
+
+    fn linear_images(&self) -> bool {
+        true // a batch of one row is fine
+    }
+
+    fn run_image(
+        &mut self,
+        img: &ImageRows<'_>,
+        part: Range<usize>,
+        rows: Option<&[f32]>,
+        pos0: usize,
+        _page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        let hist_tok = self.cpu.image_token();
+        let mut inputs = Vec::with_capacity(part.len());
+        for (i, k) in part.clone().enumerate() {
+            inputs.push(Inp {
+                emb: match rows {
+                    Some(r) => self.handed_row(r, i)?,
+                    None => img.embds[k].to_vec(),
+                },
+                hist_tok,
+                rope: img.rope[k],
+            });
+        }
+        self.run_inputs(&inputs, pos0 + part.start, part.end == img.embds.len() && out.logits)
+    }
+
+    fn takes_slots(&self, slots: &[SlotStep<'_>]) -> bool {
+        slots.iter().all(|s| matches!(self.slots.get(s.rec_slot), Some(Some(_))))
+    }
+
+    fn run_slots(&mut self, steps: &[SlotStep<'_>], rows: Option<&[f32]>) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
+        if steps.is_empty() || !self.takes_slots(steps) {
+            return Ok(None);
+        }
+        for s in steps {
+            self.ensure_slot_cap(s.rec_slot, s.pos + 8)?;
+        }
+        self.ensure_row_scratch()?;
+        let nv = self.n_vocab;
+        let mut out = Vec::with_capacity(steps.len());
+        // The VRAM expert caches of host-resident layers serve up to `MAX_IDS_LIMIT` routed ids per step, limited by
+        // the smallest cache's slot count: a group wider than that would read those layers' experts over PCIe
+        // (8 rows uncached: ~170 ms per step instead of ~2 x 22 ms). Without any cache, keep the 32-id grouping.
+        let n_used = self.cpu.n_expert_used().1.max(1);
+        let cache_slots = self
+            .layers
+            .iter()
+            .filter_map(|l| l.exp.as_ref()?.cache.as_ref())
+            .map(|c| c.slots as usize)
+            .min()
+            .unwrap_or(crate::expert_cache::MAX_IDS);
+        let max_ids = crate::expert_cache::MAX_IDS_LIMIT.min(cache_slots);
+        let group_rows = (max_ids / n_used).clamp(1, MAX_ROWS.min(self.pb));
+        let mut handed = Vec::new();
+        for (g, group) in steps.chunks(group_rows).enumerate() {
+            self.rows = group
+                .iter()
+                .map(|s| RowSeq {
+                    slot: s.rec_slot,
+                    pos: s.pos,
+                    rope: (s.pos as i64 + s.rope_delta) as i32,
+                })
+                .collect();
+            let mut inputs = Vec::with_capacity(group.len());
+            for (i, (s, r)) in group.iter().zip(&self.rows).enumerate() {
+                inputs.push(Inp {
+                    emb: match rows {
+                        Some(rows) => self.handed_row(rows, g * group_rows + i)?,
+                        None => self.cpu.embed_row(s.token),
+                    },
+                    hist_tok: s.token,
+                    rope: [r.rope; 3],
+                });
+            }
+            let r = self.run_inputs(&inputs, 0, true);
+            self.rows.clear();
+            r?;
+            if !self.is_last {
+                handed.extend_from_slice(&self.handed);
+                continue;
+            }
+            out.extend(self.row_logits.chunks_exact(nv).take(group.len()).map(<[f32]>::to_vec));
+        }
+        if !self.is_last {
+            self.handed = handed;
+        }
+        Ok(Some(out))
+    }
+
+    fn run_part(
+        &mut self,
+        tokens: &[u32],
+        rows: Option<&[f32]>,
+        pos: usize,
+        _page_table: &[u32],
+        out: Out,
+        _argmax: bool,
+    ) -> Result<Option<u32>, EngineError> {
+        self.want_h = out.hidden && out.logits;
+        let r = self.run_from(tokens, rows, pos, out.logits);
+        self.want_h = false;
+        r.map(|()| None)
+    }
+
+    fn has_argmax(&self) -> bool {
+        false
+    }
+
+    fn run_last(
+        &mut self,
+        tokens: &[u32],
+        rows: &[f32],
+        pos: usize,
+        page_table: &[u32],
+        out: Out,
+        collect: Option<&mut Vec<Vec<f32>>>,
+        tail: usize,
+    ) -> Result<(), EngineError> {
+        let from = tokens.len() - tail.min(tokens.len());
+        self.collect_from = collect.is_some().then_some(from);
+        let r = self.run_part(tokens, Some(rows), pos, page_table, out, false);
+        self.collect_from = None;
+        r?;
+        if let Some(all) = collect {
+            let (n, streams, _, _, _, _) = self.cpu.dims();
+            all.resize_with(all.len() + from, Vec::new);
+            all.extend(self.collected.chunks(n * streams).map(<[f32]>::to_vec));
+        }
+        Ok(())
+    }
+
+    fn part_logits(
+        &mut self,
+        tokens: &[u32],
+        rows: &[f32],
+        pos: usize,
+        _page_table: &[u32],
+        f: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<(), EngineError> {
+        for (i, &t) in tokens.iter().enumerate() {
+            let row = self.handed_row(rows, i)?;
+            self.run_from(&[t], Some(&row), pos + i, true)?;
+            f(pos + i, self.logits());
+        }
+        Ok(())
+    }
+
+    fn hand_over(&mut self) -> &mut Vec<f32> {
+        &mut self.handed
+    }
+
+    fn batch_rows(&self, _pos: usize) -> usize {
+        self.pb
+    }
+
+    fn device_name(&self) -> String {
+        self.ctx.device_name().to_string()
+    }
+
+    fn begin_prompt(&mut self, tokens: usize) -> Result<(), EngineError> {
+        self.lend_for(tokens).map(|_| ())
+    }
+
+    fn prompt_failed(&mut self) {
+        if self.lent > 0 {
+            if let Err(e) = self.unlend(false) {
+                eprintln!("ocak: qwen4exp: {e}");
+            }
+        }
     }
 }
 

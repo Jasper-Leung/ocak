@@ -191,6 +191,8 @@ pub struct Qwen4Exec {
     kpool: usize,
     rope_delta: i64,
     rope_sections: [usize; 4],
+    /// The layer that takes the PLE embeddings is on another card: `begin_input*` do not look them up.
+    ple_elsewhere: bool,
 }
 
 impl Qwen4Exec {
@@ -440,6 +442,7 @@ impl Qwen4Exec {
             kpool,
             rope_delta: 0,
             rope_sections,
+            ple_elsewhere: false,
         })
     }
 
@@ -1312,23 +1315,34 @@ pub(crate) fn main_layers(g: &GgufFile) -> Option<usize> {
 
 impl Qwen4Mem {
     pub fn from_gguf(g: &GgufFile, prefill_batch: usize) -> Option<Self> {
+        Self::of_layers(g, prefill_batch, 0..main_layers(g)?)
+    }
+
+    /// The same for the layers `span` alone, with what follows the last layer if that is one of them.
+    pub fn of_layers(g: &GgufFile, prefill_batch: usize, span: std::ops::Range<usize>) -> Option<Self> {
         let n_layer = main_layers(g)?;
         let interval = g.arch_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
-        let n_full = (0..n_layer).filter(|i| (i + 1).is_multiple_of(interval)).count() as u64;
+        let n_full = span.clone().filter(|i| (i + 1).is_multiple_of(interval)).count() as u64;
         let (mut dense, mut experts, mut expert_layer) = (0u64, 0u64, 0u64);
         let mtp_pfx = if has_embedded_mtp(g) {
             format!("blk.{n_layer}.")
         } else {
             String::from("\0")
         };
+        let first = format!("blk.{}.", span.start);
+        let elsewhere = |name: &str| match name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
+            Some((i, _)) => i.parse().is_ok_and(|i: usize| i < n_layer && !span.contains(&i)),
+            None => span.end < n_layer,
+        };
         for t in &g.tensors {
             match t.name.as_str() {
+                n if elsewhere(n) => {}
                 "token_embd.weight" | "per_layer_token_embd.weight" => {}
                 // The MTP block a combined file carries after the main layers is sized by `mtp_memory`, not here.
                 n if n.starts_with(&mtp_pfx) => {}
                 n if n.ends_with("_exps.weight") => {
                     experts += t.n_bytes;
-                    if n.starts_with("blk.0.") {
+                    if n.starts_with(&first) {
                         expert_layer += t.n_bytes;
                     }
                 }
@@ -1471,7 +1485,7 @@ impl Qwen4Exec {
         self.st.toks.push(token);
         self.st.rope_pos.truncate(pos);
         self.st.rope_pos.push(rope);
-        Ok(if self.ple_hash.is_some() {
+        Ok(if self.ple_hash.is_some() && !self.ple_elsewhere {
             Some(self.ple_embedding(&self.st.toks))
         } else {
             None
@@ -1500,7 +1514,9 @@ impl Qwen4Exec {
             self.st.toks.push(tok);
             self.st.rope_pos.push(rope);
         }
-        let Some(h) = self.ple_hash.as_ref() else { return Ok(None) };
+        let Some(h) = self.ple_hash.as_ref().filter(|_| !self.ple_elsewhere) else {
+            return Ok(None);
+        };
         let table = self.ple_table.as_ref().expect("PLE table without hash config");
         let dim = table.k();
         let rb = table.info.ty.row_bytes(dim).unwrap_or(0);
@@ -1556,6 +1572,10 @@ impl Qwen4Exec {
         for c in hist.chunks_exact(row) {
             self.st.ple_hist.push_back(c.to_vec());
         }
+    }
+
+    pub(crate) fn set_ple_elsewhere(&mut self) {
+        self.ple_elsewhere = true;
     }
 
     pub(crate) fn image_token(&self) -> u32 {

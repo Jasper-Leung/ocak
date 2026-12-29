@@ -1,6 +1,6 @@
 # Design: one model on several GPUs
 
-Status: accepted 2026-12-29. Steps 0 to 4 are done (1 is untested on two real cards; 2 ran on an RTX 4060 with an AMD integrated GPU under Windows), the rest is not implemented.
+Status: accepted 2026-12-29. All steps are done (1 and 3 to 5 are untested on two real cards; 2 ran on an RTX 4060 with an AMD integrated GPU under Windows).
 
 ## Goal
 
@@ -157,6 +157,12 @@ Step 4 is done: each card has a thread, the rows of a batch go from one to the n
 card sees the same batches in the same order, so the results are the same bits. With the card used twice both parts were
 at work over 96 % of the time (16K tokens, Gemma 3 4B); what two real cards gain has to be measured. Models with a recurrent
 state read prompts in pieces of 2048 tokens to keep snapshots, so with batches of 1024 at most a quarter is saved there.
+
+Step 5 is done: `Qwen4VkExec::new_part` loads a range of the layers and plans the experts of that range for its own card
+(VRAM, cache, system RAM). The rows between the cards are the residuals of all four hyper-connection streams, and the MTP head is
+on the last card. `SplitExec` works with any executor that implements `split::Part`. When both runs keep all experts in system
+RAM, everything is the same bits: prompts, steps, drafts, parked chats, several chats, pictures. Otherwise texts can differ in
+wording, as they do between cards of different size, because an expert is computed by another kernel in VRAM than from system RAM.
 
 Not planned: HIP, more than one computer, and the other executors with their own code (Nemotron-H, NemoChonk, ZAYA, Xing,
 Inkling, GigaChat 4, Ling) until someone asks.
