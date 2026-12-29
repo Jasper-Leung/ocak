@@ -1773,7 +1773,9 @@ impl Qwen4VkExec {
             collected: Vec::new(),
             pending_mtp_warm: Vec::new(),
             mtp_zh_hold: 0,
-            mtp_cjk_win: g.strings("tokenizer.ggml.tokens").and_then(|t| detect_cjk_draft_window(t)),
+            mtp_cjk_win: (std::env::var("OCAK_MTP_LMHEAD_AUTO").as_deref() == Ok("1"))
+                .then(|| g.strings("tokenizer.ggml.tokens").and_then(|t| detect_cjk_draft_window(t)))
+                .flatten(),
             ple_conv: (ple_kern as u32, ple_dil as u32),
             n_vocab,
             slots: Vec::new(),
