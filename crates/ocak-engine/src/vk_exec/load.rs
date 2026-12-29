@@ -1284,6 +1284,8 @@ impl VkExec {
             media_audio: false,
             rope_delta: 0,
             pending_image: None,
+            step_last: None,
+            step_ahead: None,
             head_gate_buf,
             output,
             cfg,

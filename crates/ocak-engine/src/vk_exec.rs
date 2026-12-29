@@ -108,6 +108,22 @@ fn vk_split_layer(n_layers: usize) -> Option<usize> {
     }
 }
 
+/// `OCAK_VK_AHEAD=0`: record every one-token step only once its token is known.
+fn step_ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OCAK_VK_AHEAD").map_or(true, |v| v != "0"))
+}
+
+/// All that a one-token step's recording depends on besides the buffers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AheadKey {
+    pos: usize,
+    rope_pos: u32,
+    vis_end: u32,
+    hidden: bool,
+    argmax: bool,
+}
+
 fn max_verify() -> usize {
     crate::exec::max_verify_override()
         .unwrap_or(DEFAULT_MAX_VERIFY)
@@ -448,6 +464,9 @@ pub struct VkExec {
     /// KV slot -> RoPE position offset (see `Executor::set_rope_delta`).
     rope_delta: i64,
     pending_image: Option<([i32; 3], Vec<f32>)>,
+    /// Position of the last one-token step, and the step recorded in advance while it ran.
+    step_last: Option<usize>,
+    step_ahead: Option<(AheadKey, ocak_vk::Ahead)>,
     head_gate_buf: Buffer,
     /// MoE scratch: router logits, selected expert ids / weights, per-(token, expert) down outputs and the
     /// expert-grouped work list. 4-element dummies for dense models.
