@@ -611,8 +611,23 @@ impl AppState {
         let st = Arc::clone(self);
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(1));
+            let mut tick: u64 = 0;
             loop {
                 iv.tick().await;
+                tick = tick.wrapping_add(1);
+                if tick.is_multiple_of(2) {
+                    let st_bg = Arc::clone(&st);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(mut guard) = st_bg.native.try_lock() {
+                            if let Some(active) = guard.as_mut() {
+                                if let Err(e) = active.engine.adapt_memory_pressure() {
+                                    tracing::warn!(model = %active.id, error = %e, "ocak: elastic memory adapt failed");
+                                }
+                            }
+                        }
+                    })
+                    .await;
+                }
                 let idle = {
                     let g = st.governor.lock().await;
                     // On an APU the model is back in a second or two; a chosen timeout is left alone.

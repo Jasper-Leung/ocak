@@ -10,6 +10,8 @@ pub mod delta_mla_exec;
 pub mod delta_mla_vk;
 #[cfg(feature = "vulkan")]
 pub mod dflash;
+#[cfg(feature = "vulkan")]
+pub mod disk_expert_store;
 pub mod dory2_exec;
 #[cfg(feature = "vulkan")]
 pub mod dory2_vk;

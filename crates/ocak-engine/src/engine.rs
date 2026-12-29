@@ -971,6 +971,11 @@ impl NativeEngine {
         Ok(self.kv_capacity() == target)
     }
 
+    /// Adapts elastic L2 RAM and L1 VRAM expert caches to current host/GPU memory pressure.
+    pub fn adapt_memory_pressure(&mut self) -> Result<(), EngineError> {
+        self.exec.adapt_memory_pressure()
+    }
+
     /// Allocates `n` KV pages, releasing the ones already taken if the pool runs out.
     fn alloc_pages(&mut self, n: usize) -> Result<Vec<u32>, EngineError> {
         let mut pages = Vec::with_capacity(n);

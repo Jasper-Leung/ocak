@@ -804,6 +804,16 @@ impl GgufFile {
         &sh.mmap[s..s + t.n_bytes as usize]
     }
 
+    /// The shard file path and absolute byte offset of tensor `t` on disk, without touching `mmap`.
+    pub fn tensor_file_location(&self, t: &TensorInfo) -> Option<(&Path, u64)> {
+        let sh = &self.shards[self.shards.partition_point(|sh| sh.base <= t.offset).saturating_sub(1)];
+        if sh.mmap.len() as u64 != sh.file_len {
+            return None;
+        }
+        let off = sh.data_offset + (t.offset - sh.base);
+        Some((&sh.path, off))
+    }
+
     /// Size of the model on disk: all the parts of a split model.
     pub fn file_len(&self) -> u64 {
         self.shards.iter().map(|sh| sh.file_len).sum()
