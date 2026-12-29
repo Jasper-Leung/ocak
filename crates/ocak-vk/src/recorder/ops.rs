@@ -5,7 +5,7 @@ use ash::vk;
 
 /// Workgroup grid for `n` elements at `wg` per group: one row of `n / wg` groups, or several rows once that exceeds the
 /// 65535 limit per dispatch dimension (the shader linearises with `gid.x + gid.y * numWorkGroups.x * wg`).
-fn groups_1d(n: u32, wg: u32) -> (u32, u32) {
+pub(super) fn groups_1d(n: u32, wg: u32) -> (u32, u32) {
     let groups = n.div_ceil(wg).max(1);
     if groups <= 65535 {
         (groups, 1)
@@ -166,12 +166,12 @@ impl<'a> Recorder<'a> {
                 || !out_off.is_multiple_of(4)
                 || !n.is_multiple_of(512)
                 || !out_stride.is_multiple_of(32)
-                || bytes > crate::select::Q8_SCRATCH_BYTES
+                || bytes > self.ctx.q8_scratch_bytes
             {
                 self.rms_norm_groups_io(x, x_off, x_stride, w, w_off, out, out_off, out_stride, n, eps, batch, groups);
                 return;
             }
-            if self.q8_cursor + bytes > crate::select::Q8_SCRATCH_BYTES {
+            if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
                 self.barrier();
                 self.q8_cursor = 0;
             }
@@ -269,9 +269,9 @@ impl<'a> Recorder<'a> {
             && w_off.is_multiple_of(4)
             && out_off.is_multiple_of(4)
             && n.is_multiple_of(512)
-            && bytes <= crate::select::Q8_SCRATCH_BYTES
+            && bytes <= self.ctx.q8_scratch_bytes
         {
-            if self.q8_cursor + bytes > crate::select::Q8_SCRATCH_BYTES {
+            if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
                 self.barrier();
                 self.q8_cursor = 0;
             }
@@ -314,6 +314,28 @@ impl<'a> Recorder<'a> {
         self.argmax_at(x, x_off, out, 0, n);
     }
 
+    /// Probability of the best of `n` logits, token `ids[id_idx]`, as a float to `ids[out_idx]`. `cap`: the logits' soft
+    /// cap (0: none), not applied yet.
+    pub fn token_prob(&mut self, x: &Buffer, ids: &Buffer, id_idx: u32, out_idx: u32, n: u32, cap: f32) {
+        let parts = n.div_ceil(2048).clamp(1, 128);
+        let bytes = parts as u64 * 4;
+        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
+            self.barrier();
+            self.scratch_cursor = 0;
+        }
+        let at = off_u32(self.scratch_cursor / 4);
+        self.scratch_cursor += bytes.next_multiple_of(256);
+        let scratch = self.ctx.attn_scratch;
+        for (mode, groups) in [(0, parts), (1, 1)] {
+            let pc = [n, mode, at, parts, id_idx, out_idx, cap.to_bits()];
+            let p = &self.ctx.pipelines.token_prob;
+            self.dispatch_raw(p, &[x.buf, ids.buf, scratch], bytemuck::cast_slice(&pc), groups, 1, 1);
+            if mode == 0 {
+                self.dep_barrier();
+            }
+        }
+    }
+
     /// Argmax of x[x_off .. x_off + n] written to out word `out_idx`.
     pub fn argmax_at(&mut self, x: &Buffer, x_off: u64, out: &Buffer, out_idx: u32, n: u32) {
         // Two passes: partial maxima over up to 128 slices (in the attention scratch), then one
@@ -348,6 +370,12 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// `out[out_idx]` = the softmax probability of the largest of `x[x_off .. x_off + n]`.
+    pub fn top_prob(&mut self, x: &Buffer, x_off: u64, out: &Buffer, out_idx: u32, n: u32) {
+        let pc = [off_u32(x_off), n, out_idx];
+        self.dispatch_raw(&self.ctx.pipelines.top_prob, &[x.buf, out.buf], bytemuck::cast_slice(&pc), 1, 1, 1);
+    }
+
     pub fn add(&mut self, a: &Buffer, a_off: u64, b: &Buffer, b_off: u64, n: u32) {
         let pc = [off_u32(a_off), off_u32(b_off), n];
         let (gx, gy) = groups_1d(n, 256);
@@ -362,6 +390,20 @@ impl<'a> Recorder<'a> {
         let pc = [off_u32(a_off), off_u32(b_off), n];
         let (gx, gy) = groups_1d(n, 256);
         self.dispatch_raw(&self.ctx.pipelines.add, &[a.buf, b.buf], bytemuck::cast_slice(&pc), gx, gy, batch);
+    }
+
+    /// `a[t][i] += b[t][i] * s[i]` for `rows` rows of width `m`.
+    pub fn add_scaled_rows(&mut self, a: &Buffer, b: &Buffer, s: &Buffer, m: u32, rows: u32) {
+        let pc = [m, m * rows];
+        let (gx, gy) = groups_1d(m * rows, 256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.add_scaled_rows,
+            &[a.buf, b.buf, s.buf],
+            bytemuck::cast_slice(&pc),
+            gx,
+            gy,
+            1,
+        );
     }
 
     pub fn add_scaled(&mut self, a: &Buffer, a_off: u64, b: &Buffer, b_off: u64, n: u32, scale: f32) {
@@ -1390,14 +1432,14 @@ impl<'a> Recorder<'a> {
 
     /// GigaChat 4's gated RMS norm (`gated_norm.comp`) of `batch` rows of `x` from `row0` on, each the first `n` of
     /// `stride` values. `norm` is the weight, the gate's up `[16][n]` and down `[n][16]` matrix. `add`: add the result to
-    /// `out` instead of storing it. Rows of `out` have the stride of `x`.
+    /// `out`, whose rows have `out_stride` values, instead of storing it.
     #[allow(clippy::too_many_arguments)]
     pub fn gated_norm(
         &mut self,
         x: &Buffer,
         [w, up, down]: [&Buffer; 3],
         out: &Buffer,
-        (n, stride): (u32, u32),
+        (n, stride, out_stride): (u32, u32, u32),
         row0: u32,
         add: bool,
         eps: f32,
@@ -1407,7 +1449,7 @@ impl<'a> Recorder<'a> {
         self.dispatch_raw(
             &self.ctx.pipelines.gated_norm,
             &[x.buf, w.buf, up.buf, down.buf, out.buf],
-            bytemuck::cast_slice(&[n, stride, stride, row0, add as u32, eps.to_bits(), mul.to_bits()]),
+            bytemuck::cast_slice(&[n, stride, out_stride, row0, add as u32, eps.to_bits(), mul.to_bits()]),
             1,
             batch,
             1,
@@ -1451,16 +1493,11 @@ impl<'a> Recorder<'a> {
     pub fn hc_gate_mix_quant(&mut self, xn: &Buffer, gate: &Buffer, mixed: &Buffer, n: u32, hc: u32, batch: u32) {
         let total = batch as u64 * n as u64;
         let bytes = (total + total / 2).next_multiple_of(256);
-        if crate::select::prefill_q256()
-            || !self.mmq
-            || !self.mmq_prefill
-            || !n.is_multiple_of(32)
-            || bytes > crate::select::Q8_SCRATCH_BYTES
-        {
+        if crate::select::prefill_q256() || !self.mmq || !self.mmq_prefill || !n.is_multiple_of(32) || bytes > self.ctx.q8_scratch_bytes {
             self.hc_gate_mix_batch(xn, gate, mixed, n, hc, batch);
             return;
         }
-        if self.q8_cursor + bytes > crate::select::Q8_SCRATCH_BYTES {
+        if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
             self.barrier();
             self.q8_cursor = 0;
         }

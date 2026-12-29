@@ -4,6 +4,8 @@
 // independent: a workgroup handles 32 channels x 8 token lanes (lane l: tokens l, l + 8, ...).
 // Inputs before the chunk come from the (n_conv - 1)-entry history, which is rewritten with the
 // chunk's last inputs after a barrier (all of a channel's tokens live in one workgroup).
+// With LOG the old history and the chunk's inputs also go to log[log_off + c * log_w..], from which hist_back.comp takes the
+// history after any token of the chunk.
 // Token t reads inp row t * inp_stride, dyn row t * dy_stride and writes out row t * out_stride.
 #define MAXH 8u
 layout(local_size_x = 256) in;
@@ -12,6 +14,9 @@ layout(set = 0, binding = 1) readonly buffer Weight { float wt[]; };
 layout(set = 0, binding = 2) readonly buffer Dyn { float dy[]; };
 layout(set = 0, binding = 3) buffer Hist { float hist[]; };
 layout(set = 0, binding = 4) writeonly buffer Out { float o[]; };
+#ifdef LOG
+layout(set = 0, binding = 5) writeonly buffer Log { float hlog[]; };
+#endif
 layout(push_constant) uniform PC {
     uint inp_off;
     uint dy_off;
@@ -25,6 +30,10 @@ layout(push_constant) uniform PC {
     uint inp_stride;
     uint dy_stride;
     uint out_stride;
+#ifdef LOG
+    uint log_off;
+    uint log_w;
+#endif
 } pc;
 float xin(uint c, uint ho, uint nh, int pos) {
     return (pos >= 0) ? inp[pc.inp_off + uint(pos) * pc.inp_stride + c] : hist[ho + uint(int(nh) + pos)];
@@ -48,6 +57,9 @@ void main() {
             float cur_v = inp[pc.inp_off + t * pc.inp_stride + c];
             float h[MAXH];
             for (uint k = 0u; k < MAXH; k++) h[k] = (k < nh) ? xin(c, ho, nh, int(t) - int(nh) + int(k)) : 0.0;
+#ifdef LOG
+            hlog[pc.log_off + c * pc.log_w + nh + t] = cur_v;
+#endif
             float acc = cur_v * w[nh];
             for (uint k = 0u; k < MAXH; k++) if (k < nh) acc += h[k] * w[k];
             if (pc.has_dyn != 0u) {
@@ -57,6 +69,9 @@ void main() {
             }
             o[pc.out_off + t * pc.out_stride + c] = (cur_v + acc) / denom;
         }
+#ifdef LOG
+        if (tl < nh) hlog[pc.log_off + c * pc.log_w + tl] = hist[ho + tl];
+#endif
         // New history = the last nh inputs (may still include old history for short chunks).
         if (tl == 0u)
             for (uint k = 0u; k < MAXH; k++) if (k < nh) last[k] = xin(c, ho, nh, int(pc.n_tok) - int(nh) + int(k));

@@ -12,6 +12,6 @@ thiserror.workspace = true
 serde.workspace = true
 unicode-general-category = "1.1"
 unicode-normalization = "0.1"
-minijinja = { version = "2", features = ["json", "loop_controls", "builtins", "multi_template", "serde", "fuel"] }
+minijinja = { version = "2", features = ["json", "preserve_order", "loop_controls", "builtins", "multi_template", "serde", "fuel"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 serde_json = { workspace = true, features = ["preserve_order"] }

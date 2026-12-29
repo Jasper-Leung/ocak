@@ -5,13 +5,12 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use ocak_engine::{FinishReason, GenRequest, SamplerParams, ThinkingCfg};
+use ocak_engine::{EmbedInput, FinishReason, GenRequest, SamplerParams, ThinkingCfg};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
@@ -73,7 +72,7 @@ pub(crate) fn has_image_parts(messages: &[Value]) -> bool {
 }
 
 pub(crate) const IMAGE_UNSUPPORTED: &str =
-    "this model takes no image or audio input: images need Qwen3-VL, Qwen4, Gemma 3 or Gemma 4 with its mmproj in the same folder (audio: Gemma 4 E2B, E4B or 12B); remove those parts or use a bridged model";
+    "this model takes no image or audio input: images need Qwen3-VL, Qwen3.5, Qwen4, Gemma 3, Gemma 4, Muse Glimmer, Inkling-2-Mini or Neutrino-2 with its mmproj in the same folder (audio: Gemma 4 E2B, E4B or 12B); remove those parts or use a bridged model";
 
 pub(crate) fn def_max_tok() -> usize {
     256
@@ -287,6 +286,9 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let Some(entry) = st.find_model(&req.model) else {
         return oai_error(StatusCode::NOT_FOUND, format!("unknown model {}", req.model));
     };
+    if let Some(e) = not_a_chat_model(&entry) {
+        return oai_error(StatusCode::BAD_REQUEST, e);
+    }
 
     if st.engine_kind(&entry) != "native-vulkan" {
         return match st.ensure_bridge(&entry).await {
@@ -347,34 +349,32 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     if let Err(e) = crate::tools::check_stop_sequences(&req.stop) {
         return oai_error(StatusCode::BAD_REQUEST, e);
     }
-    let (fam, multi_slot) = match st.ensure_native(&entry).await {
-        Ok(m) => m,
-        Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let tool_choice = match tools::ToolChoice::parse(req.tool_choice.as_ref()) {
+        Ok(v) => v,
+        Err(e) => return oai_error(StatusCode::BAD_REQUEST, e),
     };
-
-    let images = if has_image_parts(&req.messages) {
-        match st.prepare_images(&entry, &req.messages, false).await {
-            Ok(v) => v,
-            Err((code, msg)) => return oai_error(code, msg),
-        }
-    } else {
-        Vec::new()
+    let all_tools = tools::extract_openai_tools(&req.tools);
+    if let Err(e) = tool_choice.validate(&all_tools) {
+        return oai_error(StatusCode::BAD_REQUEST, e);
+    }
+    let tool_defs = tool_choice.filter(all_tools);
+    let has_tools = !tool_defs.is_empty();
+    let response_format = match req.response_format.as_ref() {
+        None => None,
+        Some(rf) => match rf.get("type").and_then(Value::as_str) {
+            Some(t @ ("text" | "json_object" | "json_schema")) => Some(t),
+            _ => {
+                return oai_error(
+                    StatusCode::BAD_REQUEST,
+                    "response_format.type must be text, json_object or json_schema",
+                )
+            }
+        },
     };
-
-    let json_mode = req
-        .response_format
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(|v| v.as_str())
-        .map(|t| t == "json_object" || t == "json_schema")
-        .unwrap_or(false);
+    let json_mode = matches!(response_format, Some("json_object" | "json_schema"));
     // `response_format: {"type": "json_schema", "json_schema": {"schema": {...}}}` constrains the
     // output to the schema; a schema the compiler cannot express is a 400, not silently ignored.
-    let json_schema = match req
-        .response_format
-        .as_ref()
-        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("json_schema"))
-    {
+    let json_schema = match req.response_format.as_ref().filter(|_| response_format == Some("json_schema")) {
         Some(rf) => match rf.pointer("/json_schema/schema") {
             Some(schema) => {
                 // Compiling a schema (NFA -> DFA) is CPU work: off the async workers. The compiled DFA is cached, so
@@ -397,6 +397,23 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         },
         None => None,
     };
+    if let Err((code, msg)) = st.check_media(&entry, &req.messages) {
+        return oai_error(code, msg);
+    }
+    let (fam, multi_slot) = match st.ensure_native(&entry).await {
+        Ok(m) => m,
+        Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let images = if has_image_parts(&req.messages) {
+        match st.prepare_images(&entry, &req.messages, false).await {
+            Ok(v) => v,
+            Err((code, msg)) => return oai_error(code, msg),
+        }
+    } else {
+        Vec::new()
+    };
+
     let sampler = build_sampler(&st, &entry.id, &req);
     let id = format!("chatcmpl-{}", Uuid::new_v4());
     let created = unix_now();
@@ -407,12 +424,9 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let model_id = entry.id.clone();
-    let tool_choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
-    let tool_defs = tool_choice.filter(tools::extract_openai_tools(&req.tools));
-    let has_tools = !tool_defs.is_empty();
     let dialect = st.tool_dialect_for(&entry.id, fam, &entry.arch);
     let mut chat_msgs = tools::openai_to_chat(&req.messages, &tool_defs, dialect);
-    tool_choice.instruct(&mut chat_msgs);
+    tool_choice.instruct(&mut chat_msgs, &tool_defs);
 
     let effort = req
         .reasoning_effort
@@ -437,7 +451,11 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     // with the answer: a template that opens `<think>` on request (Qwen3.5) renders in non-thinking mode instead.
     let think_on_request = fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&model_id);
     let forced_call = has_tools && tool_choice.prefill_for(dialect).is_some();
-    let enable_thinking = enable_thinking && !(forced_call && think_on_request) || (tools::always_thinks(&entry.arch) && !json_mode);
+    // Structured output answers directly too. Left at the start of a reply that thinks first, with `<think>` ruled out by
+    // the grammar, models wrote blank lines or an empty object.
+    let direct = (forced_call && think_on_request)
+        || (json_mode && fam == ocak_tok::TemplateFamily::ChatMl && st.template_can_skip_think(&entry.id));
+    let enable_thinking = enable_thinking && !direct || (tools::always_thinks(&entry.arch) && !json_mode);
     let mut prompt = st.render_prompt_effort(&entry.id, fam, &chat_msgs, enable_thinking, effort.as_deref());
     prompt = crate::vision::splice_tool_tags(&prompt);
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
@@ -507,7 +525,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         json_mode,
         json_schema,
         logprobs,
-        thinking: req.reasoning_max_tokens.map(|m| ThinkingCfg { max_tokens: m }),
+        thinking: req
+            .reasoning_max_tokens
+            .filter(|_| tools::reasoning_limit_applies(dialect, has_tools))
+            .map(|m| ThinkingCfg { max_tokens: m }),
         images,
     };
 
@@ -827,6 +848,9 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
     let Some(entry) = st.find_model(&req.model) else {
         return oai_error(StatusCode::NOT_FOUND, "model not found");
     };
+    if let Some(e) = not_a_chat_model(&entry) {
+        return oai_error(StatusCode::BAD_REQUEST, e);
+    }
     let prompt = match &req.prompt {
         Value::String(s) => s.clone(),
         Value::Array(a) => match a.first() {
@@ -841,6 +865,9 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
             StatusCode::NOT_IMPLEMENTED,
             "this endpoint needs the native engine; the model is served by a llama-server bridge",
         );
+    }
+    if let Err(e) = crate::tools::check_stop_sequences(&req.stop) {
+        return oai_error(StatusCode::BAD_REQUEST, e);
     }
     if let Err(e) = st.ensure_native(&entry).await {
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
@@ -956,6 +983,41 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
 pub(crate) struct EmbReq {
     pub(crate) model: String,
     pub(crate) input: Value,
+    /// Keep only this many leading values (for models trained for that, such as Qwen3-Embedding).
+    #[serde(default)]
+    pub(crate) dimensions: Option<usize>,
+    /// `float` (default) or `base64` (little-endian f32).
+    #[serde(default)]
+    pub(crate) encoding_format: Option<String>,
+}
+
+/// The `input` of an embeddings request: a string, a list of tokens, or an array of them.
+fn embedding_inputs(input: Value) -> Result<Vec<EmbedInput>, String> {
+    const MAX_EMBED_INPUTS: usize = 256;
+    const INVALID: &str = "input must be a non-empty string, a non-empty list of tokens, or a non-empty array of them";
+    let items = match input {
+        Value::Array(a) if !a.first().is_some_and(Value::is_number) => a,
+        v => vec![v],
+    };
+    if items.is_empty() {
+        return Err(INVALID.into());
+    }
+    if items.len() > MAX_EMBED_INPUTS {
+        return Err(format!("at most {MAX_EMBED_INPUTS} inputs per embeddings request"));
+    }
+    let token = |v: &Value| v.as_u64().and_then(|t| u32::try_from(t).ok());
+    let one = |v| match v {
+        Value::String(s) if !s.is_empty() => Some(EmbedInput::Text(s)),
+        Value::Array(a) if !a.is_empty() => a.iter().map(token).collect::<Option<_>>().map(EmbedInput::Tokens),
+        _ => None,
+    };
+    items.into_iter().map(|v| one(v).ok_or_else(|| INVALID.to_string())).collect()
+}
+
+fn embedding_base64(v: &[f32]) -> Value {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    json!(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<EmbReq>) -> Response {
@@ -963,55 +1025,72 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
     let Some(entry) = st.find_model(&req.model) else {
         return oai_error(StatusCode::NOT_FOUND, "model not found");
     };
-    if st.engine_kind(&entry) != "native-vulkan" {
+    if let Some(e) = not_an_embedding_model(&entry) {
+        return oai_error(StatusCode::BAD_REQUEST, e);
+    }
+    let encoder = entry.is_encoder();
+    if !encoder && st.engine_kind(&entry) != "native-vulkan" {
         return oai_error(
             StatusCode::NOT_IMPLEMENTED,
             "this endpoint needs the native engine; the model is served by a llama-server bridge",
         );
     }
-    if let Err(e) = st.ensure_native(&entry).await {
-        return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
-    }
-    let inputs: Vec<String> = match req.input {
-        Value::String(s) => vec![s],
-        Value::Array(a) => a.into_iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
-        _ => Vec::new(),
+    let inputs = match embedding_inputs(req.input) {
+        Ok(inputs) => inputs,
+        Err(e) => return oai_error(StatusCode::BAD_REQUEST, e),
     };
-    const MAX_EMBED_INPUTS: usize = 256;
-    if inputs.len() > MAX_EMBED_INPUTS {
-        return oai_error(
-            StatusCode::BAD_REQUEST,
-            format!("at most {MAX_EMBED_INPUTS} inputs per embeddings request"),
-        );
+    let base64 = match req.encoding_format.as_deref() {
+        None | Some("float") => false,
+        Some("base64") => true,
+        Some(_) => return oai_error(StatusCode::BAD_REQUEST, "encoding_format must be \"float\" or \"base64\""),
+    };
+    let largest = inputs.iter().filter_map(|i| match i {
+        EmbedInput::Tokens(t) => t.iter().max(),
+        EmbedInput::Text(_) => None,
+    });
+    if let Some(&t) = largest.max() {
+        let rows = ocak_gguf::GgufFile::open(&entry.path)
+            .ok()
+            .and_then(|g| g.tensor("token_embd.weight").map(|e| e.ne[1]));
+        if rows.is_some_and(|n| u64::from(t) >= n) {
+            return oai_error(
+                StatusCode::BAD_REQUEST,
+                format!("input has token {t}, which the model does not know"),
+            );
+        }
     }
-    let st_c = Arc::clone(&st);
-    let model_id = entry.id.clone();
+    let dimensions = req.dimensions;
+    if let Some(d) = dimensions {
+        let width = ocak_gguf::GgufFile::open(&entry.path)
+            .ok()
+            .and_then(|g| g.arch_u64("embedding_length"));
+        if d == 0 || width.is_some_and(|w| d as u64 > w) {
+            let max = width.map_or(String::new(), |w| format!(" and at most {w}"));
+            return oai_error(StatusCode::BAD_REQUEST, format!("dimensions must be at least 1{max}"));
+        }
+    }
+    if !encoder {
+        if let Err(e) = st.ensure_native(&entry).await {
+            return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    let (st_c, model) = (Arc::clone(&st), entry.clone());
     let res = tokio::task::spawn_blocking(move || {
-        let mut guard = st_c.native.blocking_lock();
-        let Some(active) = guard.as_mut() else {
-            return Err("native engine unloaded before request ran".to_string());
+        let vectors = if encoder {
+            st_c.with_encoder(&model, |enc| enc.embed(&inputs).map_err(|e| e.to_string()))
+        } else {
+            st_c.with_native_blocking(&model.id, |eng| inputs.iter().map(|t| eng.embed(t)).collect::<Result<Vec<_>, _>>())
+        }?;
+        let n_tokens: usize = vectors.iter().map(|v| v.1).sum();
+        let row = |(idx, (mut vec, _)): (usize, (Vec<f32>, usize))| {
+            if let Some(d) = dimensions.filter(|&d| d < vec.len()) {
+                vec.truncate(d);
+                ocak_engine::normalize(&mut vec);
+            }
+            let vec = if base64 { embedding_base64(&vec) } else { json!(vec) };
+            json!({ "object": "embedding", "index": idx, "embedding": vec })
         };
-        if active.id != model_id {
-            return Err(format!("model mismatch: requested '{model_id}' but '{}' is loaded", active.id));
-        }
-        let mut data = Vec::with_capacity(inputs.len());
-        let mut n_tokens = 0usize;
-        for (idx, txt) in inputs.iter().enumerate() {
-            let (vec, n) = match active.engine.embed_text(txt) {
-                Ok(v) => v,
-                Err(e) => {
-                    let msg = e.to_string();
-                    if e.is_device_lost() {
-                        st_c.forget_native_after_device_loss(&mut guard, &model_id);
-                    }
-                    return Err(msg);
-                }
-            };
-            n_tokens += n;
-            data.push(json!({ "object": "embedding", "index": idx, "embedding": vec }));
-        }
-        st_c.governor.blocking_lock().touch(&model_id, Instant::now());
-        Ok((data, n_tokens))
+        Ok::<_, String>((vectors.into_iter().enumerate().map(row).collect::<Vec<_>>(), n_tokens))
     })
     .await;
     match res {

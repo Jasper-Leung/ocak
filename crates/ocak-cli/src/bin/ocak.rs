@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ocak_engine::{BackendKind, EngineOptions, GenRequest, NativeEngine, SamplerParams};
 use ocak_federation::{cosine_similarity, eval_with_llama_oracle, hip_probe, StrataBridge};
@@ -44,9 +44,19 @@ mod run;
 mod shrink;
 #[path = "../top.rs"]
 mod top;
+#[path = "../update.rs"]
+mod update;
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Replace this `ocak` and `ocakd` with the latest release from GitHub
+    Update {
+        /// Install this release instead, e.g. v0.20.0 (an older one too)
+        version: Option<String>,
+        /// Only tell whether there is a newer release
+        #[arg(long, conflicts_with = "version")]
+        check: bool,
+    },
     /// Print live GPU/CPU/Vulkan/HIP hardware telemetry
     Hw {
         /// Also time host<->GPU and on-GPU copies on the selected Vulkan device (about 2 s, 768 MiB of memory)
@@ -167,6 +177,36 @@ enum Cmd {
         #[arg(long, default_value = "The capital of France is")]
         prompt: String,
     },
+    /// Speak a text with Kokoro: writes a WAV or MP3 file
+    Tts {
+        /// The text
+        #[arg(value_name = "TEXT", required_unless_present_any = ["file", "voices"])]
+        text: Option<String>,
+        /// Read the text from this file
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// The Kokoro model (default: the first one in the models folder)
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// The file with the voices (default: the mmproj file next to the model)
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
+        /// Voice, e.g. `af_heart` (American) or `bm_george` (British); see --voices
+        #[arg(long)]
+        voice: Option<String>,
+        /// Speed of the speech, 0.25 to 4
+        #[arg(long, default_value_t = 1.0)]
+        speed: f32,
+        /// The file to write: MP3 when the name ends in .mp3, else WAV
+        #[arg(long, short, default_value = "speech.wav")]
+        out: PathBuf,
+        /// The text already is phonemes, in Kokoro's symbols
+        #[arg(long)]
+        phonemes: bool,
+        /// List the voices and stop
+        #[arg(long)]
+        voices: bool,
+    },
     /// Write down the speech in an audio file (WAV, MP3, FLAC, Ogg, M4A, WebM) with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR
     Asr {
         /// The audio file
@@ -234,9 +274,9 @@ enum Cmd {
         api_key: Option<String>,
         #[arg(long, env = "OCAK_MODELS_DIR")]
         models_dir: Option<PathBuf>,
-        /// Context window when this command starts its own ocakd.
-        #[arg(long, default_value_t = 16384)]
-        max_ctx: usize,
+        /// Context window when this command starts its own ocakd [default: `ctx-size` from the preset file, else 16384]
+        #[arg(long)]
+        max_ctx: Option<usize>,
         #[arg(long)]
         max_tokens: Option<u32>,
         #[arg(long)]
@@ -438,9 +478,30 @@ async fn async_main(cli: Cli) -> Result<()> {
                     t.power_watts, t.temp_celsius, t.gpu_busy_percent
                 );
             }
-            match ocak_vk::VkContext::list_devices() {
+            let vk_devices = ocak_vk::VkContext::list_devices();
+            let vk_sel = vk_devices.as_ref().ok().map(|devs| ocak_vk::VkContext::selected_device_index(devs));
+            let nvidia_pref = vk_devices
+                .as_ref()
+                .ok()
+                .zip(vk_sel.as_ref().and_then(|s| s.as_ref().ok()))
+                .and_then(|(devs, &idx)| devs.iter().find(|d| d.index == idx && d.vendor_id == 0x10de))
+                .map(|d| d.name.clone());
+            if let Some(ng) = ocak_sysfs::discover_nvidia_gpu(nvidia_pref.as_deref()) {
+                let t = ng.telemetry();
+                println!("NVIDIA GPU ({}):", ng.name);
+                println!(
+                    "  VRAM: {:.2} / {:.2} GiB",
+                    t.vram_used_bytes as f64 / (1u64 << 30) as f64,
+                    t.vram_total_bytes as f64 / (1u64 << 30) as f64
+                );
+                println!(
+                    "  Power: {:.1} W | Temp: {:.1} °C | Busy: {}%",
+                    t.power_watts, t.temp_celsius, t.gpu_busy_percent
+                );
+            }
+            match vk_devices {
                 Ok(devs) if !devs.is_empty() => {
-                    let sel = ocak_vk::VkContext::selected_device_index(&devs);
+                    let sel = vk_sel.unwrap_or_else(|| ocak_vk::VkContext::selected_device_index(&devs));
                     println!("Vulkan 1.3+ devices (select with --gpu <index|name> or OCAK_GPU):");
                     for d in &devs {
                         let kind = if d.discrete { "discrete" } else { "integrated" };
@@ -487,11 +548,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 "MODEL", "ARCH", "SIZE", "BACKEND", "SHA256"
             );
             for e in entries {
-                let eng = if ocak_engine::is_native_arch(&e.arch) {
-                    "native-vk"
-                } else {
-                    "bridge-llama"
-                };
+                let eng = inspect_backend(&e.arch);
                 let sha = e.sha256.as_deref().map(|s| &s[..8]).unwrap_or("none");
                 let has_p = if presets.models.contains_key(&e.id) { "*" } else { " " };
                 println!(
@@ -613,7 +670,23 @@ async fn async_main(cli: Cli) -> Result<()> {
             if let Some(report) = ocak_vk::take_gpu_profile_report() {
                 eprintln!("{report}");
             }
+            if let Some(ct) = eng.expert_cache_totals() {
+                let total = ct.hits + ct.misses;
+                let hit_pct = if total > 0 { 100.0 * ct.hits as f64 / total as f64 } else { 0.0 };
+                let fill_mb = ct.fill_bytes as f64 / (1024.0 * 1024.0);
+                let mb_per_tok = if res.timings.predicted_n > 0 {
+                    fill_mb / res.timings.predicted_n as f64
+                } else {
+                    0.0
+                };
+                let implied_gb_s = mb_per_tok * res.timings.predicted_per_second / 1024.0;
+                eprintln!(
+                    "expert_cache: hits={} misses={} ({:.1}% hit) | fill={:.1} MiB ({:.2} MiB/tok, implied {:.2} GiB/s PCIe)",
+                    ct.hits, ct.misses, hit_pct, fill_mb, mb_per_tok, implied_gb_s
+                );
+            }
         }
+        Cmd::Update { version, check } => update::run(version.as_deref(), check)?,
         Cmd::Shrink {
             model,
             out,
@@ -914,6 +987,73 @@ async fn async_main(cli: Cli) -> Result<()> {
                 r.language.map(|l| format!(", language: {l}")).unwrap_or_default(),
             );
         }
+        Cmd::Tts {
+            text,
+            file,
+            model,
+            mmproj,
+            voice,
+            speed,
+            out,
+            phonemes,
+            voices,
+        } => {
+            use ocak_engine::audio::tts::{list_voices_for, wav, Mp3, TtsEngine};
+            let model = match model {
+                Some(m) => m,
+                None => ocak_gguf::catalog::scan(&[default_models_dir()])
+                    .into_iter()
+                    .find(|e| e.is_tts())
+                    .map(|e| e.path)
+                    .ok_or_else(|| anyhow::anyhow!("no text-to-speech model in the models folder; `--model` names one"))?,
+            };
+            if voices {
+                for v in list_voices_for(&model, mmproj.as_deref())? {
+                    println!("{v}");
+                }
+                return Ok(());
+            }
+            anyhow::ensure!((0.25..=4.0).contains(&speed), "--speed goes from 0.25 to 4");
+            let text = match file {
+                Some(f) => std::fs::read_to_string(&f).with_context(|| format!("cannot read {}", f.display()))?,
+                None => text.unwrap_or_default(),
+            };
+            let t0 = std::time::Instant::now();
+            let mut tts = TtsEngine::load(&model, mmproj.as_deref())?;
+            let load = t0.elapsed().as_secs_f64();
+            let voice = match &voice {
+                Some(v) => tts
+                    .find_voice(v)
+                    .ok_or_else(|| anyhow::anyhow!("no voice `{v}`; `--voices` lists them"))?,
+                None => tts.default_voice(),
+            }
+            .to_string();
+            let t1 = std::time::Instant::now();
+            let mut samples = Vec::new();
+            let mut first = None;
+            let each = |part: Vec<f32>| {
+                first.get_or_insert(t1.elapsed().as_secs_f64());
+                samples.extend(part);
+                true
+            };
+            if phonemes {
+                tts.speak_phonemes(&text, &voice, speed, each)?;
+            } else {
+                tts.speak(&text, &voice, speed, false, each)?;
+            }
+            let took = t1.elapsed().as_secs_f64();
+            anyhow::ensure!(!samples.is_empty(), "there is nothing to speak in the text");
+            let mp3 = out.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp3"));
+            let bytes = if mp3 { Mp3::file(&samples) } else { wav(&samples) };
+            std::fs::write(&out, bytes).with_context(|| format!("cannot write {}", out.display()))?;
+            let secs = samples.len() as f64 / TtsEngine::SAMPLE_RATE as f64;
+            eprintln!(
+                "{}: {secs:.1} s of speech in {took:.2} s ({:.1}x real time, first sound after {:.2} s, {voice}, loaded in {load:.1} s)",
+                out.display(),
+                secs / took.max(1e-3),
+                first.unwrap_or(took),
+            );
+        }
         Cmd::CountTest {
             models_dir,
             model,
@@ -1207,4 +1347,31 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn inspect_backend(arch: &str) -> &'static str {
+    if ocak_gguf::catalog::is_tts_arch(arch) || ocak_gguf::catalog::is_encoder_arch(arch) {
+        "native-cpu"
+    } else if ocak_engine::is_native_arch(arch) || ocak_gguf::catalog::is_speech_arch(arch) {
+        "native-vk"
+    } else {
+        "bridge-llama"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inspect_backend;
+
+    #[test]
+    fn inspect_backend_matches_server_engine_routing() {
+        assert_eq!(inspect_backend("llama"), "native-vk");
+        assert_eq!(inspect_backend("whisper"), "native-vk");
+        assert_eq!(inspect_backend("parakeet"), "native-vk");
+        assert_eq!(inspect_backend("cohere_v2"), "native-vk");
+        assert_eq!(inspect_backend("kokoro"), "native-cpu");
+        assert_eq!(inspect_backend("bert"), "native-cpu");
+        assert_eq!(inspect_backend("nomic-bert"), "native-cpu");
+        assert_eq!(inspect_backend("unknown-arch"), "bridge-llama");
+    }
 }

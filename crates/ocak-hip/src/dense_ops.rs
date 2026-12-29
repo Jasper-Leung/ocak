@@ -1591,7 +1591,7 @@ void attention_f16(
 // ---------------------------------------------------------------------------
 // 6. Two-pass GPU argmax (4-byte greedy readback)
 //    NaN policy: NaN values are never selected over finite/-inf values; if all
-//    inputs are NaN, index 0 is returned; ties break to the lowest index.
+//    inputs are NaN, 0xFFFFFFFF is returned; ties break to the lowest index.
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ bool argmax_better(float av, u32 ai, bool a_ok, float bv, u32 bi, bool b_ok) {
     if (!a_ok) return false;
@@ -1689,7 +1689,7 @@ void argmax_p2(
                 mv = sv[w]; mi = si[w]; mok = true;
             }
         }
-        out_idx[0] = mok ? mi : 0u;
+        out_idx[0] = mok ? mi : 0xFFFFFFFFu;
     }
 }
 

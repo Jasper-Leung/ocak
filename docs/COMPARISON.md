@@ -1,5 +1,7 @@
 # Comparison with llama.cpp
 
+> Measured with v0.6.1 (December 8 2026) and not repeated since. Ocak's current speeds are in [BENCHMARKS.md](BENCHMARKS.md).
+
 End-to-end prefill and decode speed of ocak against llama.cpp on the same GGUF files, same GPU,
 same session. Reproduce with `ci/compare_llamacpp.sh` (one model per invocation).
 
@@ -57,7 +59,7 @@ model cannot leave free on 12 GB, so the last layers stayed in host memory (`oca
 layers 53.. stay in host memory`) and were read over PCIe for every token; RVN (9.1 GiB) sat at the edge of
 the same rule and dropped to 27 tok/s whenever the desktop took about 0.3 GB more VRAM. The 2026-11-30 version
 of this page predates that overflow (30.0 tok/s for Q2_K). Commit `479472c` replaces the constant with the
-size of the KV pool plus 1 GiB (`OCAK_VRAM_RESERVE_MB` overrides it): with the desktop idle (0.5 GB of VRAM
+size of the KV pool plus 1 GiB (512 MiB today; `OCAK_VRAM_RESERVE_MB` overrides it): with the desktop idle (0.5 GB of VRAM
 in use) the 27B Q2_K stays fully on the GPU at a peak of 11.4 GB of 12.3 GB and decodes at 30.7 tok/s, and
 requests for large contexts (8k and 32k tokens) still load. Models far bigger than VRAM keep more layers
 resident under the new rule (gemma-3-27b: layers up to 36 instead of 32; Gemma 4 31B up to 30 instead of 29)
@@ -210,8 +212,8 @@ experts) and rewriting `moe_topk.comp` with subgroup-max + ballot selection lift
   defaults apart from speculation. A tuned llama.cpp build or a quiet machine could move the numbers.
 - `ocak bench` times its own synthetic prompt, `llama-bench` its own; both use a prompt of the requested
   length, but the token content differs.
-- Every number on this page comes from one binary built at `bc227e2` (v0.6.1), measured in one session on
-  2026-12-08; the llama.cpp numbers were re-run in the same session (they moved by up to 8% on decode since
+- Unless a row or section names another commit, the numbers come from one binary built at `bc227e2` (v0.6.1),
+  measured in one session on 2026-12-08; the llama.cpp numbers were re-run in the same session (they moved by up to 8% on decode since
   2026-11-30, so the old ones were not reused).
 
 ## Reproduce
@@ -221,7 +223,7 @@ experts) and rewriting `moe_topk.comp` with subgroup-max + ballot selection lift
 cd ~/llama.cpp-upstream && git checkout 5a09582d
 cmake -B build-vulkan -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build-vulkan --target llama-bench -j 6
 # build ocak
-cd ~/Projeler/ocak && git checkout v0.6.1 && cargo build --release
+cd ocak && git checkout v0.6.1 && cargo build --release
 # one model per invocation
 LLAMA_BENCH=~/llama.cpp-upstream/build-vulkan/bin/llama-bench \
   ci/compare_llamacpp.sh minicpm5 minicpm5-2b-abliterated-Q4_K_M.gguf

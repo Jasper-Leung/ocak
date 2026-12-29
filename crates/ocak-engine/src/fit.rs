@@ -69,6 +69,15 @@ pub(crate) fn cpu_split_ok(g: &GgufFile, cfg: &ModelConfig) -> bool {
         })
 }
 
+/// Overhead reserved beyond the KV cache on a discrete GPU: 256 MiB on <=4 GiB cards (matching the smaller Vulkan
+/// scratch buffers), 512 MiB on larger cards and integrated GPUs.
+pub(crate) fn dense_reserve_overhead(total_vram: Option<u64>, discrete: bool) -> u64 {
+    match total_vram {
+        Some(t) if discrete && t > 0 && t <= (4u64 << 30) => 256u64 << 20,
+        _ => 512u64 << 20,
+    }
+}
+
 impl DenseLayout {
     pub(crate) fn new(g: &GgufFile, cfg: &ModelConfig, swa: Option<&crate::swa_pool::SwaPlan>, n_pages: usize) -> Self {
         let mut layers = vec![0; cfg.n_layer_phys];
@@ -116,11 +125,11 @@ impl DenseLayout {
     /// VRAM kept free on a discrete GPU for the KV cache, activations and driver overhead. `OCAK_VRAM_RESERVE_MB`
     /// overrides the whole reserve. (A fixed 2.5 GiB pushed a 10.1 GiB model off a 12 GB card even with a small
     /// context, where the real need beyond the weights was about 0.55 GiB in total.)
-    pub(crate) fn reserve(&self) -> u64 {
+    pub(crate) fn reserve(&self, total_vram: Option<u64>, discrete: bool) -> u64 {
         std::env::var("OCAK_VRAM_RESERVE_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .map_or(self.kv + (512u64 << 20), |mb| mb << 20)
+            .map_or(self.kv + dense_reserve_overhead(total_vram, discrete), |mb| mb << 20)
     }
 
     /// The first layer whose weights stay in host memory; the model's layer count when all fit.
@@ -246,6 +255,8 @@ pub fn host_available() -> Option<u64> {
 pub struct FreeMem {
     /// Free GPU memory the loader budgets against.
     pub vram: Option<u64>,
+    /// Total device-local VRAM of the selected GPU (used to keep <=4 GiB rules off busy larger cards).
+    pub vram_total: Option<u64>,
     /// Free system RAM.
     pub host: Option<u64>,
     /// System RAM the GPU may still map (amdgpu's GTT limit, by default half the RAM).
@@ -269,6 +280,7 @@ impl FreeMem {
         let uma = amd_tel.map_or_else(|| selected.is_some_and(|d| !d.discrete), |t| t.is_apu());
         Self {
             vram: load_free_vram(backend),
+            vram_total: selected.map(|d| d.vram_bytes),
             host: host_available(),
             gtt,
             uma,
@@ -309,8 +321,9 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     let backend = effective_backend(g, &cfg, backend, false);
     let gpu = !matches!(backend, BackendKind::CpuAvx2);
     let free_vram = if gpu { free.vram } else { None };
-    let plan = plan_memory(g, &cfg, backend, req_ctx, 0, free_vram, false)?;
-    let widest = plan_memory(g, &cfg, backend, cfg.n_ctx_train.max(req_ctx), 0, free_vram, false)?;
+    let vram_info = free.vram_total.or(free.vram).map(|t| (t, !free.shared));
+    let plan = plan_memory(g, &cfg, backend, req_ctx, 0, free_vram, vram_info, false)?;
+    let widest = plan_memory(g, &cfg, backend, cfg.n_ctx_train.max(req_ctx), 0, free_vram, vram_info, false)?;
     let file = g.file_len();
     let host = free.host;
     let moe = moe_layers(g, &cfg.arch);
@@ -320,12 +333,14 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     let streamed = matches!(backend, BackendKind::Vulkan)
         && (cfg.arch == "qwen4exp"
             || cfg.arch == "nemochonk"
-            || cfg.arch.starts_with("nemotron_h")
+            || crate::nemotron_h_exec::is_nemotron_h(&cfg.arch)
             || crate::delta_mla_exec::is_delta_mla(&cfg.arch));
     // Where `VkExec` puts a dense model's layers.
     let dense = (matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() && !cfg.spec().custom_exec)
         .then(|| DenseLayout::new(g, &cfg, plan.swa_plan.as_ref(), plan.n_pages));
-    let first_host = |d: &DenseLayout| free_vram.map_or(cfg.n_layer, |f| d.first_host_layer(f, d.reserve()));
+    let total_vram = free.vram_total.or(free.vram);
+    let discrete = !free.shared;
+    let first_host = |d: &DenseLayout| free_vram.map_or(cfg.n_layer, |f| d.first_host_layer(f, d.reserve(total_vram, discrete)));
     let host_layers = dense.as_ref().map_or(0, |d| cfg.n_layer_phys.saturating_sub(first_host(d)));
     // Typical rates: only a load measures them.
     let typical = Rates { cpu: 40e9, pcie: 25e9 };
@@ -333,7 +348,7 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
         (Some(d), Some(f))
             if host_layers > 0 && !free.shared && cpu_split_ok(g, &cfg) && std::env::var("OCAK_CPU_FFN").as_deref() != Ok("0") =>
         {
-            d.cpu_split(f, d.reserve(), cfg.n_ff, typical, false)
+            d.cpu_split(f, d.reserve(total_vram, discrete), cfg.n_ff, typical, false)
                 .map_or(0, |s| (d.ffn.iter().sum::<u64>() as f64 * s.host as f64 / cfg.n_ff as f64) as u64)
         }
         _ => 0,
@@ -494,9 +509,45 @@ mod tests {
     }
 
     #[test]
+    fn low_vram_reserve_and_kv_margin() {
+        let half_gb = 512u64 << 20;
+        let two_gb = 2u64 << 30;
+        let four_gb = 4u64 << 30;
+        let twelve_gb = 12u64 << 30;
+
+        // 12 GB discrete card with only 3 GiB free keeps the full 512 / 768 MiB reserves.
+        assert_eq!(dense_reserve_overhead(Some(twelve_gb), true), 512u64 << 20);
+        // <=4 GiB discrete cards get the 256 MiB dense overhead.
+        assert_eq!(dense_reserve_overhead(Some(two_gb), true), 256u64 << 20);
+        assert_eq!(dense_reserve_overhead(Some(four_gb), true), 256u64 << 20);
+        // Integrated GPUs and unknown total VRAM keep 512 MiB.
+        assert_eq!(dense_reserve_overhead(Some(half_gb), false), 512u64 << 20);
+        assert_eq!(dense_reserve_overhead(None, true), 512u64 << 20);
+        assert_eq!(dense_reserve_overhead(Some(0), true), 512u64 << 20);
+
+        use crate::engine::kv_budget_margin;
+        // 12 GB discrete card keeps 768 MiB (256 MiB above dense_reserve_overhead).
+        assert_eq!(kv_budget_margin(Some(twelve_gb), true, false, false), 768u64 << 20);
+        assert!(kv_budget_margin(Some(twelve_gb), true, false, false) - dense_reserve_overhead(Some(twelve_gb), true) >= 256u64 << 20);
+        // <=4 GiB discrete cards keep 384 MiB (128 MiB above dense_reserve_overhead).
+        assert_eq!(kv_budget_margin(Some(two_gb), true, false, false), 384u64 << 20);
+        assert_eq!(kv_budget_margin(Some(four_gb), true, false, false), 384u64 << 20);
+        assert!(kv_budget_margin(Some(two_gb), true, false, false) - dense_reserve_overhead(Some(two_gb), true) >= 128u64 << 20);
+        assert!(kv_budget_margin(Some(four_gb), true, false, false) - dense_reserve_overhead(Some(four_gb), true) >= 128u64 << 20);
+        // Layers spill anyway: the context comes first.
+        assert_eq!(kv_budget_margin(Some(two_gb), true, false, true), 256u64 << 20);
+        assert_eq!(kv_budget_margin(Some(twelve_gb), true, false, true), 768u64 << 20);
+        // AMD APU keeps 512 MiB; non-AMD integrated GPU with 512 MiB aperture keeps 768 MiB.
+        assert_eq!(kv_budget_margin(Some(half_gb), false, true, false), 512u64 << 20);
+        assert_eq!(kv_budget_margin(Some(half_gb), false, false, false), 768u64 << 20);
+        assert_eq!(kv_budget_margin(None, true, false, false), 768u64 << 20);
+    }
+
+    #[test]
     fn released_memory_goes_to_vram_then_host() {
         let f = FreeMem {
             vram: Some(2),
+            vram_total: None,
             host: Some(20),
             gtt: None,
             uma: false,
@@ -526,6 +577,7 @@ mod tests {
                 let run = |g: &GgufFile| {
                     let free = FreeMem {
                         vram: Some(gib << 30),
+                        vram_total: Some(gib << 30),
                         host: Some(32 << 30),
                         gtt: Some(16 << 30),
                         uma: false,

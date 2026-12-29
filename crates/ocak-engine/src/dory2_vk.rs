@@ -11,7 +11,7 @@ use ocak_vk::{Buffer, Recorder, VkContext};
 use crate::dory2_exec::{req_f32, req_m, Dory2Cfg, DoryKind, DoryRun, LoopPlan};
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::nemochonk_vk::{upload_f32, upload_weight, WeightBuf};
-use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS};
+use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS, SLOT_CAP0};
 use crate::submit_pace::{SubmitPacer, MIN_ROWS};
 
 fn be(e: impl std::fmt::Display) -> EngineError {
@@ -234,6 +234,8 @@ impl Dory2VkExec {
                 conv_bytes: ((cfg.d_conv - 1) * cfg.conv_channels() * 4) as u64,
                 state_bytes: (vd * cfg.d_state * 4) as u64,
                 kv_page_bytes: vec![kv_page(&cfg); n_kv],
+                kv_rings: Vec::new(),
+                first_cap: SLOT_CAP0,
                 max_ctx,
             },
         )?;

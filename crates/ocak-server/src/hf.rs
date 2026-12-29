@@ -440,9 +440,32 @@ pub(crate) fn fit(st: &AppState, repo: &str, ctx: usize, free: ocak_engine::fit:
     Ok(json!({ "repo": repo, "ctx": ctx, "files": out, "drafter": drafter }))
 }
 
-/// Free bytes on the file system holding `dir` (an existing ancestor). Unix only; elsewhere the space check is skipped
-/// (a full disk still fails the download with a write error).
-#[cfg(not(unix))]
+/// Free bytes available to the caller on the file system holding `dir` (an existing ancestor).
+#[cfg(windows)]
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn GetDiskFreeSpaceExW(dir_name: *const u16, free_bytes_avail: *mut u64, total_bytes: *mut u64, total_free_bytes: *mut u64) -> i32;
+    }
+    let mut p = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    while !p.exists() {
+        match p.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => p = parent,
+            _ => {
+                p = Path::new(".");
+                break;
+            }
+        }
+    }
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut avail = 0u64;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `avail` is a valid out-pointer; optional pointers may be null.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(avail)
+}
+
+/// Not known here: the space check is skipped, and a full disk fails the download with a write error.
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn free_bytes(_dir: &Path) -> Option<u64> {
     None
 }
@@ -845,22 +868,29 @@ pub(crate) fn clear(st: &AppState) {
     persist(st);
 }
 
+pub(crate) enum ResumeError {
+    /// No download has this id.
+    NotFound,
+    /// The request was refused or the job could not be started.
+    Failed(String),
+}
+
 /// Starts a new job for the files of a stopped one (failed, cancelled or interrupted), from the partial files on disk.
 /// The old job is replaced by the new one.
-pub(crate) fn resume(st: &Arc<AppState>, id: u64) -> Result<Value, String> {
+pub(crate) fn resume(st: &Arc<AppState>, id: u64) -> Result<Value, ResumeError> {
     let (repo, files) = {
         let jobs = st.downloads.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let j = jobs.iter().find(|j| j.id == id).ok_or("unknown download")?;
+        let j = jobs.iter().find(|j| j.id == id).ok_or(ResumeError::NotFound)?;
         let stopped = matches!(
             *j.state.lock().unwrap_or_else(|e| e.into_inner()),
             JobState::Failed(_) | JobState::Cancelled | JobState::Interrupted
         );
         if !stopped {
-            return Err("the download is not stopped".into());
+            return Err(ResumeError::Failed("the download is not stopped".into()));
         }
         (j.repo.clone(), j.files.clone())
     };
-    let r = launch(st, &repo, files)?;
+    let r = launch(st, &repo, files).map_err(ResumeError::Failed)?;
     st.downloads.jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| j.id != id);
     persist(st);
     Ok(r)
@@ -1130,5 +1160,15 @@ mod tests {
         assert!(split_group(&tree, "m-F16.gguf").is_none());
         assert_eq!(model_id("m-Q4-00001-of-00002.gguf"), "m-Q4");
         assert_eq!(model_id("m-F16.gguf"), "m-F16");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_free_bytes_reports_space_for_existing_and_missing_child() {
+        let tmp = std::env::temp_dir();
+        let existing = free_bytes(&tmp).expect("free_bytes on temp dir");
+        let missing = free_bytes(&tmp.join("ocak-nonexistent-subdir-check")).expect("free_bytes on missing child");
+        assert!(existing > 0);
+        assert!(missing > 0);
     }
 }

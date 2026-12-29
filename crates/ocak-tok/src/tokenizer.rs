@@ -1,3 +1,4 @@
+use crate::encoder_vocab::{Unigram, UnigramParts, WordPiece};
 use ocak_gguf::GgufFile;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::{Ordering, Reverse};
@@ -18,6 +19,10 @@ enum VocabKind {
     Bpe,
     /// Gemma 4: BPE merges over raw UTF-8 characters with `▁` for spaces; the text is only split at newline runs.
     Gemma4,
+    /// BERT's WordPiece.
+    WordPiece,
+    /// SentencePiece's unigram model (XLM-RoBERTa, T5).
+    Unigram,
 }
 
 pub struct Tokenizer {
@@ -41,6 +46,7 @@ pub struct Tokenizer {
     eos: Option<u32>,
     eog: FxHashSet<u32>,
     add_bos: bool,
+    add_eos: bool,
     add_space_prefix: bool,
     llama3_pre: bool,
     /// Case-splitting pre-tokenizer (`pre_tokenize_cased`) of Mistral's tekken and of GPT-4o, when the vocabulary
@@ -62,6 +68,11 @@ pub struct Tokenizer {
     /// Text is brought to Unicode's composed form (NFC) first.
     nfc: bool,
     chat_template: Option<String>,
+    word_piece: Option<WordPiece>,
+    unigram: Option<Unigram>,
+    sep: Option<u32>,
+    /// A pair of texts has a separator token between them, besides the end of the first (`tokenizer.ggml.add_sep_token`).
+    add_sep: bool,
     /// Decoded bytes of every token, built on first use (JSON-mode masking reads all of them per
     /// generated token).
     bytes_table: std::sync::OnceLock<(Vec<u8>, Vec<u32>)>,
@@ -151,6 +162,8 @@ impl Tokenizer {
             "llama" | "spm" => VocabKind::Spm,
             "gpt2" | "bpe" => VocabKind::Bpe,
             "gemma4" => VocabKind::Gemma4,
+            "bert" => VocabKind::WordPiece,
+            "t5" => VocabKind::Unigram,
             other => return Err(TokError::Unsupported(other.to_string())),
         };
         let tokens = g
@@ -219,6 +232,15 @@ impl Tokenizer {
         // An id outside the vocabulary (some conversions leave one behind) means no BOS.
         let bos = g.get_u64("tokenizer.ggml.bos_token_id").filter(|&v| v < n as u64).map(|v| v as u32);
         let eos = g.get_u64("tokenizer.ggml.eos_token_id").map(|v| v as u32);
+        let id_or = |key: &str, default: u32| {
+            let id = g.get_u64(key).filter(|&v| v < n as u64).map(|v| v as u32);
+            id.or(Some(default).filter(|&d| (d as usize) < n))
+        };
+        let (bos, eos) = match kind {
+            VocabKind::WordPiece => (id_or("tokenizer.ggml.bos_token_id", 101), eos),
+            VocabKind::Unigram => (bos, id_or("tokenizer.ggml.eos_token_id", 1)),
+            _ => (bos, eos),
+        };
         let mut eog = FxHashSet::default();
         if let Some(id) = eos {
             eog.insert(id);
@@ -265,17 +287,20 @@ impl Tokenizer {
         }
         // llama.cpp defaults BOS on for SPM and for these llama3-style BPE vocabs when the GGUF has no
         // explicit `add_bos_token` (Llama 3.x files usually omit it; its chat layout relies on it).
-        let bos_by_default = kind == VocabKind::Spm
+        let bos_by_default = matches!(kind, VocabKind::Spm | VocabKind::WordPiece)
             || matches!(
                 pre,
                 "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "pixtral" | "midm-2.0" | "lfm2"
             );
         let add_bos = g.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(bos_by_default);
-        let add_space_prefix = g.get_bool("tokenizer.ggml.add_space_prefix").unwrap_or(kind == VocabKind::Spm);
+        let add_space_prefix = g
+            .get_bool("tokenizer.ggml.add_space_prefix")
+            .unwrap_or(matches!(kind, VocabKind::Spm | VocabKind::Unigram));
         let llama3_pre = pre.contains("llama3")
             || pre == "llama-v3"
             || pre.contains("llama-bpe")
             || pre == "dbrx"
+            || pre == "smaug-bpe"
             || pre == "glm4"
             || pre == "chatglm-bpe"
             || pre.contains("minicpm")
@@ -324,6 +349,29 @@ impl Tokenizer {
         let marks_are_letters = pre == "qwen35" || pre == "qwen4";
         let chat_template = g.get_str("tokenizer.chat_template").map(|s| s.to_string());
 
+        let word_piece = (kind == VocabKind::WordPiece).then(|| {
+            let lowercase = g.get_bool("tokenizer.ggml.normalizer.lowercase").unwrap_or(true);
+            WordPiece {
+                lowercase,
+                strip_accents: g.get_bool("tokenizer.ggml.normalizer.strip_accents").unwrap_or(lowercase),
+                unknown: id_or("tokenizer.ggml.unknown_token_id", 100).unwrap_or(0),
+                longest: tokens.iter().map(String::len).max().unwrap_or(0),
+            }
+        });
+        let unigram = (kind == VocabKind::Unigram).then(|| {
+            let map = g.ints("tokenizer.ggml.precompiled_charsmap");
+            Unigram::new(UnigramParts {
+                tokens: &tokens,
+                scores: &scores,
+                types: &token_types,
+                byte_tokens: &byte_tokens,
+                unknown: id_or("tokenizer.ggml.unknown_token_id", 2).unwrap_or(0),
+                map: map.map(|m| m.iter().map(|v| *v as u8).collect()).unwrap_or_default(),
+                space_prefix: add_space_prefix,
+                merge_spaces: g.get_bool("tokenizer.ggml.remove_extra_whitespaces").unwrap_or(false),
+            })
+        });
+
         Ok(Self {
             kind,
             tokens,
@@ -339,6 +387,7 @@ impl Tokenizer {
             eos,
             eog,
             add_bos,
+            add_eos: g.get_bool("tokenizer.ggml.add_eos_token").unwrap_or(kind == VocabKind::Unigram),
             add_space_prefix,
             llama3_pre,
             cased,
@@ -349,12 +398,23 @@ impl Tokenizer {
             own_pre: match pre {
                 "spark2_5" => Some(pre_tokenize_spark),
                 "flint" => Some(pre_tokenize_flint),
-                "gpt-2" | "gpt2" => Some(pre_tokenize_gpt2),
+                "gpt-2" | "gpt2" | "mellum" | "roberta-bpe" | "granite-docling" => Some(pre_tokenize_gpt2),
+                "refact" | "smollm" | "mellum2" => Some(pre_tokenize_refact),
                 "raon" => Some(pre_tokenize_raon),
                 _ => None,
             },
             nfc: pre == "raon",
             chat_template,
+            word_piece,
+            unigram,
+            sep: match kind {
+                VocabKind::WordPiece => id_or("tokenizer.ggml.seperator_token_id", 102),
+                _ => id_or("tokenizer.ggml.seperator_token_id", u32::MAX),
+            },
+            // XLM-RoBERTa and RoBERTa are trained with two marks between the texts; some files do not say so.
+            add_sep: g
+                .get_bool("tokenizer.ggml.add_sep_token")
+                .unwrap_or(kind != VocabKind::Bpe || pre == "roberta-bpe"),
             bytes_table: std::sync::OnceLock::new(),
         })
     }
@@ -378,8 +438,68 @@ impl Tokenizer {
     pub fn add_bos(&self) -> bool {
         self.add_bos
     }
+    /// Texts for an embedding model end with the EOS token (`tokenizer.ggml.add_eos_token`). `encode` never adds it.
+    pub fn add_eos(&self) -> bool {
+        self.add_eos
+    }
+    /// The first `max` of ready tokens. An end mark (EOS or SEP) stays the last one.
+    pub fn cut_tokens(&self, tokens: &[u32], max: usize) -> Vec<u32> {
+        if tokens.len() <= max {
+            return tokens.to_vec();
+        }
+        let end = tokens.last().copied().filter(|&t| self.eos == Some(t) || self.sep == Some(t));
+        let kept = &tokens[..max - usize::from(end.is_some())];
+        kept.iter().copied().chain(end).collect()
+    }
+    /// The tokens a text encoder reads for one text, or for a pair (a query and a document), and where the second
+    /// text starts. At most `max`: the end of the longer text is dropped.
+    pub fn encode_for_encoder(&self, a: &str, b: Option<&str>, max: usize) -> (Vec<u32>, usize) {
+        let mut a = self.encode(a, false, false);
+        let mut b = b.map(|b| self.encode(b, false, false));
+        let bos = self.bos.filter(|_| self.add_bos);
+        let word_piece = self.kind == VocabKind::WordPiece;
+        let end = if word_piece { self.sep } else { self.eos.filter(|_| self.add_eos) };
+        let sep = self.sep.filter(|_| self.add_sep && !word_piece);
+        let marks = usize::from(bos.is_some())
+            + usize::from(end.is_some()) * (1 + usize::from(b.is_some()))
+            + usize::from(sep.is_some() && b.is_some());
+        let room = max.saturating_sub(marks);
+        let other = b.as_ref().map_or(0, Vec::len);
+        if a.len() + other > room {
+            // The document gives way first, but a query keeps at most half of the room.
+            let query = a.len().min(if b.is_some() {
+                (room / 2).max(room.saturating_sub(other))
+            } else {
+                room
+            });
+            a.truncate(query);
+            if let Some(b) = &mut b {
+                b.truncate(room - query);
+            }
+        }
+        let mut out: Vec<u32> = bos.into_iter().chain(a).chain(end).collect();
+        let Some(b) = b else {
+            let n = out.len();
+            return (out, n);
+        };
+        out.extend(sep);
+        let second = out.len();
+        out.extend(b.into_iter().chain(end));
+        (out, second)
+    }
     pub fn chat_template(&self) -> Option<&str> {
         self.chat_template.as_deref()
+    }
+    /// Texts of the control tokens, the longest first.
+    pub fn control_texts(&self) -> Vec<String> {
+        let controls = self
+            .tokens
+            .iter()
+            .zip(&self.token_types)
+            .filter(|(t, ty)| **ty == 3 && t.chars().nth(1).is_some());
+        let mut out: Vec<String> = controls.map(|(t, _)| t.clone()).collect();
+        out.sort_by_key(|t| std::cmp::Reverse(t.len()));
+        out
     }
     pub fn token_text(&self, id: u32) -> Option<&str> {
         self.tokens.get(id as usize).map(|s| s.as_str())
@@ -469,6 +589,16 @@ impl Tokenizer {
             VocabKind::Spm => self.encode_spm(text, is_first, out),
             VocabKind::Bpe => self.encode_bpe(text, out),
             VocabKind::Gemma4 => self.encode_gemma4(text, out),
+            VocabKind::WordPiece => {
+                if let Some(w) = &self.word_piece {
+                    w.encode(text, &self.tok_to_id, out);
+                }
+            }
+            VocabKind::Unigram => {
+                if let Some(u) = &self.unigram {
+                    u.encode(text, out);
+                }
+            }
         }
     }
 
@@ -926,7 +1056,7 @@ impl Tokenizer {
             }
         }
         match self.kind {
-            VocabKind::Spm | VocabKind::Gemma4 => {
+            VocabKind::Spm | VocabKind::Gemma4 | VocabKind::WordPiece | VocabKind::Unigram => {
                 for ch in tok.chars() {
                     if ch == '\u{2581}' {
                         out.push(b' ');
@@ -955,8 +1085,8 @@ impl Tokenizer {
         let mut raw = Vec::with_capacity(ids.len() * 4);
         for (i, &id) in ids.iter().enumerate() {
             let b = self.token_bytes_ref(id);
-            let strip_lead = self.kind == VocabKind::Spm
-                && self.add_space_prefix
+            let strip_lead = matches!(self.kind, VocabKind::Spm | VocabKind::WordPiece | VocabKind::Unigram)
+                && (self.add_space_prefix || self.kind == VocabKind::WordPiece)
                 && b.starts_with(b" ")
                 && (i == 0 || (i == 1 && self.bos == Some(ids[0])));
             if strip_lead {
@@ -1374,6 +1504,20 @@ fn is_punct_or_symbol(c: char) -> bool {
     )
 }
 
+/// StarCoder's: every digit alone, GPT-2's rule for the text between them.
+fn pre_tokenize_refact(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut words = |from: usize, to: usize| out.extend(pre_tokenize_gpt2(&text[from..to]).into_iter().map(|(a, b)| (from + a, from + b)));
+    let mut from = 0;
+    for (i, c) in text.char_indices().filter(|(_, c)| c.is_numeric()) {
+        words(from, i);
+        from = i + c.len_utf8();
+        words(i, from);
+    }
+    words(from, text.len());
+    out
+}
+
 /// GPT-2's pre-tokenizer: `'s|'t|'re|'ve|'m|'ll|'d | ' '?\p{L}+ | ' '?\p{N}+ | ' '?[^\s\p{L}\p{N}]+ | \s+(?!\S) | \s+`.
 fn pre_tokenize_gpt2(text: &str) -> Vec<(usize, usize)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -1625,6 +1769,13 @@ mod tekken_tests {
     }
 
     // Spark X2.5: single digits, CJK runs apart, a newline alone, ASCII punctuation sticks to the word after it.
+    #[test]
+    fn refact_splits_every_digit() {
+        let t = "abc 123 x9y  z";
+        let parts: Vec<&str> = super::pre_tokenize_refact(t).into_iter().map(|(a, b)| &t[a..b]).collect();
+        assert_eq!(parts, ["abc", " ", "1", "2", "3", " x", "9", "y", " ", " z"]);
+    }
+
     #[test]
     fn spark_splits_like_llama_cpp() {
         let split = |t: &'static str| -> Vec<&str> { super::pre_tokenize_spark(t).into_iter().map(|(s, e)| &t[s..e]).collect() };

@@ -26,13 +26,17 @@ pub(crate) use routes::*;
 pub(crate) use security::*;
 pub use state::*;
 
+/// Context window when neither `--max-ctx` nor the preset file sets one.
+pub(crate) const DEFAULT_MAX_CTX: usize = 16384;
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub models_dirs: Vec<PathBuf>,
     pub presets_path: PathBuf,
     pub sleep_idle_seconds: u64,
     pub backend: BackendKind,
-    pub max_ctx: usize,
+    /// Explicit context window for every model; when None the preset file decides, else `DEFAULT_MAX_CTX`.
+    pub max_ctx: Option<usize>,
     /// Explicit KV page count; when None the server uses `2 * max_ctx / 16` pages.
     pub kv_pages: Option<usize>,
     pub api_key: Option<String>,
@@ -61,7 +65,7 @@ impl Default for ServerConfig {
             presets_path,
             sleep_idle_seconds: 120,
             backend: BackendKind::Vulkan,
-            max_ctx: 16384,
+            max_ctx: None,
             kv_pages: std::env::var("OCAK_KV_PAGES")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -93,10 +97,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/models", get(list_models))
+        .route("/models", get(list_models))
+        .route("/models/load", post(models_load))
+        .route("/models/unload", post(models_unload))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/rerank", post(rerank))
+        .route("/v2/rerank", post(rerank))
+        .route("/rerank", post(rerank))
+        .route("/v1/systemone", post(systemone))
         .route("/v1/audio/transcriptions", post(audio_transcriptions))
+        .route("/v1/audio/speech", post(audio_speech))
+        .route("/v1/audio/voices", get(audio_voices))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/ocak/status", get(ocak_status))

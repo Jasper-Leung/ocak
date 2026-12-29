@@ -4,6 +4,7 @@ pub mod audio;
 pub mod canvas;
 pub mod config;
 pub mod cpu_exec;
+pub mod decision;
 pub mod delta_mla_exec;
 #[cfg(feature = "vulkan")]
 pub mod delta_mla_vk;
@@ -34,6 +35,8 @@ pub mod nemochonk_vk;
 pub mod nemotron_h_exec;
 #[cfg(feature = "vulkan")]
 pub mod nemotron_h_vk;
+#[cfg(feature = "vulkan")]
+mod neutrino;
 mod nn;
 pub mod qwen4_exec;
 #[cfg(feature = "hip")]
@@ -48,6 +51,7 @@ pub mod stop;
 #[cfg(feature = "vulkan")]
 mod submit_pace;
 pub mod swa_pool;
+pub mod text_encoder;
 pub mod vision;
 pub mod vision_gemma;
 #[cfg(feature = "vulkan")]
@@ -68,8 +72,8 @@ pub mod zaya_vk;
 
 pub use config::{is_native_arch, ModelConfig};
 pub use engine::{
-    ActiveSlot, BackendKind, DraftChoice, EngineOptions, FinishReason, GenRequest, GenResult, Generated, NativeEngine, PendingSlot,
-    ThinkingCfg, Timings, TokenLogprob,
+    normalize, ActiveSlot, BackendKind, DraftChoice, EmbedInput, EngineOptions, FinishReason, GenRequest, GenResult, Generated,
+    NativeEngine, PendingSlot, ThinkingCfg, Timings, TokenLogprob,
 };
 pub use exec::{EngineError, Executor, Out, SlotStep};
 pub use sampler::{Sampler, SamplerParams};
@@ -183,14 +187,24 @@ pub fn amd_apu_selected() -> bool {
     }
 }
 
-/// On AMD APUs with at most 16 GiB of RAM: `hk8v4` instead of `q8` as the default KV layout (22 % smaller). The 4-bit-key
-/// layouts are smaller still, but break small models with outlier-heavy keys, the ones such machines run: Qwen3-1.7B has a
-/// KL of 0.5 against `q8` with `hq4` and 0.02 with `hk8v4`. Call before any Vulkan context exists.
+/// On AMD APUs with at most 16 GiB of RAM or GPUs with at most 4 GiB of VRAM: `hk8v4` instead of `q8` as the default
+/// KV layout (22 % smaller). The 4-bit-key layouts are smaller still, but break small models with outlier-heavy keys,
+/// the ones such machines run: Qwen3-1.7B has a KL of 0.5 against `q8` with `hq4` and 0.02 with `hk8v4`. Call before
+/// any Vulkan context exists.
 pub fn configure_apu_defaults() {
     #[cfg(feature = "vulkan")]
     {
         let ram = ocak_sysfs::amdgpu::host_memory().total_bytes;
         if ram > 0 && ram <= (16u64 << 30) && amd_apu_selected() {
+            ocak_vk::set_default_kv_mode(ocak_vk::KvMode::HK8V4);
+            return;
+        }
+        let devs = list_gpu_devices();
+        let low_vram = resolve_gpu_index(&devs, preferred_gpu().as_deref())
+            .ok()
+            .and_then(|i| devs.iter().find(|d| d.index == i))
+            .is_some_and(|d| d.discrete && d.vram_bytes > 0 && d.vram_bytes <= (4u64 << 30));
+        if low_vram {
             ocak_vk::set_default_kv_mode(ocak_vk::KvMode::HK8V4);
         }
     }

@@ -1,7 +1,8 @@
 # Vision (Qwen3-VL) plan
 
-Status: done end to end for Qwen3-VL on Vulkan, HIP and the CPU (see Progress); nothing open (image requests also run
-in the batching slots and with prompt-lookup speculation).
+Status: done, kept as the record of how image input was built. The sections up to "Order of work" describe the plan as
+it was written, not today's code. Since then Gemma 3 / 4, Qwen4, the Qwen3.5 family, Muse Glimmer and Inkling-2-Mini / Neutrino-2 were added;
+[MODELS.md](MODELS.md) and [SERVER.md](SERVER.md) say what works where.
 
 ## What already exists (reuse)
 
@@ -11,7 +12,7 @@ in the batching slots and with prompt-lookup speculation).
 - `qwen3vl` is already a supported decoder architecture (ASR uses it), `catalog.rs` already flags `mmproj-*` files,
   and `ensure_asr` shows how the server loads and budgets a second GGUF.
 
-## What is missing
+## What was missing
 
 1. **DeepStack.** `config.rs` rejects `qwen3vl` with `n_deepstack_layers > 0`, which is what Qwen3-VL has. Visual
    features from several ViT layers are added to the hidden state of the first N decoder layers at the image
@@ -96,7 +97,7 @@ in the batching slots and with prompt-lookup speculation).
   position = KV slot + `rope_delta` in the single-token and batched paths (slot batching is skipped while a
   delta is active). Greedy output on the 300x200 test image is identical to the CPU path and llama.cpp; the
   decode of the image request dropped from 12.7 s (CPU) to 0.3 s. The server loads vision models on Vulkan
-  (HIP falls back to Vulkan), keeps `--native-vision` on by default and caches encoder outputs per image.
+  (HIP fell back to Vulkan at that point), keeps `--native-vision` on by default and caches encoder outputs per image.
 - **GPU encoder done** (`vision_vk.rs`, shaders layernorm_rows / bias_act / rope_vision / attention_bidir,
   matmuls through the existing `qmm`): patch embedding stays on the CPU, everything else runs on Vulkan, cosine
   > 0.9995 against the CPU encoder on every output (main + 3 taps). 448 px: 0.17 s (CPU 3.5 s), 768 px: 0.7 s,
@@ -160,13 +161,9 @@ in the batching slots and with prompt-lookup speculation).
   it by up to ~0.5), Gemma 3 4B within 0.6 nat on square pictures. Without the bidirectional mask the 12B describes
   shapes in the wrong place. Vulkan and HIP, single and slot paths give the same text.
 
-## Risks / open questions
+## Muse Glimmer and Inkling-2-Mini / Neutrino-2 (December 2026)
 
-- Largest cost is step 3-4: touching the RoPE and layer-loop kernels in three backends and both benchmarks'
-  tuning. Keep the scalar-position fast path untouched for text-only requests.
-- Vision token counts are large (hundreds per image): prefill speed and KV budget on small GPUs; cap image
-  resolution by default and expose it as a setting.
-- Concurrent batching (`step_slots`) has to accept slots whose prompt contains embeddings; start with images
-  only on the single-slot path and fall back to it when a request carries an image.
-- Other multimodal families (Qwen3.5 / Gemma-style) are out of scope; the segment-prompt design should not
-  hard-code Qwen3-VL, but only Qwen3-VL is verified.
+One encoder (`vision_muse.rs`, `vision_muse_vk.rs`) serves both. Inkling-2's adds a class token and a scale per channel,
+attends over the whole image in every block and pads pictures instead of resizing them; its image tokens skip the token
+norm, and each picture is a message of its own in the prompt. Its embeddings match `llama-mtmd-debug` to about 0.001 per value,
+the Vulkan encoder matches the CPU one (cosine 1.000000), and Inkling-2-Mini describes the test pictures as `llama-server` does.

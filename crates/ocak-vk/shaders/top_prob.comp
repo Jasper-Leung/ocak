@@ -1,0 +1,29 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// p[out_idx] = softmax probability of the largest of x[x_off .. x_off + n].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer P { float p[]; };
+layout(push_constant) uniform PC { uint x_off; uint n; uint out_idx; } pc;
+shared float part[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float m = -3.0e38;
+    for (uint i = tid; i < pc.n; i += 256u) m = max(m, x[pc.x_off + i]);
+    m = subgroupMax(m);
+    if (gl_SubgroupInvocationID == 0u) part[gl_SubgroupID] = m;
+    barrier();
+    for (uint s = 0u; s < gl_NumSubgroups; s++) m = max(m, part[s]);
+    barrier();
+    float l = 0.0;
+    for (uint i = tid; i < pc.n; i += 256u) l += exp(x[pc.x_off + i] - m);
+    l = subgroupAdd(l);
+    if (gl_SubgroupInvocationID == 0u) part[gl_SubgroupID] = l;
+    barrier();
+    if (tid == 0u) {
+        l = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) l += part[s];
+        p[pc.out_idx] = 1.0 / l;
+    }
+}

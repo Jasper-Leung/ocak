@@ -32,10 +32,48 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         assert!(n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
-        let pc = [n_exp, n_used, scale.to_bits(), expert_scale.is_some() as u32];
+        let pc = [n_exp, n_used, scale.to_bits(), expert_scale.is_some() as u32, 0u32, 0u32, 0u32];
         self.dispatch_raw(
             &self.ctx.pipelines.moe_topk_softmax,
             &[logits.buf, ids.buf, weights.buf, expert_scale.unwrap_or(logits).buf],
+            bytemuck::cast_slice(&pc),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// Softmax router that knows the expert cache: `cache_bias` favours resident experts in the top-k selection,
+    /// `miss_skip` drops experts that are not resident and weigh less (rank >= max(4, k/2)), and `k_active` > 0 keeps
+    /// only the first so many. The weights come from the unbiased logits; experts dropped by `k_active` keep their share.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_softmax_cecar_batch(
+        &mut self,
+        logits: &Buffer,
+        ids: &Buffer,
+        weights: &Buffer,
+        n_exp: u32,
+        n_used: u32,
+        scale: f32,
+        cache_state: &Buffer,
+        cache_bias: f32,
+        miss_skip: f32,
+        k_active: u32,
+        batch: u32,
+    ) {
+        assert!(n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
+        let pc = [
+            n_exp,
+            n_used,
+            scale.to_bits(),
+            2u32,
+            cache_bias.to_bits(),
+            miss_skip.to_bits(),
+            k_active,
+        ];
+        self.dispatch_raw(
+            &self.ctx.pipelines.moe_topk_softmax,
+            &[logits.buf, ids.buf, weights.buf, cache_state.buf],
             bytemuck::cast_slice(&pc),
             1,
             batch,
@@ -395,8 +433,9 @@ impl<'a> Recorder<'a> {
                         cols,
                     ];
                     let q8 = self.ctx.q8_scratch;
+                    let p = &self.ctx.pipelines;
                     self.dispatch_raw(
-                        &self.ctx.pipelines.qmmqg[qi],
+                        p.qmmqgcm.get(qi).filter(|_| cols > QMMT_BN).unwrap_or(&p.qmmqg[qi]),
                         &[w.buf, q8, q8, y.buf, self.ctx.iq_buf, lbuf],
                         bytemuck::cast_slice(&pc),
                         m.div_ceil(QMMT_BM),
@@ -423,7 +462,9 @@ impl<'a> Recorder<'a> {
             use_list,
             cols,
         ];
-        let p = &self.ctx.pipelines.qmmg[i];
+        let Some(p) = self.ctx.pipelines.qmmg.get(i) else {
+            return false;
+        };
         self.dispatch_raw(
             p,
             &[w.buf, x.buf, y.buf, self.ctx.iq_buf, lbuf],

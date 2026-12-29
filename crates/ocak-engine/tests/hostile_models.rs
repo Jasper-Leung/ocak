@@ -3,7 +3,9 @@
 //!
 //! `cargo test --release -p ocak-engine --test hostile_models -- --ignored` corrupts it `OCAK_FUZZ_ITERS` times from
 //! `OCAK_FUZZ_SEED` on; the seed is printed before each file, so the last one names a crash.
-use ocak_engine::engine::{BackendKind, EngineOptions, FinishReason, GenRequest, Generated, NativeEngine, ThinkingCfg};
+use ocak_engine::engine::{
+    BackendKind, EmbedInput, EngineOptions, FinishReason, GenRequest, GenResult, Generated, NativeEngine, ThinkingCfg,
+};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[derive(Clone, Debug)]
@@ -107,6 +109,71 @@ impl Model {
             kv: kv.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
             tensors,
         }
+    }
+
+    /// A tiny Qwen3.5 with an MTP head. Every `interval`-th layer has attention, the others are recurrent.
+    fn tiny_mtp(interval: u32) -> Self {
+        let mut m = Self::tiny().arch("qwen35");
+        for (k, v) in [
+            ("block_count", 3),
+            ("nextn_predict_layers", 1),
+            ("full_attention_interval", interval),
+            ("ssm.group_count", 2),
+            ("ssm.time_step_rank", 2),
+            ("ssm.state_size", 8),
+            ("ssm.conv_kernel", 4),
+        ] {
+            m = m.set(&format!("qwen35.{k}"), Kv::U32(v));
+        }
+        let attention = [
+            ("attn_q.weight", vec![N_EMBD, 64]),
+            ("attn_k.weight", vec![N_EMBD, 16]),
+            ("attn_v.weight", vec![N_EMBD, 16]),
+            ("attn_output.weight", vec![32, N_EMBD]),
+            ("attn_q_norm.weight", vec![8]),
+            ("attn_k_norm.weight", vec![8]),
+        ];
+        let recurrent = [
+            ("attn_qkv.weight", vec![N_EMBD, 48]),
+            ("attn_gate.weight", vec![N_EMBD, 16]),
+            ("ssm_alpha.weight", vec![N_EMBD, 2]),
+            ("ssm_beta.weight", vec![N_EMBD, 2]),
+            ("ssm_out.weight", vec![16, N_EMBD]),
+            ("ssm_conv1d.weight", vec![4, 48]),
+            ("ssm_dt.bias", vec![2]),
+            ("ssm_a", vec![2]),
+            ("ssm_norm.weight", vec![8]),
+        ];
+        let both = [
+            ("attn_norm.weight", vec![N_EMBD]),
+            ("post_attention_norm.weight", vec![N_EMBD]),
+            ("ffn_gate.weight", vec![N_EMBD, 64]),
+            ("ffn_up.weight", vec![N_EMBD, 64]),
+            ("ffn_down.weight", vec![64, N_EMBD]),
+        ];
+        let head = [
+            ("nextn.eh_proj.weight", vec![2 * N_EMBD, N_EMBD]),
+            ("nextn.enorm.weight", vec![N_EMBD]),
+            ("nextn.hnorm.weight", vec![N_EMBD]),
+        ];
+        m.tensors.retain(|t| !t.name.starts_with("blk."));
+        let mut rng = Rng(7);
+        for i in 0..3 {
+            let mixer = if i == 2 || (i + 1) % interval == 0 {
+                &attention[..]
+            } else {
+                &recurrent[..]
+            };
+            for (n, ne) in both.iter().chain(mixer).chain(if i == 2 { &head[..] } else { &[] }) {
+                let len: u64 = ne.iter().product();
+                m.tensors.push(Tensor {
+                    name: format!("blk.{i}.{n}"),
+                    ne: ne.clone(),
+                    data: (0..len).map(|_| (rng.below(2001) as f32 - 1000.0) / 5000.0).collect(),
+                });
+            }
+        }
+        m
     }
 
     fn set(mut self, key: &str, v: Kv) -> Self {
@@ -561,12 +628,18 @@ fn nan_output_is_an_error_vulkan() {
     nan_output_is_an_error(BackendKind::Vulkan);
 }
 
+#[test]
+#[ignore = "needs a HIP GPU"]
+fn nan_output_is_an_error_hip() {
+    nan_output_is_an_error(BackendKind::Hip);
+}
+
 /// With context shifting, a model that repeats itself would answer such a request forever.
 #[test]
 fn server_reply_ends_with_the_context() {
     let (mut e, req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
     let mut n = 0;
-    let on_chunk = |_: u32, _: &str| {
+    let on_chunk = |_: u32, _: &str, _: &[ocak_engine::TokenLogprob]| {
         n += 1;
         n < 400
     };
@@ -576,28 +649,76 @@ fn server_reply_ends_with_the_context() {
     assert_eq!(r.finish_reason, FinishReason::Length, "{} tokens", r.tokens.len());
 }
 
+/// Log-probabilities reach a streaming client with their tokens, not after the last one.
+#[test]
+fn log_probabilities_come_with_the_tokens() {
+    let (mut e, req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    let req = GenRequest {
+        max_tokens: 20,
+        logprobs: Some(1),
+        ..req
+    };
+    let mut tokens = Vec::new();
+    let on_chunk = |t: u32, _: &str, lps: &[ocak_engine::TokenLogprob]| {
+        tokens.push(t);
+        assert_eq!(lps.iter().map(|l| l.token).collect::<Vec<_>>(), tokens);
+        true
+    };
+    assert!(matches!(
+        e.generate_yielding(&req, on_chunk, &|| false).unwrap(),
+        Generated::Done(_)
+    ));
+    assert_eq!(tokens.len(), 20);
+}
+
 /// The limit ends a reasoning block with the model's own tag, on the single-request path and in a slot.
 #[test]
 fn reasoning_limit_closes_the_block() {
-    const OPEN: usize = 40;
-    const CLOSE: usize = 41;
+    const FIRST: usize = 40;
     const LIMIT: usize = 3;
-    for (open, close) in [("<think>", "</think>"), ("<|channel>", "<channel|>")] {
+    let tags: [(&[&str], &[&str]); 4] = [
+        (&["<think>"], &["</think>"]),
+        (&["<|channel>"], &["<channel|>"]),
+        (&["[THINK]"], &["[/THINK]"]),
+        (
+            &["<|channel|>", "analysis", "<|message|>"],
+            &["<|end|>", "<|start|>", "assistant", "<|channel|>", "final", "<|message|>"],
+        ),
+    ];
+    for (open, close) in tags {
         let mut toks = Model::tiny().tokens();
-        (toks[OPEN], toks[CLOSE]) = (open.into(), close.into());
-        let types = (0..toks.len()).map(|i| if i == OPEN || i == CLOSE { 4 } else { 1 }).collect();
+        let mut types = vec![1; toks.len()];
+        let mut names: Vec<&str> = Vec::new();
+        for &t in open.iter().chain(close) {
+            if !names.contains(&t) {
+                (toks[FIRST + names.len()], types[FIRST + names.len()]) = (t.into(), 4);
+                names.push(t);
+            }
+        }
+        // With this one `<|end|>` ends a gpt-oss message, not the reply.
+        toks[FIRST + names.len()] = "<|return|>".into();
+        let close_ids = close.iter().map(|t| (FIRST + names.iter().position(|n| n == t).unwrap()) as u32);
+        let open = open.concat();
         let m = Model::tiny()
             .set("tokenizer.ggml.tokens", Kv::Strs(toks))
             .set("tokenizer.ggml.token_type", Kv::Ints(types));
         let (mut e, req) = lone_request(m, BackendKind::CpuAvx2);
         let free = GenRequest {
             prompt: format!("{open}abc").into(),
-            max_tokens: 2 * LIMIT,
+            max_tokens: LIMIT + close.len() + 2,
             ..req
         };
+        // `<think>` and `[THINK]` blocks end with a line break inside the limit.
+        let tagged = open == "<think>" || open == "[THINK]";
+        let line = if tagged {
+            e.tokenizer.encode("\n", false, false)
+        } else {
+            Vec::new()
+        };
         let mut want = e.generate(&free, |_, _| true).unwrap().tokens;
-        want.truncate(LIMIT);
-        want.push(CLOSE as u32);
+        want.truncate(LIMIT - line.len());
+        want.extend(line);
+        want.extend(close_ids);
         // JSON starts after the block, so it changes nothing inside.
         for json_mode in [false, true] {
             let req = GenRequest {
@@ -625,13 +746,306 @@ fn reasoning_limit_closes_the_block() {
 fn lone_dense_request_runs_where_it_can_draft() {
     let (mut e, req) = lone_request(Model::tiny(), BackendKind::Vulkan);
     assert!(e.slots_only_when_concurrent(&req));
-    let json = GenRequest {
-        json_mode: true,
+    let logprobs = GenRequest {
+        logprobs: Some(1),
         ..req.clone()
     };
-    assert!(!e.slots_only_when_concurrent(&json), "JSON is not drafted");
+    assert!(e.slots_only_when_concurrent(&logprobs), "log-probabilities are drafted too");
     e.set_prompt_lookup(false);
     assert!(!e.slots_only_when_concurrent(&req), "prompt lookup is off");
+}
+
+/// An MTP head also drafts for JSON mode, with a reasoning limit and with log-probabilities. `interval` 1 is a dense
+/// model, 2 one with a recurrent layer.
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn mtp_models_leave_the_slots_to_draft() {
+    for interval in [1, 2] {
+        let opts = EngineOptions {
+            backend: BackendKind::Vulkan,
+            max_ctx: 128,
+            kv_pages: 16,
+        };
+        let p = std::env::temp_dir().join(format!("ocak-mtp-{interval}-{}.gguf", std::process::id()));
+        std::fs::write(&p, Model::tiny_mtp(interval).bytes()).unwrap();
+        let mut e = NativeEngine::load(&p, opts).unwrap();
+        std::fs::remove_file(&p).ok();
+        assert!(e.has_mtp());
+        let plain = GenRequest {
+            prompt: "abc".into(),
+            max_tokens: 9,
+            parse_special: true,
+            sampler: Default::default(),
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        };
+        let json = GenRequest {
+            json_mode: true,
+            ..plain.clone()
+        };
+        let limit = GenRequest {
+            thinking: Some(ocak_engine::ThinkingCfg { max_tokens: 9 }),
+            ..plain.clone()
+        };
+        let logprobs = GenRequest {
+            logprobs: Some(1),
+            ..plain.clone()
+        };
+        for (what, req) in [("plain", plain), ("JSON", json), ("limit", limit), ("log-probabilities", logprobs)] {
+            let slot = e.open_slot(req.clone()).unwrap();
+            assert!(e.can_resume_solo(&slot, &req), "{what}, interval {interval}: back from a slot");
+            e.close_slot(slot);
+            assert!(e.slots_only_when_concurrent(&req), "{what}, interval {interval}: start");
+        }
+    }
+}
+
+/// The same tokens with the same log-probabilities, up to the rounding of a batched pass.
+fn same_logprobs(a: &GenResult, b: &GenResult, what: &str) {
+    assert_eq!(a.tokens, b.tokens, "{what}");
+    assert_eq!(a.logprobs.len(), b.logprobs.len(), "{what}");
+    assert!(
+        a.logprobs.len() >= a.tokens.len(),
+        "{what}: {} for {} tokens",
+        a.logprobs.len(),
+        a.tokens.len()
+    );
+    for (i, (x, y)) in a.logprobs.iter().zip(&b.logprobs).enumerate() {
+        assert_eq!(x.token, y.token, "{what}, token {i}");
+        assert!(
+            (x.logprob - y.logprob).abs() < 0.01,
+            "{what}, token {i}: {} and {}",
+            x.logprob,
+            y.logprob
+        );
+        for (p, q) in x.top.iter().zip(&y.top) {
+            assert!((p.2 - q.2).abs() < 0.01, "{what}, token {i}: {:?} and {:?}", x.top, y.top);
+        }
+    }
+}
+
+/// `m` of `Model::tiny_mtp` without its head.
+fn without_head(m: Model) -> Model {
+    m.set("qwen35.nextn_predict_layers", Kv::U32(0))
+        .set("qwen35.block_count", Kv::U32(2))
+}
+
+/// Drafts save time only: with a JSON grammar, a reasoning limit or log-probabilities the reply is the one without them.
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn drafts_keep_the_grammar_and_the_reasoning_limit() {
+    let with_json = |m: Model| {
+        let mut toks = m.tokens();
+        let json = ["{", "}", "\"", ":", ",", "[", "]", "1", "2", " ", "true", "\\"];
+        toks.splice(30..42, json.map(String::from));
+        toks.splice(62..64, ["<think>", "</think>"].map(String::from));
+        let mut m = m.set("tokenizer.ggml.tokens", Kv::Strs(toks));
+        if let Kv::Ints(t) = &mut m.kv.iter_mut().find(|(k, _)| k == "tokenizer.ggml.token_type").unwrap().1 {
+            t[62..].fill(4);
+        }
+        m
+    };
+    let m = with_json(Model::tiny());
+    let load = |m: &Model| {
+        let p = std::env::temp_dir().join(format!("ocak-drafts-{}.gguf", std::process::id()));
+        std::fs::write(&p, m.bytes()).unwrap();
+        let opts = EngineOptions {
+            backend: BackendKind::Vulkan,
+            max_ctx: 256,
+            kv_pages: 64,
+        };
+        let e = NativeEngine::load(&p, opts).unwrap();
+        std::fs::remove_file(&p).ok();
+        e
+    };
+    let mut e = load(&m);
+    // The same model, but it drafts for itself as Nemotron-Labs-Diffusion does.
+    let own = m.set("tokenizer.ggml.mask_token_id", Kv::U32(0));
+    let mut own = load(&own.set("nemotron_labs.diffusion.block_length", Kv::U32(8)));
+    // With an MTP head: a dense model and one with a recurrent layer.
+    let mut heads = [1, 2].map(|interval| {
+        let m = || with_json(Model::tiny_mtp(interval));
+        (load(&m()), load(&without_head(m())))
+    });
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"a": {"type": "array", "items": {"type": "integer"}, "minItems": 20, "maxItems": 40}},
+        "required": ["a"],
+        "additionalProperties": false
+    });
+    let schema = std::sync::Arc::new(schema);
+    for (what, json_mode, json_schema, limit) in [
+        ("JSON", true, None, None),
+        ("schema", true, Some(schema.clone()), None),
+        ("reasoning limit", false, None, Some(9)),
+        ("JSON after limited reasoning", true, Some(schema), Some(9)),
+    ] {
+        let (mut drafted, mut accepted, mut own_drafted, mut cut) = (0, 0, 0, 0);
+        let (mut mtp_drafted, mut mtp_accepted, mut lp_accepted) = (0, 0, 0);
+        for (seed, temperature) in (1..9).flat_map(|s| [(s, 0.0), (s, 0.9)]) {
+            let req = GenRequest {
+                prompt: format!(
+                    "{}{}",
+                    "1,1,2,1,2,".repeat(seed as usize),
+                    if limit.is_some() { "<think>" } else { "" }
+                )
+                .into(),
+                max_tokens: 80,
+                parse_special: true,
+                sampler: ocak_engine::SamplerParams {
+                    temperature,
+                    seed,
+                    top_k: 6,
+                    ..Default::default()
+                },
+                stop: Vec::new(),
+                json_mode,
+                json_schema: json_schema.clone(),
+                logprobs: None,
+                thinking: limit.map(|max_tokens| ocak_engine::ThinkingCfg { max_tokens }),
+                images: Vec::new(),
+            };
+            let reply = |e: &mut NativeEngine, lookup| {
+                e.clear_kv();
+                e.set_prompt_lookup(lookup);
+                e.generate(&req, |_, _| true).unwrap()
+            };
+            let (plain, r, o) = (reply(&mut e, false), reply(&mut e, true), reply(&mut own, false));
+            assert_eq!(r.tokens, plain.tokens, "{what}, seed {seed}, temperature {temperature}");
+            assert_eq!(o.tokens, plain.tokens, "own drafts: {what}, seed {seed}, temperature {temperature}");
+            let with_lp = GenRequest {
+                logprobs: Some(2),
+                ..req.clone()
+            };
+            let reply_lp = |e: &mut NativeEngine, lookup| {
+                e.clear_kv();
+                e.set_prompt_lookup(lookup);
+                e.generate(&with_lp, |_, _| true).unwrap()
+            };
+            let at = format!("{what}, seed {seed}, temperature {temperature}");
+            let plain_lp = reply_lp(&mut e, false);
+            assert_eq!(plain_lp.timings.mtp_drafted, 0);
+            same_logprobs(&reply_lp(&mut e, true), &plain_lp, &format!("lookup: {at}"));
+            let o_lp = reply_lp(&mut own, false);
+            same_logprobs(&o_lp, &plain_lp, &format!("own drafts: {at}"));
+            lp_accepted += o_lp.timings.mtp_accepted;
+            for (h, headless) in &mut heads {
+                let plain = reply_lp(headless, false);
+                assert_eq!(plain.timings.mtp_drafted, 0);
+                let r = reply(h, false);
+                assert_eq!(r.tokens, plain.tokens, "MTP head: {at}");
+                mtp_drafted += r.timings.mtp_drafted;
+                mtp_accepted += r.timings.mtp_accepted;
+                let r = reply_lp(h, false);
+                same_logprobs(&r, &plain, &format!("MTP head: {at}"));
+                lp_accepted += r.timings.mtp_accepted;
+            }
+            own_drafted += o.timings.mtp_drafted;
+            drafted += r.timings.mtp_drafted;
+            accepted += r.timings.mtp_accepted;
+            cut += usize::from(limit.is_some_and(|n| r.tokens.get(n) == Some(&63)));
+        }
+        // Prompt lookup always tries a match of 32 tokens. Whether it tries a shorter one depends on how long the steps
+        // take, and JSON without a schema does not repeat itself that long here.
+        assert!(accepted > 0 || what == "JSON", "{what}: {accepted} of {drafted} drafts kept");
+        assert!(own_drafted > 0, "{what}: no drafts of its own");
+        assert!(
+            mtp_accepted > 0,
+            "{what}: {mtp_accepted} of {mtp_drafted} drafts of the MTP heads kept"
+        );
+        assert!(lp_accepted > 0, "{what}: no drafts kept with log-probabilities");
+        assert!(limit.is_none() || cut > 0, "{what}: no reply reached it");
+        eprintln!("{what}: {accepted} of {drafted} drafts kept, {own_drafted} own drafts, {mtp_accepted} of {mtp_drafted} MTP drafts kept, reasoning cut {cut} times");
+    }
+}
+
+/// Pictures on Qwen3.5: the image rows go through the recurrent and the attention layers in one batch, with a position per
+/// row and column. Same answer as on the CPU, which takes them one by one, and as without drafts.
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn qwen35_reads_images() {
+    for interval in [1, 2] {
+        let mut toks = Model::tiny().tokens();
+        toks[62] = "<|image_pad|>".into();
+        let mut m = Model::tiny_mtp(interval)
+            .set("tokenizer.ggml.tokens", Kv::Strs(toks))
+            .set("qwen35.rope.dimension_sections", Kv::Ints(vec![2, 1, 1, 0]));
+        if let Kv::Ints(t) = &mut m.kv.iter_mut().find(|(k, _)| k == "tokenizer.ggml.token_type").unwrap().1 {
+            t[62] = 4;
+        }
+        let load = |m: &Model, backend| {
+            let p = std::env::temp_dir().join(format!("ocak-vl-{interval}-{}.gguf", std::process::id()));
+            std::fs::write(&p, m.bytes()).unwrap();
+            let opts = EngineOptions {
+                backend,
+                max_ctx: 128,
+                kv_pages: 16,
+            };
+            let e = NativeEngine::load(&p, opts).unwrap();
+            std::fs::remove_file(&p).ok();
+            e
+        };
+        let (mut gpu, mut cpu) = (load(&m, BackendKind::Vulkan), load(&m, BackendKind::CpuAvx2));
+        let mut headless = load(&without_head(m), BackendKind::Vulkan);
+        headless.set_prompt_lookup(false);
+        let picture = |seed| {
+            let mut rng = Rng(seed);
+            let rows = (0..12)
+                .map(|_| (0..N_EMBD).map(|_| (rng.below(2001) as f32 - 1000.0) / 1000.0).collect())
+                .collect();
+            std::sync::Arc::new(ocak_engine::vision::VisionEmbeds::new((3, 4), rows, Vec::new()))
+        };
+        let ask = |e: &mut NativeEngine, seed, logprobs| {
+            let req = GenRequest {
+                prompt: format!("ab<|image_pad|>{}", "1,2,".repeat(seed as usize)).into(),
+                max_tokens: 24,
+                parse_special: true,
+                sampler: ocak_engine::SamplerParams {
+                    temperature: 0.0,
+                    ..Default::default()
+                },
+                stop: Vec::new(),
+                json_mode: false,
+                json_schema: None,
+                logprobs,
+                thinking: None,
+                images: vec![picture(seed)],
+            };
+            e.generate(&req, |_, _| true).unwrap()
+        };
+        let (mut drafted, mut first) = (0, Vec::new());
+        for seed in 1..6 {
+            let (plain, r, c) = (
+                ask(&mut headless, seed, Some(1)),
+                ask(&mut gpu, seed, None),
+                ask(&mut cpu, seed, Some(1)),
+            );
+            assert_eq!(plain.timings.mtp_drafted, 0);
+            same_logprobs(
+                &ask(&mut gpu, seed, Some(1)),
+                &plain,
+                &format!("interval {interval}, picture {seed}"),
+            );
+            assert_eq!(
+                r.tokens, plain.tokens,
+                "interval {interval}, picture {seed}: drafts change the reply"
+            );
+            let (g, c) = (plain.logprobs[0].logprob, c.logprobs[0].logprob);
+            assert!(
+                (g - c).abs() < 0.02,
+                "interval {interval}, picture {seed}: {g} on the GPU, {c} on the CPU"
+            );
+            drafted += r.timings.mtp_drafted;
+            first.push(g.to_bits());
+        }
+        first.dedup();
+        assert!(first.len() > 1, "interval {interval}: every picture looks the same");
+        assert!(drafted > 0, "interval {interval}: no drafts");
+    }
 }
 
 /// Tensors of other sizes than the metadata says must not make the GPU read past a buffer. A matrix brings its own row
@@ -750,7 +1164,7 @@ fn corrupt(rng: &mut Rng) -> Vec<u8> {
         }
     }
     if rng.below(2) == 0 {
-        const ARCHS: [&str; 27] = [
+        const ARCHS: [&str; 32] = [
             "qwen2",
             "qwen3",
             "gemma2",
@@ -761,6 +1175,8 @@ fn corrupt(rng: &mut Rng) -> Vec<u8> {
             "mistral3",
             "dream",
             "olmo2",
+            "smollm3",
+            "mellum",
             "lfm2",
             "lfm2moe",
             "lfm3",
@@ -778,6 +1194,9 @@ fn corrupt(rng: &mut Rng) -> Vec<u8> {
             "sensenova_loop",
             "gigachat4",
             "raon1",
+            "granite",
+            "granitemoe",
+            "granitehybrid",
         ];
         m = m.arch(ARCHS[rng.below(ARCHS.len())]);
     }
@@ -820,6 +1239,23 @@ fn fuzz(seed: u64, iters: u64, verbose: bool) {
 }
 
 #[test]
+fn models_without_layers_are_refused() {
+    let run_with = |blocks, nextn| {
+        let m = Model::tiny().set("llama.block_count", Kv::U32(blocks));
+        let m = m.set("llama.nextn_predict_layers", Kv::U32(nextn));
+        run(&m.bytes(), "abc", BackendKind::CpuAvx2)
+    };
+    assert!(run_with(2, 1).is_ok());
+    for (blocks, nextn) in [(0, 0), (2, 2), (2, 3)] {
+        let r = run_with(blocks, nextn);
+        assert!(
+            r.as_ref().is_err_and(|e| e.starts_with("load: ") && e.contains("block_count")),
+            "{blocks} {nextn}: {r:?}"
+        );
+    }
+}
+
+#[test]
 fn broken_models_fail_cleanly() {
     fuzz(0, 150, false);
 }
@@ -829,4 +1265,256 @@ fn broken_models_fail_cleanly() {
 fn fuzz_broken_models() {
     let v = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     fuzz(v("OCAK_FUZZ_SEED", 1000), v("OCAK_FUZZ_ITERS", 5000), true);
+}
+
+/// A tiny text encoder: BERT or Nomic's variant, and a reranker with `head`.
+fn tiny_encoder(rotary: bool, unigram: bool, head: bool) -> Model {
+    let arch = if rotary { "nomic-bert" } else { "bert" };
+    let mut m = Model::tiny()
+        .arch(arch)
+        .set("tokenizer.ggml.model", Kv::Str(if unigram { "t5" } else { "bert" }.into()))
+        .set("tokenizer.ggml.unknown_token_id", Kv::U32(0))
+        .set("tokenizer.ggml.seperator_token_id", Kv::U32(2))
+        .set("tokenizer.ggml.add_eos_token", Kv::Bool(true))
+        .set(
+            "tokenizer.ggml.precompiled_charsmap",
+            Kv::Ints((0..90).map(|i| i % 7 * 9).collect()),
+        )
+        .without(&format!("{arch}.attention.head_count_kv"));
+    m.tensors.clear();
+    let mut rng = Rng(11);
+    let mut t = |name: String, ne: &[u64]| {
+        let n: u64 = ne.iter().product();
+        m.tensors.push(Tensor {
+            name,
+            ne: ne.to_vec(),
+            data: (0..n).map(|_| (rng.below(2001) as f32 - 1000.0) / 5000.0).collect(),
+        });
+    };
+    t("token_embd.weight".into(), &[N_EMBD, N_VOCAB]);
+    t("token_types.weight".into(), &[N_EMBD, 2]);
+    let norm = |t: &mut dyn FnMut(String, &[u64]), name: String| {
+        t(format!("{name}.weight"), &[N_EMBD]);
+        t(format!("{name}.bias"), &[N_EMBD]);
+    };
+    norm(&mut t, "token_embd_norm".into());
+    if !rotary {
+        t("position_embd.weight".into(), &[N_EMBD, 256]);
+    }
+    for i in 0..2 {
+        norm(&mut t, format!("blk.{i}.attn_output_norm"));
+        norm(&mut t, format!("blk.{i}.layer_output_norm"));
+        let qkv: &[(&str, [u64; 2])] = if rotary {
+            &[("attn_qkv", [N_EMBD, 96]), ("ffn_gate", [N_EMBD, 64])]
+        } else {
+            &[
+                ("attn_q", [N_EMBD, N_EMBD]),
+                ("attn_k", [N_EMBD, N_EMBD]),
+                ("attn_v", [N_EMBD, N_EMBD]),
+            ]
+        };
+        for (n, ne) in [
+            ("attn_output", [N_EMBD, N_EMBD]),
+            ("ffn_up", [N_EMBD, 64]),
+            ("ffn_down", [64, N_EMBD]),
+        ]
+        .iter()
+        .chain(qkv)
+        {
+            t(format!("blk.{i}.{n}.weight"), ne);
+        }
+    }
+    if head {
+        t("cls.weight".into(), &[N_EMBD, N_EMBD]);
+        t("cls.output.weight".into(), &[N_EMBD, 1]);
+    }
+    m
+}
+
+/// The numbers a text encoder gives for a few texts.
+fn encode(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("ocak-hostile-enc-{}-{id}.gguf", std::process::id()));
+    std::fs::write(&p, bytes).unwrap();
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let e = ocak_engine::text_encoder::TextEncoder::load(&p).map_err(|e| e.to_string())?;
+        let texts = ["tok40 abc zebra".to_string(), "x".into(), "long text ".repeat(100)];
+        if e.is_reranker() {
+            let s = e.score("which one?", &texts).map_err(|e| e.to_string())?;
+            return Ok(s.into_iter().map(|s| s.0).collect());
+        }
+        let v = e.embed(&texts.map(EmbedInput::Text)).map_err(|e| e.to_string())?;
+        Ok(v.into_iter().flat_map(|v| v.0).collect())
+    }));
+    std::fs::remove_file(&p).ok();
+    r.unwrap_or_else(|_| Err("panic".into()))
+}
+
+#[test]
+fn text_encoders_run() {
+    for (rotary, unigram, head) in [(false, false, false), (false, true, true), (true, false, false)] {
+        let m = tiny_encoder(rotary, unigram, head);
+        let v = encode(&m.bytes()).unwrap();
+        assert_eq!(v.len(), if head { 3 } else { 3 * N_EMBD as usize });
+        assert!(v.iter().all(|v| v.is_finite()) && v.iter().any(|v| *v != 0.0));
+    }
+}
+
+/// The embedding of token ids is that of the text they came from, and too many of them are cut like a long text.
+#[test]
+fn token_ids_are_embedded_like_their_text() {
+    let inputs = |tokens: Vec<u32>, long: Vec<u32>| {
+        let long_text = EmbedInput::Text("abc ".repeat(300));
+        [
+            EmbedInput::Text("abc".into()),
+            EmbedInput::Tokens(tokens),
+            long_text,
+            EmbedInput::Tokens(long),
+        ]
+    };
+    let check = |v: Vec<(Vec<f32>, usize)>, ctx: usize| {
+        assert_eq!(v[0], v[1]);
+        assert_eq!(v[2], v[3]);
+        assert_eq!(v[2].1, ctx);
+    };
+    let p = std::env::temp_dir().join(format!("ocak-embed-tokens-{}.gguf", std::process::id()));
+    let tokenizer = || ocak_tok::Tokenizer::from_gguf(&ocak_gguf::GgufFile::open(&p).unwrap()).unwrap();
+
+    std::fs::write(&p, tiny_encoder(false, false, false).bytes()).unwrap();
+    let ids = |t: &str| tokenizer().encode_for_encoder(t, None, usize::MAX).0;
+    let e = ocak_engine::text_encoder::TextEncoder::load(&p).unwrap();
+    check(e.embed(&inputs(ids("abc"), ids(&"abc ".repeat(300)))).unwrap(), e.max_tokens());
+
+    for add_eos in [false, true] {
+        let m = Model::tiny().set("tokenizer.ggml.add_eos_token", Kv::Bool(add_eos));
+        std::fs::write(&p, m.bytes()).unwrap();
+        let tok = tokenizer();
+        let ids = |t: &str| [tok.encode(t, true, false), tok.eos().filter(|_| add_eos).into_iter().collect()].concat();
+        let opts = EngineOptions {
+            backend: BackendKind::CpuAvx2,
+            max_ctx: 128,
+            kv_pages: 16,
+        };
+        let mut e = NativeEngine::load(&p, opts).unwrap();
+        let v = inputs(ids("abc"), ids(&"abc ".repeat(300)));
+        check(v.iter().map(|i| e.embed(i).unwrap()).collect(), 128);
+        assert!(e.embed(&EmbedInput::Tokens(vec![N_VOCAB as u32])).is_err());
+    }
+    std::fs::remove_file(&p).ok();
+}
+
+#[test]
+fn damaged_text_encoders_do_not_crash() {
+    let mut rng = Rng(23);
+    for i in 0..400 {
+        let mut m = tiny_encoder(i % 3 == 0, i % 2 == 0, i % 4 == 1);
+        for _ in 0..1 + rng.below(2) {
+            const EDGE: [u64; 9] = [0, 1, 3, 31, 33, 4096, 1 << 24, i32::MAX as u64, u32::MAX as u64];
+            let e = EDGE[rng.below(EDGE.len())];
+            if rng.below(2) == 0 {
+                let k = rng.below(m.kv.len());
+                m.kv[k].1 = match rng.below(4) {
+                    0 => Kv::Strs(vec!["a".into(); rng.below(80)]),
+                    1 => Kv::Ints((0..rng.below(80)).map(|_| rng.next() as i32).collect()),
+                    2 => Kv::F32(f32::NAN),
+                    _ => Kv::U32(e as u32),
+                };
+            } else {
+                let t = rng.below(m.tensors.len());
+                let ne = vec![1 + e % 40, 1 + rng.next() % 70];
+                m.tensors[t].data.resize((ne[0] * ne[1]) as usize, f32::MAX);
+                m.tensors[t].ne = ne;
+            }
+        }
+        let mut b = m.bytes();
+        if i % 5 == 0 {
+            let at = rng.below(b.len());
+            b[at] ^= 1 << rng.below(8);
+        }
+        assert_ne!(encode(&b).err().as_deref(), Some("panic"), "file {i}");
+    }
+}
+
+fn tiny_decision(kind: &str) -> Model {
+    let template = "{{ state | tojson }} {{ instructions }}{% for o in options %} {{ o.label }} {{ o.key }}{% endfor %} a";
+    let mut m = Model::tiny()
+        .set("llama.decision.type", Kv::Str(kind.into()))
+        .set("llama.decision.temperature.choice", Kv::F32(2.0))
+        .set("tokenizer.chat_template.systemone", Kv::Str(template.into()))
+        .set("tokenizer.ggml.add_space_prefix", Kv::Bool(false));
+    if let Kv::Strs(t) = &mut m.kv.iter_mut().find(|(k, _)| k == "tokenizer.ggml.tokens").unwrap().1 {
+        for i in 0..26u8 {
+            t[34 + i as usize] = ((b'A' + i) as char).to_string();
+        }
+    }
+    m
+}
+
+fn decide(m: &Model, body: &str) -> Result<serde_json::Value, String> {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("ocak-decision-{}-{id}.gguf", std::process::id()));
+    std::fs::write(&p, m.bytes()).unwrap();
+    let opts = EngineOptions {
+        backend: BackendKind::CpuAvx2,
+        max_ctx: 128,
+        kv_pages: 16,
+    };
+    let e = NativeEngine::load(&p, opts);
+    std::fs::remove_file(&p).ok();
+    let r = e
+        .map_err(|e| e.to_string())?
+        .decide(&serde_json::from_str(body).unwrap(), &|| false);
+    Ok(r.map_err(|e| e.to_string())?.unwrap().0)
+}
+
+#[test]
+fn decisions_are_read_from_the_labels() {
+    let ask = |q: &str| format!(r#"{{ "state": "hi", "questions": {{ "q": {q} }} }}"#);
+    let choice = ask(r#"{ "type": "choice", "instructions": "which", "criteria": { "zeta": null, "alpha": "x" } }"#);
+    for kind in ["lev", "pplx-decider", "nimble", "lfm2-d1", "lfm3-d1"] {
+        let a = decide(&tiny_decision(kind), &choice).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let p = a["q"]["probabilities"].as_object().unwrap();
+        let sum: f64 = p.values().map(|v| v.as_f64().unwrap()).sum();
+        assert!((sum - 1.0).abs() < 1e-9 && p.keys().eq(["zeta", "alpha"]), "{kind}: {a}");
+    }
+    let m = tiny_decision("pplx-decider");
+    let noul = decide(&m, &ask(r#"{ "type": "noul", "instructions": "is it" }"#)).unwrap();
+    assert!((0.0..=1.0).contains(&noul["q"]["noul"].as_f64().unwrap()));
+    let long = "a ".repeat(200);
+    for (body, says) in [
+        (r#"{ "questions": {} }"#.to_string(), "`state`"),
+        (r#"{ "state": "a", "questions": {} }"#.to_string(), "`questions`"),
+        (ask("1"), "questions.q"),
+        (ask(r#"{ "type": "choice", "instructions": "a", "criteria": {} }"#), "`criteria`"),
+        (ask(r#"{ "type": "score", "instructions": "a", "criteria": ["x"] }"#), "`criteria`"),
+        (ask(r#"{ "type": "box", "instructions": "a" }"#), "`type`"),
+        (ask(&format!(r#"{{ "type": "noul", "instructions": "{long}" }}"#)), "tokens"),
+        (
+            r#"{ "state": "a", "images": ["x"], "questions": { "q": 1 } }"#.to_string(),
+            "text only",
+        ),
+    ] {
+        let e = decide(&m, &body).unwrap_err();
+        assert!(e.contains(says), "{body}: {e}");
+    }
+    assert!(decide(&Model::tiny(), &choice).unwrap_err().contains("no decision model"));
+    assert!(decide(&tiny_decision("kev"), &choice).unwrap_err().contains("kev"));
+    // Labels that are no tokens, and a model that cannot end its prompt with a mask.
+    assert!(decide(
+        &tiny_decision("openjev").set("tokenizer.ggml.tokens", Kv::Strs(vec!["x".into(); 64])),
+        &choice
+    )
+    .is_err());
+    assert!(decide(&tiny_decision("nvidia-nemotron-decision"), &choice).is_err());
+}
+
+/// A model that reads its prompt both ways answers, but does not write.
+#[test]
+fn both_ways_models_only_decide() {
+    let m = tiny_decision("pplx-decider").set("llama.attention.causal", Kv::Bool(false));
+    let body = r#"{ "state": "hi", "questions": { "q": { "type": "noul", "instructions": "is it" } } }"#;
+    assert!(decide(&m, body).is_ok());
+    assert!(run(&m.bytes(), "abc", BackendKind::CpuAvx2).unwrap_err().contains("/v1/systemone"));
 }

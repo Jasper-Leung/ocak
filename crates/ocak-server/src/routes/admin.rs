@@ -5,6 +5,8 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
+use ocak_gguf::catalog::CatalogEntry;
+use ocak_sysfs::ModelResidencyState;
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -41,29 +43,91 @@ pub(crate) async fn ocak_events(State(st): State<Arc<AppState>>) -> Sse<impl fut
     Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default())
 }
 
+/// Loads a model of any kind with the engine that serves it.
+async fn load_model(st: &Arc<AppState>, entry: &CatalogEntry) -> Result<(), String> {
+    if entry.is_tts() {
+        let (st, entry) = (Arc::clone(st), entry.clone());
+        tokio::task::spawn_blocking(move || st.with_tts(&entry, |_| Ok(())))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+    } else if entry.is_encoder() {
+        let (st, entry) = (Arc::clone(st), entry.clone());
+        tokio::task::spawn_blocking(move || st.with_encoder(&entry, |_| Ok(())))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+    } else if entry.is_speech() {
+        let mmproj = (!ocak_gguf::catalog::is_speech_arch(&entry.arch))
+            .then(|| ocak_engine::audio::asr::find_mmproj(&entry.path))
+            .flatten();
+        st.ensure_asr(entry, mmproj.as_deref()).await
+    } else if st.engine_kind(entry) == "native-vulkan" {
+        st.ensure_native(entry).await.map(|_| ())
+    } else {
+        st.ensure_bridge(entry).await.map(|_| ())
+    }
+}
+
 pub(crate) async fn ocak_load(State(st): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
-    let Some(entry) = st.find_model(&id) else {
+    let Some(entry) = st.find_model_exact(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "model not found" }))).into_response();
     };
-    let res = if ocak_gguf::catalog::is_speech_arch(&entry.arch) {
-        st.ensure_asr(&entry, None).await
-    } else if st.engine_kind(&entry) == "native-vulkan" {
-        st.ensure_native(&entry).await.map(|_| ())
-    } else {
-        st.ensure_bridge(&entry).await.map(|_| ())
-    };
-    match res {
+    match load_model(&st, &entry).await {
         Ok(()) => Json(json!({ "status": "loaded", "model": entry.id })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
     }
 }
 
 pub(crate) async fn ocak_sleep(State(st): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
-    let Some(entry) = st.find_model(&id) else {
+    let Some(entry) = st.find_model_exact(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("unknown model '{id}'") }))).into_response();
     };
     st.sleep_model(&entry.id).await;
     Json(json!({ "status": "warm_sleep", "model": entry.id })).into_response()
+}
+
+/// llama.cpp's name for a model's state.
+fn router_status(residency: ModelResidencyState) -> &'static str {
+    match residency {
+        ModelResidencyState::Loading => "loading",
+        ModelResidencyState::ActiveGpu | ModelResidencyState::CoResident => "loaded",
+        ModelResidencyState::ColdCatalog | ModelResidencyState::WarmSleep => "unloaded",
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct ModelName {
+    #[serde(default)]
+    model: String,
+}
+
+/// `POST /models/load` of llama.cpp's router. Answers when the model is loaded, or with the reason why it is not.
+pub(crate) async fn models_load(State(st): State<Arc<AppState>>, Json(req): Json<ModelName>) -> Response {
+    let Some(entry) = st.find_model_exact(&req.model) else {
+        return oai_error(StatusCode::NOT_FOUND, "model is not found");
+    };
+    if router_status(st.governor.lock().await.state_of(&entry.id)) == "loaded" {
+        return oai_error(StatusCode::BAD_REQUEST, "model is already running");
+    }
+    // In a task of its own: a client that hangs up must not leave a half-finished load behind.
+    let res = tokio::spawn(async move { load_model(&st, &entry).await }).await;
+    match res.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(()) => Json(json!({ "success": true })).into_response(),
+        Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// `POST /models/unload` of llama.cpp's router. Waits for a running reply, and answers when the memory is free.
+pub(crate) async fn models_unload(State(st): State<Arc<AppState>>, Json(req): Json<ModelName>) -> Response {
+    let Some(entry) = st.find_model_exact(&req.model) else {
+        return oai_error(StatusCode::BAD_REQUEST, "model is not found");
+    };
+    if router_status(st.governor.lock().await.state_of(&entry.id)) == "unloaded" {
+        return oai_error(StatusCode::BAD_REQUEST, "model is not running");
+    }
+    match tokio::spawn(async move { st.sleep_model(&entry.id).await }).await {
+        Ok(()) => Json(json!({ "success": true })).into_response(),
+        Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -195,9 +259,10 @@ pub(crate) async fn ocak_doc_estimate(State(st): State<Arc<AppState>>, Json(req)
     let context = if loaded {
         active
     } else {
+        let requested = st.requested_ctx(&entry.id, entry.n_ctx_train);
         match entry.n_ctx_train as usize {
-            0 => st.cfg.max_ctx,
-            t => t.min(st.cfg.max_ctx),
+            0 => requested,
+            t => t.min(requested),
         }
     };
     Json(json!({
@@ -242,8 +307,10 @@ pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> 
             let served = active.as_ref().filter(|(id, _)| *id == m.id).map(|(_, c)| *c);
             json!({
                 "id": m.id,
+                "aliases": m.aliases,
                 "object": "model",
                 "owned_by": "ocak",
+                "status": { "value": router_status(m.residency) },
                 "ocak": {
                     "arch": m.arch,
                     "quant": m.quant,

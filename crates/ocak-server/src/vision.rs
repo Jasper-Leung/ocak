@@ -30,9 +30,77 @@ pub(crate) fn audio_marker() -> &'static str {
 /// literal fence around them).
 pub(crate) fn splice_markers(prompt: &str, arch: &str) -> String {
     use ocak_tok::tokenizer::{LITERAL_CLOSE, LITERAL_OPEN};
+    if arch == "inkling2_loop" {
+        return splice_inkling_images(prompt);
+    }
     prompt
         .replace(IMAGE_PLACEHOLDER, &format!("{LITERAL_CLOSE}{}{LITERAL_OPEN}", image_marker(arch)))
         .replace(AUDIO_PLACEHOLDER, &format!("{LITERAL_CLOSE}{}{LITERAL_OPEN}", audio_marker()))
+}
+
+/// Inkling-2 / Neutrino-2: a picture is a message of its own, `HEADER<|content_image|><|unused_200054|><|end_message|>`,
+/// with the header of the text message it stands in (`<|message_user|>`, or `<|message_tool|>NAME`). That message is
+/// ended before the picture and opened again for the text after it; a side without text is left out.
+fn splice_inkling_images(prompt: &str) -> String {
+    use ocak_tok::tokenizer::{LITERAL_CLOSE, LITERAL_OPEN};
+    const TEXT: &str = "<|content_text|>";
+    const END: &str = "<|end_message|>";
+    let mut out = String::with_capacity(prompt.len() + 128);
+    // The header of the message being copied, and where its text starts in `out`.
+    let (mut header, mut text_at) = (String::new(), 0usize);
+    let mut msg_at = 0usize;
+    let mut fenced = false;
+    let mut rest = prompt;
+    while let Some(c) = rest.chars().next() {
+        if c == IMAGE_PLACEHOLDER {
+            // Nothing but an opened fence so far: the text message goes away.
+            if out[text_at..].chars().all(|c| c == LITERAL_OPEN) {
+                out.truncate(msg_at);
+            } else {
+                if fenced {
+                    out.push(LITERAL_CLOSE);
+                }
+                out.push_str(END);
+            }
+            while let Some(r) = rest.strip_prefix(IMAGE_PLACEHOLDER) {
+                out.push_str(&header);
+                out.push_str("<|content_image|><|unused_200054|>");
+                out.push_str(END);
+                rest = r;
+            }
+            let after = if fenced { rest.strip_prefix(LITERAL_CLOSE) } else { Some(rest) };
+            if let Some(r) = after.and_then(|r| r.strip_prefix(END)) {
+                rest = r;
+                fenced = false;
+                continue;
+            }
+            msg_at = out.len();
+            out.push_str(&header);
+            out.push_str(TEXT);
+            text_at = out.len();
+            if fenced {
+                out.push(LITERAL_OPEN);
+            }
+            continue;
+        }
+        if !fenced && rest.starts_with("<|message_") {
+            msg_at = out.len();
+        } else if !fenced && rest.starts_with(TEXT) {
+            header = out[msg_at..].to_string();
+            out.push_str(TEXT);
+            text_at = out.len();
+            rest = &rest[TEXT.len()..];
+            continue;
+        }
+        match c {
+            LITERAL_OPEN => fenced = true,
+            LITERAL_CLOSE => fenced = false,
+            _ => {}
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// Placeholders for the tool tags the server writes into messages (Hermes / Qwen XML dialects). Message text is
@@ -404,6 +472,48 @@ mod tests {
         let spliced = splice_markers(&format!("a{AUDIO_PLACEHOLDER}b"), "gemma4");
         assert!(spliced.contains("<|audio><|audio|><audio|>"));
         assert_eq!(clean_text(&format!("x{AUDIO_PLACEHOLDER}y")), "xy");
+    }
+
+    #[test]
+    fn inkling_pictures_become_messages() {
+        use ocak_tok::template::render;
+        use ocak_tok::tokenizer::{LITERAL_CLOSE as C, LITERAL_OPEN as O};
+        let msg = |role: &str, content: String, tool: Option<&str>| ocak_tok::template::ChatMessage {
+            role: role.into(),
+            content,
+            tool_name: tool.map(str::to_string),
+            ..Default::default()
+        };
+        const P: char = IMAGE_PLACEHOLDER;
+        let img = "<|content_image|><|unused_200054|><|end_message|>";
+        let turn = |m| {
+            let p = splice_markers(&render(ocak_tok::TemplateFamily::Inkling, &[m], false, true), "inkling2_loop");
+            let from = p.find("0.9<|end_message|>").unwrap() + "0.9<|end_message|>".len();
+            p[from..].to_string()
+        };
+        let user = "<|message_user|>";
+        let text = |t: &str| format!("<|content_text|>{O}{t}{C}<|end_message|>");
+        assert_eq!(
+            turn(msg("user", format!("{P}what?"), None)),
+            format!("{user}{img}{user}{}", text("what?"))
+        );
+        assert_eq!(
+            turn(msg("user", format!("a{P}{P}b <|content_text|> c{P}"), None)),
+            format!(
+                "{user}{}{user}{img}{user}{img}{user}{}{user}{img}",
+                text("a"),
+                text("b <|content_text|> c")
+            )
+        );
+        assert_eq!(turn(msg("user", P.to_string(), None)), format!("{user}{img}"));
+        let tool = format!("<|message_tool|>{O}shot{C}");
+        assert_eq!(
+            turn(msg("tool", format!("done{P}"), Some("shot"))),
+            format!("{tool}{}{tool}{img}", text("done"))
+        );
+        // Text without pictures stays as it is.
+        let plain = render(ocak_tok::TemplateFamily::Inkling, &[msg("user", "hi".into(), None)], true, false);
+        assert_eq!(splice_markers(&plain, "inkling2_loop"), plain);
     }
 
     #[test]

@@ -4,7 +4,7 @@ Target hardware used for development & measurement:
 - **AMD Ryzen 5 5500U** (6C/12T Zen 2, AVX2/FMA) + **Radeon Vega 7** (`RADV RENOIR`, 7 CUs, GCN 5, `subgroup=64`, ~38 GB/s dual-channel DDR4-3200)
 - **11.0 GiB RAM**, 512 MiB BIOS UMA carveout, 8.0 GiB GTT, CachyOS / KDE Plasma Wayland
 
-## Already landed on `feat/apu-unified-memory`
+## Done (branch `feat/apu-unified-memory`, merged on 2026-12-23)
 - [x] Proportional `host_kv_budget()`, KV-aware APU layer reserve, live UMA `VramGovernor`, UMA total-RAM check in `ocak assess`
 - [x] Skip RAM→RAM MoE `expert_cache` & `moe_stage` on UMA; 16 MiB iGPU staging; scaled split-K targets
 - [x] Shorter `SubmitPacer` targets (150 ms / 250 ms; initially 80 ms, raised in `1b8d5db`) on integrated GPUs for compositor smoothness
@@ -18,10 +18,10 @@ Target hardware used for development & measurement:
 
 ---
 
-## Against master, same laptop (2026-12-23)
+## Against master before the merge, same laptop (2026-12-23)
 `ocak run --raw`, 2.3K-token prompt, 64 tokens, no speculation, mean of two runs (tok/s, prompt / decode):
 
-| Model | master | this branch |
+| Model | before | with the branch |
 | :--- | ---: | ---: |
 | Qwen3-1.7B Q4_K_M | 143 / 24.8 | 298 / 25.7 |
 | Qwen3-4B Q4_K_M | 55 / 10.5 | 120 / 10.5 |
@@ -35,8 +35,8 @@ RX 6700 XT: ten models with the same text and speed as before. Other vendors run
 - **~~Zero-copy GGUF via `VK_EXT_external_memory_host`~~ (tested, blocked by `amdgpu` kernel)**
   - Live test on RADV RENOIR / Linux 7.3: anonymous host memory imports and runs at full speed (`0.69 ms` vs `1.07 ms` device), but file-backed `mmap` (both `PROT_READ` and `PROT_READ|PROT_WRITE` `MAP_PRIVATE`) returns `VK_ERROR_INVALID_EXTERNAL_HANDLE` because RADV/amdgpu sets `AMDGPU_GEM_USERPTR_ANONONLY` (`vma->vm_file != NULL` rejected). `MADV_DONTNEED` + direct `DEVICE_LOCAL | HOST_VISIBLE` UMA upload remains the optimal path on Linux `amdgpu`.
 - **Fused QKV and Gate+Up decode matvecs** (modest ~5–10% decode gain; `qmvq` already sustains ~31.4 GB/s of ~35–38 GB/s DDR4-3200).
-- **Tiny-model / CPU-assisted speculative drafting** (leverage near-free `batch=2..4` decode latency on DDR4-bound APUs).
-- **Cooperative Matrix (`VK_KHR_cooperative_matrix`)** for newer RDNA3/3.5 APUs (`780M`/`890M`/Strix Halo).
+- **CPU-assisted speculative drafting**: a small draft model on the same backend works (`OCAK_DRAFT_MODEL`), one on the CPU for a model on the GPU does not yet (leverage near-free `batch=2..4` decode latency on DDR4-bound APUs).
+- **Cooperative Matrix (`VK_KHR_cooperative_matrix`)** for newer RDNA3/3.5 APUs (`780M`/`890M`/Strix Halo). The kernels exist (`OCAK_QMM_COOPMAT=1`), so far for RDNA4 only.
 
 ---
 
@@ -56,4 +56,4 @@ Measured on **2026-12-23** on AMD Ryzen 5 5500U / Radeon Vega 7 (`RADV RENOIR`, 
 
 Notes:
 - **Decode (`tg128`)**: `ocak` beats or ties `llama.cpp` on **all 5 models** (+8.9% on Qwen3-1.7B, +7.0% on Qwen3.5-4B DeltaNet hybrid, dead even on Qwen3-4B, Gemma 3 4B, and Qwen3-8B IQ4_XS).
-- **Prefill**: today's branch more than **doubled** Vega 7 prefill (`70.9 → 146.6 tok/s`, **+107%** on Qwen3-4B Q4_K_M), closing the gap vs `llama.cpp` to **-1.1% to -2.7%** on Qwen3-1.7B / Qwen3-4B (@745) / Qwen3.5-4B and **-8% to -9.7%** on Gemma 3 4B / Qwen3-8B (even with 150 ms iGPU pacing for Wayland smoothness and 745 actual prompt tokens in `ocak bench`).
+- **Prefill**: the branch more than **doubled** Vega 7 prefill (`70.9 → 146.6 tok/s`, **+107%** on Qwen3-4B Q4_K_M), closing the gap vs `llama.cpp` to **-1.1% to -2.7%** on Qwen3-1.7B / Qwen3-4B (@745) / Qwen3.5-4B and **-8% to -9.7%** on Gemma 3 4B / Qwen3-8B (even with 150 ms iGPU pacing for Wayland smoothness and 745 actual prompt tokens in `ocak bench`).

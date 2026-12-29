@@ -23,6 +23,10 @@ pub(crate) fn effective_backend(g: &GgufFile, cfg: &ModelConfig, backend: Backen
         note!(log, "ocak: {} runs on Vulkan (no HIP path yet)", cfg.arch);
         return BackendKind::Vulkan;
     }
+    if g.tensor("trellis_codebook").is_some() {
+        note!(log, "ocak: Neutrino-2's packed weights run on Vulkan (no HIP path yet)");
+        return BackendKind::Vulkan;
+    }
     let spills = spec.hip_spills_experts || cfg.moe.is_some_and(|m| m.gemma4);
     if !spills && vram_total_free().is_some_and(|free| g.file_len() + (1536 << 20) > free) {
         note!(log, "ocak: {} runs on Vulkan (weights exceed free VRAM)", cfg.arch);
@@ -64,10 +68,11 @@ pub(crate) fn plan_memory(
     req_ctx: usize,
     kv_pages: usize,
     free_vram: Option<u64>,
+    vram_info: Option<(u64, bool)>,
     log: bool,
 ) -> Result<MemPlan, EngineError> {
     let n0 = choose_n_cpu_moe(g, &cfg.arch, backend, free_vram, log);
-    let plan = |n: usize, log: bool| plan_memory_with(g, cfg, backend, req_ctx, kv_pages, free_vram, n, log);
+    let plan = |n: usize, log: bool| plan_memory_with(g, cfg, backend, req_ctx, kv_pages, free_vram, vram_info, n, log);
     let base = plan(n0, false)?;
     let want = req_ctx.min(cfg.n_ctx_train.max(2048));
     let pinned = std::env::var_os("OCAK_N_CPU_MOE").is_some();
@@ -102,6 +107,7 @@ fn plan_memory_with(
     req_ctx: usize,
     kv_pages: usize,
     free_vram: Option<u64>,
+    vram_info: Option<(u64, bool)>,
     n_cpu_moe: usize,
     log: bool,
 ) -> Result<MemPlan, EngineError> {
@@ -110,13 +116,17 @@ fn plan_memory_with(
     let mut weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(g, &cfg.arch, n_cpu_moe));
     // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
     let generic = !spec.custom_exec;
+    let (total_vram, discrete) = vram_info.map_or((None, false), |(t, d)| (Some(t), d));
+    let dense_overhead = crate::fit::dense_reserve_overhead(total_vram, discrete);
     // A dense model too big for VRAM keeps its last layers in host memory anyway, and `VkExec` reserves the
     // exact KV before placing layers: let the KV push a few more layers out instead of clamping the context
     // to 2048 (KV capped at a quarter of free VRAM).
+    let mut spills = false;
     if matches!(backend, BackendKind::Vulkan) && generic && cfg.moe.is_none() {
-        // Only for weights that spill anyway (with `VkExec`'s 1 GiB reserve): a model that fits keeps its clamp.
-        if let Some(free) = free_vram.filter(|&f| weight_bytes + (1 << 30) > f) {
+        // Only for weights that spill anyway (with `VkExec`'s reserve): a model that fits keeps its clamp.
+        if let Some(free) = free_vram.filter(|&f| weight_bytes + dense_overhead * 2 > f) {
             weight_bytes = weight_bytes.min(free - free / 4);
+            spills = true;
         }
     }
     let q8_kv = matches!(backend, BackendKind::Vulkan) && generic;
@@ -176,7 +186,7 @@ fn plan_memory_with(
             }
             _ => 0,
         }
-    } else if cfg.arch.starts_with("nemotron_h") {
+    } else if crate::nemotron_h_exec::is_nemotron_h(&cfg.arch) {
         // The executor keeps its own KV for the few attention layers.
         0
     } else if matches!(cfg.arch.as_str(), "dory2" | "zaya1") {
@@ -222,11 +232,11 @@ fn plan_memory_with(
         let (global, swa) = kv_page_bytes_split(cfg, kv_q8, kv_pair_words, &plan.layer_swa);
         // Room for the rings once the requested context has its pages, and (dense Vulkan models, see
         // `VkExec`'s placement) without pushing layers to host memory.
-        if let (Some(free), Some(budget)) = (free_vram, vram_kv_budget(free_vram, weight_bytes)) {
+        if let (Some(free), Some(budget)) = (free_vram, vram_kv_budget(free_vram, weight_bytes, vram_info, spills)) {
             let pages = (max_ctx.div_ceil(PAGE_TOKENS) as u64 + 16) * global;
             let mut room = budget.saturating_sub(pages);
             if matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() {
-                room = room.min(free.saturating_sub(g.file_len() + pages + (512 << 20)));
+                room = room.min(free.saturating_sub(g.file_len() + pages + dense_overhead));
             }
             plan.fit_leases(swa * plan.ring_pages as u64, room);
         }
@@ -274,7 +284,7 @@ fn plan_memory_with(
         let budget = if host_budget {
             host_kv_budget()
         } else {
-            vram_kv_budget(free_vram, weight_bytes)
+            vram_kv_budget(free_vram, weight_bytes, vram_info, spills)
         };
         if let Some(budget) = budget {
             let budget = budget.saturating_sub(budget_offset);
@@ -353,7 +363,7 @@ fn plan_memory_with(
         "dory2-kv"
     } else if cfg.arch == "zaya1" {
         "zaya1-kv"
-    } else if cfg.arch.starts_with("nemotron_h") {
+    } else if crate::nemotron_h_exec::is_nemotron_h(&cfg.arch) {
         "nemotron-h-kv"
     } else if cfg.arch == "inkling2_loop" {
         "inkling-f16"
@@ -564,7 +574,12 @@ fn offloaded_expert_bytes(g: &GgufFile, arch: &str, n_cpu: usize) -> u64 {
         order.extend(0..start);
         order.extend(end..n_phys);
         for i in order.into_iter().rev().take(n_cpu) {
-            for name in ["ffn_gate_up_exps.weight", "ffn_down_exps.weight"] {
+            for name in [
+                "ffn_gate_up_exps.weight",
+                "ffn_down_exps.weight",
+                "ffn_gate_up_exps.tb_data",
+                "ffn_down_exps.tb_data",
+            ] {
                 if let Some(t) = g.tensor(&format!("blk.{i}.{name}")) {
                     sum += t.n_bytes;
                 }
@@ -649,9 +664,51 @@ fn cap_kv_pages_for_vulkan_fixed(n_pages: usize, max_ctx: usize, page_bytes: u64
     (n_pages.min(cap).max(min_pages(max_ctx)), max_ctx)
 }
 
-/// KV budget: the free GPU memory at load (`placement_free_vram`) less the weights and a margin (512 MiB on an AMD APU).
-fn vram_kv_budget(free: Option<u64>, weight_bytes: u64) -> Option<u64> {
+/// Headroom left free when sizing the KV cache: 512 MiB on AMD APUs, 384 MiB on <=4 GiB discrete cards
+/// (128 MiB above `dense_reserve_overhead`'s 256 MiB so `VkContext::new()` allocations never push clamped
+/// contexts into host-memory layer spills), and 768 MiB on larger or integrated GPUs. A model that `spills` layers to host
+/// memory in any case gets 256 MiB on the small cards: there the context is worth more than a part of a layer.
+pub(crate) fn kv_budget_margin(total_vram: Option<u64>, discrete: bool, apu: bool, spills: bool) -> u64 {
+    if apu {
+        512 << 20
+    } else if discrete && total_vram.is_some_and(|t| t > 0 && t <= (4u64 << 30)) {
+        if spills {
+            256 << 20
+        } else {
+            384 << 20
+        }
+    } else {
+        768 << 20
+    }
+}
+
+/// Total device-local VRAM and whether the selected Vulkan device is discrete (cached per GPU preference so planning
+/// loops do not repeatedly create and destroy Vulkan instances).
+pub(crate) fn selected_gpu_info() -> Option<(u64, bool)> {
+    type Cached = Option<(Option<String>, Option<(u64, bool)>)>;
+    static LAST: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
+    let want = crate::preferred_gpu();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, r)) = last.as_ref().filter(|(w, _)| *w == want) {
+        return *r;
+    }
+    let devs = crate::list_gpu_devices();
+    let r = crate::resolve_gpu_index(&devs, want.as_deref())
+        .ok()
+        .and_then(|i| devs.iter().find(|d| d.index == i))
+        .map(|d| (d.vram_bytes, d.discrete));
+    *last = Some((want, r));
+    r
+}
+
+/// KV budget: the free GPU memory at load (`placement_free_vram`) less the weights and a margin.
+fn vram_kv_budget(free: Option<u64>, weight_bytes: u64, vram_info: Option<(u64, bool)>, spills: bool) -> Option<u64> {
+    let free = free?;
     let apu = ocak_sysfs::amdgpu::discover_amd_gpu().is_some_and(|d| d.telemetry().is_apu());
-    let margin = if apu { 512 << 20 } else { 768 << 20 };
-    Some(free?.saturating_sub(weight_bytes).saturating_sub(margin))
+    let (total_vram, discrete) = match vram_info {
+        Some((t, d)) => (Some(t), d),
+        None => (None, false),
+    };
+    let margin = kv_budget_margin(total_vram, discrete, apu, spills);
+    Some(free.saturating_sub(weight_bytes).saturating_sub(margin))
 }

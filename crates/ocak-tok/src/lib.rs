@@ -1,8 +1,10 @@
-//! GGUF tokenizer (SentencePiece + byte-level BPE), chat templates, thinking budget, and JSON grammar.
+//! GGUF tokenizer (SentencePiece, byte-level BPE, WordPiece), chat templates, thinking budget, and JSON grammar.
+mod encoder_vocab;
 pub mod grammar;
 pub mod schema;
 pub mod template;
 pub mod tokenizer;
+pub mod tts;
 
 pub use grammar::{JsonGrammar, ThinkingGovernor};
 pub use schema::SchemaGrammar;
@@ -28,7 +30,7 @@ mod tests {
 
     #[test]
     fn thinking_governor_forces_close() {
-        let mut g = ThinkingGovernor::new(10, 11, 3);
+        let mut g = ThinkingGovernor::new(vec![10], vec![11], 3);
         g.observe(10);
         assert!(g.in_thinking());
         g.observe(1);
@@ -37,7 +39,60 @@ mod tests {
         assert_eq!(g.forced_next(), None);
         g.observe(3);
         assert_eq!(g.forced_next(), Some(11));
+        assert_eq!(g.forced_next(), Some(11), "asking again changes nothing");
+        g.observe(11);
         assert!(!g.in_thinking());
+        assert_eq!(g.forced_next(), None);
+    }
+
+    #[test]
+    fn thinking_governor_ends_with_a_sentence_inside_the_limit() {
+        let mut g = ThinkingGovernor::new(vec![10], vec![11], 5)
+            .with_ending(&[7, 8], &[9])
+            .starting_in_thinking(true);
+        for t in [1, 2, 3] {
+            assert_eq!(g.forced_next(), None);
+            g.observe(t);
+        }
+        for want in [7, 8, 11, 9] {
+            assert_eq!(g.forced_next(), Some(want));
+            g.observe(want);
+        }
+        assert_eq!(g.forced_next(), None);
+        assert!(!g.in_thinking());
+        // Reasoning that ends by itself gets nothing added, and a sentence without room is left out.
+        let mut g = ThinkingGovernor::new(vec![10], vec![11], 2).with_ending(&[7, 8], &[9]);
+        for t in [10, 1, 11, 2, 3, 10, 1, 2] {
+            assert_eq!(g.forced_next(), None);
+            g.observe(t);
+        }
+        assert_eq!(g.forced_next(), Some(11));
+    }
+
+    #[test]
+    fn thinking_governor_handles_tags_of_several_tokens() {
+        let mut g = ThinkingGovernor::new(vec![10, 20, 30], vec![11, 12, 10, 21, 30], 2);
+        // Another channel is not reasoning.
+        for t in [10, 21, 30, 1, 2, 3] {
+            g.observe(t);
+            assert_eq!(g.forced_next(), None);
+        }
+        // A block the model closes itself, then one over the limit.
+        for t in [10, 10, 20, 30, 1, 11, 12, 10, 20, 30, 1] {
+            g.observe(t);
+            assert_eq!(g.forced_next(), None);
+        }
+        g.observe(2);
+        for want in [11, 12, 10, 21, 30] {
+            assert_eq!(g.forced_next(), Some(want));
+            assert_eq!(g.forced_next(), Some(want), "asking again must not skip a token");
+            g.observe(want);
+        }
+        assert!(!g.in_thinking());
+        for t in [1, 2, 3] {
+            assert_eq!(g.forced_next(), None);
+            g.observe(t);
+        }
     }
 
     #[test]
@@ -134,7 +189,7 @@ mod tests {
             let iters = 3;
             let mut allowed = 0;
             for _ in 0..iters {
-                let bits = g.build_mask(&tok, n);
+                let (bits, _) = g.build_mask(&tok, n);
                 allowed = bits.iter().map(|w| w.count_ones() as usize).sum::<usize>();
             }
             eprintln!(

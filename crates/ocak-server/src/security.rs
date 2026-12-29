@@ -58,6 +58,9 @@ pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
     is_loopback_origin(s) && port_of(origin_hp, default).is_some() && port_of(origin_hp, default) == port_of(host.trim(), 80)
 }
 
+/// Paths that need no API key: the web page itself, which asks for the key, and the liveness check.
+const PUBLIC_PATHS: [&str; 3] = ["/", "/ui", "/health"];
+
 pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     let (ab, bb) = (a.as_bytes(), b.as_bytes());
     if ab.len() != bb.len() {
@@ -89,8 +92,7 @@ pub(crate) async fn security_middleware(State(st): State<Arc<AppState>>, req: Ax
         }
     }
     if let Some(ref expected) = st.cfg.api_key {
-        let path = req.uri().path();
-        if path.starts_with("/v1/") || path == "/metrics" {
+        if !PUBLIC_PATHS.contains(&req.uri().path()) {
             let bearer = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| {
                 let (scheme, token) = v.split_once(' ')?;
                 scheme.eq_ignore_ascii_case("bearer").then_some(token)

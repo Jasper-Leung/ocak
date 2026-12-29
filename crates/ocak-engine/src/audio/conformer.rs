@@ -15,7 +15,7 @@ use std::sync::Arc;
 pub(crate) const FRAME_S: f32 = 0.08;
 
 fn bad(m: impl Into<String>) -> EngineError {
-    EngineError::Unsupported(format!("speech encoder: {}", m.into()))
+    EngineError::Unsupported(format!("encoder: {}", m.into()))
 }
 
 pub(crate) fn f32s(g: &GgufFile, name: &str, len: usize) -> Result<Vec<f32>, EngineError> {

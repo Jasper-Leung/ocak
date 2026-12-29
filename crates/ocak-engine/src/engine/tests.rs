@@ -473,7 +473,7 @@ fn hybrid_prefix_reuse_matches_full_prefill() {
 #[ignore = "needs OCAK_QWEN4_TEST_MODEL and a GPU"]
 fn qwen4_follow_up_turn_resumes_like_plain_decoding() {
     let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use super::{BackendKind, EmbedInput, EngineOptions, GenRequest, NativeEngine};
     use crate::sampler::SamplerParams;
     let Ok(model) = std::env::var("OCAK_QWEN4_TEST_MODEL") else {
         eprintln!("skipping: OCAK_QWEN4_TEST_MODEL not set");
@@ -545,8 +545,10 @@ fn qwen4_follow_up_turn_resumes_like_plain_decoding() {
     e.clear_kv();
     let p1 = turn(questions[0]);
     let r1 = e.generate(&mk(p1.clone(), 48), |_, _| true).unwrap();
-    e.embed_text("Completely unrelated text about mountains, rivers and the weather in spring.")
-        .unwrap();
+    e.embed(&EmbedInput::Text(
+        "Completely unrelated text about mountains, rivers and the weather in spring.".into(),
+    ))
+    .unwrap();
     let r2 = e.generate(&mk(follow(&p1, &r1.text), 4), |_, _| true).unwrap();
     assert_eq!(r2.timings.cache_n, 0, "resumed on the state an embeddings call overwrote");
 
@@ -1217,6 +1219,10 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
         let cases = [
             mk(&list, 0.0, &[]),
             mk(&list, 0.8, &[]),
+            GenRequest {
+                logprobs: Some(2),
+                ..mk(&list, 0.0, &[])
+            },
             mk("def fibonacci(n):\n    \"\"\"Return the n-th number.\"\"\"\n", 0.0, &["return"]),
         ];
         for (c, req) in cases.iter().enumerate() {
@@ -1229,7 +1235,7 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
                 let g = eng
                     .generate_yielding(
                         req,
-                        |_, p| {
+                        |_, p, _| {
                             streamed.borrow_mut().push_str(p);
                             calls.set(calls.get() + 1);
                             true
@@ -1253,6 +1259,8 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
                 };
                 let at = format!("{model}, case {c}, after {after}");
                 assert_eq!(got.tokens, want.tokens, "tokens: {at}");
+                let ids = |r: &super::GenResult| r.logprobs.iter().map(|l| l.token).collect::<Vec<_>>();
+                assert_eq!(ids(&got), ids(&want), "log-probabilities: {at}");
                 assert_eq!(got.text, want.text, "text: {at}");
                 assert_eq!(*streamed.borrow(), want.text, "streamed: {at}");
                 assert_eq!(got.finish_reason, want.finish_reason, "finish: {at}");
@@ -1267,7 +1275,7 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
             eng.clear_kv();
             let streamed = std::cell::RefCell::new(String::new());
             let calls = std::cell::Cell::new(0usize);
-            let mut on = |_: u32, p: &str| {
+            let mut on = |_: u32, p: &str, _: &[super::TokenLogprob]| {
                 streamed.borrow_mut().push_str(p);
                 calls.set(calls.get() + 1);
                 true
@@ -1281,7 +1289,7 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
                 let mut slots = vec![s];
                 let mut done = false;
                 for _ in 0..4 {
-                    done = eng.step_slots(&mut slots, |_, t, p| on(t, p)).unwrap()[0];
+                    done = eng.step_slots(&mut slots, |_, t, p| on(t, p, &[])).unwrap()[0];
                     if done {
                         break;
                     }
@@ -1289,7 +1297,7 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
                 let s = slots.remove(0);
                 if done || !eng.can_resume_solo(&s, req) {
                     let mut slots = vec![s];
-                    while !eng.step_slots(&mut slots, |_, t, p| on(t, p)).unwrap()[0] {}
+                    while !eng.step_slots(&mut slots, |_, t, p| on(t, p, &[])).unwrap()[0] {}
                     break eng.close_slot(slots.remove(0));
                 }
                 back += 1;
@@ -1298,6 +1306,11 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
             };
             assert_eq!(got.tokens, want.tokens, "{model}: tokens after going back and forth");
             assert_eq!(got.text, want.text, "{model}: text after going back and forth");
+            assert_eq!(
+                got.logprobs.len(),
+                want.logprobs.len(),
+                "{model}: log-probabilities after going back and forth"
+            );
             assert_eq!(*streamed.borrow(), want.text, "{model}: streamed text after going back and forth");
         }
         eprintln!("{model}: {back} returns to the single-request path");
@@ -1306,7 +1319,7 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
         let next = mk(&format!("{list}{}", eng.generate(&cases[0], |_, _| true).unwrap().text), 0.0, &[]);
         let want = eng.generate(&next, |_, _| true).unwrap();
         eng.clear_kv();
-        let Generated::Slot(first) = eng.generate_yielding(&cases[0], |_, _| true, &|| true).unwrap() else {
+        let Generated::Slot(first) = eng.generate_yielding(&cases[0], |_, _, _| true, &|| true).unwrap() else {
             panic!("did not yield");
         };
         let mut slots = vec![*first, eng.open_slot(mk("Once upon a time", 0.0, &[])).unwrap()];
@@ -1506,4 +1519,103 @@ fn n_cpu_moe_derivation_report() {
             );
         }
     }
+}
+
+/// `eval_all_logits` (whole chunks at once) against the normal prefill, which runs the same kernels, and against
+/// `eval_at_depths` (one token at a time), whose other kernels round differently: single logits can be a few units
+/// apart there where the model is certain of the next token, so that part checks the top token and the mean NLL.
+#[cfg(feature = "vulkan")]
+fn all_logits_match_single_steps(model: &str) {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, NativeEngine};
+    if !std::path::Path::new(model).exists() {
+        eprintln!("skipping: {model} not found");
+        return;
+    }
+    let opts = EngineOptions {
+        backend: BackendKind::Vulkan,
+        max_ctx: 2048,
+        kv_pages: 256,
+    };
+    let mut eng = NativeEngine::load_with_draft(model, opts, crate::DraftChoice::Off).unwrap();
+    let text = "The library opened in 1931, when the town still had two mills and a ferry. Its first keeper, a retired \
+                sailor, sorted the books by the colour of their spines. Kütüphane bugün hâlâ açık; öğrenciler sınavlardan \
+                önce burada çalışır. for i in range(10): print(i * i) # squares\n"
+        .repeat(12);
+    let tokens = eng.tokenizer.encode(&text, true, false);
+    assert!(tokens.len() > 700, "{} tokens do not reach past the sliding window", tokens.len());
+    let top = |l: &[f32]| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap();
+    let nll = |l: &[f32], t: u32| {
+        let max = l.iter().fold(f32::MIN, |a, &b| a.max(b)) as f64;
+        let sum: f64 = l.iter().map(|&v| (v as f64 - max).exp()).sum();
+        max + sum.ln() - l[t as usize] as f64
+    };
+    let mut want: Vec<Vec<f32>> = Vec::new();
+    let t0 = std::time::Instant::now();
+    eng.eval_at_depths(&tokens, &[0], tokens.len(), &mut |_, l| want.push(l.to_vec()))
+        .unwrap();
+    let single = t0.elapsed();
+    let n = want.len();
+    assert_eq!(n, tokens.len() - 1);
+    let t0 = std::time::Instant::now();
+    eng.eval_all_logits(&tokens, 0, &mut |_, _| {}).unwrap();
+    let batched = t0.elapsed();
+    eprintln!("{} tokens: one at a time {single:.2?}, batched {batched:.2?}", tokens.len());
+    // 513: a last chunk of one row.
+    for len in [300, 513, 700] {
+        let prefill = eng.eval_logits(&tokens[..len]).unwrap();
+        let mut last = Vec::new();
+        eng.eval_all_logits(&tokens[..len], 0, &mut |_, l| last = l.to_vec()).unwrap();
+        let diff = prefill.iter().zip(&last).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        eprintln!("{len} tokens: max logit diff to the prefill {diff}");
+        if eng.cfg.first_kv_reader() == eng.cfg.n_layer {
+            assert!(diff < 1e-2);
+        } else {
+            // The prefill ran the layers that only read KV for its last token alone, with the single-token kernels.
+            let t = top(&prefill) as u32;
+            assert_eq!(t as usize, top(&last));
+            assert!((nll(&prefill, t) - nll(&last, t)).abs() < 0.05);
+        }
+    }
+    eng.eval_all_logits(&tokens[..20], 20, &mut |_, _| panic!("nothing to score"))
+        .unwrap();
+    eng.eval_all_logits(&[], 0, &mut |_, _| panic!("nothing to score")).unwrap();
+    // From the start, and after a prefix that ends inside a page and a chunk.
+    for from in [0, 333] {
+        let mut next = from;
+        let (mut same_top, mut max_diff, mut worst_nll, mut a_sum, mut b_sum) = (0, 0f32, 0f64, 0f64, 0f64);
+        eng.eval_all_logits(&tokens, from, &mut |pos, l| {
+            assert_eq!(pos, next);
+            next += 1;
+            let Some(w) = want.get(pos) else { return };
+            same_top += usize::from(top(w) == top(l));
+            max_diff = w.iter().zip(l).fold(max_diff, |m, (a, b)| m.max((a - b).abs()));
+            let (a, b) = (nll(w, tokens[pos + 1]), nll(l, tokens[pos + 1]));
+            worst_nll = worst_nll.max((a - b).abs());
+            (a_sum, b_sum) = (a_sum + a, b_sum + b);
+        })
+        .unwrap();
+        assert_eq!(next, tokens.len());
+        let rows = n - from;
+        let mean_diff = (a_sum - b_sum).abs() / rows as f64;
+        eprintln!("from {from}: top-1 {same_top}/{rows}, max logit diff {max_diff}, max NLL diff {worst_nll}, mean NLL diff {mean_diff}");
+        assert!(same_top * 100 >= rows * 98);
+        assert!(mean_diff < 1e-2);
+    }
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn all_logits_match_single_steps_gemma4() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model = std::env::var("OCAK_TEST_GEMMA4_MODEL").unwrap_or_else(|_| format!("{home}/models/gemma-4-E4B-it-Q4_K_M.gguf"));
+    all_logits_match_single_steps(&model);
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn all_logits_match_single_steps_deltanet() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model = std::env::var("OCAK_TEST_SCORE_MODEL").unwrap_or_else(|_| format!("{home}/models/Qwen3.5-4B-Q4_K_M.gguf"));
+    all_logits_match_single_steps(&model);
 }

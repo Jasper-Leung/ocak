@@ -151,6 +151,54 @@ impl MoeConfig {
     }
 }
 
+/// IBM Granite's four constants, turned into what the executors have anyway. A residual scale `r` in
+/// `x += r * f(norm(x))` goes away with `x / r` in place of `x`: the norms do not see the difference when their epsilon is
+/// divided by `r * r`.
+pub(crate) struct GraniteScales {
+    pub embd: f32,
+    pub eps: f32,
+    pub logit: f32,
+    /// On queries and keys both, against the usual `1 / sqrt(head_dim)`. The rotation carries it.
+    pub query_key: f32,
+}
+
+impl GraniteScales {
+    pub fn read(g: &GgufFile, eps: f32, head_dim: usize) -> Result<Self, EngineError> {
+        let get = |k: &str| {
+            let v = g.arch_f64(k).filter(|v| *v != 0.0).unwrap_or(1.0) as f32;
+            if v > 0.0 && v.is_finite() {
+                Ok(v)
+            } else {
+                Err(EngineError::Unsupported(format!("`{k}` is {v}")))
+            }
+        };
+        let residual = get("residual_scale")?;
+        let usual = 1.0 / (head_dim.max(1) as f32).sqrt();
+        let attention = g
+            .arch_f64("attention.scale")
+            .map(|v| v as f32)
+            .filter(|v| *v > 0.0)
+            .unwrap_or(usual);
+        Ok(Self {
+            embd: get("embedding_scale")? / residual,
+            eps: eps / (residual * residual),
+            logit: 1.0 / get("logit_scale")?,
+            query_key: (attention / usual).sqrt(),
+        })
+    }
+}
+
+/// Which attention layers of a decision model see the tokens after a position too (`attention.causal` false). Such a
+/// prompt has to run as one batch, and the model cannot write text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BothWays {
+    #[default]
+    No,
+    All,
+    /// Not those with a sliding window.
+    FullLayers,
+}
+
 /// How a model with masked-diffusion training drafts (`ModelConfig::mask_drafts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaskDrafts {
@@ -217,6 +265,8 @@ pub struct ModelConfig {
     pub attn_temp: Option<(f32, usize)>,
     /// Set for a causal model that can also fill in a block of mask tokens (Nemotron-Labs-Diffusion): it drafts for itself.
     pub mask_drafts: Option<MaskDrafts>,
+    /// How a prompt is read that is only read (`NativeEngine::prompt_logits`).
+    pub both_ways: BothWays,
     /// Set for a model that writes a block of tokens at once (DiffusionGemma).
     pub canvas: Option<CanvasConfig>,
     /// Per-layer output multiplier (`layer_output_scale`, Gemma 4); empty when absent.
@@ -374,6 +424,13 @@ impl ModelConfig {
         self.arch == "gemma3" || (self.arch == "gemma4" && !matches!(self.n_embd, 1536 | 2560))
     }
 
+    /// First layer from which on every layer only reads the KV cache of earlier ones (Gemma 4 E2B / E4B), `n_layer` when
+    /// there is none. While a prompt is read, these layers matter only for its last token.
+    pub fn first_kv_reader(&self) -> usize {
+        let reads = |l: &LayerKind| matches!(l, LayerKind::FullAttn { writes_kv: false, .. });
+        self.n_layer - self.layer_kinds.iter().rev().take_while(|l| reads(l)).count()
+    }
+
     /// `(n_head_kv, head_dim)` of every KV-writing attention layer, indexed by `kv_layer_idx`. Gemma 4 mixes
     /// 8 x 256 sliding-window layers with 1 x 512 global ones; every other model has one geometry throughout.
     pub fn kv_layer_dims(&self) -> Vec<(usize, usize)> {
@@ -410,6 +467,7 @@ impl ModelConfig {
             (Some(t), None) => g.try_tensor_to_f32(t).ok()?,
             (None, Some(yf)) => yf.clone(),
             (None, None) if self.rope_linear_factor != 1.0 => vec![self.rope_linear_factor; (self.n_rot / 2).max(1)],
+            (None, None) if self.rope_mscale != 1.0 => vec![1.0; (self.n_rot / 2).max(1)],
             (None, None) => return None,
         };
         v.push(self.rope_mscale);
@@ -512,6 +570,11 @@ impl ModelConfig {
         }
         let nextn = g.arch_u64("nextn_predict_layers").unwrap_or(0) as usize;
         let n_layer_phys = block_count.saturating_sub(nextn);
+        if n_layer_phys == 0 {
+            return Err(EngineError::Unsupported(format!(
+                "{arch}: no layers to run (block_count {block_count}, nextn_predict_layers {nextn})"
+            )));
+        }
         let num_loops = if spec.looped {
             g.arch_u64("num_loops").unwrap_or(1).max(1) as usize
         } else {
@@ -546,7 +609,10 @@ impl ModelConfig {
 
         // Per-layer head_count_kv (scalar or int array for lfm2)
         let kv_arr = g.ints(&format!("{arch}.attention.head_count_kv"));
-        let kv_scalar = g.arch_u64("attention.head_count_kv").map(|v| v as usize).unwrap_or(n_head);
+        // Granite 4 writes the same count for every layer as an array.
+        let kv_same = kv_arr.filter(|a| a.iter().all(|v| *v > 0 && *v == a[0])).and_then(|a| a.first());
+        let kv_scalar = g.arch_u64("attention.head_count_kv").or(kv_same.map(|&v| v as u64));
+        let kv_scalar = kv_scalar.map(|v| v as usize).unwrap_or(n_head);
 
         let mut layer_kinds = Vec::with_capacity(n_layer);
         let mut n_kv_layers = 0usize;
@@ -770,6 +836,8 @@ impl ModelConfig {
                     2
                 } else if arch == "gpt-oss" {
                     g.arch_u64("attention.sliding_window_pattern").unwrap_or(2) as usize
+                } else if arch == "mellum" {
+                    g.arch_u64("attention.sliding_window_pattern").unwrap_or(4) as usize
                 } else {
                     g.arch_u64("attention.sliding_window_pattern").unwrap_or(6) as usize
                 };
@@ -809,8 +877,9 @@ impl ModelConfig {
                         kv_layer_idx: i,
                         sliding_window: if is_swa { swa_win } else { 0 },
                         rope_base: if is_swa { base_swa } else { rope_base_main },
-                        // Gemma's linear scaling is for the global layers only; YaRN (gpt-oss) applies to all of them.
-                        use_rope_factors: rope_yarn_factors.is_some() || (!is_swa && rope_linear_factor != 1.0),
+                        // Gemma's linear scaling and Mellum's YaRN are for the global layers only; gpt-oss has YaRN in all.
+                        use_rope_factors: (rope_yarn_factors.is_some() && !(is_swa && arch == "mellum"))
+                            || (!is_swa && rope_linear_factor != 1.0),
                         head_gate: spec.attn_gate == AttnGateStyle::HeadScalar && g.tensor(&format!("blk.{i}.attn_gate.weight")).is_some(),
                         attn_gate: spec.attn_gate == AttnGateStyle::ElemProj && g.tensor(&format!("blk.{i}.attn_gate.weight")).is_some(),
                     });
@@ -828,7 +897,11 @@ impl ModelConfig {
                         n_head_kv: kv_scalar,
                         head_dim,
                         n_head,
-                        n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
+                        n_rot: if spec.nope_every > 0 && (phys + 1).is_multiple_of(spec.nope_every) {
+                            0
+                        } else {
+                            g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim)
+                        },
                         writes_kv: true,
                         gated_q: false,
                         qk_norm: g.tensor(&format!("blk.{phys}.attn_q_norm.weight")).is_some(),
@@ -872,7 +945,11 @@ impl ModelConfig {
                         .and_then(|a| a.first().map(|&v| v as u64))
                 })
                 .map(|v| v as usize)
-                .unwrap_or_else(|| req("feed_forward_length").map(|v| v as usize / n_used.max(1)).unwrap_or(0));
+                .unwrap_or_else(|| {
+                    // Granite gives the width of one expert, the others that of all the used ones.
+                    let parts = if spec.granite_scales { 1 } else { n_used.max(1) };
+                    req("feed_forward_length").map(|v| v as usize / parts).unwrap_or(0)
+                });
             // The sigmoid router (`moe_topk`) takes up to 512 experts, the softmax one (`moe_topk_softmax`) 256.
             let max_expert = if spec.moe == MoeStyle::SigmoidShared { 512 } else { 256 };
             if n_expert == 0 || n_used == 0 || n_used > n_expert || n_expert > max_expert || n_ff_exp == 0 {
@@ -1059,6 +1136,12 @@ impl ModelConfig {
             rope_yarn_factors,
             attn_temp: attn_temp(g, &arch),
             mask_drafts: mask_drafts(g),
+            both_ways: match (g.arch_bool("attention.causal"), arch.as_str()) {
+                _ if g.arch_str("decision.type").is_none() => BothWays::No,
+                (Some(false), "lfm3") => BothWays::FullLayers,
+                (Some(false), _) => BothWays::All,
+                _ => BothWays::No,
+            },
             canvas,
             n_deepstack: g.arch_u64("n_deepstack_layers").unwrap_or(0) as usize,
             rope_sections: g
@@ -1067,6 +1150,20 @@ impl ModelConfig {
                 .map(|v| [v[0] as usize, v[1] as usize, v[2] as usize, v[3] as usize]),
             arch,
         };
+
+        if spec.granite_scales {
+            if g.arch_bool("rope.scaling.finetuned") == Some(false) {
+                return Err(EngineError::Unsupported("a Granite model without positions".into()));
+            }
+            let s = GraniteScales::read(g, cfg.eps, cfg.head_dim)?;
+            (cfg.embd_scale, cfg.eps, cfg.post_eps, cfg.logit_scale, cfg.rope_mscale) = (s.embd, s.eps, s.eps, s.logit, s.query_key);
+            // The magnitude is part of the factor table.
+            for k in &mut cfg.layer_kinds {
+                if let LayerKind::FullAttn { use_rope_factors, .. } = k {
+                    *use_rope_factors = s.query_key != 1.0;
+                }
+            }
+        }
 
         cfg.check_sizes(g)?;
         if !spec.allows_custom_rope_scaling
@@ -1079,6 +1176,10 @@ impl ModelConfig {
 
         // Check all trunk 2D weight tensor types are supported by our kernels
         for t in &g.tensors {
+            // Neutrino-2's packed weights: `inkling_exec` checks them itself.
+            if cfg.arch == "inkling2_loop" && t.ty == ocak_gguf::GgmlType::I32 {
+                continue;
+            }
             if t.n_dims == 2 {
                 // Skip MTP extra layers (blk.{n_layer_phys}..)
                 if let Some(rest) = t.name.strip_prefix("blk.") {

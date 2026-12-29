@@ -10,7 +10,8 @@ pub(super) struct ImageSpan {
 
 /// The token that stands for one image in a prompt (expanded to one token per image embedding): Gemma 4
 /// `<|image|>` (between `<|image>` and `<image|>`), Gemma 3 `<image_soft_token>` (between `<start_of_image>` and
-/// `<end_of_image>`), Qwen-VL `<|image_pad|>` (between `<|vision_start|>` and `<|vision_end|>`).
+/// `<end_of_image>`), Qwen-VL `<|image_pad|>` (between `<|vision_start|>` and `<|vision_end|>`),
+/// Inkling-2 `<|unused_200054|>` (a message of its own, `<|content_image|>`).
 /// The audio placeholder token (expanded to one token per 40 ms of audio): Gemma 4 `<|audio|>` (between `<|audio>`
 /// and `<audio|>`). None for models without audio input.
 pub fn audio_pad_token(arch: &str) -> Option<&'static str> {
@@ -218,9 +219,11 @@ impl NativeEngine {
         tokens: &mut Vec<u32>,
         images: &[std::sync::Arc<crate::vision::VisionEmbeds>],
     ) -> Result<Vec<ImageSpan>, EngineError> {
-        // Hybrid models cannot take images, except Qwen4 (its executors carry multimodal RoPE positions).
+        // Models with an executor of their own cannot take images, except these.
         let linear = self.cfg.image_linear_positions();
-        if (self.cfg.rope_sections.is_none() && !linear) || (self.cfg.is_hybrid && self.cfg.arch != "qwen4exp") {
+        if (self.cfg.rope_sections.is_none() && !linear)
+            || (self.cfg.is_hybrid && !matches!(self.cfg.arch.as_str(), "qwen4exp" | "qwen35" | "qwen35moe" | "inkling2_loop"))
+        {
             return Err(EngineError::Unsupported("this model does not take image input".into()));
         }
         let pad_name = image_pad_token(&self.cfg.arch);

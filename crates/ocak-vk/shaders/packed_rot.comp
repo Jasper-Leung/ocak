@@ -1,0 +1,69 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+// Input of the packed matrices of Neutrino-2 (trellis_mm.comp, nf_mm.comp): y = (Q x H) (sign * x), quantized to int8 with
+// one scale per TILE values. A workgroup takes one vector.
+// After mul_mat_id_tb_rot.comp of https://github.com/danslo/neutrino2-vulkan (MIT licence, Copyright (c) 2026 Daniel
+// Oliveira, Copyright (c) 2023-2026 The ggml authors; see THIRD_PARTY.md).
+#define WG 256u
+const uint NH = N / NQ; // order of the Hadamard matrix H, a power of 2
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer S { float sgn[]; };
+layout(set = 0, binding = 2) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { uint y[]; }; // per vector: HEAD words (scales), N / 4 words
+layout(push_constant) uniform PC { uint x_off; uint y_off; float norm; } pc;
+shared float t[N];
+shared uint peak[HEAD];
+
+void main() {
+    uint id = gl_LocalInvocationIndex;
+    uint x0 = pc.x_off + gl_WorkGroupID.x * N;
+    uint y0 = pc.y_off + gl_WorkGroupID.x * (HEAD + N / 4u);
+    for (uint i = id; i < N; i += WG) t[i] = x[x0 + i] * sgn[i];
+    if (id < HEAD) peak[id] = 0u;
+    barrier();
+
+    // Hadamard transform of the NQ blocks: radix 4, after a radix 2 step for an odd power of 2.
+    uint len = 1u;
+    if ((findMSB(NH) & 1) != 0) {
+        for (uint i = id; i < N / 2u; i += WG) {
+            float a = t[2u * i], b = t[2u * i + 1u];
+            t[2u * i] = a + b;
+            t[2u * i + 1u] = a - b;
+        }
+        barrier();
+        len = 2u;
+    }
+    for (; len < NH; len *= 4u) {
+        for (uint i = id; i < N / 4u; i += WG) {
+            uint j = ((i & ~(len - 1u)) << 2) | (i & (len - 1u));
+            float a = t[j], b = t[j + len], c = t[j + 2u * len], d = t[j + 3u * len];
+            float s0 = a + b, d0 = a - b, s1 = c + d, d1 = c - d;
+            t[j] = s0 + s1;
+            t[j + len] = d0 + d1;
+            t[j + 2u * len] = s0 - s1;
+            t[j + 3u * len] = d0 - d1;
+        }
+        barrier();
+    }
+
+    for (uint h = id; h < NH; h += WG) {
+        float col[NQ];
+        [[unroll]] for (uint k = 0u; k < NQ; k++) col[k] = t[k * NH + h] * pc.norm;
+        [[unroll]] for (uint i = 0u; i < NQ; i++) {
+            float s = 0.0;
+            [[unroll]] for (uint k = 0u; k < NQ; k++) s += q[i * NQ + k] * col[k];
+            t[i * NH + h] = s;
+            atomicMax(peak[(i * NH + h) / TILE], floatBitsToUint(abs(s)));
+        }
+    }
+    barrier();
+
+    if (id < HEAD) y[y0 + id] = floatBitsToUint(uintBitsToFloat(peak[id]) / 127.0);
+    for (uint i = id; i < N / 4u; i += WG) {
+        float m = uintBitsToFloat(peak[4u * i / TILE]);
+        float inv = m > 0.0 ? 127.0 / m : 0.0;
+        ivec4 v = ivec4(roundEven(vec4(t[4u * i], t[4u * i + 1u], t[4u * i + 2u], t[4u * i + 3u]) * inv)) & 0xFF;
+        y[y0 + HEAD + i] = uint(v.x | (v.y << 8) | (v.z << 16) | (v.w << 24));
+    }
+}

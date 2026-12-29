@@ -45,8 +45,11 @@ pub enum ToolDialect {
     /// OpenAI Harmony (gpt-oss): `<|start|>assistant to=functions.NAME<|channel|>commentary json<|message|>{...}<|call|>`,
     /// tools declared and results returned through the model's own Jinja template.
     Harmony,
+    /// Granite 4.0: Hermes' calls, tools declared and results returned through the model's own Jinja template.
+    Granite,
 }
 
+const LFM_TOOLS_OPEN: &str = "List of tools: [";
 const ZYPHRA_CALL_OPEN: &str = "<zyphra_tool_call>";
 const ZYPHRA_CALL_CLOSE: &str = "</zyphra_tool_call>";
 
@@ -73,7 +76,7 @@ impl ToolDialect {
             Some(Self::Harmony)
         } else if t.contains("<|content_invoke_tool_json|>") {
             Some(Self::Inkling)
-        } else if t.contains(LFM_CALL_OPEN) && t.contains("List of tools: [") {
+        } else if t.contains(LFM_CALL_OPEN) && t.contains(LFM_TOOLS_OPEN) {
             Some(Self::Lfm)
         } else if t.contains(ZYPHRA_CALL_OPEN) {
             Some(Self::Zyphra)
@@ -81,8 +84,13 @@ impl ToolDialect {
             Some(Self::Xing)
         } else if t.contains("<function name=") && t.contains("<param name=") {
             Some(Self::MiniCpm5)
-        } else if t.contains("truncate_history_thinking") && t.contains("<function=example_function_name>") {
+        } else if (t.contains("truncate_history_thinking") && t.contains("<function=example_function_name>"))
+            || (t.contains("<additional_tools>") && t.contains("<function="))
+        {
+            // The second one is LFM3.
             Some(Self::Qwen4)
+        } else if t.contains("<|start_of_role|>") && t.contains("<tool_call>") {
+            Some(Self::Granite)
         } else {
             None
         }
@@ -214,25 +222,22 @@ pub enum ToolChoice {
 impl ToolChoice {
     /// OpenAI: "auto" | "none" | "required" | {"type": "function", "function": {"name": ..}}.
     /// Anthropic: {"type": "auto" | "any" | "none" | "tool", "name": ..}.
-    pub fn parse(v: Option<&Value>) -> Self {
-        let Some(v) = v else { return Self::Auto };
-        if let Some(s) = v.as_str() {
-            return match s {
-                "none" => Self::None,
-                "required" | "any" => Self::Required,
-                _ => Self::Auto,
-            };
-        }
+    /// Anything else is an error: read as `auto`, it would silently drop what the client asked for.
+    pub fn parse(v: Option<&Value>) -> Result<Self, String> {
+        let Some(v) = v else { return Ok(Self::Auto) };
+        let kind = v.as_str().or_else(|| v.get("type")?.as_str());
         let name = v
             .get("function")
             .and_then(|f| f.get("name"))
             .or_else(|| v.get("name"))
             .and_then(|n| n.as_str());
-        match (v.get("type").and_then(|t| t.as_str()), name) {
-            (Some("none"), _) => Self::None,
-            (Some("any") | Some("required"), _) => Self::Required,
-            (Some("function") | Some("tool"), Some(n)) => Self::Named(n.to_string()),
-            _ => Self::Auto,
+        match (kind, name) {
+            (Some("auto"), _) => Ok(Self::Auto),
+            (Some("none"), _) => Ok(Self::None),
+            (Some("any") | Some("required"), _) => Ok(Self::Required),
+            (Some("function") | Some("tool"), Some(n)) => Ok(Self::Named(n.to_string())),
+            (Some("function") | Some("tool"), None) => Err("tool_choice needs the name of a tool".into()),
+            _ => Err(format!("unsupported tool_choice: {v}")),
         }
     }
 
@@ -245,6 +250,15 @@ impl ToolChoice {
         }
     }
 
+    /// Checks that a forced choice has declared tools to choose from, and that a named tool exists.
+    pub fn validate(&self, tools: &[ToolDef]) -> Result<(), String> {
+        match self {
+            Self::Required if tools.is_empty() => Err("tool_choice requires at least one tool".into()),
+            Self::Named(name) if !tools.iter().any(|t| &t.name == name) => Err(format!("tool_choice refers to unknown tool `{name}`")),
+            _ => Ok(()),
+        }
+    }
+
     /// Assistant-turn prefill that forces the call when the reply starts with the answer (not
     /// inside an open reasoning block): a named tool gets `<tool_call>` plus its name, so the model
     /// can only write the arguments; "required" gets the bare tag and the model picks the tool.
@@ -254,7 +268,7 @@ impl ToolChoice {
     /// The forced-call prefill is written in the Hermes layout, so other dialects do not use it.
     pub fn prefill_for(&self, dialect: ToolDialect) -> Option<String> {
         match dialect {
-            ToolDialect::Hermes => self.prefill(),
+            ToolDialect::Hermes | ToolDialect::Granite => self.prefill(),
             ToolDialect::QwenXml | ToolDialect::Qwen4 => match self {
                 Self::Required => Some("<tool_call>\n".to_string()),
                 Self::Named(n) => Some(format!("<tool_call>\n<function={}>\n", fenced_name(n))),
@@ -289,14 +303,30 @@ impl ToolChoice {
     }
 
     /// Appends the "must call" instruction to the tools system message (models without
-    /// constrained decoding follow it reliably enough; nothing is forced).
-    pub fn instruct(&self, msgs: &mut [ChatMessage]) {
+    /// constrained decoding follow it reliably enough; nothing is forced). When the model's own template
+    /// declares the tools, it goes to the client's system prompt right after them, or to a new one.
+    pub fn instruct(&self, msgs: &mut Vec<ChatMessage>, tools: &[ToolDef]) {
         let text = match self {
-            Self::Required => "You must call at least one of these functions in your reply.".to_string(),
-            Self::Named(n) => format!("You must call the function `{n}` in your reply."),
+            // The names matter: without them Gemma 4 answered most requests with plain text.
+            Self::Required => format!(
+                "You must reply with a call to at least one of these functions: {}. Do not answer in plain text, even if no function seems needed.",
+                tools.iter().map(|t| format!("`{}`", t.name)).collect::<Vec<_>>().join(", ")
+            ),
+            Self::Named(n) => format!(
+                "You must reply with a call to the function `{n}`. Do not answer in plain text, even if the function does not seem needed."
+            ),
             _ => return,
         };
-        if let Some(first) = msgs.first_mut().filter(|m| m.role == "system" && m.content.contains("<tools>")) {
+        if msgs.first().is_some_and(|m| m.role == "tool_declare") {
+            match msgs.get_mut(1).filter(|m| matches!(m.role.as_str(), "system" | "developer")) {
+                Some(system) if !system.content.is_empty() => system.content.push_str(&format!("\n\n{text}")),
+                Some(system) => system.content = text,
+                None => msgs.insert(1, ChatMessage::new("system", text)),
+            }
+            return;
+        }
+        let declares = |c: &str| c.contains("<tools>") || c.contains(LFM_TOOLS_OPEN);
+        if let Some(first) = msgs.first_mut().filter(|m| m.role == "system" && declares(&m.content)) {
             first.content.push_str("\n\n");
             first.content.push_str(&text);
         }
@@ -330,12 +360,18 @@ pub fn check_stop_sequences(stop: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a reasoning limit applies. gpt-oss chooses between an answer and a call after its reasoning; cut short, it
+/// often answered although a call was needed, so with tools it reasons without a limit.
+pub fn reasoning_limit_applies(dialect: ToolDialect, has_tools: bool) -> bool {
+    !(has_tools && dialect == ToolDialect::Harmony)
+}
+
 /// Stop sequence for a reply prefilled with a forced call: the reply is the call, so generation ends at its closing
 /// tag. Without it a thinking model (Qwen3) went on with `</think>` and an answer, which made the call look like
 /// reasoning. `None` when the user's own stop sequences already hold the tag (their stop then reports as usual).
 pub fn forced_call_stop(dialect: ToolDialect, call_prefix: &str, user_stops: &[String]) -> Option<&'static str> {
     let tag = match dialect {
-        ToolDialect::Hermes | ToolDialect::QwenXml | ToolDialect::Qwen4 => "</tool_call>",
+        ToolDialect::Hermes | ToolDialect::Granite | ToolDialect::QwenXml | ToolDialect::Qwen4 => "</tool_call>",
         ToolDialect::MiniCpm5 => "</function>",
         ToolDialect::Zyphra => ZYPHRA_CALL_CLOSE,
         _ => return None,
@@ -403,7 +439,8 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
         | ToolDialect::Gcml
         | ToolDialect::ArgKey
         | ToolDialect::Lfm
-        | ToolDialect::Harmony => s.push_str(
+        | ToolDialect::Harmony
+        | ToolDialect::Granite => s.push_str(
             "</tools>\n\nFor each function call, return a json object with function name and arguments within \
              <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
         ),
@@ -457,6 +494,7 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef], diale
             | ToolDialect::Gcml
             | ToolDialect::ArgKey
             | ToolDialect::Harmony
+            | ToolDialect::Granite
     ) {
         // The model's own template declares the tools: hand it the OpenAI-shaped definitions.
         let defs: Vec<Value> = tools
@@ -805,7 +843,36 @@ fn qwen35_history_layout(out: &mut [ChatMessage], reasoning: &[(usize, String)])
     }
 }
 
-/// Parses `<tool_call>...</tool_call>` blocks from model output, returning `(remaining_text, tool_calls)`.
+/// Languages of code fences that models put around tool calls.
+const FENCE_LANGS: [&str; 4] = ["", "xml", "json", "tool_call"];
+
+/// Removes the code fences that have nothing left in them once the calls are gone. A fence that the reply ends in
+/// counts too.
+fn drop_empty_fences(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut open = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let fence = lines[i].trim().strip_prefix("```");
+        if !open && fence.is_some_and(|l| FENCE_LANGS.contains(&l)) {
+            let next = (i + 1..lines.len()).find(|&j| !lines[j].trim().is_empty());
+            match next {
+                Some(j) if lines[j].trim() == "```" => {
+                    i = j + 1;
+                    continue;
+                }
+                None => break,
+                _ => {}
+            }
+        }
+        open ^= fence.is_some();
+        out.push(lines[i]);
+        i += 1;
+    }
+    out.join("\n").trim().to_string()
+}
+
 /// Streams answer text up to the first `<tool_call>` tag when tools are enabled: text that could
 /// be the start of the tag is held back, nothing after the tag is streamed (tool calls are parsed
 /// from the full text at the end). Without tools it passes everything through.
@@ -823,6 +890,10 @@ impl ToolCallGate {
                 let mut tags = vec![dialect.open_tag().to_string()];
                 if matches!(dialect, ToolDialect::QwenXml | ToolDialect::Qwen4 | ToolDialect::Zyphra) {
                     tags.push("<function=".to_string());
+                }
+                // A code fence around a call goes with it (Phi-4-mini).
+                for lang in FENCE_LANGS {
+                    tags.push(format!("```{lang}\n{}", dialect.open_tag()));
                 }
                 ocak_engine::stop::StopFilter::new(&tags)
             }),
@@ -1015,7 +1086,19 @@ fn parse_keyed_call(body: &str, tag: &str, tools: &[ToolDef], id_prefix: &str) -
         // A model that answers in the JSON layout anyway.
         return parse_call_json(body, id_prefix);
     }
+    let id = format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]);
     let first = body.find(&k_open).unwrap_or(body.len());
+    if let Some(at) = body[..first].find('{') {
+        // `NAME{"key": value}`, which Xing writes now and then.
+        let name = body[..at].trim();
+        let args = serde_json::from_str::<serde_json::Map<String, Value>>(&body[at..]).ok()?;
+        let ok = !name.is_empty() && !name.contains(char::is_whitespace) && !name.contains('<');
+        return ok.then(|| ParsedToolCall {
+            id,
+            name: name.to_string(),
+            arguments: Value::Object(args),
+        });
+    }
     let name = body[..first].trim();
     if name.is_empty() || name.contains(char::is_whitespace) || name.contains('<') {
         return None;
@@ -1040,7 +1123,6 @@ fn parse_keyed_call(body: &str, tag: &str, tools: &[ToolDef], id_prefix: &str) -
     if !rest.trim().is_empty() {
         return None;
     }
-    let id = format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]);
     Some(ParsedToolCall {
         id,
         name: name.to_string(),
@@ -1063,7 +1145,7 @@ fn lfm_tools_line(tools: &[ToolDef]) -> String {
             crate::vision::clean_text(&ocak_tok::template::python_json(&def))
         })
         .collect();
-    format!("List of tools: [{}]", defs.join(", "))
+    format!("{LFM_TOOLS_OPEN}{}]", defs.join(", "))
 }
 
 /// Writes the calls of earlier assistant turns into their text, as LFM2's chat template does. The tags are placeholders
@@ -1936,7 +2018,7 @@ fn enforce_strict_calls(calls: &mut [ParsedToolCall], tools: &[ToolDef]) {
 /// `tools` are the request's tool definitions (used to type Xing's untyped parameter text and enforce `strict: true`).
 pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools: &[ToolDef]) -> (String, Vec<ParsedToolCall>) {
     let (clean, mut calls) = match dialect {
-        ToolDialect::Hermes => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_call_json(b, id_prefix)),
+        ToolDialect::Hermes | ToolDialect::Granite => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_call_json(b, id_prefix)),
         ToolDialect::Xing => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| {
             parse_keyed_call(b, "param", tools, id_prefix)
         }),
@@ -1959,12 +2041,22 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools
         ToolDialect::Gemma4 => parse_tagged(text, "<|tool_call>", "<tool_call|>", &|b| parse_gemma_call(b, id_prefix)),
     };
     enforce_strict_calls(&mut calls, tools);
+    if !calls.is_empty() && clean.contains("```") {
+        return (drop_empty_fences(&clean), calls);
+    }
     (clean, calls)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpt_oss_reasons_without_a_limit_when_it_may_call_a_tool() {
+        assert!(!reasoning_limit_applies(ToolDialect::Harmony, true));
+        assert!(reasoning_limit_applies(ToolDialect::Harmony, false));
+        assert!(reasoning_limit_applies(ToolDialect::Hermes, true));
+    }
 
     #[test]
     fn lfm_python_calls_round_trip() {
@@ -2092,23 +2184,91 @@ mod tests {
     }
 
     #[test]
+    fn tool_choice_instruction_reaches_every_dialect() {
+        let tools = extract_openai_tools(&[json!({"type": "function", "function": {"name": "f"}})]);
+        let text =
+            "You must reply with a call to the function `f`. Do not answer in plain text, even if the function does not seem needed.";
+        let user = json!({"role": "user", "content": "hi"});
+        let late = json!({"role": "system", "content": "late"});
+        for dialect in [
+            ToolDialect::Hermes,
+            ToolDialect::Xing,
+            ToolDialect::Inkling,
+            ToolDialect::Gemma4,
+            ToolDialect::QwenXml,
+            ToolDialect::Qwen4,
+            ToolDialect::Zyphra,
+            ToolDialect::MiniCpm5,
+            ToolDialect::Atem,
+            ToolDialect::Gcml,
+            ToolDialect::ArgKey,
+            ToolDialect::Lfm,
+            ToolDialect::Harmony,
+            ToolDialect::Granite,
+        ] {
+            for role in [None, Some("system"), Some("developer")] {
+                let first = role.map(|r| json!({"role": r, "content": "be brief"}));
+                let raw: Vec<Value> = first.into_iter().chain([user.clone(), late.clone()]).collect();
+                let mut msgs = openai_to_chat(&raw, &tools, dialect);
+                let before = msgs.clone();
+                ToolChoice::Auto.instruct(&mut msgs, &tools);
+                assert_eq!(msgs.len(), before.len());
+                ToolChoice::Named("f".into()).instruct(&mut msgs, &tools);
+                let with: Vec<_> = msgs.iter().filter(|m| m.content.contains(text)).collect();
+                assert_eq!(with.len(), 1, "{dialect:?} {role:?}: {msgs:?}");
+                // Templates read only the first message as the system prompt: the client's own stays there.
+                let head = msgs.iter().find(|m| m.role != "tool_declare").unwrap();
+                assert!(head.content.contains(text), "{dialect:?} {role:?}: {msgs:?}");
+                if role.is_some() && before[0].role == "tool_declare" {
+                    assert_eq!(head.content, format!("be brief\n\n{text}"), "{dialect:?} {role:?}");
+                }
+                assert_eq!(msgs.last().unwrap().content, "late", "{dialect:?} {role:?}");
+            }
+        }
+        // Without tools there is nothing to call.
+        let mut msgs = openai_to_chat(&[user], &[], ToolDialect::Gemma4);
+        ToolChoice::Required.instruct(&mut msgs, &[]);
+        assert_eq!(msgs.len(), 1);
+        // "required" names every tool.
+        let tools = extract_openai_tools(&[json!({"name": "f"}), json!({"name": "g"})]);
+        let mut msgs = openai_to_chat(&[], &tools, ToolDialect::Gemma4);
+        ToolChoice::Required.instruct(&mut msgs, &tools);
+        assert!(msgs[1].content.contains("these functions: `f`, `g`."), "{msgs:?}");
+    }
+
+    #[test]
     fn tool_choice_parsing_and_filtering() {
-        assert_eq!(ToolChoice::parse(Some(&json!("none"))), ToolChoice::None);
-        assert_eq!(ToolChoice::parse(Some(&json!("required"))), ToolChoice::Required);
-        assert_eq!(ToolChoice::parse(Some(&json!({"type": "any"}))), ToolChoice::Required);
+        assert_eq!(ToolChoice::parse(Some(&json!("none"))), Ok(ToolChoice::None));
+        assert_eq!(ToolChoice::parse(Some(&json!("required"))), Ok(ToolChoice::Required));
+        assert_eq!(ToolChoice::parse(Some(&json!({"type": "any"}))), Ok(ToolChoice::Required));
         assert_eq!(
             ToolChoice::parse(Some(&json!({"type": "function", "function": {"name": "f"}}))),
-            ToolChoice::Named("f".into())
+            Ok(ToolChoice::Named("f".into()))
         );
         assert_eq!(
             ToolChoice::parse(Some(&json!({"type": "tool", "name": "g"}))),
-            ToolChoice::Named("g".into())
+            Ok(ToolChoice::Named("g".into()))
         );
-        assert_eq!(ToolChoice::parse(None), ToolChoice::Auto);
+        for auto in [None, Some(json!("auto")), Some(json!({"type": "auto"}))] {
+            assert_eq!(ToolChoice::parse(auto.as_ref()), Ok(ToolChoice::Auto));
+        }
+        for bad in [
+            json!("bogus"),
+            json!(1),
+            json!({}),
+            json!({"type": "made_up"}),
+            json!({"type": "tool"}),
+            json!({"type": "function", "function": {}}),
+        ] {
+            assert!(ToolChoice::parse(Some(&bad)).is_err(), "{bad}");
+        }
         let tools = extract_openai_tools(&[
             json!({"type": "function", "function": {"name": "f"}}),
             json!({"type": "function", "function": {"name": "g"}}),
         ]);
+        assert!(ToolChoice::Named("g".into()).validate(&tools).is_ok());
+        let err = ToolChoice::Named("missing".into()).validate(&tools).unwrap_err();
+        assert!(err.contains("missing"), "{err}");
         assert_eq!(ToolChoice::Named("g".into()).filter(tools.clone()).len(), 1);
         assert!(ToolChoice::None.filter(tools).is_empty());
     }
@@ -2227,6 +2387,19 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].arguments, json!({"x": [1, 2]}));
         assert_eq!(calls[1].arguments, json!({}));
+        // The arguments as JSON right after the name (IQ3 file, 2026-12-28).
+        let (_, calls) = parse_tool_calls(
+            "<tool_call>bash{\"command\": \"ls {a,b}\"}</tool_call>",
+            "call_",
+            ToolDialect::Xing,
+            &bash_tool(),
+        );
+        assert_eq!(
+            (calls[0].name.as_str(), &calls[0].arguments),
+            ("bash", &json!({"command": "ls {a,b}"}))
+        );
+        let cut = "<tool_call>bash{\"command\": </tool_call>";
+        assert!(parse_tool_calls(cut, "call_", ToolDialect::Xing, &bash_tool()).1.is_empty());
         // A broken body stays text.
         let bad = "<tool_call>bash<param_key>command</param_key><param_value>ls</tool_call>";
         let (clean, calls) = parse_tool_calls(bad, "call_", ToolDialect::Xing, &bash_tool());
@@ -2613,6 +2786,41 @@ mod tests {
         assert_eq!(calls[0].arguments, json!({"command": "echo \"a < b\"\n1", "n": [1, 2]}));
         assert_eq!((calls[1].name.as_str(), &calls[1].arguments), ("now", &json!({})));
         assert_eq!(ToolDialect::for_model(TemplateFamily::Jinja, "gigachat4"), ToolDialect::Gcml);
+    }
+
+    #[test]
+    fn code_fences_around_calls_go_away() {
+        let call = "<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>";
+        for (text, want) in [
+            (format!("```xml\n{call}\n```"), ""),
+            (format!("```xml\n{call}\n{call}\n```"), ""),
+            (format!("Sure:\n\n```\n{call}"), "Sure:"),
+            (format!("```json\n{{}}\n```\n{call}"), "```json\n{}\n```"),
+            (format!("```\na\n```\n\n```\nb\n```\n{call}"), "```\na\n```\n\n```\nb\n```"),
+        ] {
+            let (clean, calls) = parse_tool_calls(&text, "c", ToolDialect::Hermes, &[]);
+            assert_eq!((clean.as_str(), calls.is_empty()), (want, false), "{text}");
+            // The stream, one character at a time, sends the same text.
+            let mut gate = ToolCallGate::new(true, ToolDialect::Hermes);
+            let mut sent: String = text.chars().map(|ch| gate.push(&ch.to_string())).collect();
+            sent += &gate.flush();
+            sent += gate.unstreamed(&clean);
+            assert_eq!(sent.trim(), want, "{text}");
+        }
+        // Without a call, an empty fence is the answer.
+        assert_eq!(parse_tool_calls("```\n```", "c", ToolDialect::Hermes, &[]).0, "```\n```");
+        let lfm3 = "<|im_start|>{{ '<tool_call>\n<function=' }}<additional_tools>";
+        assert_eq!(ToolDialect::from_template(Some(lfm3)), Some(ToolDialect::Qwen4));
+    }
+
+    #[test]
+    fn granite_calls_parse_and_detect() {
+        let own = "{%- if tools %}<|start_of_role|>system<|end_of_role|><tool_call></tool_call>{%- endif %}";
+        assert_eq!(ToolDialect::from_template(Some(own)), Some(ToolDialect::Granite));
+        let raw = "<tool_call>\n{\"name\": \"now\", \"arguments\": {\"zone\": \"UTC\"}}\n</tool_call>";
+        let (clean, calls) = parse_tool_calls(raw, "call_", ToolDialect::Granite, &[]);
+        assert_eq!((clean.as_str(), calls.len()), ("", 1));
+        assert_eq!((calls[0].name.as_str(), &calls[0].arguments), ("now", &json!({"zone": "UTC"})));
     }
 
     #[test]

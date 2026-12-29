@@ -1,5 +1,6 @@
 //! Zero-copy GGUF reader, quantization reference math, `.digest` and preset parsing.
 pub mod catalog;
+pub mod coldread;
 pub mod digest;
 pub mod gguf;
 pub mod iq_tables;

@@ -5,9 +5,10 @@
 // token for all `group` query heads sharing the KV head, so each K/V row is read once for them.
 // 16 lanes per key (8 dims each: coalesced 256-byte rows), 16 keys in flight; scores reduce with
 // clustered adds (the relative-bias term rides along: lane j < n_rel adds rbias[dist][j] * r[j]).
-// Each 16-lane group keeps an online-softmax state; the groups merge in shared memory and the
-// workgroup writes (m, l, acc[128]) per head to part[] for inkling_attn_merge.comp, which adds
-// the zero-logit sink and the sigmoid gate. K/V of the current token are already in the cache
+// Each 16-lane group adds up exp(s - SHIFT) and exp(s - SHIFT) * V; the groups are added up in shared
+// memory and the workgroup writes (SHIFT, l, acc[128]) per head to part[] for inkling_attn_merge.comp,
+// which adds the zero-logit sink and the sigmoid gate. No running maximum: the clipped queries, keys and
+// relative positions keep s below about 80, and next to the sink a key with s < -40 does not count. K/V of the current token are already in the cache
 // (inkling_kv_store.comp).
 #define HD 128u
 #define GMAX 4u
@@ -39,38 +40,79 @@ layout(push_constant) uniform PC {
     uint t_start;
     uint chunk;
     uint part_off;
+#ifdef ROWS
+    uint q_stride;
+    uint r_stride;
+    uint s_stride;
+    uint part_stride;
+    float taus[8];
+    uint n_rows;
+#endif
 } pc;
 
-// SM32K (devices with 32 KB of shared memory): (m, l) pass through sm_acc first and stay in registers, instead of
-// taking 512 bytes next to it. Same arithmetic.
+// ROWS: workgroup x is NT tokens of a small batch, which read their keys once. The next tokens read the same keys at the
+// same time, so only the first reads come from memory. Everything else is as for a single token.
+#ifdef ROWS
+#ifndef NT
+#define NT 2u
+#endif
+#define TOK(i) (gl_WorkGroupID.x * NT + (i))
+#define TOKENS min(NT, pc.n_rows - gl_WorkGroupID.x * NT)
+#define KVH gl_WorkGroupID.y
+#define SPLIT gl_WorkGroupID.z
+#define POS(i) (pc.pos + TOK(i))
+#define Q_OFF(i) (pc.q_off + TOK(i) * pc.q_stride)
+#define R_OFF(i) (pc.r_off + TOK(i) * pc.r_stride)
+#define S_OFF(i) (pc.s_off + TOK(i) * pc.s_stride)
+#define PART_OFF(i) (pc.part_off + TOK(i) * pc.part_stride)
+#define TAU(i) pc.taus[TOK(i)]
+#else
+#define NT 1u
+#define TOKENS 1u
+#define KVH gl_WorkGroupID.x
+#define SPLIT gl_WorkGroupID.y
+#define POS(i) pc.pos
+#define Q_OFF(i) pc.q_off
+#define R_OFF(i) pc.r_off
+#define S_OFF(i) pc.s_off
+#define PART_OFF(i) pc.part_off
+#define TAU(i) pc.tau
+#endif
+#define QN (NT * GMAX)     // queries: token * GMAX + head
+
+#define SHIFT 40.0
+
+// SM32K (devices with 32 KB of shared memory): l passes through sm_acc first and stays in registers, instead of
+// taking 256 bytes next to it. Same arithmetic.
 #ifndef SM32K
-shared float sm_m[16 * GMAX];
 shared float sm_l[16 * GMAX];
 #endif
 shared float sm_acc[16 * GMAX * HD];
 
 void main() {
-    uint kvh = gl_WorkGroupID.x;
-    uint split = gl_WorkGroupID.y;
+    uint kvh = KVH;
+    uint split = SPLIT;
     uint tid = gl_LocalInvocationID.x;
     uint grp = tid >> 4;
     uint sub = tid & 15u;
     uint group = pc.n_head / pc.n_head_kv;
     uint half_kv_dim = pc.n_head_kv * (HD / 2u);
-    float tau = (pc.is_swa == 0u) ? pc.tau : 1.0;
     float scale = inversesqrt(float(HD));
 
     // Q (this lane's 8 dims per head): clip by qclip, row L2 norm <= qk_clip, times tau / sqrt(hd).
     // R (lane sub < n_rel): clip by rclip, norm <= rel_clip, times tau.
-    float qv[GMAX][8];
-    float rv[GMAX];
-    float sink[GMAX];
-    for (uint g = 0u; g < GMAX; g++) {
-        uint h = kvh * group + min(g, group - 1u);
+    float qv[QN][8];
+    float rv[QN];
+    float sink[QN];
+    uint tokens = TOKENS;
+    for (uint g = 0u; g < QN; g++) {
+        uint h = kvh * group + min(g % GMAX, group - 1u);
+        uint k = min(g / GMAX, tokens - 1u);
+        float tau = (pc.is_swa == 0u) ? TAU(k) : 1.0;
         float ss = 0.0;
         for (uint d = 0u; d < 8u; d++) {
             uint i = h * HD + sub * 8u + d;
-            float v = q[pc.q_off + i] * qclip[i];
+            float v = q[Q_OFF(k) + i] * qclip[i];
             qv[g][d] = v;
             ss += v * v;
         }
@@ -78,24 +120,22 @@ void main() {
         float qn = sqrt(ss);
         float qf = ((qn > pc.qk_clip) ? (pc.qk_clip / qn) : 1.0) * tau * scale;
         for (uint d = 0u; d < 8u; d++) qv[g][d] *= qf;
-        float rr = (sub < pc.n_rel) ? r[pc.r_off + h * pc.n_rel + sub] * rclip[h * pc.n_rel + sub] : 0.0;
+        float rr = (sub < pc.n_rel) ? r[R_OFF(k) + h * pc.n_rel + sub] * rclip[h * pc.n_rel + sub] : 0.0;
         float rs = subgroupClusteredAdd(rr * rr, 16u);
         float rn = sqrt(rs);
         rv[g] = rr * ((rn > pc.rel_clip) ? (pc.rel_clip / rn) : 1.0) * tau;
-        sink[g] = sinks[pc.s_off + h];
+        sink[g] = sinks[S_OFF(k) + h];
     }
 
-    float m[GMAX];
-    float l[GMAX];
-    vec2 acc[GMAX][4];
-    for (uint g = 0u; g < GMAX; g++) {
-        m[g] = -3.0e38;
+    float l[QN];
+    vec2 acc[QN][4];
+    for (uint g = 0u; g < QN; g++) {
         l[g] = 0.0;
         for (uint j = 0u; j < 4u; j++) acc[g][j] = vec2(0.0);
     }
 
     uint c0 = pc.t_start + split * pc.chunk;
-    uint c1 = min(c0 + pc.chunk, pc.pos + 1u);
+    uint c1 = min(c0 + pc.chunk, POS(tokens - 1u) + 1u);
     for (uint tb = c0; tb < c1; tb += 16u) {
         uint t = tb + grp;
         bool live = t < c1;
@@ -108,83 +148,69 @@ void main() {
             k2[j] = unpackHalf2x16(kcache[kb + j]);
             v2[j] = unpackHalf2x16(vcache[kb + j]);
         }
-        uint dist = pc.pos - tt;
-        float rb = (sub < pc.n_rel && dist < pc.n_extent) ? rbias[dist * pc.n_rel + sub] : 0.0;
-        for (uint g = 0u; g < GMAX; g++) {
-            if (g >= group) break;
-            float part_s = rb * rv[g];
-            for (uint j = 0u; j < 4u; j++) part_s += qv[g][2u * j] * k2[j].x + qv[g][2u * j + 1u] * k2[j].y;
-            float s = subgroupClusteredAdd(part_s, 16u) - sink[g];
-            if (live) {
-                float mn = max(m[g], s);
-                float a = exp(m[g] - mn);
-                float p = exp(s - mn);
-                l[g] = l[g] * a + p;
-                for (uint j = 0u; j < 4u; j++) acc[g][j] = acc[g][j] * a + p * v2[j];
-                m[g] = mn;
+        for (uint k = 0u; k < tokens; k++) {
+            bool seen = live && tt <= POS(k);
+            uint dist = POS(k) - tt;
+            float rb = (sub < pc.n_rel && dist < pc.n_extent) ? rbias[dist * pc.n_rel + sub] : 0.0;
+            for (uint g = k * GMAX; g < k * GMAX + group; g++) {
+                float part_s = rb * rv[g];
+                for (uint j = 0u; j < 4u; j++) part_s += qv[g][2u * j] * k2[j].x + qv[g][2u * j + 1u] * k2[j].y;
+                float s = subgroupClusteredAdd(part_s, 16u) - sink[g];
+                if (seen) {
+                    float p = exp(min(s - SHIFT, 75.0));
+                    l[g] += p;
+                    for (uint j = 0u; j < 4u; j++) acc[g][j] += p * v2[j];
+                }
             }
         }
     }
 
-    // Merge the 16 groups' states, then write this split's (m, l, acc) per head.
+    // Add up the 16 groups, then write this split's (m, l, acc) per head, one token after the other.
+    for (uint k = 0u; k < tokens; k++) {
+        uint k0 = k * GMAX;
+        if (k > 0u) barrier();
 #ifdef SM32K
-    if (sub == 0u) {
         for (uint g = 0u; g < GMAX; g++) {
-            sm_acc[2u * (grp * GMAX + g)] = m[g];
-            sm_acc[2u * (grp * GMAX + g) + 1u] = l[g];
+            if (sub == 0u) sm_acc[grp * GMAX + g] = l[k0 + g];
         }
-    }
-    barrier();
-    // Lane tid merges dims tid and tid + 256: heads tid / HD and tid / HD + 2.
-    float gm[2][16];
-    float gl[2][16];
-    for (uint n = 0u; n < 2u; n++) {
-        for (uint q2 = 0u; q2 < 16u; q2++) {
-            uint i = 2u * (q2 * GMAX + tid / HD + 2u * n);
-            gm[n][q2] = sm_acc[i];
-            gl[n][q2] = sm_acc[i + 1u];
+        barrier();
+        // Lane tid adds up dims tid and tid + 256: heads tid / HD and tid / HD + 2.
+        float gl[2][16];
+        for (uint n = 0u; n < 2u; n++) {
+            for (uint q2 = 0u; q2 < 16u; q2++) gl[n][q2] = sm_acc[q2 * GMAX + tid / HD + 2u * n];
         }
-    }
-    barrier();
-    #define SM_M(q2, g) gm[(g) >> 1][q2]
-    #define SM_L(q2, g) gl[(g) >> 1][q2]
+        barrier();
+        #define SM_L(q2, g) gl[(g) >> 1][q2]
 #else
-    #define SM_M(q2, g) sm_m[(q2) * GMAX + (g)]
-    #define SM_L(q2, g) sm_l[(q2) * GMAX + (g)]
+        #define SM_L(q2, g) sm_l[(q2) * GMAX + (g)]
 #endif
-    for (uint g = 0u; g < GMAX; g++) {
+        for (uint g = 0u; g < GMAX; g++) {
 #ifndef SM32K
-        if (sub == 0u) {
-            sm_m[grp * GMAX + g] = m[g];
-            sm_l[grp * GMAX + g] = l[g];
-        }
+            if (sub == 0u) sm_l[grp * GMAX + g] = l[k0 + g];
 #endif
-        for (uint j = 0u; j < 4u; j++) {
-            uint d = sub * 8u + 2u * j;
-            sm_acc[(grp * GMAX + g) * HD + d] = acc[g][j].x;
-            sm_acc[(grp * GMAX + g) * HD + d + 1u] = acc[g][j].y;
+            for (uint j = 0u; j < 4u; j++) {
+                uint d = sub * 8u + 2u * j;
+                sm_acc[(grp * GMAX + g) * HD + d] = acc[k0 + g][j].x;
+                sm_acc[(grp * GMAX + g) * HD + d + 1u] = acc[k0 + g][j].y;
+            }
         }
-    }
-    barrier();
-    for (uint i = tid; i < group * HD; i += 256u) {
-        uint g = i / HD;
-        uint d = i % HD;
-        float M = -3.0e38;
-        for (uint q2 = 0u; q2 < 16u; q2++) M = max(M, SM_M(q2, g));
-        float L = 0.0;
-        float A = 0.0;
-        for (uint q2 = 0u; q2 < 16u; q2++) {
-            float mg = SM_M(q2, g);
-            float w = (mg > -1.0e38) ? exp(mg - M) : 0.0;
-            L += SM_L(q2, g) * w;
-            A += sm_acc[(q2 * GMAX + g) * HD + d] * w;
-        }
-        uint h = kvh * group + g;
-        uint base = pc.part_off + (split * pc.n_head + h) * (HD + 2u);
-        part[base + 2u + d] = A;
-        if (d == 0u) {
-            part[base] = M;
-            part[base + 1u] = L;
+        barrier();
+        for (uint i = tid; i < group * HD; i += 256u) {
+            uint g = i / HD;
+            uint d = i % HD;
+            float L = 0.0;
+            float A = 0.0;
+            for (uint q2 = 0u; q2 < 16u; q2++) {
+                L += SM_L(q2, g);
+                A += sm_acc[(q2 * GMAX + g) * HD + d];
+            }
+            uint h = kvh * group + g;
+            uint base = PART_OFF(k) + (split * pc.n_head + h) * (HD + 2u);
+            part[base + 2u + d] = A;
+            if (d == 0u) {
+                part[base] = SHIFT;
+                part[base + 1u] = L;
+            }
         }
     }
 }

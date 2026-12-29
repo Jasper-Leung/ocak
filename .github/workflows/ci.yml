@@ -3,16 +3,26 @@ name: CI
 on:
   push:
     branches: [master, main]
+    paths-ignore: ["docs/**", "*.md"]
   pull_request:
+    paths-ignore: ["docs/**", "*.md"]
 
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run; every push to master runs to the end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  # The tests run for seconds and compile for minutes.
+  CARGO_PROFILE_TEST_OPT_LEVEL: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
-  check-and-test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -27,8 +37,14 @@ jobs:
         # new clippy lints (e.g. 1.100's chunks_exact_to_as_chunks) that fail -D warnings.
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
         with:
-          toolchain: 1.97.0
+          toolchain: 1.97.1
           components: clippy, rustfmt
+
+      - name: Cache dependencies
+        # Pull requests read the cache of master.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Formatting
         run: cargo fmt --all -- --check
@@ -36,28 +52,68 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments -A clippy::needless_range_loop -A clippy::type_complexity -D warnings
 
-      - name: Warnings without GPU features
-        run: RUSTFLAGS="-D warnings" cargo check --workspace --no-default-features
-
       - name: Engine without GPU features
-        # On its own: in the workspace check above the server and the CLI turn the GPU features back on.
+        # On its own: in a check of the whole workspace the server and the CLI turn the GPU features back on.
         run: cargo check -p ocak-engine --no-default-features
 
       - name: Third-party licence list (release packages)
         run: python3 ci/third_party_licenses.py "$RUNNER_TEMP/licenses.txt"
 
-      - name: Shader limits (shared memory and workgroup size, no GPU needed)
-        run: cargo test -p ocak-vk --lib -- shader_limits
+  linux-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install Vulkan headers & glslc shader compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc libvulkan-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
+        with:
+          toolchain: 1.97.1
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Unit tests (CPU / non-GPU crates)
-        # ocak-vk needs a GPU; ocak-server's end-to-end tests need models (both run on the GPU
-        # runner after every push), but its pure unit tests run here.
-        run: |
-          cargo test --workspace --exclude ocak-vk --exclude ocak-server
-          cargo test -p ocak-server --lib -- loopback reasoning:: tools:: vision:: documents:: hf:: starter:: image_parts_and_seed_helpers delete_model_removes document_estimate_counts attachments routes::audio a_split_model prompts_render_with
+        # ocak-vk needs a GPU (it runs on the GPU runner after every push); tests that need models skip themselves.
+        # One command: a separate one for ocak-server resolves other features and builds the engine again.
+        run: cargo test --workspace --exclude ocak-vk
+
+      - name: Shader limits (shared memory and workgroup size, no GPU needed)
+        # --workspace instead of -p ocak-vk: the same features as above, so nothing is built twice.
+        run: cargo test --workspace --lib -- shader_limits
 
   windows-build:
     # Vulkan + CPU only: the HIP backend dlopens Linux ROCm libraries and falls back to Vulkan here.
+    runs-on: windows-latest
+    env:
+      # Only checks that it builds: release.yml makes the binaries for users, with LTO.
+      # For the whole job, so that the cache key changes with it.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: humbletim/setup-vulkan-sdk@c25f41106918cde0bf347e6f201277392b3a9e9d # v1.2.1
+        with:
+          vulkan-query-version: 1.4.309.0
+          vulkan-components: Vulkan-Headers, SPIRV-Headers, SPIRV-Tools, Glslang
+          vulkan-use-cache: true
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Build
+        run: cargo build --release -p ocak-cli
+      - name: Third-party licence list (release packages)
+        run: python ci/third_party_licenses.py "$env:RUNNER_TEMP/licenses.txt"
+
+  windows-tests:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -68,12 +124,9 @@ jobs:
           vulkan-use-cache: true
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
         with:
-          toolchain: 1.97.0
-      - name: Build
-        run: cargo build --release -p ocak-cli
-      - name: Third-party licence list (release packages)
-        run: python ci/third_party_licenses.py "$env:RUNNER_TEMP/licenses.txt"
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Unit tests (non-GPU crates)
-        run: |
-          cargo test --workspace --exclude ocak-vk --exclude ocak-server --exclude ocak-engine
-          cargo test -p ocak-server --lib -- loopback reasoning:: tools:: vision:: documents:: hf:: starter:: image_parts_and_seed_helpers delete_model_removes document_estimate_counts attachments routes::audio a_split_model prompts_render_with
+        run: cargo test --workspace --exclude ocak-vk --exclude ocak-engine

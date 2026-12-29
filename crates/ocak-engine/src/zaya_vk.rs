@@ -11,7 +11,7 @@ use ocak_vk::{Buffer, Recorder, VkContext, WType};
 
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::nemochonk_vk::{upload_experts, upload_f32, upload_weight, WeightBuf};
-use crate::seq_store::{RowSeq, SeqSet, SeqShape, SeqStore, PAGE_TOKENS};
+use crate::seq_store::{RowSeq, SeqSet, SeqShape, SeqStore, PAGE_TOKENS, SLOT_CAP0};
 use crate::submit_pace::{SubmitPacer, MIN_ROWS};
 use crate::zaya_exec::{
     drafting, load_layer, req, req_f32, CanvasState, DraftHeads, HeadMat, LayerVecs, ZayaCfg, CANVAS, MAX_DRAFTS, N_KV,
@@ -291,6 +291,8 @@ impl ZayaVkExec {
                 conv_bytes: (2 * raw * 4) as u64,
                 state_bytes: 0,
                 kv_page_bytes: vec![kv_page_bytes(&g)?.1; cfg.n_layer],
+                kv_rings: Vec::new(),
+                first_cap: SLOT_CAP0,
                 max_ctx: room,
             },
         )?;

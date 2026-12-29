@@ -34,7 +34,8 @@ impl VkExec {
         if self.layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| m.in_gtt)) {
             32
         } else {
-            8
+            // Not the 8 rows that check 7 drafts: they must give exactly what single steps give.
+            9
         }
     }
 

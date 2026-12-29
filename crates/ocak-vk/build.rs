@@ -69,6 +69,7 @@ fn main() {
         "two_streams",
         "helmert_streams",
         "gated_norm",
+        "token_prob",
         "glu_limited",
         "hc_gate_mix_quant",
         "hc_combine",
@@ -146,6 +147,12 @@ fn main() {
         "dflash2_conv",
         "dflash_attn",
         "dflash_topk16",
+        "gather_rows",
+        "hist_back",
+        "tap_mix",
+        "top_prob",
+        "add_scaled_rows",
+        "moe_tiles",
     ];
     let has_glslc = Command::new("glslc").arg("--version").output().is_ok();
     let has_usr_glslc = !has_glslc && Command::new("/usr/bin/glslc").arg("--version").output().is_ok();
@@ -166,6 +173,42 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders/qmv_q8r.comp");
     let variants: &[(&str, &str, &[&str])] = &[
         ("attention_split_wide", "shaders/attention_split.comp", &["-DNJ=8"]),
+        // Neutrino-2's packed matrices (`recorder/packed.rs`): input vectors of the experts and of the attention.
+        (
+            "packed_rot_2304t",
+            "shaders/packed_rot.comp",
+            &["-DN=2304u", "-DNQ=9u", "-DTILE=576u", "-DHEAD=16u"],
+        ),
+        (
+            "packed_rot_1152t",
+            "shaders/packed_rot.comp",
+            &["-DN=1152u", "-DNQ=9u", "-DTILE=576u", "-DHEAD=16u"],
+        ),
+        (
+            "packed_rot_2304",
+            "shaders/packed_rot.comp",
+            &["-DN=2304u", "-DNQ=9u", "-DTILE=128u", "-DHEAD=32u"],
+        ),
+        (
+            "packed_rot_3072",
+            "shaders/packed_rot.comp",
+            &["-DN=3072u", "-DNQ=3u", "-DTILE=128u", "-DHEAD=32u"],
+        ),
+        ("trellis_mv", "shaders/trellis_mm.comp", &["-DNV=1"]),
+        ("trellis_mm", "shaders/trellis_mm.comp", &["-DNV=16", "-DBLOCK=8u"]),
+        ("trellis_mv_i16", "shaders/trellis_mm.comp", &["-DNV=1", "-DINT16"]),
+        ("trellis_m4_i16", "shaders/trellis_mm.comp", &["-DNV=4", "-DBLOCK=2u", "-DINT16"]),
+        ("trellis_m4", "shaders/trellis_mm.comp", &["-DNV=4", "-DBLOCK=2u"]),
+        ("trellis_mm_i16", "shaders/trellis_mm.comp", &["-DNV=16", "-DBLOCK=8u", "-DINT16"]),
+        ("inkling_conv_log", "shaders/inkling_conv.comp", &["-DLOG"]),
+        ("nf3_mv", "shaders/nf_mm.comp", &["-DBITS=3u", "-DGROUP=128u", "-DNV=1"]),
+        ("nf4_mv", "shaders/nf_mm.comp", &["-DBITS=4u", "-DGROUP=128u", "-DNV=1"]),
+        ("nf5_mv", "shaders/nf_mm.comp", &["-DBITS=5u", "-DGROUP=64u", "-DNV=1"]),
+        ("nf3_m4", "shaders/nf_mm.comp", &["-DBITS=3u", "-DGROUP=128u", "-DNV=4"]),
+        ("nf4_m4", "shaders/nf_mm.comp", &["-DBITS=4u", "-DGROUP=128u", "-DNV=4"]),
+        ("nf5_m4", "shaders/nf_mm.comp", &["-DBITS=5u", "-DGROUP=64u", "-DNV=4"]),
+        ("nf4_mm", "shaders/nf_mm.comp", &["-DBITS=4u", "-DGROUP=128u", "-DNV=32"]),
+        ("nf5_mm", "shaders/nf_mm.comp", &["-DBITS=5u", "-DGROUP=64u", "-DNV=32"]),
         ("attention_wide", "shaders/attention.comp", &["-DNJ=8"]),
         ("embed_soft", "shaders/embed.comp", &["-DSOFT"]),
         ("moe_stage_listed", "shaders/moe_cache_fill.comp", &["-DLISTED"]),
@@ -181,6 +224,12 @@ fn main() {
         // Builds for devices with 32 KB of shared memory (the regular ones need 34.3 / 32.5 KB).
         ("attention_bidir_96_32k", "shaders/attention_bidir.comp", &["-DHD=96", "-DNO_QS"]),
         ("inkling_attn_split_32k", "shaders/inkling_attn_split.comp", &["-DSM32K"]),
+        ("inkling_attn_split_rows", "shaders/inkling_attn_split.comp", &["-DROWS"]),
+        (
+            "inkling_attn_split_rows_32k",
+            "shaders/inkling_attn_split.comp",
+            &["-DROWS", "-DSM32K"],
+        ),
         ("attention_split_gqa4", "shaders/attention_split_gqa.comp", &["-DGMAX=4u"]),
         // head_dim <= 128: one data word per lane, half the query / accumulator registers (more waves per SIMD).
         (
@@ -194,8 +243,21 @@ fn main() {
             "shaders/attention_split_gqa.comp",
             &["-DGMAX=4u", "-DNJ=4u"],
         ),
+        // Two query tokens per pass (`attention_pair`).
+        (
+            "attention_split_gqa4_pair",
+            "shaders/attention_split_gqa.comp",
+            &["-DGMAX=8u", "-DPAIR"],
+        ),
+        (
+            "attention_split_gqa4_pair_n1",
+            "shaders/attention_split_gqa.comp",
+            &["-DGMAX=8u", "-DPAIR", "-DNJ=1u"],
+        ),
         ("attention_prefill_128", "shaders/attention_prefill.comp", &["-DHDMAX=128"]),
         ("attention_prefill_256", "shaders/attention_prefill.comp", &["-DHDMAX=256"]),
+        // On RDNA4's matrix units (src/coopmat_attn.rs), 8-bit KV only.
+        ("attention_prefill_cm_128", "shaders/attention_prefill_cm.comp", &[]),
         (
             "attention_prefill_512",
             "shaders/attention_prefill.comp",
@@ -538,6 +600,8 @@ fn main() {
         "attention_split_gqa4_n1",
         "attention_split_gqa8",
         "attention_split_gqa4_wide",
+        "attention_split_gqa4_pair",
+        "attention_split_gqa4_pair_n1",
         "attn_sparse",
         "attn_sparse_f2",
         "attention_prefill_128",
@@ -630,6 +694,22 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders/dequant8.glsl");
     println!("cargo:rerun-if-changed=shaders/qmv_multi.comp");
     println!("cargo:rerun-if-changed=shaders/qmv_id_multi.comp");
+    jobs.push((
+        "mla_attn_row".to_string(),
+        "shaders/mla_attn.comp".to_string(),
+        vec!["-DROW".to_string()],
+    ));
+    // The int8 matmuls on RDNA4's matrix units (src/coopmat.rs), dense and grouped.
+    let cm = "shaders/qmm_q8_cm.comp";
+    println!("cargo:rerun-if-changed={cm}");
+    for (name, def) in tiled.iter().filter(|(n, _)| !matches!(*n, "f16" | "f32" | "bf16")) {
+        jobs.push((format!("qmmqcm_{name}"), cm.to_string(), vec![format!("-D{def}")]));
+        jobs.push((
+            format!("qmmqgcm_{name}"),
+            cm.to_string(),
+            vec![format!("-D{def}"), "-DGROUPED".to_string()],
+        ));
+    }
     // kind 0 = tiled, 1 = grouped tiled, 2 = small-batch matvec, 3 = MoE id matvec
     for (name, def, kind) in tiled.iter().flat_map(|&(n, d)| [(n, d, 0), (n, d, 1), (n, d, 2), (n, d, 3)]) {
         let prefix = ["qmmt", "qmmg", "qmvm", "qmvi"][kind];
@@ -644,6 +724,14 @@ fn main() {
             src.to_string(),
             vec![format!("-D{def}"), gdef.to_string()],
         ));
+        if kind == 0 {
+            // Separate FP32 shared-memory build for GPUs without shaderFloat16 (keeps FP16/PACK16 builds untouched).
+            jobs.push((
+                format!("{prefix}_{name}_f32s"),
+                src.to_string(),
+                vec![format!("-D{def}"), gdef.to_string(), "-DF32_SMEM".to_string()],
+            ));
+        }
         if kind < 2 && !matches!(name, "f16" | "f32" | "bf16") {
             jobs.push((
                 format!("{prefix}_{name}_p16"),

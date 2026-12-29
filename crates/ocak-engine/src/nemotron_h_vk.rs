@@ -13,8 +13,8 @@ use ocak_vk::{Buffer, VkContext};
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::expert_cache::ExpertCache;
 use crate::nemochonk_vk::{cpu_latent_experts, upload_experts, upload_f32, upload_weight, WeightBuf};
-use crate::nemotron_h_exec::{weight_scales, NemotronHCfg, NhKind};
-use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS};
+use crate::nemotron_h_exec::{routed_experts, NemotronHCfg, NhKind};
+use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS, SLOT_CAP0};
 
 fn be(e: impl std::fmt::Display) -> EngineError {
     EngineError::Backend(e.to_string())
@@ -44,6 +44,8 @@ impl std::ops::Deref for Wt {
 
 enum MoeStorage {
     Gpu {
+        /// Granite: the SiLU gate, shaped like `up_exps`.
+        gate_exps: Option<(WeightBuf, u64)>,
         up_exps: WeightBuf,
         down_exps: WeightBuf,
         u_slice: u64,
@@ -52,7 +54,11 @@ enum MoeStorage {
         cache: Option<ExpertCache>,
     },
     /// Layers past VRAM + the GTT cap run their routed experts on the CPU from the mmap'd GGUF.
-    Cpu { up_ti: TensorInfo, down_ti: TensorInfo },
+    Cpu {
+        gate_ti: Option<TensorInfo>,
+        up_ti: TensorInfo,
+        down_ti: TensorInfo,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -77,6 +83,7 @@ enum VkOp {
         idx: usize,
     },
     Dense {
+        gate: Option<Wt>,
         up: Wt,
         down: Wt,
     },
@@ -87,6 +94,7 @@ enum VkOp {
         latent_up: Option<Wt>,
         n_exp: u32,
         storage: MoeStorage,
+        gate_shexp: Option<Wt>,
         up_shexp: Option<Wt>,
         down_shexp: Option<Wt>,
     },
@@ -109,6 +117,7 @@ struct VkScratch {
     k: Buffer,
     v: Buffer,
     attn_out: Buffer,
+    ffn_gate: Buffer,
     ffn_mid: Buffer,
     r_logits: Buffer,
     top_ids: Buffer,
@@ -116,10 +125,12 @@ struct VkScratch {
     moe_list: Buffer,
     cache_ids: Buffer,
     cache_misses: Buffer,
+    e_gate: Buffer,
     e_up: Buffer,
     e_tmp: Buffer,
     lat_in: Buffer,
     lat_out: Buffer,
+    sh_gate: Buffer,
     sh_mid: Buffer,
     sh_out: Buffer,
     no_bias: Buffer,
@@ -177,8 +188,8 @@ impl NemotronHVkExec {
 
         let embd_ti = req_t(&g, "token_embd.weight")?;
         let tok_embd = upload_weight(&ctx, &g, embd_ti, embd_ti.n_bytes > (64 << 20))?;
-        let output_norm = upload_f32(&ctx, &req_f32(&g, "output_norm.weight")?)?;
-        let scales = weight_scales(&g)?;
+        let output_norm = upload_f32(&ctx, &cfg.output_norm(&g)?)?;
+        let scales = cfg.weight_scales(&g)?;
         let out_ti = g.tensor("output.weight").unwrap_or(embd_ti);
         let output = Wt {
             w: upload_weight(&ctx, &g, out_ti, false)?,
@@ -202,6 +213,8 @@ impl NemotronHVkExec {
             conv_bytes: ((cfg.ssm_d_conv - 1) * ch * 4) as u64,
             state_bytes: (cfg.ssm_d_inner * cfg.ssm_d_state * 4) as u64,
             kv_page_bytes,
+            kv_rings: Vec::new(),
+            first_cap: SLOT_CAP0,
             max_ctx,
         };
         let seq = SeqStore::new(Arc::clone(&ctx), shape)?;
@@ -223,15 +236,13 @@ impl NemotronHVkExec {
             .unwrap_or(1);
         // Routed-expert widths from the tensors: per-layer FFN width, and the latent width of a latent MoE (Bolt).
         let (mut max_ffe, mut max_eout, mut max_lat) = (1usize, 1usize, 1usize);
+        let op_t = |i: usize, s: &str| g.tensor(&cfg.tensor_name(i, s));
         for i in 0..cfg.n_layer {
-            if let (Some(u), Some(d)) = (
-                g.tensor(&format!("blk.{i}.ffn_up_exps.weight")),
-                g.tensor(&format!("blk.{i}.ffn_down_exps.weight")),
-            ) {
+            if let (Some(u), Some(d)) = (op_t(i, "ffn_up_exps.weight"), op_t(i, "ffn_down_exps.weight")) {
                 max_ffe = max_ffe.max(u.ne[1] as usize);
                 max_eout = max_eout.max(d.ne[1] as usize);
             }
-            if let Some(l) = g.tensor(&format!("blk.{i}.ffn_latent_down.weight")) {
+            if let Some(l) = op_t(i, "ffn_latent_down.weight") {
                 max_lat = max_lat.max(l.n_rows());
             }
         }
@@ -240,6 +251,8 @@ impl NemotronHVkExec {
         ctx.upload(&pt, 0, bytemuck::cast_slice(&pt_vec)).map_err(be)?;
         let no_bias = mk(n_exp)?;
         ctx.zero_buffer(&no_bias).map_err(be)?;
+        // Buffers for the gates' outputs, which only Granite has.
+        let gate = |n: usize| mk(if cfg.granite { n } else { 1 });
         let b = VkScratch {
             x: mk(pb * ne)?,
             cur: mk(pb * ne)?,
@@ -252,6 +265,7 @@ impl NemotronHVkExec {
             k: mk(pb * kvd_max)?,
             v: mk(pb * kvd_max)?,
             attn_out: mk(pb * qd)?,
+            ffn_gate: gate(pb * max_ff)?,
             ffn_mid: mk(pb * max_ff.max(cfg.n_ff_shexp))?,
             r_logits: mk(pb * n_exp)?,
             top_ids: mk(pb * n_used)?,
@@ -259,10 +273,12 @@ impl NemotronHVkExec {
             moe_list: mk(n_exp + n_exp * pb)?,
             cache_ids: mk(pb * n_used)?,
             cache_misses: mk(pb * n_used * 2)?,
+            e_gate: gate(pb * n_used * max_ffe)?,
             e_up: mk(pb * n_used * max_ffe)?,
             e_tmp: mk(pb * n_used * max_eout)?,
             lat_in: mk(pb * max_lat)?,
             lat_out: mk(pb * max_lat)?,
+            sh_gate: gate(pb * cfg.n_ff_shexp.max(1))?,
             sh_mid: mk(pb * cfg.n_ff_shexp.max(1))?,
             sh_out: mk(pb * ne)?,
             no_bias,
@@ -273,19 +289,19 @@ impl NemotronHVkExec {
 
         // Expert placement: VRAM first (first fit with each layer's real size), then GTT, the rest on the CPU.
         let moe_layers: Vec<usize> = (0..cfg.n_layer)
-            .filter(|&i| g.tensor(&format!("blk.{i}.ffn_up_exps.weight")).is_some())
+            .filter(|&i| cfg.kinds[i] == NhKind::Ffn && op_t(i, "ffn_up_exps.weight").is_some())
             .collect();
         let exp_bytes = |i: usize| -> u64 {
-            ["ffn_up_exps.weight", "ffn_down_exps.weight"]
+            ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]
                 .iter()
-                .map(|s| g.tensor(&format!("blk.{i}.{s}")).map_or(0, |t| t.n_bytes))
+                .map(|s| op_t(i, s).map_or(0, |t| t.n_bytes))
                 .sum()
         };
         let moe_bytes: Vec<u64> = moe_layers.iter().map(|&i| exp_bytes(i)).collect();
         // Experts per layer (Nemotron 3.5 Bolt varies them; `expert_count` is the maximum).
         let moe_nexp: Vec<u64> = moe_layers
             .iter()
-            .map(|&i| g.tensor(&format!("blk.{i}.ffn_up_exps.weight")).map_or(1, |t| t.ne[2].max(1)))
+            .map(|&i| op_t(i, "ffn_up_exps.weight").map_or(1, |t| t.ne[2].max(1)))
             .collect();
         let trunk: u64 = g
             .tensors
@@ -299,14 +315,10 @@ impl NemotronHVkExec {
             Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes),
             None => crate::gpu_mem::free_vram(&ctx).unwrap_or(ctx.vram_bytes()),
         };
-        let free_gtt = match &tel {
-            Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes),
-            // Host-visible memory elsewhere is system RAM: what is available, at most 16 GiB.
-            _ => crate::gpu_mem::clamp_to_host(16u64 << 30),
-        };
+        let free_gtt = crate::gpu_mem::free_gtt(&ctx);
         let reserve = (env_usize("OCAK_VRAM_RESERVE_MB").unwrap_or(1024) as u64) << 20;
         let mut vram_left = free_vram.saturating_sub(reserve).saturating_sub(trunk);
-        let mut gtt_left = free_gtt.saturating_sub(1536 << 20);
+        let mut gtt_left = free_gtt.saturating_sub(crate::gpu_mem::host_reserve(1536));
         let mut tier = vec![2u8; moe_layers.len()];
         for (j, &bytes) in moe_bytes.iter().enumerate() {
             if bytes <= vram_left {
@@ -370,7 +382,7 @@ impl NemotronHVkExec {
         let mut layers = Vec::with_capacity(cfg.n_layer);
         let (mut n_mamba, mut n_attn, mut n_moe) = (0usize, 0usize, 0usize);
         for i in 0..cfg.n_layer {
-            let p = |s: &str| format!("blk.{i}.{s}");
+            let p = |s: &str| cfg.tensor_name(i, s);
             let w = |s: &str| -> Result<Wt, EngineError> {
                 let t = req_t(&g, &p(s))?;
                 Ok(Wt {
@@ -409,12 +421,20 @@ impl NemotronHVkExec {
                         idx: n_attn - 1,
                     }
                 }
-                NhKind::Ffn if g.tensor(&p("ffn_gate_inp.weight")).is_some() => {
+                NhKind::Ffn if cfg.is_moe(&g, i) => {
                     let j = n_moe;
                     n_moe += 1;
                     let (up_ti, down_ti) = (req_t(&g, &p("ffn_up_exps.weight"))?, req_t(&g, &p("ffn_down_exps.weight"))?);
+                    let gate_ti = cfg.granite.then(|| req_t(&g, &p("ffn_gate_exps.weight"))).transpose()?;
+                    if gate_ti.is_some_and(|t| t.ne != up_ti.ne) {
+                        return Err(EngineError::Unsupported(format!(
+                            "{}: gate and up experts differ in shape",
+                            cfg.arch
+                        )));
+                    }
                     let storage = if tier[j] == 2 {
                         MoeStorage::Cpu {
+                            gate_ti: gate_ti.cloned(),
                             up_ti: up_ti.clone(),
                             down_ti: down_ti.clone(),
                         }
@@ -422,13 +442,20 @@ impl NemotronHVkExec {
                         let gtt = tier[j] == 1;
                         let (up_exps, u_slice, u_gtt) = upload_experts(&ctx, &g, up_ti, gtt)?;
                         let (down_exps, d_slice, d_gtt) = upload_experts(&ctx, &g, down_ti, gtt)?;
-                        let in_gtt = u_gtt || d_gtt;
+                        let gate = gate_ti.map(|t| upload_experts(&ctx, &g, t, gtt)).transpose()?;
+                        let in_gtt = u_gtt || d_gtt || gate.as_ref().is_some_and(|t| t.2);
+                        let gate_exps = gate.map(|(w, slice, _)| (w, slice));
                         let cache = if in_gtt && cache_slots > 0 {
-                            ExpertCache::new(&ctx, &[u_slice, d_slice], up_ti.ne[2] as usize, cache_slots)
+                            let slices: Vec<u64> = [Some(u_slice), gate_exps.as_ref().map(|t| t.1), Some(d_slice)]
+                                .into_iter()
+                                .flatten()
+                                .collect();
+                            ExpertCache::new(&ctx, &slices, up_ti.ne[2] as usize, cache_slots)
                         } else {
                             None
                         };
                         MoeStorage::Gpu {
+                            gate_exps,
                             up_exps,
                             down_exps,
                             u_slice,
@@ -455,17 +482,19 @@ impl NemotronHVkExec {
                             .map(|t| upload_f32(&ctx, &g.tensor_to_f32(t)))
                             .transpose()?,
                         storage,
+                        gate_shexp: if cfg.granite { opt_w("ffn_gate_shexp.weight")? } else { None },
                         up_shexp: opt_w("ffn_up_shexp.weight")?,
                         down_shexp: opt_w("ffn_down_shexp.weight")?,
                     }
                 }
                 NhKind::Ffn => VkOp::Dense {
+                    gate: cfg.granite.then(|| w("ffn_gate.weight")).transpose()?,
                     up: w("ffn_up.weight")?,
                     down: w("ffn_down.weight")?,
                 },
             };
             layers.push(VkLayer {
-                norm: f("attn_norm.weight")?,
+                norm: upload_f32(&ctx, &req_f32(&g, &cfg.norm_name(i))?)?,
                 op,
             });
         }
@@ -493,6 +522,11 @@ impl NemotronHVkExec {
             b,
         };
         exec.reset_recurrent()?;
+        // The CPU layers' experts are read from the mapped file: fetch them now, not during the first answer.
+        let on_cpu = moe_layers.iter().zip(&tier).filter(|&(_, &t)| t == 2);
+        let experts = on_cpu
+            .flat_map(|(&i, _)| ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].map(|s| exec.cfg.tensor_name(i, s)));
+        exec.g.will_need(experts.filter_map(|n| exec.g.tensor(&n).cloned()).collect());
         Ok(exec)
     }
 
@@ -505,6 +539,14 @@ impl NemotronHVkExec {
         if w.s != 1.0 {
             rec.barrier();
             rec.scale(y, 0, bt * w.m, w.s);
+        }
+    }
+
+    /// The FFN's hidden values in `x`: `silu(gate) * x` with a gate, else `relu(x)^2`.
+    fn act(rec: &mut ocak_vk::Recorder<'_>, gate: Option<&Buffer>, x: &Buffer, n: u32) {
+        match gate {
+            Some(g) => rec.swiglu(g, 0, x, 0, x, 0, n),
+            None => rec.relu2_clamp(x, 0, x, 0, n, 0.0),
         }
     }
 
@@ -565,6 +607,10 @@ impl NemotronHVkExec {
         rec.set_defer_barriers(true);
         rec.embed_batch(self.tok_embd.ty, &self.tok_embd.buf, tokens, &self.b.x, 0, ne);
         rec.barrier();
+        if c.embd_scale != 1.0 {
+            rec.scale(&self.b.x, 0, bt * ne, c.embd_scale);
+            rec.barrier();
+        }
 
         let mut pending_add = false;
         let mut paced_layers = 0usize;
@@ -672,7 +718,7 @@ impl NemotronHVkExec {
                         );
                     }
                     rec.barrier();
-                    rec.rms_norm_groups_io(&self.b.y, 0, di, norm, 0, &self.b.yn, 0, di, di / ng, eps, bt, ng);
+                    rec.rms_norm_groups_io(&self.b.y, 0, di, norm, 0, &self.b.yn, 0, di, di / ng, c.ssm_eps, bt, ng);
                     rec.barrier();
                     Self::proj(&mut rec, ssm_out, &self.b.yn, &self.b.upd, bt);
                 }
@@ -734,10 +780,13 @@ impl NemotronHVkExec {
                     rec.barrier();
                     Self::proj(&mut rec, wo, &self.b.attn_out, &self.b.upd, bt);
                 }
-                VkOp::Dense { up, down } => {
+                VkOp::Dense { gate, up, down } => {
                     Self::proj(&mut rec, up, &self.b.cur, &self.b.ffn_mid, bt);
+                    if let Some(gate) = gate {
+                        Self::proj(&mut rec, gate, &self.b.cur, &self.b.ffn_gate, bt);
+                    }
                     rec.barrier();
-                    rec.relu2_clamp(&self.b.ffn_mid, 0, &self.b.ffn_mid, 0, bt * up.m, 0.0);
+                    Self::act(&mut rec, gate.as_ref().map(|_| &self.b.ffn_gate), &self.b.ffn_mid, bt * up.m);
                     rec.barrier();
                     Self::proj(&mut rec, down, &self.b.ffn_mid, &self.b.upd, bt);
                 }
@@ -748,6 +797,7 @@ impl NemotronHVkExec {
                     latent_up,
                     n_exp,
                     storage,
+                    gate_shexp,
                     up_shexp,
                     down_shexp,
                 } => {
@@ -765,26 +815,23 @@ impl NemotronHVkExec {
                     if let Some(u) = up_shexp {
                         Self::proj(&mut rec, u, &self.b.cur, &self.b.sh_mid, bt);
                     }
+                    if let Some(g) = gate_shexp {
+                        Self::proj(&mut rec, g, &self.b.cur, &self.b.sh_gate, bt);
+                    }
                     rec.barrier();
                     let (bias, bias_mode) = match exp_probs_b {
                         Some(b) => (b, 1u32),
                         None => (&self.b.no_bias, 0u32),
                     };
-                    rec.moe_topk_batch_mode(
-                        &self.b.r_logits,
-                        bias,
-                        &self.b.top_ids,
-                        &self.b.top_w,
-                        n_exp,
-                        n_used,
-                        bias_mode,
-                        c.exp_norm,
-                        c.exp_scale,
-                        bt,
-                    );
+                    let (r, ids, ws) = (&self.b.r_logits, &self.b.top_ids, &self.b.top_w);
+                    if c.granite {
+                        rec.moe_topk_softmax_batch(r, ids, ws, n_exp, n_used, c.exp_scale, None, bt);
+                    } else {
+                        rec.moe_topk_batch_mode(r, bias, ids, ws, n_exp, n_used, bias_mode, c.exp_norm, c.exp_scale, bt);
+                    }
                     let shared = up_shexp.as_ref().zip(down_shexp.as_ref());
                     if let Some((u, _)) = shared {
-                        rec.relu2_clamp(&self.b.sh_mid, 0, &self.b.sh_mid, 0, bt * u.m, 0.0);
+                        Self::act(&mut rec, gate_shexp.as_ref().map(|_| &self.b.sh_gate), &self.b.sh_mid, bt * u.m);
                     }
                     rec.barrier();
                     let is_gpu_cached = matches!(storage, MoeStorage::Gpu { in_gtt: true, cache: Some(cc), .. } if bt < 8 && bt * n_used <= cc.slots.min(32));
@@ -795,6 +842,7 @@ impl NemotronHVkExec {
                     }
                     match storage {
                         MoeStorage::Gpu {
+                            gate_exps,
                             up_exps,
                             down_exps,
                             u_slice,
@@ -803,30 +851,18 @@ impl NemotronHVkExec {
                             cache,
                         } => {
                             let (din, ffe, dout) = (up_exps.k, up_exps.m, down_exps.m);
+                            let e_gate = gate_exps.as_ref().map(|_| &self.b.e_gate);
                             if bt >= 8 {
                                 rec.moe_group(&self.b.top_ids, &self.b.moe_list, bt * n_used, n_exp, bt);
                                 rec.barrier();
                                 let list = Some(&self.b.moe_list);
-                                rec.qmm_grouped(
-                                    up_exps.ty,
-                                    &up_exps.buf,
-                                    0,
-                                    *u_slice,
-                                    x_e,
-                                    0,
-                                    din,
-                                    n_used,
-                                    bt,
-                                    &self.b.e_up,
-                                    0,
-                                    up_exps.k,
-                                    up_exps.m,
-                                    n_exp,
-                                    list,
-                                    bt,
-                                );
+                                let up = (up_exps, *u_slice, &self.b.e_up);
+                                let gate = gate_exps.as_ref().map(|(w, slice)| (w, *slice, &self.b.e_gate));
+                                for (w, slice, y) in [Some(up), gate].into_iter().flatten() {
+                                    rec.qmm_grouped(w.ty, &w.buf, 0, slice, x_e, 0, din, n_used, bt, y, 0, w.k, w.m, n_exp, list, bt);
+                                }
                                 rec.barrier();
-                                rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * ffe, 0.0);
+                                Self::act(&mut rec, e_gate, &self.b.e_up, bt * n_used * ffe);
                                 rec.barrier();
                                 rec.qmm_grouped(
                                     down_exps.ty,
@@ -850,8 +886,12 @@ impl NemotronHVkExec {
                                 // One resolve maps every routed entry of the chunk to a distinct slot (at most 32 per call).
                                 let cached = cache.as_ref().filter(|cc| *in_gtt && bt * n_used <= cc.slots.min(32));
                                 if let Some(cc) = cached {
-                                    let srcs = [&up_exps.buf, &down_exps.buf];
-                                    let sizes = [*u_slice, *d_slice];
+                                    let gate = gate_exps.as_ref();
+                                    let srcs = [Some(&up_exps.buf), gate.map(|t| &t.0.buf), Some(&down_exps.buf)];
+                                    let srcs: Vec<&Buffer> = srcs.into_iter().flatten().collect();
+                                    let sizes = [Some(*u_slice), gate.map(|t| t.1), Some(*d_slice)];
+                                    let sizes: Vec<u64> = sizes.into_iter().flatten().collect();
+                                    let down_i = srcs.len() - 1;
                                     let up_k_ok = if matches!(up_exps.ty, ocak_vk::WType::Q8_0 | ocak_vk::WType::IQ4NL) {
                                         din.is_multiple_of(32)
                                     } else {
@@ -888,7 +928,7 @@ impl NemotronHVkExec {
                                         n_exp,
                                         &srcs,
                                         &sizes,
-                                        1,
+                                        down_i,
                                         |rec| {
                                             if let Some((_, dn)) = shared {
                                                 if bt == 1 {
@@ -904,23 +944,14 @@ impl NemotronHVkExec {
                                             }
                                         },
                                     );
-                                    cc.fill_from(&mut rec, &self.b.cache_misses, bt * n_used, &srcs, &sizes, 1);
-                                    for t in 0..bt {
-                                        rec.qmv_id_batch(
-                                            up_exps.ty,
-                                            &cc.bufs[0],
-                                            &self.b.cache_ids,
-                                            t * n_used,
-                                            n_used,
-                                            x_e,
-                                            (t * din) as u64,
-                                            0,
-                                            &self.b.e_up,
-                                            (t * n_used * ffe) as u64,
-                                            up_exps.k,
-                                            up_exps.m,
-                                            *u_slice,
-                                        );
+                                    cc.fill_from(&mut rec, &self.b.cache_misses, bt * n_used, &srcs, &sizes, down_i);
+                                    let up = (up_exps, *u_slice, &cc.bufs[0], &self.b.e_up);
+                                    let gate = gate.map(|(w, slice)| (w, *slice, &cc.bufs[1], &self.b.e_gate));
+                                    for (w, slice, src, y) in [Some(up), gate].into_iter().flatten() {
+                                        for t in 0..bt {
+                                            let (ids, x_off, y_off) = (&self.b.cache_ids, (t * din) as u64, (t * n_used * ffe) as u64);
+                                            rec.qmv_id_batch(w.ty, src, ids, t * n_used, n_used, x_e, x_off, 0, y, y_off, w.k, w.m, slice);
+                                        }
                                     }
                                     if let Some((_, dn)) = shared {
                                         if dn.s != 1.0 {
@@ -928,12 +959,12 @@ impl NemotronHVkExec {
                                         }
                                     }
                                     rec.barrier();
-                                    rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * ffe, 0.0);
+                                    Self::act(&mut rec, e_gate, &self.b.e_up, bt * n_used * ffe);
                                     rec.barrier();
                                     for t in 0..bt {
                                         rec.qmv_id_batch(
                                             down_exps.ty,
-                                            &cc.bufs[1],
+                                            &cc.bufs[down_i],
                                             &self.b.cache_ids,
                                             t * n_used,
                                             n_used,
@@ -948,25 +979,30 @@ impl NemotronHVkExec {
                                         );
                                     }
                                 } else {
-                                    for t in 0..bt {
-                                        rec.qmv_id_batch(
-                                            up_exps.ty,
-                                            &up_exps.buf,
-                                            &self.b.top_ids,
-                                            t * n_used,
-                                            n_used,
-                                            x_e,
-                                            (t * din) as u64,
-                                            0,
-                                            &self.b.e_up,
-                                            (t * n_used * ffe) as u64,
-                                            up_exps.k,
-                                            up_exps.m,
-                                            *u_slice,
-                                        );
+                                    let up = (up_exps, *u_slice, &self.b.e_up);
+                                    let gate = gate_exps.as_ref().map(|(w, slice)| (w, *slice, &self.b.e_gate));
+                                    for (w, slice, y) in [Some(up), gate].into_iter().flatten() {
+                                        for t in 0..bt {
+                                            let (ids, x_off, y_off) = (&self.b.top_ids, (t * din) as u64, (t * n_used * ffe) as u64);
+                                            rec.qmv_id_batch(
+                                                w.ty,
+                                                &w.buf,
+                                                ids,
+                                                t * n_used,
+                                                n_used,
+                                                x_e,
+                                                x_off,
+                                                0,
+                                                y,
+                                                y_off,
+                                                w.k,
+                                                w.m,
+                                                slice,
+                                            );
+                                        }
                                     }
                                     rec.barrier();
-                                    rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * ffe, 0.0);
+                                    Self::act(&mut rec, e_gate, &self.b.e_up, bt * n_used * ffe);
                                     rec.barrier();
                                     for t in 0..bt {
                                         rec.qmv_id_batch(
@@ -990,7 +1026,7 @@ impl NemotronHVkExec {
                             rec.barrier();
                             rec.add_scaled_id_tokens(routed, 0, &self.b.e_tmp, 0, &self.b.top_w, dout, 0, n_used, true, bt);
                         }
-                        MoeStorage::Cpu { up_ti, down_ti } => {
+                        MoeStorage::Cpu { gate_ti, up_ti, down_ti } => {
                             // Routed experts on the CPU: read back routing + input, compute, upload the sum.
                             rec.barrier();
                             let n_tok = bt as usize;
@@ -1007,8 +1043,12 @@ impl NemotronHVkExec {
                                 ];
                                 rec.finish_and_read(&mut reads).map_err(be)?;
                             }
-                            let out =
-                                cpu_latent_experts(&self.g, up_ti, down_ti, n_exp as usize, &ids, &ws, &xin, n_tok, nu, din, ffe, 0.0);
+                            let out = match gate_ti {
+                                Some(_) => routed_experts(&self.g, gate_ti.as_ref(), [up_ti, down_ti], &ids, &ws, &xin, nu),
+                                None => {
+                                    cpu_latent_experts(&self.g, up_ti, down_ti, n_exp as usize, &ids, &ws, &xin, n_tok, nu, din, ffe, 0.0)
+                                }
+                            };
                             let bytes: &[u8] = bytemuck::cast_slice(&out);
                             if bytes.len() > 65536 {
                                 self.ctx.upload(routed, 0, bytes).map_err(be)?;

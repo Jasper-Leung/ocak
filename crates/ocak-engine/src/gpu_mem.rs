@@ -6,6 +6,7 @@
 
 use ocak_sysfs::amdgpu::GpuTelemetry;
 use ocak_vk::VkContext;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const AMD: u32 = 0x1002;
 
@@ -35,6 +36,63 @@ pub fn is_uma(ctx: &VkContext) -> bool {
     amd_telemetry(ctx).map_or_else(|| ctx.is_integrated(), |t| t.is_apu())
 }
 
+/// Host memory the driver still lets the GPU use, on a discrete card: amdgpu's free GTT, not clamped by the available
+/// RAM. The kernel keeps freed GTT pages in a pool that it does not count as available, so right after a model was
+/// unloaded that figure is many GiB too low.
+pub fn free_gtt(ctx: &VkContext) -> u64 {
+    match amd_telemetry(ctx) {
+        Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes),
+        // Elsewhere it is system RAM: what is available, at most 16 GiB.
+        _ => clamp_to_host(16u64 << 30),
+    }
+}
+
+/// `free_gtt` clamped by the available RAM.
+pub fn free_host_visible(ctx: &VkContext) -> u64 {
+    clamp_to_host(free_gtt(ctx))
+}
+
+/// More host memory to leave free after `note_device_lost` (MiB).
+static EXTRA_HOST_RESERVE_MB: AtomicU64 = AtomicU64::new(0);
+
+/// Host memory that weights leave free on a discrete card (`OCAK_GTT_RESERVE_MB`, or `default_mb`). When other programs
+/// take VRAM, the driver moves buffers there; without room for them it refuses the next submission ("Not enough memory
+/// for command submission") and the device is lost.
+pub fn host_reserve(default_mb: u64) -> u64 {
+    let mb = std::env::var("OCAK_GTT_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok());
+    (mb.unwrap_or(default_mb) + EXTRA_HOST_RESERVE_MB.load(Relaxed)) << 20
+}
+
+/// The extra reserve (MiB) after a device loss with `left` bytes of GPU-usable host memory free. With more than 1 GiB
+/// left the loss had another cause.
+fn extra_after_loss(extra_mb: u64, left: u64) -> u64 {
+    if left < 1 << 30 {
+        (extra_mb + 1024).min(4096)
+    } else {
+        extra_mb
+    }
+}
+
+/// Call before the engine is dropped after a lost device: if host memory for the GPU was nearly used up, the next load
+/// leaves 1 GiB more of it free (at most 4). True in that case: the same request has a better chance then.
+pub fn note_device_lost() -> bool {
+    let tel = ocak_sysfs::amdgpu::discover_amd_gpu().map(|d| d.telemetry());
+    let Some(t) = tel.filter(|t| !t.is_apu() && t.gtt_total_bytes > 0) else {
+        return false;
+    };
+    let left = t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes);
+    let before = EXTRA_HOST_RESERVE_MB.load(Relaxed);
+    let extra = extra_after_loss(before, left);
+    if extra > before {
+        EXTRA_HOST_RESERVE_MB.store(extra, Relaxed);
+        eprintln!(
+            "ocak: only {} MiB of RAM were left for the GPU when it was lost; the next load leaves {extra} MiB more free",
+            left >> 20
+        );
+    }
+    extra > before
+}
+
 /// `bytes` clamped by the host's available RAM, when known.
 pub fn clamp_to_host(bytes: u64) -> u64 {
     match ocak_sysfs::amdgpu::host_memory().available_bytes {
@@ -49,4 +107,17 @@ pub(crate) fn host_has_room(bytes: u64) -> bool {
     let mb = std::env::var("OCAK_PARK_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok());
     let want = bytes + (mb.unwrap_or(2048) << 20);
     clamp_to_host(want) == want
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extra_after_loss;
+
+    #[test]
+    fn device_loss_grows_the_reserve_only_when_host_memory_was_short() {
+        assert_eq!(extra_after_loss(0, 300 << 20), 1024);
+        assert_eq!(extra_after_loss(1024, 0), 2048);
+        assert_eq!(extra_after_loss(4096, 0), 4096);
+        assert_eq!(extra_after_loss(1024, 3 << 30), 1024);
+    }
 }

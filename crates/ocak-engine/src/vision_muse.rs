@@ -14,6 +14,12 @@
 //!   `mm.0` -> GELU -> `mm.1` -> GELU -> `mm.2` into the decoder width.
 //!
 //! Image tokens are causal in the decoder and take plain sequential positions.
+//!
+//! The Inkling-2-Mini / Neutrino-2 encoder (projector `inkling2v`, llama.cpp `tools/mtmd/models/inkling2v.cpp`) is the
+//! same network with 20x20 patches and these differences: a class token in front of the patches (position 0, dropped at
+//! the end), every block attends over the whole image, a learned scale per channel on each block's two outputs, no
+//! `post_ln`, a 2x2 merge that puts the four patch vectors one after the other, and a two-layer adapter
+//! `mm.1` -> GELU -> `mm.2`. Pictures are padded to whole 40x40 cells instead of resized.
 
 use crate::exec::EngineError;
 use crate::nn::{gelu_erf, layer_norm};
@@ -33,12 +39,18 @@ pub(crate) struct Block {
     pub(crate) ln2: (Vec<f32>, Vec<f32>),
     pub(crate) up: Lin,
     pub(crate) down: Lin,
+    /// Scale per channel of the attention and the MLP output (Inkling).
+    pub(crate) ls: Option<(Vec<f32>, Vec<f32>)>,
 }
 
 pub struct MuseVisionEncoder {
     pub(crate) g: Arc<GgufFile>,
     /// Projector `muse-glimmer` (1.0): the position table is resized with width and height swapped.
     pub(crate) legacy: bool,
+    /// Projector `inkling2v`: see the module docs.
+    pub(crate) inkling: bool,
+    /// The class token with its position (Inkling), row 0 of the encoder.
+    pub(crate) cls: Option<Vec<f32>>,
     pub(crate) n_embd: usize,
     pub(crate) n_head: usize,
     pub(crate) eps: f32,
@@ -50,9 +62,10 @@ pub struct MuseVisionEncoder {
     pub(crate) pos: Vec<f32>,
     pub(crate) pos_side: usize,
     pub(crate) pre_ln: (Vec<f32>, Vec<f32>),
-    pub(crate) post_ln: (Vec<f32>, Vec<f32>),
+    pub(crate) post_ln: Option<(Vec<f32>, Vec<f32>)>,
     pub(crate) blocks: Vec<Block>,
-    pub(crate) mm: [Lin; 3],
+    /// The adapter's layers, with a GELU between them.
+    pub(crate) mm: Vec<Lin>,
 }
 
 const ROPE_BASE: f32 = 10000.0;
@@ -65,21 +78,25 @@ fn lnorm(g: &GgufFile, base: &str) -> Result<(Vec<f32>, Vec<f32>), EngineError> 
     Ok((req_f32(g, &format!("{base}.weight"))?, req_f32(g, &format!("{base}.bias"))?))
 }
 
+fn projector_type(g: &GgufFile) -> Option<&str> {
+    g.get_str("clip.vision.projector_type").or_else(|| g.get_str("clip.projector_type"))
+}
+
 impl MuseVisionEncoder {
-    /// True for a Muse Glimmer vision projector.
+    /// True for a Muse Glimmer or an Inkling-2 vision projector.
     pub fn is_muse(g: &GgufFile) -> bool {
-        matches!(
-            g.get_str("clip.vision.projector_type").or_else(|| g.get_str("clip.projector_type")),
-            Some("muse-glimmer" | "muse-glimmer-1.5")
-        )
+        matches!(projector_type(g), Some("muse-glimmer" | "muse-glimmer-1.5" | "inkling2v"))
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, EngineError> {
         let g = Arc::new(GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?);
         if !Self::is_muse(&g) {
-            return Err(EngineError::Unsupported("mmproj is not a Muse Glimmer vision projector".into()));
+            return Err(EngineError::Unsupported(
+                "mmproj is not a Muse Glimmer or Inkling-2 vision projector".into(),
+            ));
         }
-        let legacy = g.get_str("clip.vision.projector_type").or_else(|| g.get_str("clip.projector_type")) == Some("muse-glimmer");
+        let legacy = projector_type(&g) == Some("muse-glimmer");
+        let inkling = projector_type(&g) == Some("inkling2v");
         let n_embd = g.get_u64("clip.vision.embedding_length").unwrap_or(0) as usize;
         let n_head = g.get_u64("clip.vision.attention.head_count").unwrap_or(0) as usize;
         let n_layer = g.get_u64("clip.vision.block_count").unwrap_or(0) as usize;
@@ -120,8 +137,24 @@ impl MuseVisionEncoder {
         if pos_side == 0 || pos_side * pos_side * n_embd != pos.len() {
             return Err(bad("position table is not square".into()));
         }
+        let cls = if inkling {
+            let mut c = req_f32(&g, "v.class_embd")?;
+            let p = req_f32(&g, "v.class_position_embd.weight")?;
+            if c.len() != n_embd || p.len() != n_embd {
+                return Err(bad("class token width".into()));
+            }
+            c.iter_mut().zip(&p).for_each(|(a, b)| *a += b);
+            Some(c)
+        } else {
+            None
+        };
         let pre_ln = lnorm(&g, "v.pre_ln")?;
-        let post_ln = lnorm(&g, "v.post_ln")?;
+        let post_ln = if inkling { None } else { Some(lnorm(&g, "v.post_ln")?) };
+        for (w, b) in [Some(&pre_ln), post_ln.as_ref()].into_iter().flatten() {
+            if w.len() != n_embd || b.len() != n_embd {
+                return Err(bad("norm width".into()));
+            }
+        }
         let mut blocks = Vec::with_capacity(n_layer);
         for il in 0..n_layer {
             let p = format!("v.blk.{il}");
@@ -134,7 +167,15 @@ impl MuseVisionEncoder {
                 ln2: lnorm(&g, &format!("{p}.ln2"))?,
                 up: Lin::load(&g, &format!("{p}.ffn_up"), false)?,
                 down: Lin::load(&g, &format!("{p}.ffn_down"), false)?,
+                ls: if inkling {
+                    Some((req_f32(&g, &format!("{p}.ls1.weight"))?, req_f32(&g, &format!("{p}.ls2.weight"))?))
+                } else {
+                    None
+                },
             };
+            if b.ls.as_ref().is_some_and(|(x, y)| x.len() != n_embd || y.len() != n_embd) {
+                return Err(bad(format!("block {il} layer scale width")));
+            }
             for l in [&b.q, &b.k, &b.v, &b.o] {
                 l.check("attention", n_embd, Some(n_embd))?;
             }
@@ -147,17 +188,19 @@ impl MuseVisionEncoder {
             }
             blocks.push(b);
         }
-        let mm = [
-            Lin::load(&g, "mm.0", false)?,
-            Lin::load(&g, "mm.1", false)?,
-            Lin::load(&g, "mm.2", false)?,
-        ];
-        let h0 = mm[0].check("mm.0", n_embd * merge * merge, None)?;
-        let h1 = mm[1].check("mm.1", h0, None)?;
-        mm[2].check("mm.2", h1, None)?;
+        let names: &[&str] = if inkling { &["mm.1", "mm.2"] } else { &["mm.0", "mm.1", "mm.2"] };
+        let mut mm = Vec::with_capacity(names.len());
+        let mut width = n_embd * merge * merge;
+        for name in names {
+            let l = Lin::load(&g, name, false)?;
+            width = l.check(name, width, None)?;
+            mm.push(l);
+        }
         Ok(Self {
             g,
             legacy,
+            inkling,
+            cls,
             n_embd,
             n_head,
             eps,
@@ -175,7 +218,7 @@ impl MuseVisionEncoder {
 
     /// Decoder width of the produced embeddings.
     pub fn n_out(&self) -> usize {
-        self.mm[2].out_width()
+        self.mm.last().map_or(0, |l| l.out_width())
     }
 
     /// Pixel alignment of the input image sides (patch x merge).
@@ -227,14 +270,23 @@ impl MuseVisionEncoder {
         Ok((gh, gw))
     }
 
-    /// Patch embeddings plus positions, `[gh * gw][n_embd]` in raster order (before `pre_ln`).
+    /// Rows in front of the patches (the class token).
+    pub(crate) fn n_lead(&self) -> usize {
+        self.cls.is_some() as usize
+    }
+
+    /// Patch embeddings plus positions, `[n_lead + gh * gw][n_embd]` in raster order (before `pre_ln`).
     pub(crate) fn embed(&self, chw: &[f32], h: usize, w: usize, gh: usize, gw: usize) -> Vec<f32> {
         let p = self.patch;
         let d = self.n_embd;
         let taps = 3 * p * p;
         let pos = self.resized_pos(gh, gw);
-        let mut hid = vec![0f32; gh * gw * d];
-        hid.par_chunks_mut(d).enumerate().for_each(|(t, o)| {
+        let lead = self.n_lead();
+        let mut hid = vec![0f32; (lead + gh * gw) * d];
+        if let Some(c) = &self.cls {
+            hid[..d].copy_from_slice(c);
+        }
+        hid[lead * d..].par_chunks_mut(d).enumerate().for_each(|(t, o)| {
             let (py, px) = (t / gw, t % gw);
             let mut pv = vec![0f32; taps];
             for c in 0..3 {
@@ -264,10 +316,11 @@ impl MuseVisionEncoder {
 
     /// Whether block `il` attends over the whole image (every `SPARSE_FACTOR`-th block and the last).
     pub(crate) fn is_global(&self, il: usize) -> bool {
-        il + 1 == self.blocks.len() || (il + 1).is_multiple_of(SPARSE_FACTOR)
+        self.inkling || il + 1 == self.blocks.len() || (il + 1).is_multiple_of(SPARSE_FACTOR)
     }
 
-    /// 2x2 pixel shuffle of the encoder output (raster order), channel-major: `[n_out][n_embd * 4]`.
+    /// 2x2 pixel shuffle of the patch rows (raster order), `[n_out][n_embd * 4]`: channel-major, or (Inkling) the four
+    /// rows one after the other.
     pub(crate) fn shuffle(&self, hid: &[f32], gh: usize, gw: usize) -> Vec<f32> {
         let d = self.n_embd;
         let m = self.merge;
@@ -280,6 +333,10 @@ impl MuseVisionEncoder {
                 for rx in 0..m {
                     let s = ry * m + rx;
                     let src = &hid[((oy * m + ry) * gw + ox * m + rx) * d..][..d];
+                    if self.inkling {
+                        row[s * d..(s + 1) * d].copy_from_slice(src);
+                        continue;
+                    }
                     for (c, &v) in src.iter().enumerate() {
                         row[c * m * m + s] = v;
                     }
@@ -292,7 +349,8 @@ impl MuseVisionEncoder {
     /// Planar `[3][h][w]` input normalised to `(x - 0.5) / 0.5`; sides must be multiples of `align()`.
     pub fn encode(&self, chw: &[f32], h: usize, w: usize) -> Result<VisionEmbeds, EngineError> {
         let (gh, gw) = self.grid(chw, h, w)?;
-        let n = gh * gw;
+        let lead = self.n_lead();
+        let n = lead + gh * gw;
         let d = self.n_embd;
         let mut hid = self.norm(&self.embed(chw, h, w, gh, gw), &self.pre_ln);
         let windows = self.windows(gh, gw);
@@ -307,16 +365,24 @@ impl MuseVisionEncoder {
             self.rope(&mut k, &rope);
             let groups = if self.is_global(il) { &all } else { &windows };
             let att = attention_groups(&q, &k, &v, n, self.n_head, d / self.n_head, groups);
-            let o = b.o.apply(&self.g, &att, n);
+            let mut o = b.o.apply(&self.g, &att, n);
+            if let Some((s, _)) = &b.ls {
+                scale_rows(&mut o, s);
+            }
             hid.par_iter_mut().zip(o.par_iter()).for_each(|(x, y)| *x += y);
             let xn = self.norm(&hid, &b.ln2);
             let mut up = b.up.apply(&self.g, &xn, n);
             up.par_iter_mut().for_each(|u| *u = gelu_erf(*u));
-            let dn = b.down.apply(&self.g, &up, n);
+            let mut dn = b.down.apply(&self.g, &up, n);
+            if let Some((_, s)) = &b.ls {
+                scale_rows(&mut dn, s);
+            }
             hid.par_iter_mut().zip(dn.par_iter()).for_each(|(x, y)| *x += y);
         }
-        let hid = self.norm(&hid, &self.post_ln);
-        Ok(self.project(&self.shuffle(&hid, gh, gw), gh, gw))
+        if let Some(ln) = &self.post_ln {
+            hid = self.norm(&hid, ln);
+        }
+        Ok(self.project(&self.shuffle(&hid[lead * d..], gh, gw), gh, gw))
     }
 
     /// The adapter on the shuffled encoder output.
@@ -324,10 +390,10 @@ impl MuseVisionEncoder {
         let (oh, ow) = (gh / self.merge, gw / self.merge);
         let n_out = oh * ow;
         let mut x = self.mm[0].apply(&self.g, x, n_out);
-        x.par_iter_mut().for_each(|v| *v = gelu_erf(*v));
-        let mut x = self.mm[1].apply(&self.g, &x, n_out);
-        x.par_iter_mut().for_each(|v| *v = gelu_erf(*v));
-        let x = self.mm[2].apply(&self.g, &x, n_out);
+        for l in &self.mm[1..] {
+            x.par_iter_mut().for_each(|v| *v = gelu_erf(*v));
+            x = l.apply(&self.g, &x, n_out);
+        }
         let e = self.n_out();
         VisionEmbeds::new((oh, ow), x.chunks(e).map(|c| c.to_vec()).collect(), Vec::new())
     }
@@ -346,7 +412,9 @@ impl MuseVisionEncoder {
         let hd = self.n_embd / self.n_head;
         let half = hd / 2;
         let pairs = half / 2;
-        let mut out = Vec::with_capacity(gh * gw * 2 * pairs);
+        // The class token sits at (0, 0): no rotation.
+        let mut out = vec![(1f32, 0f32); self.n_lead() * 2 * pairs];
+        out.reserve(gh * gw * 2 * pairs);
         for t in 0..gh * gw {
             let (y, x) = (t / gw, t % gw);
             for p in [x + 1, y + 1] {
@@ -374,6 +442,12 @@ impl MuseVisionEncoder {
             }
         });
     }
+}
+
+/// `x[t][i] *= s[i]`.
+fn scale_rows(x: &mut [f32], s: &[f32]) {
+    x.par_chunks_mut(s.len())
+        .for_each(|r| r.iter_mut().zip(s).for_each(|(v, s)| *v *= s));
 }
 
 /// Attention restricted to groups of tokens (each token attends to the members of its own group), scale
@@ -474,6 +548,9 @@ pub fn preprocess_muse(
         return Err(EngineError::Unsupported(format!("image of {w}x{h} pixels is too large")));
     }
     let a = enc.align();
+    if enc.inkling {
+        return Ok(preprocess_inkling(rgb, w, h, a, max_tokens.clamp(1, MAX_MERGED_TOKENS)));
+    }
     let (gh, gw) = grid_size(w, h, a, max_tokens.clamp(1, MAX_MERGED_TOKENS));
     let (w2, h2) = (gw * a, gh * a);
     let resized = if (w2, h2) == (w, h) {
@@ -492,9 +569,73 @@ pub fn preprocess_muse(
     Ok((chw, h2, w2))
 }
 
+/// The size an Inkling-2 picture is shrunk to so that its `a`-pixel cells stay within `max_tokens` (llama.cpp
+/// `calc_size_preserved_ratio`), or None when it fits as it is.
+fn inkling_size(w: usize, h: usize, a: usize, max_tokens: usize) -> Option<(usize, usize)> {
+    if w.div_ceil(a) * h.div_ceil(a) <= max_tokens {
+        return None;
+    }
+    let max_px = max_tokens * a * a;
+    let round = |x: usize| ((x as f32 / a as f32).round() as usize).max(1) * a;
+    let (mut w2, mut h2) = (round(w), round(h));
+    if w2 * h2 > max_px {
+        let beta = (h as f32 * w as f32 / max_px as f32).sqrt();
+        let floor = |x: usize| ((x as f32 / beta / a as f32).floor() as usize).max(1) * a;
+        (w2, h2) = (floor(w), floor(h));
+    }
+    // A very thin picture is one cell high (or wide) after rounding: shorten its long side.
+    h2 = h2.min(max_tokens * a);
+    Some((w2.min(max_px / h2 / a * a), h2))
+}
+
+/// llama.cpp's Inkling-2 preprocessing: the picture keeps its size and is padded at the right and the bottom to whole
+/// cells with -1 (before the normalisation); only one of more than `max_tokens` cells is resized (bicubic).
+fn preprocess_inkling(rgb: &[u8], w: usize, h: usize, a: usize, max_tokens: usize) -> (Vec<f32>, usize, usize) {
+    let resized;
+    let (rgb, w, h) = match inkling_size(w, h, a, max_tokens) {
+        Some((w2, h2)) => {
+            resized = crate::vision_gemma::resize_pillow_with(rgb, w, h, w2, h2, crate::vision_gemma::Resample::Bicubic);
+            (&resized[..], w2, h2)
+        }
+        None => (rgb, w, h),
+    };
+    let (w2, h2) = (w.next_multiple_of(a), h.next_multiple_of(a));
+    let norm = |v: f32| (v - 127.5) / 127.5;
+    let mut chw = vec![norm(-1.0); 3 * h2 * w2];
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3 {
+                chw[(c * h2 + y) * w2 + x] = norm(rgb[(y * w + x) * 3 + c] as f32);
+            }
+        }
+    }
+    (chw, h2, w2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inkling_pictures_are_padded_not_resized() {
+        assert_eq!(inkling_size(640, 480, 40, 1024), None);
+        let rgb: Vec<u8> = (0..50 * 30 * 3).map(|i| (i % 256) as u8).collect();
+        let (chw, h, w) = preprocess_inkling(&rgb, 50, 30, 40, 1024);
+        assert_eq!((h, w, chw.len()), (40, 80, 3 * 40 * 80));
+        assert_eq!(chw[80 + 2], (rgb[(50 + 2) * 3] as f32 - 127.5) / 127.5);
+        // Right of and below the picture.
+        for i in [50, 30 * 80] {
+            assert_eq!(chw[i], (-1.0 - 127.5) / 127.5);
+        }
+        // Pictures over the limit shrink into it, whatever their shape.
+        for (w, h) in [(4000, 3000), (16384, 1), (1, 16384), (1281, 1280), (16384, 4000), (16384, 60)] {
+            for max in [1, 7, 256, 1024, 4096] {
+                let (w2, h2) = inkling_size(w, h, 40, max).unwrap_or((w, h));
+                assert!(w2 > 0 && h2 > 0, "{w}x{h}, {max}: {w2}x{h2}");
+                assert!(w2.div_ceil(40) * h2.div_ceil(40) <= max, "{w}x{h}, {max}: {w2}x{h2}");
+            }
+        }
+    }
 
     #[test]
     fn grid_size_matches_reference_rule() {

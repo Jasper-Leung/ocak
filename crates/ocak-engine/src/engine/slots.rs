@@ -1,5 +1,6 @@
 //! Several requests at once: each one has a slot, and a step advances all of them.
 
+use super::generate::constrain;
 use super::*;
 
 /// A request prepared for evaluation: prompt tokens, matched prefix pages and allocated KV pages.
@@ -164,7 +165,7 @@ impl NativeEngine {
     /// page allocation. On error nothing stays allocated.
     fn prepare_slot(&mut self, req: &GenRequest) -> Result<PreparedSlot, EngineError> {
         let _ = self.exec.set_rope_delta(0);
-        if !req.images.is_empty() && self.cfg.is_hybrid {
+        if self.needs_solo(req) {
             return Err(EngineError::Unsupported("image requests on hybrid models".into()));
         }
         let mut tokens = self.tokenizer.encode(&req.prompt, true, req.parse_special);
@@ -175,6 +176,7 @@ impl NativeEngine {
                 tokens.push(0);
             }
         }
+        self.check_writes()?;
         self.check_tokens(&tokens)?;
         // As in `generate_impl_inner`: image markers expand to their patch tokens, so trim against what is left after them.
         let image_extra: usize = req.images.iter().map(|i| i.main.len().saturating_sub(1)).sum();
@@ -226,7 +228,9 @@ impl NativeEngine {
         } else {
             None
         };
-        let matched = if has_images {
+        let matched = if has_images && self.cfg.is_hybrid {
+            self.match_prefix_for_prompt(&cache_keys)
+        } else if has_images {
             let pm = self.pager.match_prefix(&cache_keys[..cache_keys.len().saturating_sub(1)]);
             Ok((pm.matched_tokens, pm.pages))
         } else {
@@ -306,6 +310,9 @@ impl NativeEngine {
         if prep.has_images {
             if let Err(e) = self.prefill_with_images(&prep.tokens, &prep.spans, &req.images, &prep.pages, cache_n, false) {
                 self.pager.release(&prep.pages);
+                if let Some(id) = rec_slot {
+                    self.release_rec_slot(id);
+                }
                 self.swa_end(swa_lease, None);
                 let _ = self.exec.set_rope_delta(0);
                 return Err(e);
@@ -374,17 +381,22 @@ impl NativeEngine {
         Ok(())
     }
 
+    /// Whether `req` has to run on the single-request path (`generate`): image requests on hybrid models, except
+    /// those that continue such chats as text (`linear_image_reuse`).
+    pub fn needs_solo(&self, req: &GenRequest) -> bool {
+        !req.images.is_empty() && !self.slots_take_images()
+    }
+
+    /// Whether requests with images can run beside others.
+    pub fn slots_take_images(&self) -> bool {
+        !self.cfg.is_hybrid || self.linear_image_reuse()
+    }
+
     /// Whether `begin_slot_chunked` can interleave this request's prompt evaluation with other slots' decode
     /// steps: text-only requests (image rope offsets are shared executor state) on models with multi-slot decode.
     /// A non-hybrid half-evaluated prompt lives only in its own KV pages. A hybrid one also owns the executor's
     /// working recurrent state (multi-slot decode uses the per-slot state buffers instead), so at most one may be
     /// pending at a time: see `chunked_prefill_exclusive`.
-    /// Whether `req` has to run on the single-request path (`generate`): image requests on hybrid models, whose slot
-    /// path is text-only.
-    pub fn needs_solo(&self, req: &GenRequest) -> bool {
-        self.cfg.is_hybrid && !req.images.is_empty()
-    }
-
     pub fn can_chunk_prefill(&self, req: &GenRequest) -> bool {
         req.images.is_empty() && self.supports_multi_slot() && !self.hybrid_pending
     }
@@ -540,11 +552,12 @@ impl NativeEngine {
         }
         if let Some(id) = rec_slot {
             let mut r = Ok(());
-            if slot_turn_snap(&self.cfg.arch) && end_snap_arch(&self.cfg.arch) && !has_images && park_max() > 0 {
+            if slot_turn_snap(&self.cfg.arch) && end_snap_arch(&self.cfg.arch) && park_max() > 0 {
+                let keys = if has_images { &cache_keys } else { &tokens };
                 r = self
                     .exec
                     .export_linear_state()
-                    .map(|b| turn_snap = b.map(|b| (tokens[..prompt_len].to_vec(), b)));
+                    .map(|b| turn_snap = b.map(|b| (keys[..prompt_len].to_vec(), b)));
             }
             if let Err(e) = r.and_then(|()| self.exec.slot_state_save(id)) {
                 self.pager.release(&pages);
@@ -554,10 +567,8 @@ impl NativeEngine {
             }
         }
         let prefill_eval_n = prompt_len - cache_n;
-        if has_images {
-            self.cache_prompt(&cache_keys, &pages);
-        } else if !self.cfg.is_hybrid || self.rec_ok {
-            self.cache_prompt(&tokens, &pages);
+        if !self.cfg.is_hybrid || self.rec_ok {
+            self.cache_prompt(if has_images { &cache_keys } else { &tokens }, &pages);
         }
 
         let mut sampler = Sampler::new(req.sampler.clone());
@@ -565,13 +576,16 @@ impl NativeEngine {
             sampler.accept(t);
         }
         let in_think = self.prompt_in_think(&tokens);
-        let json_g = req
-            .json_mode
-            .then(|| JsonGate::new(in_think, self.think_tokens().map(|(_, close)| close), req.json_schema.as_deref()));
-        let think_gov = req.thinking.as_ref().and_then(|tc| {
-            let (open, close) = self.think_tokens()?;
-            Some(ThinkingGovernor::new(open, close, tc.max_tokens).starting_in_thinking(in_think))
+        let json_g = req.json_mode.then(|| {
+            JsonGate::new(
+                &self.tokenizer,
+                &tokens,
+                in_think,
+                self.think_tokens().and_then(|(_, close)| close.last().copied()),
+                req.json_schema.as_deref(),
+            )
         });
+        let think_gov = req.thinking.as_ref().and_then(|tc| self.think_governor(tc, in_think));
         Ok(ActiveSlot {
             max_tokens: req.max_tokens,
             stopf: StopFilter::new(&req.stop),
@@ -638,10 +652,12 @@ impl NativeEngine {
                 continue;
             }
             let raw_logits = s.lp_k.map(|_| s.logits.clone());
-            let next_tok = if let Some(ft) = s.forced_tok.take() {
-                ft
-            } else if let Some(forced) = s.think_gov.as_mut().and_then(|g| g.forced_next()) {
+            // The reasoning limit goes first, as in `decode_solo`, from where a waiting token may come.
+            let next_tok = if let Some(forced) = s.think_gov.as_mut().and_then(|g| g.forced_next()) {
+                s.forced_tok = None;
                 forced
+            } else if let Some(ft) = s.forced_tok.take() {
+                ft
             } else {
                 if let Some(jg) = &mut s.json_g {
                     jg.mask_logits(&self.tokenizer, &mut s.logits);
@@ -788,38 +804,43 @@ impl NativeEngine {
     /// Finalizes an `ActiveSlot`, registering its evaluated pages in the Radix KV tree and releasing active refs.
     pub fn close_slot(&mut self, mut slot: ActiveSlot) -> GenResult {
         slot.drain_tail();
+        // What the prefix caches know the sequence by.
+        let mut keys = std::mem::take(&mut slot.cache_keys);
+        let has_images = !keys.is_empty();
+        if has_images {
+            keys.extend_from_slice(&slot.tokens[slot.prompt_len.min(slot.tokens.len())..]);
+        } else {
+            keys.clone_from(&slot.tokens);
+        }
         if let Some(id) = slot.rec_slot.take() {
             // Error cleanup can close unfinished slots with partially updated recurrent state.
-            let solo = slot.park_snap.take();
+            let mut solo = slot.park_snap.take();
+            if let Some(snap) = &mut solo {
+                snap.take_if(|(st, _)| !end_snap_holds(&self.cfg.arch, slot.eval_len.saturating_sub(st.len())));
+            }
             let park = if solo.is_some() {
                 park_max() > 0
             } else {
                 self.slot_parking_enabled()
             };
             if slot.pager_epoch == self.pager_epoch && slot.done && park {
-                if let Err(e) = self.park_slot_state(id, &slot.tokens, slot.eval_len, solo) {
+                if let Err(e) = self.park_slot_state(id, &keys, slot.eval_len, solo) {
                     eprintln!("ocak: could not park slot sequence for prefix reuse: {e}");
                 }
             }
             self.release_rec_slot(id);
         }
         // Keep the ring lease for adoption by a continuation (not for image prompts or after a cache clear).
-        let keep = (slot.cache_keys.is_empty() && slot.pager_epoch == self.pager_epoch)
-            .then(|| slot.tokens[..slot.eval_len.min(slot.tokens.len())].to_vec());
+        let keep =
+            (!has_images && slot.pager_epoch == self.pager_epoch).then(|| slot.tokens[..slot.eval_len.min(slot.tokens.len())].to_vec());
         match (slot.swa_lease.take(), keep, &mut self.swa) {
             (Some(l), Some(t), Some((_, leases))) => leases.retain_written(l, t, slot.swa_written),
             (l, _, _) => self.swa_end(l, None),
         }
         if slot.pager_epoch == self.pager_epoch {
             let upto = slot.eval_len.min(slot.tokens.len());
-            if !slot.cache_keys.is_empty() {
-                if upto > slot.prompt_len {
-                    let mut keys = slot.cache_keys.clone();
-                    keys.extend_from_slice(&slot.tokens[slot.prompt_len..upto]);
-                    self.pager.insert_prefix(&keys, &slot.pages);
-                }
-            } else if !self.cfg.is_hybrid {
-                self.pager.insert_prefix(&slot.tokens[..upto], &slot.pages);
+            if !self.cfg.is_hybrid && (!has_images || upto > slot.prompt_len) {
+                self.pager.insert_prefix(&keys[..upto], &slot.pages);
             }
             self.pager.release(&slot.pages);
         }
@@ -870,22 +891,14 @@ impl NativeEngine {
         self.rec_slot_free.push(id);
     }
 
-    /// Only Qwen4 text slots with unconstrained output can use the native drafter.
+    /// Only Qwen4 text slots can use the native drafter.
     pub(super) fn slot_mtp_ok(&self, req: &GenRequest) -> bool {
-        self.native_mtp
-            && self.verify_cap >= 1
-            && self.cfg.arch == "qwen4exp"
-            && req.images.is_empty()
-            && slot_mtp_enabled()
-            && !req.json_mode
-            && req.thinking.is_none()
-            && req.logprobs.is_none()
+        self.native_mtp && self.verify_cap >= 1 && self.cfg.arch == "qwen4exp" && req.images.is_empty() && slot_mtp_enabled()
     }
 
     /// One multi-slot decode step with native MTP (Qwen4): the slot drafts 1..3 tokens through the shared MTP
     /// head (its own per-slot drafter KV/indexer caches and hidden state), verifies them in one batched pass on
     /// the slot's own recurrent state, accepts the greedy/sampled prefix and rolls the recurrent state back.
-    /// On any non-eligible step (grammar, thinking, logprobs) it falls back to a plain single-token step.
     fn step_slot_mtp<F>(&mut self, s: &mut ActiveSlot, i: usize, on_token: &mut F) -> Result<(), EngineError>
     where
         F: FnMut(usize, u32, &str) -> bool,
@@ -894,8 +907,7 @@ impl NativeEngine {
             return self.forward_one_slot(s);
         };
         let pos = s.tokens.len() - 1;
-        let mtp_ready = s.mtp_ok && s.lp_k.is_none() && s.json_g.is_none() && s.think_gov.is_none();
-        if !mtp_ready || s.mtp_h.is_empty() {
+        if !s.mtp_ok || s.mtp_h.is_empty() {
             return self.forward_one_slot(s);
         }
         let want_nd = self.verify_cap.min(3);
@@ -945,7 +957,12 @@ impl NativeEngine {
                 let vtoks: Vec<u32> = std::iter::once(next_tok).chain(drafts.iter().copied()).collect();
                 let greedy = {
                     let p = s.sampler.params();
-                    p.temperature <= 0.0 && (p.repeat_penalty - 1.0).abs() < 1e-6 && p.presence_penalty == 0.0 && p.frequency_penalty == 0.0
+                    p.temperature <= 0.0
+                        && (p.repeat_penalty - 1.0).abs() < 1e-6
+                        && p.presence_penalty == 0.0
+                        && p.frequency_penalty == 0.0
+                        && s.json_g.is_none()
+                        && s.lp_k.is_none()
                 };
                 let mut vrows: Option<Vec<u32>> = None;
                 let mut lsrows: Option<Vec<Vec<f32>>> = None;
@@ -966,16 +983,29 @@ impl NativeEngine {
                     verified = true;
                     let nd = drafts.len();
                     s.mtp_drafted += nd;
-                    let mut chosen = if greedy {
-                        vrows.as_ref().unwrap()[0]
-                    } else {
-                        s.sampler.sample(&mut lsrows.as_mut().unwrap()[0])
+                    // The token after row `k`: forced by the reasoning limit, or chosen from the (JSON-masked) row.
+                    let mut choose = |tok: &Tokenizer, s: &mut ActiveSlot, k: usize| {
+                        let mut row = lsrows.as_mut().map(|l| &mut l[k]);
+                        if let (Some(_), Some(l)) = (s.lp_k, &row) {
+                            // Raw logits of the token that comes next, kept for the next step if it is not a draft.
+                            s.logits.copy_from_slice(l);
+                        }
+                        let forced = constrain(tok, &mut s.think_gov, &mut s.json_g, row.as_deref_mut());
+                        forced.unwrap_or_else(|| match (&vrows, row) {
+                            (Some(v), _) => v[k],
+                            (None, Some(l)) => s.sampler.sample(l),
+                            (None, None) => NO_TOKEN,
+                        })
                     };
+                    let mut chosen = choose(&self.tokenizer, s, 0);
                     let mut acc = 0usize;
                     let mut next_pos = p0 + 1;
                     let mut early = false;
                     while acc < nd && chosen == drafts[acc] {
                         let dt = drafts[acc];
+                        if let Some(k) = s.lp_k {
+                            s.logprobs.push(token_logprob(&self.tokenizer, &s.logits, dt, k));
+                        }
                         if self.tokenizer.is_eog(dt) {
                             self.exec.restore_recurrent_to(acc)?;
                             s.finish_eog(i, on_token);
@@ -986,6 +1016,12 @@ impl NativeEngine {
                         s.mtp_accepted += 1;
                         s.sampler.accept(dt);
                         let b2 = self.tokenizer.token_bytes_ref(dt);
+                        if let Some(tg) = &mut s.think_gov {
+                            tg.observe(dt);
+                        }
+                        if let Some(jg) = &mut s.json_g {
+                            jg.observe(dt, b2);
+                        }
                         let p2 = s.detok.push(b2);
                         s.gen_tokens.push(dt);
                         s.tokens.push(dt);
@@ -1030,11 +1066,7 @@ impl NativeEngine {
                         }
                         acc += 1;
                         if acc < nd {
-                            chosen = if greedy {
-                                vrows.as_ref().unwrap()[acc]
-                            } else {
-                                s.sampler.sample(&mut lsrows.as_mut().unwrap()[acc])
-                            };
+                            chosen = choose(&self.tokenizer, s, acc);
                         }
                     }
                     if !early {

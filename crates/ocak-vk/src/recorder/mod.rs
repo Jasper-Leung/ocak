@@ -4,11 +4,16 @@ mod attention;
 mod matmul;
 mod moe;
 mod ops;
+pub(crate) mod packed;
 use crate::*;
 use ash::vk;
+pub use attention::inkling_attn_splits;
+pub use packed::{PackedInput, TrellisBuffers};
 
 /// Most tokens per row `Recorder::canvas_sample` lists: those of at least probability `1 / CANVAS_LIST`.
 pub const CANVAS_LIST: u32 = 2048;
+/// Most tokens of a logged `inkling_conv_batch`.
+pub const CONV_LOG: u32 = 8;
 
 pub struct Recorder<'a> {
     pub(crate) ctx: &'a VkContext,

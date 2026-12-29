@@ -712,7 +712,10 @@ fn verify_vk_and_hip(tag: &str, g: &Arc<GgufFile>, cfg: &ModelConfig, cpu_ref: &
             .unwrap();
         assert_logits_match(&format!("{tag} HIP batched vs CPU"), cpu_ref, hip_bt.logits());
         let mut hip_ms = ocak_engine::hip_exec::HipExec::new(g.clone(), cfg.clone(), 6, 0, None, moe_gtt_layers).unwrap();
-        verify_hip_multi_slot(g, cfg, &mut hip_ms, tag);
+        // Hybrid models need their slots' states set up first.
+        if !cfg.is_hybrid {
+            verify_hip_multi_slot(g, cfg, &mut hip_ms, tag);
+        }
     }
 }
 
@@ -785,6 +788,109 @@ fn olmo2_cpu_vk_and_hip_match() {
 
     verify_vk_and_hip("olmo2", &g, &cfg, &a, 0);
     let _ = std::fs::remove_file(&path);
+}
+
+/// Four layers of Mellum (three with a sliding window and plain RoPE, then a global one with YaRN; routed experts) or of
+/// SmolLM3 (the fourth without RoPE).
+fn build_every_fourth(path: &std::path::Path, arch: &str) {
+    let moe = arch == "mellum";
+    let mut r = Rng(0x5EED_4444_1234_9876);
+    let mut mat = |name: String, dims: &[usize]| T {
+        name,
+        dims: dims.iter().map(|&d| d as u64).collect(),
+        data: (0..dims.iter().product::<usize>()).map(|_| r.next()).collect(),
+        rotate: false,
+    };
+    let norm = |name: String, n: usize| T {
+        name,
+        dims: vec![n as u64],
+        data: (0..n).map(|i| 1.0 + ((i % 7) as f32 - 3.0) * 0.05).collect(),
+        rotate: false,
+    };
+    let mut ts = vec![mat("token_embd.weight".into(), &[E, V])];
+    for l in 0..4 {
+        let p = |s: &str| format!("blk.{l}.{s}.weight");
+        ts.push(norm(p("attn_norm"), E));
+        ts.push(mat(p("attn_q"), &[E, HD * NH]));
+        ts.push(mat(p("attn_k"), &[E, HD * NKV]));
+        ts.push(mat(p("attn_v"), &[E, HD * NKV]));
+        ts.push(mat(p("attn_output"), &[HD * NH, E]));
+        ts.push(norm(p("ffn_norm"), E));
+        if moe {
+            ts.push(norm(p("attn_q_norm"), HD));
+            ts.push(norm(p("attn_k_norm"), HD));
+            ts.push(mat(p("ffn_gate_inp"), &[E, NEXP]));
+            ts.push(mat(p("ffn_gate_exps"), &[E, FF, NEXP]));
+            ts.push(mat(p("ffn_up_exps"), &[E, FF, NEXP]));
+            ts.push(mat(p("ffn_down_exps"), &[FF, E, NEXP]));
+        } else {
+            ts.push(mat(p("ffn_gate"), &[E, FF]));
+            ts.push(mat(p("ffn_up"), &[E, FF]));
+            ts.push(mat(p("ffn_down"), &[FF, E]));
+        }
+    }
+    ts.push(norm("output_norm.weight".into(), E));
+    ts.push(mat("output.weight".into(), &[E, V]));
+    let k = |s: &str| -> &'static str { Box::leak(format!("{arch}.{s}").into_boxed_str()) };
+    let mut kvs = vec![
+        Kv::Str("general.architecture", arch.into()),
+        Kv::U32(k("block_count"), 4),
+        Kv::U32(k("embedding_length"), E as u32),
+        Kv::U32(k("attention.head_count"), NH as u32),
+        Kv::U32(k("attention.head_count_kv"), NKV as u32),
+        Kv::U32(k("attention.key_length"), HD as u32),
+        Kv::U32(k("feed_forward_length"), FF as u32),
+        Kv::U32(k("context_length"), 256),
+        Kv::F32(k("rope.freq_base"), 10000.0),
+        Kv::F32(k("attention.layer_norm_rms_epsilon"), 1e-6),
+    ];
+    if moe {
+        kvs.extend([
+            Kv::U32(k("expert_count"), NEXP as u32),
+            Kv::U32(k("expert_used_count"), NUSED as u32),
+            Kv::U32(k("expert_feed_forward_length"), FF as u32),
+            Kv::U32(k("attention.sliding_window"), 4),
+            Kv::Str(k("rope.scaling.type"), "yarn".into()),
+            Kv::F32(k("rope.scaling.factor"), 16.0),
+            Kv::U32(k("rope.scaling.original_context_length"), 64),
+        ]);
+    }
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn mellum_and_smollm3_cpu_and_vk_match() {
+    use ocak_engine::config::LayerKind;
+    for arch in ["mellum", "smollm3"] {
+        let path = std::env::temp_dir().join(format!("ocak-{arch}-synth-{}.gguf", std::process::id()));
+        build_every_fourth(&path, arch);
+        let g = Arc::new(GgufFile::open(&path).unwrap());
+        let cfg = ModelConfig::from_gguf(&g).unwrap();
+        for (i, k) in cfg.layer_kinds.iter().enumerate() {
+            let LayerKind::FullAttn {
+                n_rot,
+                sliding_window,
+                use_rope_factors,
+                ..
+            } = *k
+            else {
+                panic!("layer {i}: {k:?}")
+            };
+            let fourth = i == 3;
+            let want = match arch {
+                "mellum" => (HD, if fourth { 0 } else { 4 }, fourth),
+                _ => (if fourth { 0 } else { HD }, 0, false),
+            };
+            assert_eq!((n_rot, sliding_window, use_rope_factors), want, "{arch} layer {i}");
+        }
+        let a = logits_per_token(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+        let b = logits_batched(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+        assert!(a.iter().all(|v| v.is_finite()));
+        let err = a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(err < 1e-5, "{arch} CPU batched != per-token (err={err})");
+        verify_vk_and_hip(arch, &g, &cfg, &a, 0);
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 fn build_gemma2(path: &std::path::Path) {
@@ -1037,6 +1143,126 @@ fn gemma4_moe_cpu_vk_and_hip_match() {
             let mut hip_ms = ocak_engine::hip_exec::HipExec::new(g.clone(), cfg.clone(), 6, 0, None, 2).unwrap();
             verify_hip_multi_slot(&g, &cfg, &mut hip_ms, "gemma4_moe_cached");
         }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Gemma 4 E2B / E4B in small: per-layer inputs, and two last layers that read the KV cache of earlier ones.
+fn build_gemma4_e(path: &std::path::Path) {
+    let mut r = Rng(0x1122334455667788);
+    let mut mat = |name: String, dims: &[u64]| T {
+        name,
+        dims: dims.to_vec(),
+        data: (0..dims.iter().product()).map(|_| r.next()).collect(),
+        rotate: false,
+    };
+    let norm = |name: String, n: usize, bias: f32| T {
+        name,
+        dims: vec![n as u64],
+        data: (0..n).map(|i| 1.0 + bias * ((i % 7) as f32 - 3.0) * 0.05).collect(),
+        rotate: false,
+    };
+    let (hd_swa, hd_full, d, e) = (16usize, 32usize, 32u64, E as u64);
+    let pat = [1i32, 0, 1, 0, 1, 0];
+    let nl = pat.len() as u64;
+    let mut ts = vec![
+        mat("token_embd.weight".into(), &[e, V as u64]),
+        mat("per_layer_token_embd.weight".into(), &[d * nl, V as u64]),
+        mat("per_layer_model_proj.weight".into(), &[e, d * nl]),
+        norm("per_layer_proj_norm.weight".into(), d as usize, 1.0),
+    ];
+    for (l, &is_swa) in pat.iter().enumerate() {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        let hd = if is_swa != 0 { hd_swa } else { hd_full };
+        ts.push(norm(p("attn_norm.weight"), E, 1.0));
+        ts.push(mat(p("attn_q.weight"), &[e, (hd * NH) as u64]));
+        ts.push(mat(p("attn_k.weight"), &[e, (hd * NKV) as u64]));
+        ts.push(mat(p("attn_v.weight"), &[e, (hd * NKV) as u64]));
+        ts.push(mat(p("attn_output.weight"), &[(hd * NH) as u64, e]));
+        // Small queries: with sharp attention the rounding of the 8-bit KV cache grows from layer to layer.
+        let mut q_norm = norm(p("attn_q_norm.weight"), hd, 1.0);
+        q_norm.data.iter_mut().for_each(|v| *v *= 0.1);
+        ts.push(q_norm);
+        ts.push(norm(p("attn_k_norm.weight"), hd, 1.0));
+        ts.push(norm(p("post_attention_norm.weight"), E, 1.0));
+        ts.push(norm(p("ffn_norm.weight"), E, 1.0));
+        ts.push(mat(p("ffn_gate.weight"), &[e, FF as u64]));
+        ts.push(mat(p("ffn_up.weight"), &[e, FF as u64]));
+        ts.push(mat(p("ffn_down.weight"), &[FF as u64, e]));
+        ts.push(norm(p("post_ffw_norm.weight"), E, 1.0));
+        ts.push(mat(p("inp_gate.weight"), &[e, d]));
+        ts.push(mat(p("proj.weight"), &[d, e]));
+        ts.push(norm(p("post_norm.weight"), E, 1.0));
+        ts.push(T {
+            name: p("layer_output_scale.weight"),
+            dims: vec![1],
+            data: vec![0.5],
+            rotate: false,
+        });
+    }
+    ts.push(norm("output_norm.weight".into(), E, 1.5));
+    let kvs = [
+        Kv::Str("general.architecture", "gemma4".into()),
+        Kv::U32("gemma4.block_count", nl as u32),
+        Kv::U32("gemma4.embedding_length", E as u32),
+        Kv::U32("gemma4.embedding_length_per_layer_input", d as u32),
+        Kv::U32("gemma4.attention.head_count", NH as u32),
+        Kv::U32("gemma4.attention.head_count_kv", NKV as u32),
+        Kv::U32("gemma4.attention.key_length", hd_full as u32),
+        Kv::U32("gemma4.attention.key_length_swa", hd_swa as u32),
+        Kv::U32("gemma4.attention.sliding_window", 4),
+        Kv::Ints("gemma4.attention.sliding_window_pattern", pat.to_vec()),
+        Kv::U32("gemma4.attention.shared_kv_layers", 2),
+        Kv::U32("gemma4.feed_forward_length", FF as u32),
+        Kv::F32("gemma4.final_logit_softcapping", 30.0),
+        Kv::U32("gemma4.context_length", 256),
+        Kv::F32("gemma4.rope.freq_base", 1_000_000.0),
+        Kv::F32("gemma4.rope.freq_base_swa", 10_000.0),
+        Kv::F32("gemma4.attention.layer_norm_rms_epsilon", 1e-6),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+/// The layers that only read KV run for the last token of a prompt alone; the results stay those of the whole model.
+#[test]
+fn gemma4_e_kv_readers_run_for_the_last_token_only() {
+    let path = std::env::temp_dir().join(format!("ocak-gemma4-e-synth-{}.gguf", std::process::id()));
+    build_gemma4_e(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    assert_eq!((cfg.first_kv_reader(), cfg.n_layer, cfg.per_layer_dim), (4, 6, 32));
+    let (toks, read) = (tokens(), |logits| Out { logits, hidden: false });
+
+    // Every layer for every token, as the output of each one is read.
+    let mut whole = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    for (i, &t) in toks.iter().enumerate() {
+        whole.forward(t, i, &PT, read(true)).unwrap();
+    }
+    let want = whole.logits().to_vec();
+    assert!(want.iter().all(|v| v.is_finite()));
+    assert_eq!(want, logits_per_token(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap()));
+    verify_vk_and_hip("gemma4_e", &g, &cfg, &want, 0);
+
+    // A prompt in two calls, the first one's output unread, and a step after it.
+    whole.forward(9, toks.len(), &PT, read(true)).unwrap();
+    let next = whole.logits().to_vec();
+    let two_calls = |ex: &mut dyn Executor, tag: &str| {
+        ex.forward_batch(&toks[..9], 0, &PT, read(false)).unwrap();
+        ex.forward_batch(&toks[9..], 9, &PT, read(true)).unwrap();
+        assert_logits_match(tag, &want, ex.logits());
+        ex.forward(9, toks.len(), &PT, read(true)).unwrap();
+        assert_logits_match(tag, &next, ex.logits());
+    };
+    two_calls(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap(), "gemma4_e CPU in two calls");
+    let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "vulkan")]
+    if let Ok(mut vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+        two_calls(&mut vk, "gemma4_e VK in two calls");
+    }
+    #[cfg(feature = "hip")]
+    if ocak_hip::HipContext::new(0).is_ok() {
+        let mut hip = ocak_engine::hip_exec::HipExec::new(g.clone(), cfg.clone(), 6, 0, None, 0).unwrap();
+        two_calls(&mut hip, "gemma4_e HIP in two calls");
     }
     let _ = std::fs::remove_file(&path);
 }
@@ -1405,7 +1631,8 @@ fn mask_drafting_mistral3_cpu_and_vk_match() {
     let _ = std::fs::remove_file(&path);
 }
 
-fn build_qwen35moe(path: &std::path::Path) {
+/// `mtp`: with a multi-token-prediction head, itself a mixture of experts.
+fn build_qwen35moe(path: &std::path::Path, mtp: bool) {
     let mut r = Rng(0x3535_AABB_CCDD_EEFF);
     let mut mat = |name: String, dims: &[u64]| {
         let n: u64 = dims.iter().product();
@@ -1430,15 +1657,19 @@ fn build_qwen35moe(path: &std::path::Path) {
     let ff_sh = 32usize;
     let ssm_k = 2usize;
     let ssm_v = 4usize;
-    let ssm_d = 16usize;
+    let ssm_d = 32usize;
     let ssm_conv = 4usize;
     let key_dim = ssm_k * ssm_d;
     let val_dim = ssm_v * ssm_d;
     let conv_dim = 2 * key_dim + val_dim;
 
     let mut ts = vec![mat("token_embd.weight".into(), &[e, V as u64])];
-    for l in 0..n_layer {
+    for l in 0..n_layer + usize::from(mtp) {
         let p = |s: &str| format!("blk.{l}.{s}");
+        if l == n_layer {
+            ts.push(mat(p("nextn.eh_proj.weight"), &[2 * e, e]));
+            ts.extend(["enorm", "hnorm", "shared_head_norm"].map(|n| ones(p(&format!("nextn.{n}.weight")), E)));
+        }
         ts.push(ones(p("attn_norm.weight"), E));
         if l == 0 {
             // Gated DeltaNet layer
@@ -1480,7 +1711,8 @@ fn build_qwen35moe(path: &std::path::Path) {
     ts.push(mat("output.weight".into(), &[e, V as u64]));
     let kvs = vec![
         Kv::Str("general.architecture", "qwen35moe".into()),
-        Kv::U32("qwen35moe.block_count", n_layer as u32),
+        Kv::U32("qwen35moe.block_count", n_layer as u32 + u32::from(mtp)),
+        Kv::U32("qwen35moe.nextn_predict_layers", mtp.into()),
         Kv::U32("qwen35moe.embedding_length", E as u32),
         Kv::U32("qwen35moe.attention.head_count", NH as u32),
         Kv::U32("qwen35moe.attention.head_count_kv", NKV as u32),
@@ -1506,7 +1738,7 @@ fn build_qwen35moe(path: &std::path::Path) {
 #[test]
 fn qwen35moe_cpu_vk_and_hip_match() {
     let path = std::env::temp_dir().join(format!("ocak-qwen35moe-synth-{}.gguf", std::process::id()));
-    build_qwen35moe(&path);
+    build_qwen35moe(&path, false);
     let g = Arc::new(GgufFile::open(&path).unwrap());
     let cfg = ModelConfig::from_gguf(&g).unwrap();
     let m = cfg.moe.unwrap();
@@ -1521,6 +1753,47 @@ fn qwen35moe_cpu_vk_and_hip_match() {
     assert!(err_cpu < 1e-5, "qwen35moe CPU batched != per-token (err={err_cpu})");
 
     verify_vk_and_hip("qwen35moe", &g, &cfg, &a, 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The draft head of a mixture-of-experts model gives the same logits on the GPU, from VRAM and through the expert cache.
+#[test]
+fn qwen35moe_draft_head_matches() {
+    use ocak_engine::mtp::MtpDrafter;
+    let path = std::env::temp_dir().join(format!("ocak-qwen35moe-mtp-synth-{}.gguf", std::process::id()));
+    build_qwen35moe(&path, true);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    assert_eq!(cfg.n_layer, 2);
+    let head = || MtpDrafter::try_load(g.clone(), cfg.clone(), 64).unwrap().unwrap();
+    let hidden = |i: usize| -> Vec<f32> { (0..E).map(|j| ((i * 31 + j * 17) % 23) as f32 / 11.0 - 1.0).collect() };
+    let run = |m: &mut MtpDrafter| -> Vec<Vec<f32>> {
+        m.reset();
+        let warm: Vec<_> = (0..3).map(hidden).collect();
+        assert_eq!(m.warmup_kv_batch(&warm, &[1, 2, 3], 0).unwrap(), 3);
+        (3..12).map(|i| m.draft_logits(&hidden(i), i as u32 + 1, i).unwrap()).collect()
+    };
+    let mut cpu = head();
+    assert!(cpu.is_moe());
+    let want = run(&mut cpu);
+    assert!(want.iter().flatten().all(|v| v.is_finite()));
+
+    #[cfg(feature = "vulkan")]
+    {
+        let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+            for host_experts in [false, true] {
+                let mut m = head();
+                let (ctx, buf, ty, k, rows) = vk.mtp_gpu_shared().unwrap();
+                m.attach_gpu(ctx, buf, ty, k, rows, host_experts).unwrap();
+                for (i, (a, b)) in want.iter().zip(run(&mut m)).enumerate() {
+                    assert_logits_match(&format!("draft {i}, experts in host memory: {host_experts}"), a, &b);
+                    let best = (0..b.len()).max_by(|&x, &y| b[x].total_cmp(&b[y])).unwrap();
+                    assert_eq!(m.draft_token(&hidden(i + 3), i as u32 + 4, i + 3).unwrap(), best as u32);
+                }
+            }
+        }
+    }
     let _ = std::fs::remove_file(&path);
 }
 
@@ -2106,8 +2379,8 @@ fn zaya_bad_metadata_is_refused() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// GigaChat 4 (`gigachat4`) or Raon-1 mini (`raon1`), one dense layer and two with experts, the second one MLA. `heads` is
-/// the head count in the metadata.
+/// GigaChat 4 (`gigachat4`), with its draft head, or Raon-1 mini (`raon1`): one dense layer and two with experts, the second
+/// one MLA. `heads` is the head count in the metadata.
 fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
     let mut r = Rng(0x6167_4C4F_1122_3344);
     let mut ts = Vec::new();
@@ -2133,10 +2406,16 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
     mat("token_embd.weight".into(), &[E, V]);
     mat("output.weight".into(), &[E, V]);
     norm(&mut mat, "output_norm".into(), E);
-    for l in 0..3 {
+    for l in 0..if raon { 3 } else { 4 } {
         let p = |s: &str| format!("blk.{l}.{s}");
         for n in ["attn_norm", "ffn_norm"] {
             norm(&mut mat, p(n), E);
+        }
+        if l == 3 {
+            for n in ["enorm", "hnorm", "shared_head_norm"] {
+                norm(&mut mat, p(&format!("nextn.{n}")), E);
+            }
+            mat(p("nextn.eh_proj.weight"), &[2 * E, E]);
         }
         if raon {
             for s in ["attn", "ffn"] {
@@ -2149,7 +2428,7 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
                 norm(&mut mat, p(n), E);
             }
         }
-        if l == 1 {
+        if l == 1 || l == 3 {
             for (n, w) in [("attn_q_a_norm", q_rank), ("attn_kv_a_norm", latent)] {
                 norm(&mut mat, p(n), w);
             }
@@ -2193,7 +2472,7 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
             mat(p(&format!("ffn_up{s}.weight")), &[&[E, ff], n].concat());
             mat(p(&format!("ffn_down{s}.weight")), &[&[ff, E], n].concat());
         };
-        if l == 0 {
+        if l == 0 || l == 3 {
             glu("", ff_dense, &[]);
         } else {
             glu("_exps", ff, &[exps]);
@@ -2214,7 +2493,8 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
         vec![
             Kv::Str("general.architecture", "gigachat4".into()),
             Kv::Ints("gigachat4.attention.recurrent_layers", vec![1, 0, 1]),
-            Kv::Floats("gigachat4.swiglu_clamp_exp", vec![0.05; 3]),
+            Kv::Floats("gigachat4.swiglu_clamp_exp", vec![0.05; 4]),
+            Kv::U32("gigachat4.nextn_predict_layers", 1),
             Kv::F32("gigachat4.expert_weights_scale", 2.5),
             Kv::F32("gigachat4.rope.freq_base", 100000.0),
             Kv::F32("gigachat4.rope.scaling.factor", 32.0),
@@ -2223,7 +2503,7 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
         ]
     };
     for (k, v) in [
-        ("block_count", 3),
+        ("block_count", if raon { 3 } else { 4 }),
         ("context_length", 256),
         ("embedding_length", E as u32),
         ("feed_forward_length", ff_dense as u32),
@@ -2292,6 +2572,12 @@ fn delta_mla_cpu_and_vk_match() {
             vk.forward_batch(&toks[84..100], 84, &[], out(false)).unwrap();
             vk.forward_batch(&toks[100..], 100, &[], out(true)).unwrap();
             close("VK batched vs CPU", vk.logits());
+            if raon {
+                assert_eq!(vk.self_drafts(), 0);
+                assert!(vk.forward_verify_argmax(&toks[..2], 104, &[]).unwrap().is_none());
+            } else {
+                check_draft_head(&mut vk, &toks);
+            }
         }
         // Metadata that does not fit the tensors is an error.
         for heads in [0, 3, 8] {
@@ -2301,6 +2587,68 @@ fn delta_mla_cpu_and_vk_match() {
         }
         let _ = std::fs::remove_file(&path);
     }
+}
+
+/// GigaChat's draft head: the rows of a verify equal single steps to the bit, a rollback leaves nothing behind, and the
+/// drafts do not depend on how the text before them was run.
+#[cfg(feature = "vulkan")]
+fn check_draft_head(vk: &mut ocak_engine::delta_mla_vk::DeltaMlaVkExec, toks: &[u32]) {
+    let logits = Out {
+        logits: true,
+        hidden: false,
+    };
+    let best = |l: &[f32]| (0..l.len()).rev().max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as u32;
+    let n = 10;
+    vk.set_min_draft_prob(0.0);
+    vk.reset_recurrent().unwrap();
+    assert!(
+        vk.self_draft(toks[0], 0, 2, &[]).unwrap().is_empty(),
+        "drafts without any output to go by"
+    );
+    vk.forward_batch(&toks[..n], 0, &[], logits).unwrap();
+    let (mut single, mut drafts) = (Vec::new(), Vec::new());
+    for p in n..toks.len() {
+        drafts.push(vk.self_draft(toks[p], p, 2, &[]).unwrap());
+        assert_eq!(drafts[p - n].len(), 2);
+        vk.forward(toks[p], p, &[], logits).unwrap();
+        single.push(vk.logits().to_vec());
+    }
+    for kept in 1..=3 {
+        vk.reset_recurrent().unwrap();
+        vk.forward_batch(&toks[..n], 0, &[], logits).unwrap();
+        let mut p = n;
+        while p + 3 <= toks.len() {
+            // The head has not seen the last few verifies when it drafts.
+            if p % 5 < 2 {
+                assert_eq!(
+                    vk.self_draft(toks[p], p, 2, &[]).unwrap(),
+                    drafts[p - n],
+                    "drafts at {p}, {kept} kept"
+                );
+            }
+            let mut rows = toks[p..p + 3].to_vec();
+            for t in &mut rows[kept..] {
+                *t = (*t + 1) % V as u32;
+            }
+            if p % 2 == 0 {
+                let got = vk.forward_verify_logits(&rows, p, &[]).unwrap().unwrap().0;
+                for (i, l) in got.iter().take(kept).enumerate() {
+                    assert!(*l == single[p + i - n], "row {i} at {p}, {kept} kept");
+                }
+            } else {
+                let got = vk.forward_verify_argmax(&rows, p, &[]).unwrap().unwrap().0;
+                let want: Vec<u32> = (0..kept).map(|i| best(&single[p + i - n])).collect();
+                assert_eq!(got[..kept], want[..], "at {p}, {kept} kept");
+            }
+            vk.restore_recurrent_to(kept - 1).unwrap();
+            p += kept;
+        }
+        vk.forward(toks[p], p, &[], logits).unwrap();
+        assert!(vk.logits() == &single[p - n][..], "a step after a rollback, {kept} kept");
+    }
+    // Another sequence of the same length: nothing of this one is used.
+    vk.reset_recurrent().unwrap();
+    assert!(vk.self_draft(toks[50], 50, 2, &[]).unwrap().is_empty());
 }
 
 /// LFM2 MoE: short convolutions and attention, a leading dense layer, then sigmoid-routed experts with a selection bias.
@@ -2467,5 +2815,361 @@ fn spark_cpu_and_vk_match() {
     assert!(err < 1e-5, "spark CPU batched != per-token (err={err})");
     #[cfg(any(feature = "vulkan", feature = "hip"))]
     verify_vk_and_hip("spark", &g, &cfg, &a, 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Muse Glimmer: sliding-window layers with RoPE and a global one without, sandwich norms with an epsilon of their own,
+/// QK-norm, elementwise output gate, normalized input embeddings, logit multiplier and soft-cap.
+fn build_muse(path: &std::path::Path) {
+    let mut r = Rng(0x3D5C_90B2_71E8_46AF);
+    let mut ts = Vec::new();
+    let mut mat = |name: String, dims: &[usize], scale: f32| {
+        let n: usize = dims.iter().product();
+        ts.push(T {
+            name,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: (0..n).map(|_| if dims.len() == 1 { scale } else { r.next() * scale }).collect(),
+            rotate: false,
+        });
+    };
+    let n_layer = 4usize;
+    mat("token_embd.weight".into(), &[E, V], 3.0);
+    mat("output.weight".into(), &[E, V], 1.0);
+    mat("output_norm.weight".into(), &[E], 1.0);
+    for l in 0..n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}.weight");
+        mat(p("attn_norm"), &[E], 1.0);
+        mat(p("ffn_norm"), &[E], 1.0);
+        mat(p("post_attention_norm"), &[E], 0.5);
+        mat(p("post_ffw_norm"), &[E], 0.5);
+        mat(p("attn_q_norm"), &[HD], 1.5);
+        mat(p("attn_k_norm"), &[HD], 1.0);
+        mat(p("attn_q"), &[E, HD * NH], 1.0);
+        mat(p("attn_k"), &[E, HD * NKV], 1.0);
+        mat(p("attn_v"), &[E, HD * NKV], 1.0);
+        mat(p("attn_gate"), &[E, HD * NH], 1.0);
+        // Small outputs, so that the epsilon of the post-norms matters.
+        mat(p("attn_output"), &[HD * NH, E], 0.002);
+        mat(p("ffn_gate"), &[E, FF], 1.0);
+        mat(p("ffn_up"), &[E, FF], 1.0);
+        mat(p("ffn_down"), &[FF, E], 0.002);
+    }
+    let kvs = vec![
+        Kv::Str("general.architecture", "muse-glimmer".into()),
+        Kv::U32("muse-glimmer.block_count", n_layer as u32),
+        Kv::U32("muse-glimmer.embedding_length", E as u32),
+        Kv::U32("muse-glimmer.feed_forward_length", FF as u32),
+        Kv::U32("muse-glimmer.attention.head_count", NH as u32),
+        Kv::U32("muse-glimmer.attention.head_count_kv", NKV as u32),
+        Kv::U32("muse-glimmer.attention.key_length", HD as u32),
+        Kv::U32("muse-glimmer.attention.value_length", HD as u32),
+        Kv::U32("muse-glimmer.attention.sliding_window", 8),
+        Kv::U32("muse-glimmer.attention.sliding_window_pattern", 4),
+        Kv::U32("muse-glimmer.rope.dimension_count", HD as u32),
+        Kv::U32("muse-glimmer.context_length", 256),
+        Kv::F32("muse-glimmer.rope.freq_base", 10000.0),
+        Kv::F32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5),
+        Kv::F32("muse-glimmer.logit_scale", 0.5),
+        Kv::F32("muse-glimmer.final_logit_softcapping", 20.0),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn muse_glimmer_cpu_vk_and_hip_match() {
+    use ocak_engine::config::LayerKind;
+    let path = std::env::temp_dir().join(format!("ocak-muse-synth-{}.gguf", std::process::id()));
+    build_muse(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    assert!(cfg.embd_norm && cfg.has_post_norms && cfg.post_eps < cfg.eps && cfg.logit_scale == 0.5 && cfg.logit_softcap == 20.0);
+    assert!(cfg.spec().hip_supported);
+    let layers: Vec<_> = cfg
+        .layer_kinds
+        .iter()
+        .map(|k| match *k {
+            LayerKind::FullAttn {
+                n_rot,
+                sliding_window,
+                qk_norm,
+                attn_gate,
+                ..
+            } => (n_rot, sliding_window, qk_norm, attn_gate),
+            _ => panic!("not an attention layer"),
+        })
+        .collect();
+    let (swa, global) = ((HD, 8, true, true), (0, 0, true, true));
+    assert_eq!(layers, [swa, swa, swa, global]);
+    let a = logits_per_token(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+    let b = logits_batched(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+    assert!(a.iter().all(|v| v.is_finite()));
+    let err = a.iter().zip(&b).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
+    assert!(err < 1e-5, "muse CPU batched != per-token (err={err})");
+    #[cfg(any(feature = "vulkan", feature = "hip"))]
+    verify_vk_and_hip("muse", &g, &cfg, &a, 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Granite's constants: embeddings, residuals, attention, logits.
+const GRANITE: [f32; 4] = [12.0, 0.22, 0.05, 8.0];
+
+/// IBM Granite, dense or with softmax-routed experts. `in_weights`: the constants multiplied into the weights, no metadata.
+fn build_granite(path: &std::path::Path, moe: bool, in_weights: bool) {
+    let mut r = Rng(0x6A41_17E0_4B8D_2C95);
+    let mut ts = Vec::new();
+    let [embd, residual, attention, logit] = if in_weights { GRANITE } else { [1.0; 4] };
+    let q = if in_weights { attention * (HD as f32).sqrt() } else { 1.0 };
+    let mut mat = |name: String, dims: &[usize], scale: f32| {
+        let n: usize = dims.iter().product();
+        ts.push(T {
+            name,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: (0..n).map(|_| if dims.len() == 1 { 1.0 } else { r.next() * scale }).collect(),
+            rotate: false,
+        });
+    };
+    let (n_layer, n_exp) = (3usize, 8usize);
+    mat("token_embd.weight".into(), &[E, V], embd);
+    mat("output.weight".into(), &[E, V], 1.0 / logit);
+    mat("output_norm.weight".into(), &[E], 1.0);
+    for l in 0..n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}.weight");
+        mat(p("attn_norm"), &[E], 1.0);
+        mat(p("ffn_norm"), &[E], 1.0);
+        mat(p("attn_q"), &[E, HD * NH], q);
+        mat(p("attn_k"), &[E, HD * NKV], 1.0);
+        mat(p("attn_v"), &[E, HD * NKV], 1.0);
+        mat(p("attn_output"), &[HD * NH, E], residual);
+        if moe {
+            mat(p("ffn_gate_inp"), &[E, n_exp], 1.0);
+            mat(p("ffn_gate_exps"), &[E, FF, n_exp], 1.0);
+            mat(p("ffn_up_exps"), &[E, FF, n_exp], 1.0);
+            mat(p("ffn_down_exps"), &[FF, E, n_exp], residual);
+        } else {
+            mat(p("ffn_gate"), &[E, FF], 1.0);
+            mat(p("ffn_up"), &[E, FF], 1.0);
+            mat(p("ffn_down"), &[FF, E], residual);
+        }
+    }
+    macro_rules! key {
+        ($k:literal) => {
+            if moe {
+                concat!("granitemoe.", $k)
+            } else {
+                concat!("granite.", $k)
+            }
+        };
+    }
+    let mut kvs = vec![
+        Kv::Str("general.architecture", if moe { "granitemoe" } else { "granite" }.into()),
+        Kv::U32(key!("block_count"), n_layer as u32),
+        Kv::U32(key!("embedding_length"), E as u32),
+        Kv::U32(key!("feed_forward_length"), FF as u32),
+        Kv::U32(key!("attention.head_count"), NH as u32),
+        Kv::Ints(key!("attention.head_count_kv"), vec![NKV as i32; n_layer]),
+        Kv::U32(key!("attention.key_length"), HD as u32),
+        Kv::U32(key!("attention.value_length"), HD as u32),
+        Kv::U32(key!("rope.dimension_count"), HD as u32),
+        Kv::U32(key!("context_length"), 256),
+        Kv::F32(key!("rope.freq_base"), 10000.0),
+        Kv::F32(key!("attention.layer_norm_rms_epsilon"), 1e-5),
+    ];
+    if moe {
+        kvs.push(Kv::U32(key!("expert_count"), n_exp as u32));
+        kvs.push(Kv::U32(key!("expert_used_count"), 4));
+    }
+    if !in_weights {
+        kvs.push(Kv::F32(key!("embedding_scale"), GRANITE[0]));
+        kvs.push(Kv::F32(key!("residual_scale"), GRANITE[1]));
+        kvs.push(Kv::F32(key!("attention.scale"), GRANITE[2]));
+        kvs.push(Kv::F32(key!("logit_scale"), GRANITE[3]));
+    }
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn granite_scales_match_scaled_weights() {
+    for moe in [false, true] {
+        let open = |in_weights: bool| {
+            let path = std::env::temp_dir().join(format!("ocak-granite-{moe}-{in_weights}-{}.gguf", std::process::id()));
+            build_granite(&path, moe, in_weights);
+            let g = Arc::new(GgufFile::open(&path).unwrap());
+            let cfg = ModelConfig::from_gguf(&g).unwrap();
+            let _ = std::fs::remove_file(&path);
+            (g, cfg)
+        };
+        let ((g, cfg), (gw, cw)) = (open(false), open(true));
+        assert_eq!(cfg.moe.map(|m| m.n_ff_exp), moe.then_some(FF));
+        assert_eq!((cw.embd_scale, cw.logit_scale, cw.rope_mscale), (1.0, 1.0, 1.0));
+        let want = logits_per_token(&mut CpuExec::new(gw, cw, 4).unwrap());
+        let a = logits_per_token(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+        let size = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let err = want.iter().zip(&a).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(
+            err < 1e-3 * size,
+            "granite metadata != scaled weights (moe={moe}, err={err}, size={size})"
+        );
+        assert_logits_match(
+            "granite batched",
+            &a,
+            &logits_batched(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap()),
+        );
+        #[cfg(any(feature = "vulkan", feature = "hip"))]
+        verify_vk_and_hip("granite", &g, &cfg, &a, 0);
+    }
+}
+
+/// IBM Granite 4.0-H: Mamba2 and attention mixers, each with a gated FFN, dense or with routed and shared experts.
+fn build_granite_hybrid(path: &std::path::Path, moe: bool, in_weights: bool) {
+    let mut r = Rng(0x4B1D_90A7_C3E2_581F);
+    let mut ts = Vec::new();
+    let [embd, residual, attention, logit] = if in_weights { GRANITE } else { [1.0; 4] };
+    let q = if in_weights { attention * (HD as f32).sqrt() } else { 1.0 };
+    let mut mat = |name: String, dims: &[usize], scale: f32| {
+        let n: usize = dims.iter().product();
+        let one = name.contains("norm") || name.contains("ssm_a");
+        ts.push(T {
+            name,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: (0..n).map(|_| if one { scale } else { r.next() * scale }).collect(),
+            rotate: false,
+        });
+    };
+    let (kv, n_exp, ff_sh) = ([0usize, NKV, 0], 8usize, 32usize);
+    let (inner, state, heads) = (2 * E, 16usize, 8usize);
+    let ch = inner + 2 * state;
+    mat("token_embd.weight".into(), &[E, V], embd);
+    mat("output.weight".into(), &[E, V], 1.0 / logit);
+    mat("output_norm.weight".into(), &[E], 1.0);
+    for (l, &nkv) in kv.iter().enumerate() {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        mat(p("attn_norm.weight"), &[E], 1.0);
+        mat(p("ffn_norm.weight"), &[E], 1.0);
+        if nkv == 0 {
+            mat(p("ssm_in.weight"), &[E, inner + ch + heads], 1.0);
+            mat(p("ssm_conv1d.weight"), &[4, ch], 1.0);
+            mat(p("ssm_conv1d.bias"), &[ch], 1.0);
+            mat(p("ssm_dt.bias"), &[heads], 1.0);
+            mat(p("ssm_a"), &[1, heads], -1.0);
+            mat(p("ssm_d"), &[1, heads], 1.0);
+            mat(p("ssm_norm.weight"), &[inner], 1.0);
+            mat(p("ssm_out.weight"), &[inner, E], residual);
+        } else {
+            mat(p("attn_q.weight"), &[E, HD * NH], q);
+            mat(p("attn_k.weight"), &[E, HD * nkv], 1.0);
+            mat(p("attn_v.weight"), &[E, HD * nkv], 1.0);
+            mat(p("attn_output.weight"), &[HD * NH, E], residual);
+        }
+        if moe {
+            mat(p("ffn_gate_inp.weight"), &[E, n_exp], 1.0);
+            mat(p("ffn_gate_exps.weight"), &[E, FF, n_exp], 1.0);
+            mat(p("ffn_up_exps.weight"), &[E, FF, n_exp], 1.0);
+            mat(p("ffn_down_exps.weight"), &[FF, E, n_exp], residual);
+            mat(p("ffn_gate_shexp.weight"), &[E, ff_sh], 1.0);
+            mat(p("ffn_up_shexp.weight"), &[E, ff_sh], 1.0);
+            mat(p("ffn_down_shexp.weight"), &[ff_sh, E], residual);
+        } else {
+            mat(p("ffn_gate.weight"), &[E, FF], 1.0);
+            mat(p("ffn_up.weight"), &[E, FF], 1.0);
+            mat(p("ffn_down.weight"), &[FF, E], residual);
+        }
+    }
+    let mut kvs = vec![
+        Kv::Str("general.architecture", "granitehybrid".into()),
+        Kv::U32("granitehybrid.block_count", kv.len() as u32),
+        Kv::U32("granitehybrid.embedding_length", E as u32),
+        Kv::U32("granitehybrid.feed_forward_length", FF as u32),
+        Kv::U32("granitehybrid.expert_shared_feed_forward_length", ff_sh as u32),
+        Kv::U32("granitehybrid.expert_count", if moe { n_exp as u32 } else { 0 }),
+        Kv::U32("granitehybrid.expert_used_count", if moe { 3 } else { 0 }),
+        Kv::U32("granitehybrid.attention.head_count", NH as u32),
+        Kv::Ints("granitehybrid.attention.head_count_kv", kv.iter().map(|&k| k as i32).collect()),
+        Kv::U32("granitehybrid.attention.key_length", HD as u32),
+        Kv::U32("granitehybrid.ssm.conv_kernel", 4),
+        Kv::U32("granitehybrid.ssm.inner_size", inner as u32),
+        Kv::U32("granitehybrid.ssm.state_size", state as u32),
+        Kv::U32("granitehybrid.ssm.time_step_rank", heads as u32),
+        Kv::U32("granitehybrid.ssm.group_count", 1),
+        Kv::Bool("granitehybrid.rope.scaling.finetuned", false),
+        Kv::U32("granitehybrid.context_length", 256),
+        Kv::F32("granitehybrid.attention.layer_norm_rms_epsilon", 1e-5),
+    ];
+    if !in_weights {
+        kvs.push(Kv::F32("granitehybrid.embedding_scale", GRANITE[0]));
+        kvs.push(Kv::F32("granitehybrid.residual_scale", GRANITE[1]));
+        kvs.push(Kv::F32("granitehybrid.attention.scale", GRANITE[2]));
+        kvs.push(Kv::F32("granitehybrid.logit_scale", GRANITE[3]));
+    }
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn granite_hybrid_cpu_and_vk_match() {
+    use ocak_engine::nemotron_h_exec::NemotronHCpuExec;
+    for moe in [false, true] {
+        let open = |in_weights: bool| {
+            let path = std::env::temp_dir().join(format!("ocak-granite-h-{moe}-{in_weights}-{}.gguf", std::process::id()));
+            build_granite_hybrid(&path, moe, in_weights);
+            let g = Arc::new(GgufFile::open(&path).unwrap());
+            let _ = std::fs::remove_file(&path);
+            g
+        };
+        let g = open(false);
+        let want = logits_per_token(&mut NemotronHCpuExec::new(open(true), 256).unwrap());
+        let a = logits_per_token(&mut NemotronHCpuExec::new(g.clone(), 256).unwrap());
+        let size = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let err = want.iter().zip(&a).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(
+            err < 1e-3 * size,
+            "granite hybrid metadata != scaled weights (moe={moe}, err={err}, size={size})"
+        );
+        assert_logits_match(
+            "granite hybrid CPU batched vs per token",
+            &a,
+            &logits_batched(&mut NemotronHCpuExec::new(g.clone(), 256).unwrap()),
+        );
+        #[cfg(feature = "vulkan")]
+        {
+            use ocak_engine::nemotron_h_vk::NemotronHVkExec;
+            let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut vk) = NemotronHVkExec::new(g.clone(), 256) {
+                assert_logits_match("granite hybrid VK per-token vs CPU", &a, &logits_per_token(&mut vk));
+                vk.reset_recurrent().unwrap();
+                assert_logits_match("granite hybrid VK batched vs CPU", &a, &logits_batched(&mut vk));
+            }
+        }
+    }
+}
+
+/// A decision model's prompt: the last token's logits when every token sees the whole prompt.
+#[test]
+fn both_ways_cpu_and_vk_match() {
+    let path = std::env::temp_dir().join(format!("ocak-both-ways-synth-{}.gguf", std::process::id()));
+    build_glm4(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let mut cfg = ModelConfig::from_gguf(&g).unwrap();
+    let causal = cpu_logits_for(&g, &cfg, &tokens());
+    let read = |ex: &mut dyn Executor| {
+        let out = Out {
+            logits: true,
+            hidden: false,
+        };
+        ex.forward_both_ways(&tokens(), &PT, out).unwrap();
+        ex.logits().to_vec()
+    };
+    cfg.both_ways = ocak_engine::config::BothWays::All;
+    let want = read(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+    let change = causal.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(change > 1e-3, "the tokens ahead have no effect");
+    #[cfg(feature = "vulkan")]
+    for host_layers in [0, 1] {
+        let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, host_layers, None) else {
+            break;
+        };
+        assert_logits_match(&format!("both ways VK vs CPU, {host_layers} host layers"), &want, &read(&mut vk));
+        // Nothing of it stays for a causal prompt.
+        assert_logits_match("causal afterwards", &causal, &logits_batched(&mut vk));
+    }
     let _ = std::fs::remove_file(&path);
 }

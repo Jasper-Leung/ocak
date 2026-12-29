@@ -1,7 +1,7 @@
 //! Vulkan version of the Muse Glimmer vision encoder (`vision_muse.rs`). The patch embedding and the pixel shuffle
 //! run on the CPU; the 50 transformer blocks and the adapter run on the GPU. The tokens are reordered window by
 //! window first (every op but attention works token by token), so a sparse block's attention is one dispatch per
-//! window over a contiguous row range.
+//! window over a contiguous row range. Inkling-2's encoder has no windows: its rows stay in order, class token first.
 
 use crate::exec::EngineError;
 use crate::vision::VisionEmbeds;
@@ -24,6 +24,7 @@ struct VBlock {
     o: VLin,
     up: VLin,
     down: VLin,
+    ls: Option<(Buffer, Buffer)>,
 }
 
 pub struct MuseVkEncoder {
@@ -32,9 +33,9 @@ pub struct MuseVkEncoder {
     /// The weights live in host memory the GPU reads over the bus (VRAM was taken by the decoder).
     host: bool,
     pre_ln: (Buffer, Buffer),
-    post_ln: (Buffer, Buffer),
+    post_ln: Option<(Buffer, Buffer)>,
     blocks: Vec<VBlock>,
-    mm: [VLin; 3],
+    mm: Vec<VLin>,
     zeros: Buffer,
 }
 
@@ -83,17 +84,18 @@ impl MuseVkEncoder {
                 o: up_lin(&ctx, &g, &[&b.o], false, false)?,
                 up: up_lin(&ctx, &g, &[&b.up], true, false)?,
                 down: up_lin(&ctx, &g, &[&b.down], false, true)?,
+                ls: b.ls.as_ref().map(ln).transpose()?,
             });
         }
         if blocks.iter().any(|b| b.up.m != b.down.k) {
             return Err(EngineError::Unsupported("vision FFN widths do not line up after padding".into()));
         }
-        let mm = [
-            up_lin(&ctx, &g, &[&cpu.mm[0]], true, true)?,
-            up_lin(&ctx, &g, &[&cpu.mm[1]], true, true)?,
-            up_lin(&ctx, &g, &[&cpu.mm[2]], true, true)?,
-        ];
-        if mm[0].m != mm[1].k || mm[1].m != mm[2].k || mm[2].m as usize != cpu.n_out() {
+        let mm = cpu
+            .mm
+            .iter()
+            .map(|l| up_lin(&ctx, &g, &[l], true, true))
+            .collect::<Result<Vec<_>, _>>()?;
+        if mm.windows(2).any(|p| p[0].m != p[1].k) || mm.last().is_none_or(|l| l.m as usize != cpu.n_out()) {
             return Err(EngineError::Unsupported(
                 "vision adapter widths do not line up after padding".into(),
             ));
@@ -102,7 +104,7 @@ impl MuseVkEncoder {
         let zeros = up_vec(&ctx, &vec![0f32; widest])?;
         Ok(Self {
             pre_ln: ln(&cpu.pre_ln)?,
-            post_ln: ln(&cpu.post_ln)?,
+            post_ln: cpu.post_ln.as_ref().map(ln).transpose()?,
             cpu,
             ctx,
             host,
@@ -123,6 +125,13 @@ impl MuseVkEncoder {
         let n = gh * gw;
         let d = cpu.n_embd;
         let raster = cpu.embed(chw, h, w, gh, gw);
+        if cpu.inkling {
+            let lead = cpu.n_lead();
+            let mut pos = vec![0u32; 2 * lead];
+            pos.extend((0..n).flat_map(|t| [(t / gw + 1) as u32, (t % gw + 1) as u32]));
+            let hid = self.run_blocks(&raster, &pos, &[])?;
+            return self.merged(&hid[lead * d..], gh, gw);
+        }
         // Window order: sparse attention covers contiguous rows.
         let windows = cpu.windows(gh, gw);
         let order: Vec<usize> = windows.concat();
@@ -143,7 +152,13 @@ impl MuseVkEncoder {
         for (i, &t) in order.iter().enumerate() {
             hid[t * d..(t + 1) * d].copy_from_slice(&out[i * d..(i + 1) * d]);
         }
-        let x = cpu.shuffle(&hid, gh, gw);
+        self.merged(&hid, gh, gw)
+    }
+
+    /// The 2x2 merge and the adapter on the patch rows in raster order.
+    fn merged(&self, hid: &[f32], gh: usize, gw: usize) -> Result<VisionEmbeds, EngineError> {
+        let cpu = &self.cpu;
+        let x = cpu.shuffle(hid, gh, gw);
         let (oh, ow) = (gh / cpu.merge, gw / cpu.merge);
         let y = self.adapter(&x, oh * ow)?;
         let e = cpu.n_out();
@@ -225,7 +240,10 @@ impl MuseVkEncoder {
             }
             rec.barrier();
             GemmaVkEncoder::lin(&mut rec, &b.o, &attn, 0, &tmp, &o, 0, nn);
-            rec.add(&hid, 0, &o, 0, nn * dd);
+            match &b.ls {
+                Some((s, _)) => rec.add_scaled_rows(&hid, &o, s, dd, nn),
+                None => rec.add(&hid, 0, &o, 0, nn * dd),
+            }
             rec.barrier();
             rec.layernorm_rows(&hid, 0, &b.ln2.0, &b.ln2.1, &xn, 0, dd, nn, eps);
             rec.barrier();
@@ -234,7 +252,10 @@ impl MuseVkEncoder {
             rec.barrier();
             bias_gelu(&mut rec, &act, b.up.b.as_ref().unwrap_or(&self.zeros), n * f as usize, f);
             GemmaVkEncoder::lin(&mut rec, &b.down, &act, 0, &tmp, &o, 0, nn);
-            rec.add(&hid, 0, &o, 0, nn * dd);
+            match &b.ls {
+                Some((_, s)) => rec.add_scaled_rows(&hid, &o, s, dd, nn),
+                None => rec.add(&hid, 0, &o, 0, nn * dd),
+            }
             rec.barrier();
             // One submit per block: 50 blocks of a 2048-patch image in one submit outlast the driver's job timeout
             // when the weights are read from host memory (device lost); a submit costs about a millisecond.
@@ -245,15 +266,21 @@ impl MuseVkEncoder {
                 rec.set_mmq(false);
             }
         }
-        rec.layernorm_rows(&hid, 0, &self.post_ln.0, &self.post_ln.1, &xn, 0, dd, nn, eps);
-        rec.barrier();
+        let last = match &self.post_ln {
+            Some((w, b)) => {
+                rec.layernorm_rows(&hid, 0, w, b, &xn, 0, dd, nn, eps);
+                rec.barrier();
+                &xn
+            }
+            None => &hid,
+        };
         let mut out = vec![0f32; n * d];
-        rec.finish_and_read(&mut [(&xn, 0, bytemuck::cast_slice_mut(&mut out))])
+        rec.finish_and_read(&mut [(last, 0, bytemuck::cast_slice_mut(&mut out))])
             .map_err(be)?;
         Ok(out)
     }
 
-    /// `mm.0` -> GELU -> `mm.1` -> GELU -> `mm.2` on `n` shuffled rows.
+    /// The adapter's layers with a GELU between them, on `n` shuffled rows.
     fn adapter(&self, x: &[f32], n: usize) -> Result<Vec<f32>, EngineError> {
         let ctx = &self.ctx;
         let widest = self.mm.iter().map(|l| l.m.max(l.k) as usize).max().unwrap_or(1);
@@ -264,21 +291,22 @@ impl MuseVkEncoder {
         let nn = n as u32;
         let mut rec = ctx.try_begin().map_err(be)?;
         rec.set_defer_barriers(true);
-        let [m0, m1, m2] = &self.mm;
-        rec.qmm(m0.ty, &m0.w, 0, &a, 0, &b, 0, m0.k, m0.m, nn);
-        rec.barrier();
-        bias_gelu(&mut rec, &b, m0.b.as_ref().unwrap_or(&self.zeros), n * m0.m as usize, m0.m);
-        rec.qmm(m1.ty, &m1.w, 0, &b, 0, &a, 0, m1.k, m1.m, nn);
-        rec.barrier();
-        bias_gelu(&mut rec, &a, m1.b.as_ref().unwrap_or(&self.zeros), n * m1.m as usize, m1.m);
-        rec.qmm(m2.ty, &m2.w, 0, &a, 0, &b, 0, m2.k, m2.m, nn);
-        rec.barrier();
-        if let Some(bias) = &m2.b {
-            rec.bias_act_mode(&b, 0, bias, nn * m2.m, m2.m, 0);
+        let (mut src, mut dst) = (&a, &b);
+        let mut width = 0;
+        for (i, l) in self.mm.iter().enumerate() {
+            rec.qmm(l.ty, &l.w, 0, src, 0, dst, 0, l.k, l.m, nn);
             rec.barrier();
+            if i + 1 < self.mm.len() {
+                bias_gelu(&mut rec, dst, l.b.as_ref().unwrap_or(&self.zeros), n * l.m as usize, l.m);
+            } else if let Some(bias) = &l.b {
+                rec.bias_act_mode(dst, 0, bias, nn * l.m, l.m, 0);
+                rec.barrier();
+            }
+            width = l.m as usize;
+            std::mem::swap(&mut src, &mut dst);
         }
-        let mut out = vec![0f32; n * m2.m as usize];
-        rec.finish_and_read(&mut [(&b, 0, bytemuck::cast_slice_mut(&mut out))])
+        let mut out = vec![0f32; n * width];
+        rec.finish_and_read(&mut [(src, 0, bytemuck::cast_slice_mut(&mut out))])
             .map_err(be)?;
         Ok(out)
     }

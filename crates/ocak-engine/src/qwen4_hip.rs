@@ -199,6 +199,11 @@ fn win_in(table: &[(u8, u32, u32, u32)], ty: u8, k: u32, m: u32, n: u32) -> bool
 const DEV_KV_BASE: usize = 5120;
 /// Q8 device KV block: 32 values -> 8 int8 data words + one f32 scale word.
 const KV_Q8_WORDS_PER_BLOCK: usize = 9;
+use ocak_gguf::{GgmlType, GgufFile, TensorInfo};
+use ocak_hip::{
+    HipBuffer, HipContext, HipDenseOps, HipError, HipGraphExec, HipHybridOps, HipIqKernels, HipKernels, HipMoeOps, HipQwen4Ops, HipStream,
+    HipWType,
+};
 
 /// True when the Qwen4 device KV cache uses packed 9-word Q8 blocks. Default: auto, Q8 when
 /// `max_ctx > idx_top_k` (long-context configurations); `OCAK_QWEN4_KV_Q8=0` forces f32 and
@@ -877,6 +882,44 @@ pub struct Qwen4HipExec {
     iq_kernels: HipIqKernels,
     iq_tbl: HipBuffer,
     ops: HipDenseOps,
+/// Dense matvecs of every weight type: IQ types have their own kernel module.
+struct MatKernels {
+    base: HipKernels,
+    /// Compiled only when a dense weight has an IQ type.
+    iq: Option<HipIqKernels>,
+    iq_tbl: Arc<HipBuffer>,
+}
+
+impl MatKernels {
+    fn quant_q8(&self, st: &HipStream, x: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, n_blocks: u32) -> Result<(), HipError> {
+        self.base.quant_q8(st, x, xq, xsc, n_blocks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qmv(
+        &self,
+        ty: HipWType,
+        st: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        match &self.iq {
+            Some(iq) if ty.is_iq() => iq.qmv(ty, st, w, xq, xsc, y, &self.iq_tbl, k, m, batch),
+            _ => self.base.qmv(ty, st, w, x, xq, xsc, y, k, m, batch),
+        }
+    }
+}
+
+pub(crate) struct Qwen4HipBackend {
+    ctx: Arc<HipContext>,
+    kernels: MatKernels,
+    dense: HipDenseOps,
     hops: HipHybridOps,
     qops: HipQwen4Ops,
     /// Opt-in rocBLAS dense prefill path (`OCAK_HIP_PREFILL_BLAS=1`).
@@ -1240,6 +1283,165 @@ fn mtp_indexer_update_k(ex: &Qwen4HipExec, mixer: &HipMixer, st: &mut MtpState, 
             let row = &st.idx_k[(b * kpool + m) * idim..(b * kpool + m + 1) * idim];
             for d in 0..idim {
                 pooled[d] += row[d] / kpool as f32;
+    iq_tbl: Arc<HipBuffer>,
+    weights: Mutex<HashMap<String, Arc<HipBuffer>>>,
+    /// Full expert tensors in host-pinned (device-visible) memory, used by the grouped MoE kernels.
+    full_experts: Mutex<HashMap<String, Arc<HipBuffer>>>,
+    /// First N transformer layers keep their full expert tensors in VRAM; later layers use the
+    /// host-pinned fallback. Tunable with `OCAK_QWEN4_HIP_EXPERT_VRAM_LAYERS`.
+    expert_vram_layers: usize,
+    /// Hyper-connection norm vectors keyed by their host pointer (the Vec lives in Qwen4Exec).
+    hc_norms: Mutex<HashMap<usize, Arc<HipBuffer>>>,
+    /// Persistent per-layer DeltaNet convolution and recurrent states.
+    dn_conv_state: Mutex<HashMap<usize, Arc<HipBuffer>>>,
+    dn_ssm_state: Mutex<HashMap<usize, Arc<HipBuffer>>>,
+    /// Per-layer full-attention KV caches (one K and one V buffer).
+    fa_k: Mutex<HashMap<usize, Arc<HipBuffer>>>,
+    fa_v: Mutex<HashMap<usize, Arc<HipBuffer>>>,
+    /// Current token position, read by the captured full-attention graphs.
+    fa_pos: HipBuffer,
+    fa_graphs: Mutex<HashMap<usize, HipGraphExec>>,
+    /// PLE convolution history per PLE layer.
+    ple_hist: Mutex<HashMap<usize, Arc<HipBuffer>>>,
+    /// VRAM expert caches for layers whose experts stay in host memory.
+    moe_cache: Mutex<HashMap<usize, Arc<HipExpertCache>>>,
+    cache_slots: usize,
+    /// One captured HIP graph per layer for the MoE FFN; replay removes the per-kernel launch
+    /// latency that dominated the first grouped implementation.
+    /// One captured HIP graph per hyper-connection mixer (keyed by its norm weight pointer).
+    hc_graphs: Mutex<HashMap<usize, HipGraphExec>>,
+    /// Graphs for the zero-host-roundtrip path.
+    moe_graphs_gpu: Mutex<HashMap<usize, HipGraphExec>>,
+    dn_graphs: Mutex<HashMap<usize, HipGraphExec>>,
+    scratch: Mutex<Scratch>,
+    moe_bufs: Mutex<MoeBufs>,
+    hc_bufs: Mutex<HcBufs>,
+    dn_bufs: Mutex<DnBufs>,
+    fa_bufs: Mutex<FaBufs>,
+    ple_bufs: Mutex<PleBufs>,
+}
+
+// HipBuffer/HipStream are Send; the mutex-protected state is only touched by one thread at a
+// time. Qwen4Exec itself is sent between engine threads, so the backend must be Send.
+unsafe impl Send for Qwen4HipBackend {}
+
+fn backend_err(e: impl std::fmt::Display) -> EngineError {
+    EngineError::Backend(format!("qwen4 HIP: {e}"))
+}
+
+impl Qwen4HipBackend {
+    pub(crate) fn new(g: &Arc<GgufFile>) -> Result<Self, EngineError> {
+        let ctx = HipContext::new(0).map_err(backend_err)?;
+        let dense = HipDenseOps::compile(&ctx).map_err(backend_err)?;
+        let hops = HipHybridOps::compile(&ctx).map_err(backend_err)?;
+        let moe = HipMoeOps::compile(&ctx).map_err(backend_err)?;
+        let qops = HipQwen4Ops::compile(&ctx).map_err(backend_err)?;
+        let tbl = ocak_gguf::iq_tables::packed_gpu_table();
+        let iq_tbl = Arc::new(ctx.buffer_from_slice(&tbl).map_err(backend_err)?);
+        // Experts (`*_exps`) run on the kernels of `HipMoeOps`.
+        let has_iq = g
+            .tensors
+            .iter()
+            .any(|t| !t.name.contains("_exps") && crate::hip_exec::hip_wtype(t.ty).is_ok_and(|ty| ty.is_iq()));
+        let kernels = MatKernels {
+            base: HipKernels::compile(&ctx).map_err(backend_err)?,
+            iq: if has_iq {
+                Some(HipIqKernels::compile(&ctx).map_err(backend_err)?)
+            } else {
+                None
+            },
+            iq_tbl: Arc::clone(&iq_tbl),
+        };
+        let stream = ctx.create_stream().map_err(backend_err)?;
+        let xq = ctx.alloc_buffer(BATCH_Q_BYTES).map_err(backend_err)?;
+        let xsc = ctx.alloc_buffer(BATCH_Q_BYTES).map_err(backend_err)?;
+        let f32buf = |n: usize| ctx.alloc_buffer(n * 4).map_err(backend_err);
+        let moe_bufs = MoeBufs {
+            x: f32buf(8192)?,
+            router: f32buf(256)?,
+            ids: ctx.alloc_buffer(8 * 4).map_err(backend_err)?,
+            wts: f32buf(8)?,
+            cache_slot_ids: ctx.alloc_buffer(32 * 4).map_err(backend_err)?,
+            cache_misses: ctx.alloc_buffer((1 + 2 * 32) * 4).map_err(backend_err)?,
+            gate: f32buf(8 * 8192)?,
+            up: f32buf(8 * 8192)?,
+            act: f32buf(8 * 8192)?,
+            tmp: f32buf(8 * 8192)?,
+            out: f32buf(8192)?,
+            sh_gate: f32buf(8192)?,
+            sh_up: f32buf(8192)?,
+            sh_act: f32buf(8192)?,
+            sh_out: f32buf(8192)?,
+            sh_scalar: f32buf(4)?,
+        };
+        let hc_bufs = HcBufs {
+            x: f32buf(16384)?,
+            xn: f32buf(16384)?,
+            li: f32buf(512)?,
+            lo: f32buf(512)?,
+            gate: f32buf(16384)?,
+            mixed: f32buf(8192)?,
+            inj: f32buf(16)?,
+        };
+        let dn_bufs = DnBufs {
+            x: f32buf(8192)?,
+            qkvz: f32buf(16384)?,
+            ba: f32buf(128)?,
+            qkv_conv: f32buf(16384)?,
+            dn_out: f32buf(8192)?,
+            dn_norm: f32buf(8192)?,
+            out: f32buf(8192)?,
+        };
+        let fa_pos = ctx.alloc_buffer(16).map_err(backend_err)?;
+        let fa_bufs = FaBufs {
+            x: f32buf(8192)?,
+            qfull: f32buf(16384)?,
+            q: f32buf(8192)?,
+            gate: f32buf(8192)?,
+            k: f32buf(1024)?,
+            v: f32buf(1024)?,
+            attn: f32buf(8192)?,
+            out: f32buf(8192)?,
+        };
+        let ple_bufs = PleBufs {
+            emb: f32buf(8192)?,
+            key: f32buf(16384)?,
+            value: f32buf(8192)?,
+            keyn: f32buf(16384)?,
+            qn: f32buf(16384)?,
+            g: f32buf(16384)?,
+            nrm: f32buf(16384)?,
+        };
+        let expert_vram_layers = match std::env::var("OCAK_QWEN4_HIP_EXPERT_VRAM_LAYERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            Some(v) => v,
+            None => {
+                let mem = crate::qwen4_exec::Qwen4Mem::from_gguf(g, 1);
+                let total = crate::qwen4_exec::main_layers(g);
+                let auto = match (mem, ctx.mem_info().ok()) {
+                    (Some(m), Some((free, _))) => {
+                        let reserve = (4608u64 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(g);
+                        let avail = (free as u64).saturating_sub(m.dense.saturating_add(reserve));
+                        let n = (avail / m.expert_layer.max(1)) as usize;
+                        let n = n.min(total.unwrap_or(n));
+                        eprintln!(
+                            "ocak: qwen4 HIP auto: free {} MiB, dense {} MiB, per-layer experts {} MiB, reserve {} MiB -> {} layers",
+                            (free as u64) >> 20,
+                            m.dense >> 20,
+                            m.expert_layer >> 20,
+                            reserve >> 20,
+                            n
+                        );
+                        n
+                    }
+                    _ => 16,
+                };
+                if let Some(t) = total {
+                    eprintln!("ocak: qwen4 HIP expert layers: {auto} of {t} in VRAM (auto from free VRAM)");
+                }
+                auto
             }
         }
         let mut normed = vec![0f32; idim];
@@ -9640,5 +9842,56 @@ mod tests {
         assert_eq!(blas_bucket(130), 128);
         assert_eq!(blas_bucket(233), 256);
         assert_eq!(blas_bucket(2048), 2048);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dense IQ weights go to the IQ kernels, other types to the base ones (skipped without a HIP device).
+    #[test]
+    fn dense_qmv_accepts_iq_weights() {
+        let Ok(ctx) = HipContext::new(0) else { return };
+        let iq_tbl = Arc::new(ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).unwrap());
+        let kernels = MatKernels {
+            base: HipKernels::compile(&ctx).unwrap(),
+            iq: Some(HipIqKernels::compile(&ctx).unwrap()),
+            iq_tbl,
+        };
+        let st = ctx.create_stream().unwrap();
+        let (k, m) = (512usize, 64usize);
+        let x: Vec<f32> = (0..k).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.01).collect();
+        let bx = ctx.buffer_from_slice(&x).unwrap();
+        let xq = ctx.alloc_buffer(k).unwrap();
+        let xsc = ctx.alloc_buffer(k / 32 * 16).unwrap();
+        let by = ctx.alloc_buffer(m * 4).unwrap();
+        kernels.quant_q8(&st, &bx, &xq, &xsc, (k / 32) as u32).unwrap();
+        // Blocks of all three types start with an f16 scale.
+        for ty in [GgmlType::IQ4XS, GgmlType::IQ3XXS, GgmlType::Q8_0] {
+            let (_, block_bytes) = ty.block().unwrap();
+            let rb = ty.row_bytes(k).unwrap();
+            let mut w: Vec<u8> = (0..m * rb).map(|i| ((i as u32).wrapping_mul(2654435761) >> 13) as u8).collect();
+            for block in w.chunks_exact_mut(block_bytes) {
+                block[..2].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
+            }
+            let bw = ctx.buffer_from_slice(&w).unwrap();
+            let hty = crate::hip_exec::hip_wtype(ty).unwrap();
+            kernels.qmv(hty, &st, &bw, &bx, &xq, &xsc, &by, k as u32, m as u32, 1).unwrap();
+            st.synchronize().unwrap();
+            let mut got = vec![0f32; m];
+            by.download(bytemuck::cast_slice_mut(&mut got)).unwrap();
+            let mut row = vec![0f32; k];
+            let want: Vec<f32> = (0..m)
+                .map(|r| {
+                    ocak_gguf::quant::dequantize_row(ty, &w[r * rb..(r + 1) * rb], &mut row, k);
+                    row.iter().zip(&x).map(|(a, b)| a * b).sum()
+                })
+                .collect();
+            let scale = want.iter().fold(1e-3f32, |a, v| a.max(v.abs()));
+            for (i, (g, c)) in got.iter().zip(&want).enumerate() {
+                assert!((g - c).abs() <= 2e-2 * scale, "{ty:?}[{i}]: hip={g} cpu={c}");
+            }
+        }
     }
 }

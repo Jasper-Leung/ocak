@@ -1,0 +1,155 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+// Products of the trellis-coded matrices of Neutrino-2 (1 to 2 bits per weight; layout: ocak-cpu/src/packed.rs) with
+// vectors from packed_rot.comp. An invocation decodes one row and multiplies it with up to NV vectors; everything but the
+// tile words and the state is the same for the whole workgroup.
+// Entry e multiplies matrix ids[e] with vector e / x_div and writes row e of the output.
+// NV = 1: workgroup y is the entry. NV > 1: y is a tile of moe_tiles.comp, and `ids` is the list of moe_group.comp.
+// After mul_mat_id_tb.comp of https://github.com/danslo/neutrino2-vulkan (MIT licence, Copyright (c) 2026 Daniel Oliveira,
+// Copyright (c) 2023-2026 The ggml authors; see THIRD_PARTY.md).
+#define ROWS 64u
+#define HEAD 16u  // words with the scales of a vector's tiles
+#define AHEAD 2u  // words of the matrix that are requested in advance
+#if NV > 1
+#define STEPS 16u // steps between the dot products: a cache line of each vector
+#else
+#define STEPS 4u
+#endif
+#ifdef INT16
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer Y { uint y[]; };
+layout(set = 0, binding = 2) readonly buffer I { uint ids[]; };
+layout(set = 0, binding = 3) readonly buffer X { uint index[]; };
+layout(set = 0, binding = 4) readonly buffer S { float scale[]; };
+layout(set = 0, binding = 5) readonly buffer C { uint cb[]; };
+layout(set = 0, binding = 6) writeonly buffer D { float d[]; };
+#if NV > 1
+layout(set = 0, binding = 7) readonly buffer L { uint tiles[]; };
+#endif
+layout(push_constant) uniform PC {
+    uint m; uint n_tile; uint x_div; uint y_off; uint d_off; uint n_groups; uint cap;
+} pc;
+shared uint codebook[1024]; // a copy, so that lookups do not wait for the matrix data that is on its way
+
+// Low 32 bits of hi:lo >> s, s < 32.
+uint funnel(uint hi, uint lo, uint s) {
+    return (s & 31u) == 0u ? lo : ((hi << (32u - s)) | (lo >> s));
+}
+uint ror(uint v, uint s) {
+    return (s & 31u) == 0u ? v : ((v << (32u - s)) | (v >> s));
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    uint y_words = HEAD + pc.n_tile * 144u;
+    uint a, n = 1u;
+    uint entry[NV];
+    uint yo[NV];
+#if NV > 1
+    uint t0 = tiles[gl_WorkGroupID.y];
+    if (t0 == 0xFFFFFFFFu) return;
+    a = t0 >> 16;
+    uint col0 = (t0 & 0xFFFFu) * NV;
+    n = min(ids[a] - col0, NV);
+    [[unroll]] for (uint v = 0u; v < NV; v++) entry[v] = ids[pc.n_groups + a * pc.cap + col0 + min(v, n - 1u)];
+#else
+    entry[0] = gl_WorkGroupID.y;
+    a = ids[entry[0]];
+#endif
+    [[unroll]] for (uint v = 0u; v < NV; v++) yo[v] = pc.y_off + entry[v] / pc.x_div * y_words;
+    for (uint i = gl_LocalInvocationIndex; i < 1024u; i += ROWS) codebook[i] = cb[i];
+    barrier();
+    if (row >= pc.m) return;
+
+    uint rate = index[2u * a + 1u];
+    uint nw = (144u * rate + 31u) >> 5;
+    uint lead = (rate & 1u) * 16u;
+    uint base = index[2u * a] + (row / 32u) * 32u * pc.n_tile * nw + row % 32u;
+    float sum[NV];
+    [[unroll]] for (uint v = 0u; v < NV; v++) sum[v] = 0.0;
+
+    for (uint tile = 0u; tile < pc.n_tile; tile++) {
+        int isum[NV];
+        [[unroll]] for (uint v = 0u; v < NV; v++) isum[v] = 0;
+        // The last two words read. The first steps of an even rate wrap around to the end of the tile.
+        uint w1 = w[base + 32u * (nw - 1u)];
+        uint w0 = w[base];
+        uint next[AHEAD];
+        [[unroll]] for (uint i = 0u; i < AHEAD; i++) next[i] = w[base + 32u * (1u + i)];
+        uint k = 0u, end = lead;
+        uint lo = lead == 0u ? w1 : (w0 >> 16); // the bits before `end`
+
+        for (uint t = 0u; t < 144u; t += STEPS) {
+            int wv[STEPS];
+            [[unroll]] for (uint u = 0u; u < STEPS; u += 4u) {
+                // 4 steps take at most 32 bits, so at most one new word.
+                end += 4u * rate;
+                if (end > 32u * (k + 1u)) {
+                    k++;
+                    w1 = w0;
+                    w0 = next[0];
+                    [[unroll]] for (uint i = 0u; i + 1u < AHEAD; i++) next[i] = next[i + 1u];
+                    next[AHEAD - 1u] = w[base + 32u * min(k + AHEAD, nw - 1u)];
+                }
+                uint prev = lo;
+                lo = funnel(w1, w0, 32u * (k + 1u) - end);
+                // The state of a step: the 16 bits before its end. Those of the first step can start before `lo`.
+#ifdef INT16
+                u16vec2 st[2];
+                st[0] = u16vec2(uint16_t((prev << rate) | (lo >> (3u * rate))), uint16_t(lo >> (2u * rate)));
+                st[1] = u16vec2(uint16_t(lo >> rate), uint16_t(lo));
+                uint two[2];
+                [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                    u16vec2 h = st[i];
+                    h ^= h >> 8us;
+                    h *= 0x88B5us;
+                    h ^= h >> 7us;
+                    h *= 0xDB2Dus;
+                    h ^= h >> 9us;
+                    two[i] = packUint2x16(h);
+                }
+#endif
+                [[unroll]] for (uint i = 0u; i < 4u; i++) {
+#ifdef INT16
+                    uint s = bitfieldExtract(two[i / 2u], int(16u * (i & 1u)), 16);
+#else
+                    uint s = (i == 0u ? (prev << rate) | (lo >> (3u * rate)) : lo >> ((3u - i) * rate)) & 0xFFFFu;
+                    s ^= s >> 8;
+                    s = (s * 0x88B5u) & 0xFFFFu;
+                    s ^= s >> 7;
+                    s = (s * 0xDB2Du) & 0xFFFFu;
+                    s ^= s >> 9;
+#endif
+                    // Negated bytes: ~c + 1 where the sign bit is set.
+                    uint ones = (bitfieldExtract(s, 10, 4) * 0x00204081u) & 0x01010101u;
+                    uint inv = ror(codebook[s & 1023u], (s >> 14) * 8u) ^ ((ones << 8) - ones);
+#if NV == 1
+                    int yv = int(y[yo[0] + HEAD + tile * 144u + t + u + i]);
+                    isum[0] += dotPacked4x8EXT(int(inv), yv) + dotPacked4x8EXT(int(ones), yv);
+#else
+                    // Adds the 1 without a carry into the next byte.
+                    wv[u + i] = int(((inv & 0x7F7F7F7Fu) + ones) ^ (inv & 0x80808080u));
+#endif
+                }
+            }
+#if NV > 1
+            [[unroll]] for (uint b = 0u; b < NV; b += BLOCK) {
+                if (b < n) {
+                    [[unroll]] for (uint v = b; v < b + BLOCK; v++)
+                        [[unroll]] for (uint i = 0u; i < STEPS; i++)
+                            isum[v] += dotPacked4x8EXT(wv[i], int(y[yo[v] + HEAD + tile * 144u + t + i]));
+                }
+            }
+#endif
+        }
+        [[unroll]] for (uint v = 0u; v < NV; v++) sum[v] += float(isum[v]) * uintBitsToFloat(y[yo[v] + tile]);
+        base += 32u * nw;
+    }
+    float sc = scale[a * pc.m + row];
+    [[unroll]] for (uint v = 0u; v < NV; v++)
+        if (v < n) d[pc.d_off + entry[v] * pc.m + row] = sum[v] * sc;
+}

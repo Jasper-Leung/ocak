@@ -1,4 +1,4 @@
-//! Sequences of the linear-state Vulkan executors with position-indexed KV (Nemotron-H, NemoChonk): the working one,
+//! Sequences of the linear-state Vulkan executors with position-indexed KV (Nemotron-H, NemoChonk, Inkling, ...): the working one,
 //! those of the multi-slot decode, and the ones parked in host memory. Each owns its recurrent states (a conv history
 //! and a state matrix per recurrent layer) and one KV buffer per attention layer.
 
@@ -10,8 +10,8 @@ use crate::exec::{EngineError, SlotStep};
 
 pub(crate) const PAGE_TOKENS: usize = 16;
 
-/// First KV capacity of a slot; it doubles as needed.
-const SLOT_CAP0: usize = 4096;
+/// Usual `SeqShape::first_cap`.
+pub(crate) const SLOT_CAP0: usize = 4096;
 
 fn be(e: impl std::fmt::Display) -> EngineError {
     EngineError::Backend(e.to_string())
@@ -62,7 +62,20 @@ pub(crate) struct SeqShape {
     pub state_bytes: u64,
     /// Bytes per KV page of every attention layer.
     pub kv_page_bytes: Vec<u64>,
+    /// For each of `kv_page_bytes`, the tokens of its ring if it only keeps a sliding window; may be empty for none.
+    pub kv_rings: Vec<Option<usize>>,
+    /// First KV capacity of a slot in tokens; it grows by up to a quarter at a time.
+    pub first_cap: usize,
     pub max_ctx: usize,
+}
+
+impl SeqShape {
+    /// Bytes of every KV buffer for `tokens` tokens. A ring keeps its order while they fit in it, as the others do.
+    fn kv_bytes(&self, tokens: usize) -> impl Iterator<Item = u64> + Clone + '_ {
+        let ring = |i: usize| self.kv_rings.get(i).copied().flatten().unwrap_or(usize::MAX);
+        let bytes = move |(i, b): (usize, &u64)| tokens.min(ring(i)).div_ceil(PAGE_TOKENS) as u64 * b;
+        self.kv_page_bytes.iter().enumerate().map(bytes)
+    }
 }
 
 pub(crate) struct SeqStore {
@@ -87,8 +100,7 @@ impl SeqStore {
             conv.push(mk(shape.conv_bytes)?);
             state.push(mk(shape.state_bytes)?);
         }
-        let pages = shape.max_ctx.div_ceil(PAGE_TOKENS) as u64;
-        let kv = shape.kv_page_bytes.iter().map(|b| mk(pages * b)).collect::<Result<_, _>>()?;
+        let kv = shape.kv_bytes(shape.max_ctx).map(mk).collect::<Result<_, _>>()?;
         let cap = shape.max_ctx;
         Ok(Self {
             ctx,
@@ -119,8 +131,7 @@ impl SeqStore {
     }
 
     fn new_kv(&self, cap: usize) -> Result<Vec<Buffer>, EngineError> {
-        let pages = cap.div_ceil(PAGE_TOKENS) as u64;
-        let sizes = self.shape.kv_page_bytes.iter().map(|b| (pages * b).max(64));
+        let sizes = self.shape.kv_bytes(cap).map(|b| b.max(64));
         let vram = crate::qwen4_vk::vram_fits(&self.ctx, sizes.clone().sum());
         if !vram {
             eprintln!("ocak: VRAM full: a {cap}-token KV cache goes to host memory");
@@ -149,7 +160,10 @@ impl SeqStore {
     }
 
     fn cap_for(&self, need: usize) -> usize {
-        need.next_power_of_two().max(SLOT_CAP0).min(self.shape.max_ctx)
+        let step = need.next_power_of_two() / 8;
+        need.next_multiple_of(step.max(PAGE_TOKENS))
+            .max(self.shape.first_cap)
+            .min(self.shape.max_ctx)
     }
 
     /// Room for `need` tokens in the working caches.
@@ -168,7 +182,7 @@ impl SeqStore {
             self.work = s;
         }
         if self.work.cap == 0 {
-            self.work = self.new_seq(SLOT_CAP0.min(self.shape.max_ctx))?;
+            self.work = self.new_seq(self.shape.first_cap.min(self.shape.max_ctx))?;
         }
         Ok(())
     }
@@ -280,8 +294,7 @@ impl SeqStore {
 
     /// The working buffers a parked sequence of `len` tokens consists of, with the bytes of each.
     fn park_parts(&self, len: usize) -> Vec<(&Buffer, u64)> {
-        let pages = len.div_ceil(PAGE_TOKENS) as u64;
-        let kv = self.work.kv.iter().zip(self.shape.kv_page_bytes.iter().map(|b| pages * b));
+        let kv = self.work.kv.iter().zip(self.shape.kv_bytes(len));
         self.work.states().map(|b| (b, b.size())).chain(kv).collect()
     }
 

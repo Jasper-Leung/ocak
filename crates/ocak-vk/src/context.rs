@@ -45,22 +45,35 @@ pub struct VkContext {
     pub(crate) device_name: String,
     pub(crate) subgroup_size: u32,
     pub(crate) vram_bytes: u64,
+    pub(crate) discrete: bool,
     pub(crate) use_tn16: bool,
+    /// Prefill matmuls on the matrix units (`coopmat::pick`): `false` unless asked for on RDNA4.
+    pub(crate) coopmat: bool,
     /// Whether batched prefill matmuls use the int8 dot-product kernel (`select::use_mmq_prefill`).
     pub(crate) use_mmq_prefill: bool,
     /// Whether matvecs for several tokens take 4 rows per subgroup (`select::row_tiles`).
     pub(crate) row_tiles: bool,
     /// Smallest batch for the tiled matmuls (`select::qmmt_min_batch`).
     pub(crate) qmmt_min: u32,
+    /// AMD RDNA3 or later (`select::is_rdna3_plus`).
+    pub(crate) rdna3_plus: bool,
+    /// Whether the device supports `shaderFloat16` (required only for the fp16 tiled matmul / flash prefill kernels).
+    pub(crate) has_fp16: bool,
+    /// `shaderInt16`: the trellis decoder does its hash on two states at a time.
+    pub(crate) has_int16: bool,
     pub(crate) pipelines: Pipelines,
+    /// Built when a model with packed weights is loaded.
+    pub(crate) packed: std::sync::OnceLock<crate::recorder::packed::PackedPipelines>,
     pub(crate) iq_buf: vk::Buffer,
     pub(crate) iq_mem: vk::DeviceMemory,
     /// Device-local scratch for split-K attention partials (bump-allocated per recording).
     pub(crate) attn_scratch: vk::Buffer,
-    /// Size of `attn_scratch` (differs between `new` and `new_light`).
+    /// Size of `attn_scratch` (differs between `new`, `new_light`, and low-VRAM GPUs).
     pub(crate) attn_scratch_bytes: u64,
     pub(crate) attn_scratch_mem: vk::DeviceMemory,
     pub(crate) q8_scratch: vk::Buffer,
+    /// Size of `q8_scratch` (smaller on <=4 GiB GPUs).
+    pub(crate) q8_scratch_bytes: u64,
     pub(crate) q8_scratch_mem: vk::DeviceMemory,
     pub(crate) exec: Mutex<ExecState>,
     /// Set while `upload_async` copies may be in flight, so `Buffer::drop` knows to wait for
@@ -109,6 +122,10 @@ pub(crate) const STAGING_SIZE: u64 = 64 * 1024 * 1024;
 /// As for `copy_nonoverlapping`.
 unsafe fn par_copy(src: *const u8, dst: *mut u8, n: usize) {
     const MIN_PART: usize = 4 << 20;
+    // Weights that are still on disk: large reads instead of page faults.
+    if ocak_gguf::coldread::copy(src, dst, n) {
+        return;
+    }
     let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).clamp(1, 6);
     let parts = (n / MIN_PART).clamp(1, threads);
     if parts == 1 {
@@ -165,20 +182,37 @@ pub(crate) fn attn_gqa_hpw() -> u32 {
 }
 
 /// Tokens per GQA split-K workgroup: about 40 splits per context, at least 32 tokens
-/// (OCAK_ATTN_GQA_CHUNK overrides the minimum). Shorter chunks lengthen nothing but the fixed
+/// (OCAK_ATTN_GQA_CHUNK overrides the minimum). On AMD APUs (2-16 CUs), default to at least
+/// 128 tokens and ~12 splits so decode does not flood a few CUs with hundreds of tiny
+/// workgroups and a deep merge pass. Shorter chunks lengthen nothing but the fixed
 /// per-workgroup cost (loading the group's queries, combining partial states) and the merge,
 /// whose cost grows with the split count; longer ones lengthen each wave's dependent per-token
-/// chain. Measured on minicpm5 / Qwen3.5 at 512-1900 tokens.
-pub(crate) fn attn_gqa_chunk(n_t: u32) -> u32 {
-    static C: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let c = *C.get_or_init(|| {
+/// chain. Measured on minicpm5 / Qwen3.5 at 512-1900 tokens and Renoir APU at 512-2048 tokens.
+pub(crate) fn attn_gqa_chunk(n_t: u32, amd_apu: bool) -> u32 {
+    static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let over = *OVERRIDE.get_or_init(|| {
         std::env::var("OCAK_ATTN_GQA_CHUNK")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(32)
-            .max(4)
+            .map(|v: u32| v.max(4))
     });
-    c.max(n_t.div_ceil(40))
+    if let Some(c) = over {
+        return c.max(n_t.div_ceil(40));
+    }
+    let (min_chunk, target_splits) = if amd_apu { (128, 12) } else { (32, 40) };
+    min_chunk.max(n_t.div_ceil(target_splits))
+}
+
+/// Context length from which two draft tokens share one attention pass (`attention_pair`); `OCAK_ATTN_PAIR_MIN` overrides.
+const ATTN_PAIR_MIN_TOKENS: u32 = 2048;
+/// Fewest workgroups per split, over all tokens of a batch, for pairs. A pair takes 1.5-1.7x as long as one token, which only
+/// pays when the single passes fill the GPU. RX 9060 XT: 8 lost 0.6% (Qwen3.5-2B), 16 was even, 32 gained.
+const ATTN_PAIR_MIN_GROUPS: u32 = 16;
+
+/// `OCAK_ATTN_PAIR_MIN`, if set.
+fn attn_pair_min_override() -> Option<u32> {
+    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_ATTN_PAIR_MIN").ok().and_then(|v| v.parse().ok()))
 }
 
 /// Tokens per split-K decode-attention workgroup for a context of `n_t` tokens. Each of the
@@ -464,10 +498,10 @@ unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<El
         let mut avail12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut avail2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut avail12);
         instance.get_physical_device_features2(pd, &mut avail2);
-        if avail12.storage_buffer8_bit_access == 0 || avail12.shader_int8 == 0 || avail12.shader_float16 == 0 {
+        if avail12.storage_buffer8_bit_access == 0 || avail12.shader_int8 == 0 {
             rejected.push(format!(
-                "{dev_name}: missing features storageBuffer8BitAccess={} shaderInt8={} shaderFloat16={}",
-                avail12.storage_buffer8_bit_access, avail12.shader_int8, avail12.shader_float16
+                "{dev_name}: missing features storageBuffer8BitAccess={} shaderInt8={}",
+                avail12.storage_buffer8_bit_access, avail12.shader_int8
             ));
             continue;
         }
@@ -549,7 +583,6 @@ impl VkContext {
     }
 
     fn create(light: bool) -> Result<Arc<Self>, VkError> {
-        let attn_scratch_bytes = if light { 8 << 20 } else { ATTN_SCRATCH_BYTES };
         unsafe {
             let entry = Entry::load().map_err(|e| VkError::Load(e.to_string()))?;
             let app_name = CString::new("ocak").unwrap();
@@ -609,14 +642,11 @@ impl VkContext {
             let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, !chosen.info.discrete, int8_dot);
             let row_tiles = crate::select::row_tiles(vendor_id, int8_dot);
             let qmmt_min = crate::select::qmmt_min_batch(vendor_id, !chosen.info.discrete);
-            // Integrated GPUs stage from system RAM into system RAM: 16 MiB saves 48 MiB of pinned RAM.
-            let staging_size = if light {
-                8 << 20
-            } else if !chosen.info.discrete {
-                16 << 20
-            } else {
-                STAGING_SIZE
-            };
+            // Scale down scratch and staging buffers on low-VRAM (<=4 GiB) discrete GPUs and integrated GPUs.
+            let discrete = chosen.info.discrete;
+            let attn_scratch_bytes = crate::select::attn_scratch_bytes(vram_bytes, discrete, light);
+            let q8_scratch_bytes = crate::select::q8_scratch_bytes(vram_bytes, discrete);
+            let staging_size = crate::select::staging_size(vram_bytes, discrete, light);
             let mem_props = instance.get_physical_device_memory_properties(phys);
 
             let exts = instance.enumerate_device_extension_properties(phys)?;
@@ -631,13 +661,26 @@ impl VkContext {
             } else {
                 false
             };
+            let has_int16 = instance.get_physical_device_features(phys).shader_int16 != 0;
+            let has_fp16 = {
+                let mut avail12 = vk::PhysicalDeviceVulkan12Features::default();
+                let mut avail2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut avail12);
+                instance.get_physical_device_features2(phys, &mut avail2);
+                avail12.shader_float16 != 0
+            };
+            let coopmat = has_fp16 && crate::coopmat::pick(&entry, &instance, phys, &exts, radv, &device_name);
+            let coopmat_attn = has_fp16 && crate::coopmat_attn::pick(&entry, &instance, phys, coopmat);
             let mut dev_exts: Vec<*const std::ffi::c_char> = Vec::new();
+            if coopmat {
+                dev_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+            }
             if use_push_desc {
                 dev_exts.push(ash::khr::push_descriptor::NAME.as_ptr());
             }
             // VK_VALVE_shader_mixed_float_dot_product: fp16 x fp16 dot with fp32 accumulate
             // (v_dot2_f32_f16 on RDNA), used by the prefill attention kernels when present.
-            let has_mixed_dot = exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == MIXED_DOT_EXT)
+            let has_mixed_dot = has_fp16
+                && exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == MIXED_DOT_EXT)
                 && std::env::var("OCAK_NO_FDOT2").is_err()
                 && {
                     let mut q = MixedDotFeatures::default();
@@ -686,11 +729,11 @@ impl VkContext {
                 }
                 (false, false) => Sg32Policy::None,
             };
-            // `OCAK_VK_DELTANET_SG16=1`: DeltaNet kernels with 16-lane clusters, pinned to 16-lane subgroups where the
-            // driver allows it (an idea for Intel Xe, where SIMD32 runs out of registers in them; untested there).
-            let dn16 = !light && std::env::var("OCAK_VK_DELTANET_SG16").is_ok_and(|v| v == "1");
+            // DeltaNet kernels with 16-lane clusters, pinned to 16-lane subgroups where the driver allows it (Intel Xe runs
+            // out of registers in them at 32 lanes). Reported only when asked for.
+            let dn16 = !light && crate::select::deltanet_sg16(vendor_id, !chosen.info.discrete, sg16_allowed);
             let dn16_pin = dn16 && sg16_allowed;
-            if dn16 {
+            if dn16 && std::env::var_os("OCAK_VK_DELTANET_SG16").is_some() {
                 eprintln!(
                     "ocak: DeltaNet kernels use 16-lane clusters{}",
                     if dn16_pin {
@@ -700,14 +743,14 @@ impl VkContext {
                     }
                 );
             }
-            // `OCAK_VK_ATTN_SG16=1|2`: the same for the prompt attention kernels.
+            // The same for the prompt attention kernels.
             let attn16 = if light {
                 crate::pipelines::AttnSg16::Off
             } else {
-                crate::pipelines::AttnSg16::from_env()
+                crate::select::attn_sg16(vendor_id, !chosen.info.discrete, sg16_allowed, has_fp16)
             };
             let attn16_pin = attn16 != crate::pipelines::AttnSg16::Off && sg16_allowed;
-            if attn16 != crate::pipelines::AttnSg16::Off {
+            if attn16 != crate::pipelines::AttnSg16::Off && std::env::var_os("OCAK_VK_ATTN_SG16").is_some() {
                 eprintln!(
                     "ocak: prompt attention uses its 16-lane builds{}",
                     if attn16_pin {
@@ -737,13 +780,20 @@ impl VkContext {
             let mut feat12 = vk::PhysicalDeviceVulkan12Features::default()
                 .storage_buffer8_bit_access(true)
                 .shader_int8(true)
-                .shader_float16(true)
+                .shader_float16(has_fp16)
+                .vulkan_memory_model(coopmat)
+                // With the memory model on, the atomics and barriers of the other shaders need this too.
+                .vulkan_memory_model_device_scope(coopmat)
                 .timeline_semaphore(copy_family.is_some());
             // shaderIntegerDotProduct is a required Vulkan 1.3 feature (int8 dot matmul).
             let mut feat13 = vk::PhysicalDeviceVulkan13Features::default()
                 .shader_integer_dot_product(true)
-                .subgroup_size_control(sg_policy != Sg32Policy::None || dn16_pin || attn16_pin);
-            let mut feat2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut feat12).push_next(&mut feat13);
+                .subgroup_size_control(sg_policy != Sg32Policy::None || dn16_pin || attn16_pin || coopmat)
+                .compute_full_subgroups(coopmat);
+            let mut feat2 = vk::PhysicalDeviceFeatures2::default()
+                .features(vk::PhysicalDeviceFeatures::default().shader_int16(has_int16))
+                .push_next(&mut feat12)
+                .push_next(&mut feat13);
             let mut mixed = MixedDotFeatures {
                 f16_acc32: 1,
                 ..Default::default()
@@ -751,6 +801,10 @@ impl VkContext {
             if has_mixed_dot {
                 mixed.p_next = feat2.p_next;
                 feat2.p_next = &mut mixed as *mut MixedDotFeatures as *mut std::ffi::c_void;
+            }
+            let mut cm_feat = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+            if coopmat {
+                feat2 = feat2.push_next(&mut cm_feat);
             }
             let dci = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&qci)
@@ -795,12 +849,15 @@ impl VkContext {
                 crate::pipelines::AttnQreg::pick(radv),
                 sg_policy,
                 use_tn16,
-                vendor_id == 0x1002,
+                vendor_id == 0x1002 && has_fp16,
                 dn16,
                 dn16_pin,
                 attn16,
                 attn16_pin,
                 row_tiles || cfg!(test),
+                coopmat,
+                coopmat_attn,
+                has_fp16,
                 cache,
             );
             if cache != vk::PipelineCache::null() {
@@ -908,7 +965,7 @@ impl VkContext {
             let (q8_scratch, q8_scratch_mem) = alloc_raw_buffer(
                 &device,
                 &mem_props,
-                Q8_SCRATCH_BYTES,
+                q8_scratch_bytes,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 &[],
@@ -935,17 +992,24 @@ impl VkContext {
                 device_name,
                 subgroup_size,
                 vram_bytes,
+                discrete,
                 use_tn16,
+                coopmat,
                 use_mmq_prefill,
                 row_tiles,
                 qmmt_min,
+                rdna3_plus,
+                has_fp16,
+                has_int16,
                 pipelines,
+                packed: std::sync::OnceLock::new(),
                 iq_buf,
                 iq_mem,
                 attn_scratch,
                 attn_scratch_bytes,
                 attn_scratch_mem,
                 q8_scratch,
+                q8_scratch_bytes,
                 q8_scratch_mem,
                 async_pending: AtomicBool::new(false),
                 exec: Mutex::new(ExecState {
@@ -984,15 +1048,37 @@ impl VkContext {
         self.vram_bytes
     }
 
+    /// Whether the device supports `shaderFloat16` compute arithmetic.
+    pub fn has_fp16(&self) -> bool {
+        self.has_fp16
+    }
+
     /// PCI vendor id of the device (0x1002 AMD, 0x10de NVIDIA, 0x8086 Intel).
     pub fn vendor_id(&self) -> u32 {
         unsafe { self.instance.get_physical_device_properties(self._phys).vendor_id }
+    }
+
+    /// Whether to check a batch of `rows` draft tokens starting at `pos` in pairs (`Recorder::attention_pair`).
+    ///
+    /// Heads wider than 128 only on RDNA3 and later: their pairs need twice the registers, and an RX 6700 XT lost
+    /// 1-2% (Spark 4B, Qwen3.5-4B, 8K and 14K) where heads of 128 gained 3-10%. A set `OCAK_ATTN_PAIR_MIN` overrides this.
+    pub fn attn_pairs_pay(&self, n_heads: u32, n_kv_heads: u32, head_dim: u32, rows: usize, pos: usize) -> bool {
+        let per_row = n_kv_heads * (n_heads / n_kv_heads.max(1)).div_ceil(4);
+        let min = attn_pair_min_override();
+        pos >= min.unwrap_or(ATTN_PAIR_MIN_TOKENS) as usize
+            && per_row * rows as u32 >= ATTN_PAIR_MIN_GROUPS
+            && (head_dim <= 128 || self.rdna3_plus || min.is_some())
     }
 
     /// An AMD integrated GPU. The settings that trade speed for a responsive desktop or were tuned on one (Vega 7) are for
     /// these only; other integrated GPUs keep the defaults they were measured with.
     pub fn is_amd_apu(&self) -> bool {
         self.vendor_id() == 0x1002 && self.is_integrated()
+    }
+
+    /// Whether split-K heuristics should target smaller workgroup counts (AMD APUs or discrete GPUs with <=2 GiB VRAM).
+    pub fn is_small_gpu(&self) -> bool {
+        crate::select::is_small_gpu(self.is_amd_apu(), self.discrete, self.vram_bytes)
     }
 
     /// Whether the device is an integrated GPU (its device-local heap is system RAM).
@@ -1455,6 +1541,9 @@ impl Drop for VkContext {
             self.device.destroy_buffer(self.q8_scratch, None);
             self.device.free_memory(self.q8_scratch_mem, None);
             self.pipelines.destroy(&self.device);
+            if let Some(p) = self.packed.get() {
+                p.destroy(&self.device);
+            }
             if let Some(c) = &self.copyq {
                 c.destroy(&self.device);
             }

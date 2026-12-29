@@ -1,10 +1,14 @@
 //! Parser for llama.cpp-style `models-preset.ini` (`[*]` defaults + per-model sections).
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default)]
 pub struct Presets {
     pub defaults: BTreeMap<String, String>,
     pub models: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+fn before_comment(s: &str) -> &str {
+    s.split([';', '#']).next().unwrap_or_default().trim()
 }
 
 impl Presets {
@@ -16,7 +20,9 @@ impl Presets {
             if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
                 continue;
             }
-            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            // A comment may follow a section header or a value, as in llama.cpp.
+            let header = line.strip_prefix('[').and_then(|l| l.split_once(']'));
+            if let Some((name, _)) = header.filter(|(_, rest)| before_comment(rest).is_empty()) {
                 cur = Some(name.trim().to_string());
                 if name.trim() != "*" {
                     p.models.entry(name.trim().to_string()).or_default();
@@ -24,7 +30,7 @@ impl Presets {
                 continue;
             }
             if let (Some(sec), Some((k, v))) = (&cur, line.split_once('=')) {
-                let (k, v) = (k.trim().to_string(), v.trim().to_string());
+                let (k, v) = (k.trim().to_string(), before_comment(v).to_string());
                 if sec == "*" {
                     p.defaults.insert(k, v);
                 } else {
@@ -48,6 +54,27 @@ impl Presets {
             .map(String::as_str)
     }
 
+    /// Like `get` for an option with two names: a model's own section wins over `[*]`, whichever name each uses.
+    fn get_either(&self, model: &str, long: &str, short: &str) -> Option<&str> {
+        [self.models.get(model), Some(&self.defaults)]
+            .into_iter()
+            .flatten()
+            .find_map(|m| m.get(long).or_else(|| m.get(short)))
+            .map(String::as_str)
+    }
+
+    /// A model's `ctx-size` (or `c`).
+    pub fn ctx_size(&self, model: &str) -> Option<&str> {
+        self.get_either(model, "ctx-size", "c")
+    }
+
+    /// The names in a model's `alias` (or `a`), comma-separated as in llama.cpp: its own section first, then `[*]`.
+    pub fn aliases(&self, model: &str) -> BTreeSet<&str> {
+        let value = self.get_either(model, "alias", "a");
+        let names = value.into_iter().flat_map(|v| v.split(','));
+        names.map(str::trim).filter(|a| !a.is_empty()).collect()
+    }
+
     /// Defaults overlaid with the model's own section.
     pub fn resolve(&self, model: &str) -> BTreeMap<String, String> {
         let mut m = self.defaults.clone();
@@ -62,6 +89,16 @@ impl Presets {
 mod tests {
     use super::*;
     #[test]
+    fn strips_inline_comments() {
+        let p = Presets::parse(
+            "[*] ; all\nc = 4096 # tokens\n[Xing] ; note [1]\ndraft-model = a=b.gguf   ; id or path\nn = 5;x\n[a#1]\nc = 1\n",
+        );
+        assert_eq!(p.defaults["c"], "4096");
+        assert_eq!(p.models["Xing"]["draft-model"], "a=b.gguf");
+        assert_eq!(p.models["Xing"]["n"], "5");
+        assert_eq!(p.models["a#1"]["c"], "1");
+    }
+    #[test]
     fn merges_defaults() {
         let p = Presets::parse("version = 1\n[*]\nc = 65536\nfa = 1\n; note\n[Xing]\nc = 131072\nn-cpu-moe = 10\n");
         let r = p.resolve("Xing");
@@ -73,6 +110,23 @@ mod tests {
         assert_eq!(p.get("Xing", "fa"), Some("1"));
         assert_eq!(p.get("other", "c"), Some("65536"));
         assert_eq!(p.get("other", "n-cpu-moe"), None);
+    }
+    #[test]
+    fn aliases_as_in_llama_cpp() {
+        let p = Presets::parse("[*]\nalias = all\n[x]\nalias = mini, MiniCPM5-15B-A2.5B,, mini\na = no\n[y]\na = short\n[z]\nalias =\n");
+        let names = |m: &str| p.aliases(m).into_iter().collect::<Vec<_>>();
+        assert_eq!(names("x"), ["MiniCPM5-15B-A2.5B", "mini"]);
+        assert_eq!(names("y"), ["short"]);
+        assert!(names("z").is_empty(), "an empty alias overrides the one in [*]");
+        assert_eq!(names("absent"), ["all"]);
+    }
+    #[test]
+    fn ctx_size_has_two_names() {
+        let p = Presets::parse("[*]\nctx-size = 8192\n[x]\nc = 4096\n[y]\nctx-size = 65536\nc = 1\n[z]\ntemp = 1\n");
+        assert_eq!(p.ctx_size("x"), Some("4096"), "the model's own section wins over [*]");
+        assert_eq!(p.ctx_size("y"), Some("65536"));
+        assert_eq!(p.ctx_size("z"), Some("8192"));
+        assert_eq!(Presets::default().ctx_size("x"), None);
     }
     #[test]
     fn parses_real_preset() {

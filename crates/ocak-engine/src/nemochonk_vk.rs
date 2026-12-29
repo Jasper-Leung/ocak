@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::expert_cache::{copy_experts_first, ExpertCache};
 use crate::nemochonk_exec::{relu2_clamp_scalar, NemoChonkCfg};
-use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS};
+use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS, SLOT_CAP0};
 
 /// Most rows of one multi-slot step.
 const SLOT_ROWS: usize = 4;
@@ -299,6 +299,8 @@ impl NemoChonkVkExec {
             conv_bytes: ((cfg.ssm_d_conv - 1) * conv_ch * 4) as u64,
             state_bytes: (cfg.ssm_n_group * cfg.ssm_v_dim * cfg.ssm_d_state * 4) as u64,
             kv_page_bytes: vec![ocak_vk::kv_page_words(1, cfg.head_dim) as u64 * 4; cfg.n_mqa_layers()],
+            kv_rings: Vec::new(),
+            first_cap: SLOT_CAP0,
             max_ctx,
         };
         let seq = SeqStore::new(Arc::clone(&ctx), shape)?;
@@ -382,11 +384,7 @@ impl NemoChonkVkExec {
             Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes),
             None => crate::gpu_mem::free_vram(&ctx).unwrap_or(ctx.vram_bytes()),
         };
-        let free_gtt = match &tel {
-            Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes),
-            // Host-visible memory elsewhere is system RAM: what is available, at most 16 GiB.
-            _ => crate::gpu_mem::clamp_to_host(16u64 << 30),
-        };
+        let free_gtt = crate::gpu_mem::free_gtt(&ctx);
         // KV caches, recurrent states, scratch buffers and output.weight are already allocated above, so 512 MiB
         // (matching Qwen4) leaves comfortable driver headroom while fitting an extra MoE layer in VRAM on 12 GB cards.
         let reserve: u64 = std::env::var("OCAK_VRAM_RESERVE_MB")
@@ -394,11 +392,7 @@ impl NemoChonkVkExec {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(512)
             << 20;
-        let gtt_reserve: u64 = std::env::var("OCAK_GTT_RESERVE_MB")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(768)
-            << 20; // keep GTT headroom for command submission & staging
+        let gtt_reserve = crate::gpu_mem::host_reserve(768); // keep GTT headroom for command submission & staging
         let mut trunk_non_exp: u64 = 0;
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
@@ -670,17 +664,7 @@ impl NemoChonkVkExec {
                     cpu_tis.push(down_ti.clone());
                 }
             }
-            let g_warm = Arc::clone(&exec.g);
-            std::thread::spawn(move || {
-                for ti in &cpu_tis {
-                    let raw = g_warm.tensor_data(ti);
-                    if !raw.is_empty() {
-                        unsafe {
-                            libc::madvise(raw.as_ptr() as *mut libc::c_void, raw.len(), libc::MADV_WILLNEED);
-                        }
-                    }
-                }
-            });
+            exec.g.will_need(cpu_tis);
         }
         Ok(exec)
     }
@@ -732,7 +716,7 @@ impl NemoChonkVkExec {
         let bias_mode = if self.cfg.router_bias_on_logits { 2u32 } else { 1u32 };
 
         let t_start = std::time::Instant::now();
-        let mut rec = self.ctx.begin();
+        let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_defer_barriers(true);
 
         // 1. Embed tokens into `cur` and replicate across the 3 streams.
@@ -1206,7 +1190,7 @@ impl NemoChonkVkExec {
                                     self.ctx
                                         .upload_async(stream, 0, &raw[(e0 as u64 * slice) as usize..(e1 as u64 * slice) as usize])
                                         .map_err(|e| EngineError::Backend(e.to_string()))?;
-                                    rec = self.ctx.begin();
+                                    rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                                     rec.set_defer_barriers(true);
                                     let n = e1 - e0;
                                     let list = if n == n_exp {
@@ -1291,7 +1275,7 @@ impl NemoChonkVkExec {
                                     .upload(&self.b.lat_out, 0, lat_bytes)
                                     .map_err(|e| EngineError::Backend(e.to_string()))?;
                             }
-                            rec = self.ctx.begin();
+                            rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                             rec.set_defer_barriers(true);
                             if lat_bytes.len() <= 65536 {
                                 rec.update(&self.b.lat_out, 0, lat_bytes);
@@ -1471,6 +1455,21 @@ pub(crate) fn cpu_latent_experts(
                 let rows = dst.len();
                 let wr = &ud[e * u_sl + r0 * u_rb..e * u_sl + (r0 + rows) * u_rb];
                 ocak_cpu::q8::rows_dot_q8k(up_ti.ty, wr, u_rb, &a, dst);
+                for v in dst.iter_mut() {
+                    *v = relu2_clamp_scalar(*v, relu_clamp);
+                }
+            });
+        } else if ocak_cpu::q8::enabled() && ocak_cpu::q8::supported(up_ti.ty) && ld.is_multiple_of(32) {
+            let mut a = ocak_cpu::q8::Q8Act::default();
+            a.quantize(&lat_in[..ld]);
+            eu.par_chunks_mut(up_chunk).enumerate().for_each(|(ci, dst)| {
+                let cpe = ffe.div_ceil(up_chunk);
+                let ai = ci / cpe;
+                let r0 = (ci % cpe) * up_chunk;
+                let e = active[ai].0;
+                let rows = dst.len();
+                let wr = &ud[e * u_sl + r0 * u_rb..e * u_sl + (r0 + rows) * u_rb];
+                ocak_cpu::q8::rows_dot_q8(up_ti.ty, wr, u_rb, &a, dst);
                 for v in dst.iter_mut() {
                     *v = relu2_clamp_scalar(*v, relu_clamp);
                 }

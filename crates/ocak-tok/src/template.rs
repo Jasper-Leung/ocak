@@ -21,13 +21,16 @@ pub fn sorted_json(v: &serde_json::Value) -> serde_json::Value {
 /// `v` as Python's `json.dumps(v, ensure_ascii=False)` writes it.
 pub fn python_json(v: &serde_json::Value) -> String {
     let mut out = String::new();
-    py_json(v, None, 0, &mut out);
+    py_json(v, None, PY_SEPARATORS, 0, &mut out);
     out
 }
 
-/// JSON text as Python's `json.dumps(v, ensure_ascii=False, indent=indent)` writes it (what HF chat templates get from
-/// `tojson`): `", "` and `": "` separators on one line, or one item per line with `indent` spaces per level.
-fn py_json(v: &serde_json::Value, indent: Option<usize>, level: usize, out: &mut String) {
+/// `json.dumps`' own item and key separators on one line.
+const PY_SEPARATORS: (&str, &str) = (", ", ": ");
+
+/// JSON text as Python's `json.dumps(v, ensure_ascii=False, indent=indent, separators=seps)` writes it (what HF chat
+/// templates get from `tojson`): on one line, or one item per line with `indent` spaces per level.
+fn py_json(v: &serde_json::Value, indent: Option<usize>, seps: (&str, &str), level: usize, out: &mut String) {
     use serde_json::Value;
     let newline = |out: &mut String, level: usize| {
         if let Some(n) = indent {
@@ -35,7 +38,7 @@ fn py_json(v: &serde_json::Value, indent: Option<usize>, level: usize, out: &mut
             out.extend(std::iter::repeat_n(' ', n * level));
         }
     };
-    let item_sep = if indent.is_some() { "," } else { ", " };
+    let (item_sep, key_sep) = seps;
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -66,7 +69,7 @@ fn py_json(v: &serde_json::Value, indent: Option<usize>, level: usize, out: &mut
                     out.push_str(item_sep);
                 }
                 newline(out, level + 1);
-                py_json(x, indent, level + 1, out);
+                py_json(x, indent, seps, level + 1, out);
             }
             newline(out, level);
             out.push(']');
@@ -78,9 +81,9 @@ fn py_json(v: &serde_json::Value, indent: Option<usize>, level: usize, out: &mut
                     out.push_str(item_sep);
                 }
                 newline(out, level + 1);
-                py_json(&Value::String(k.clone()), None, 0, out);
-                out.push_str(": ");
-                py_json(x, indent, level + 1, out);
+                py_json(&Value::String(k.clone()), None, seps, 0, out);
+                out.push_str(key_sep);
+                py_json(x, indent, seps, level + 1, out);
             }
             newline(out, level);
             out.push('}');
@@ -129,6 +132,11 @@ pub enum TemplateFamily {
     /// Render the model's own GGUF (Jinja) chat template; see `JinjaTemplate`.
     Jinja,
     Raw,
+}
+
+/// Whether a chat template has a switch that closes the `<think>` block before the reply.
+pub fn can_skip_think(chat_template: Option<&str>) -> bool {
+    chat_template.is_some_and(|t| t.contains("enable_thinking") && t.contains("</think>"))
 }
 
 /// True when a chat template opens `<think>` only for an explicit `enable_thinking: true` (Qwen3.5:
@@ -226,6 +234,11 @@ fn sanitize_content(_role: &str, text: &str) -> String {
     s.extend(text.chars().filter(|&c| c != LITERAL_OPEN && c != LITERAL_CLOSE));
     s.push(LITERAL_CLOSE);
     s
+}
+
+/// `text` for a prompt of our own: `Tokenizer::encode` finds no special tokens in it.
+pub fn literal(text: &str) -> String {
+    sanitize_content("user", text)
 }
 
 /// `str::trim` that also trims whitespace just inside a literal fence, dropping an emptied fence.
@@ -517,6 +530,7 @@ pub struct JinjaTemplate {
     muse: bool,
     /// OpenAI Harmony (gpt-oss): `reasoning_effort` is low / medium / high, and messages use
     /// `<|start|>assistant<|channel|>analysis|final|commentary<|message|>...<|end|>`.
+    neutrino: bool,
     harmony: bool,
     /// GigaChat 4: thinking is switched by `reasoning`.
     giga: bool,
@@ -622,7 +636,7 @@ fn strip_generation_tags(source: &str) -> String {
 
 /// Runs template code on a thread with a very large stack (reserved, not used, memory). Templates come from the model
 /// file; the parser and nested values recurse without a limit, and a stack overflow would end the whole process.
-fn on_deep_stack<T: Send>(f: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
+pub(crate) fn on_deep_stack<T: Send>(f: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("template".into())
@@ -668,12 +682,24 @@ impl JinjaTemplate {
                 let indent = kwargs.get::<Option<usize>>("indent")?.map(|n| n.min(64));
                 let _: Option<bool> = kwargs.get("ensure_ascii")?;
                 let sort: Option<bool> = kwargs.get("sort_keys")?;
+                let seps: Option<Vec<String>> = kwargs.get("separators")?;
                 kwargs.assert_all_used()?;
+                let seps = match seps.as_deref() {
+                    Some([item, key]) => (item.as_str(), key.as_str()),
+                    Some(_) => {
+                        return Err(minijinja::Error::new(
+                            minijinja::ErrorKind::InvalidOperation,
+                            "separators must be a pair",
+                        ))
+                    }
+                    None if indent.is_some() => (",", ": "),
+                    None => PY_SEPARATORS,
+                };
                 let j =
                     serde_json::to_value(&v).map_err(|e| minijinja::Error::new(minijinja::ErrorKind::BadSerialization, e.to_string()))?;
                 let j = if sort == Some(true) { sorted_json(&j) } else { j };
                 let mut out = String::new();
-                py_json(&j, indent, 0, &mut out);
+                py_json(&j, indent, seps, 0, &mut out);
                 Ok(out)
             },
         );
@@ -687,10 +713,17 @@ impl JinjaTemplate {
                 .split_whitespace()
                 .collect::<String>()
                 .contains("enable_thinkingifenable_thinkingisdefinedelseFalse"),
+            neutrino: source.contains("suppress_thinking"),
             harmony: source.contains("<|channel|>analysis<|message|>") && source.contains("<|channel|>final<|message|>"),
             bos: bos.to_string(),
             eos: eos.to_string(),
         })
+    }
+
+    /// The template with the members of `values` as its variables, for prompts that are no chat.
+    pub fn render_values(&self, values: &serde_json::Value) -> Result<String, String> {
+        let tpl = self.env.get_template("chat").map_err(|e| e.to_string())?;
+        on_deep_stack(|| tpl.render(values).map_err(|e| format!("{e:#}")))
     }
 
     /// Whether the model reasons when a request does not say.
@@ -773,7 +806,16 @@ impl JinjaTemplate {
             tools => tools_val,
         };
         // Muse Glimmer and Harmony (gpt-oss) have no "off": reasoning is a separate message/channel,
-        // skipped by opening the final answer message right away.
+        // skipped by opening the final answer message right away. Not with tools: a call is a message of its own, so the
+        // model could only answer in text; it thinks briefly instead.
+        // Neutrino-2's template opens the answer itself; with tools it thinks briefly for the same reason.
+        let neutrino_off = self.neutrino && (!enable_thinking || matches!(reasoning_effort, Some("off" | "none")));
+        let (enable_thinking, reasoning_effort) = match (neutrino_off, tools.is_empty()) {
+            (true, true) => (false, None),
+            (true, false) => (true, Some("minimal")),
+            _ => (enable_thinking, reasoning_effort),
+        };
+        let base = minijinja::context! { enable_thinking => enable_thinking, ..base };
         let (reasoning_effort, open_answer) = match (self.muse, self.harmony, reasoning_effort) {
             (true, _, Some("off")) => (Some("low"), Some(" to=user<|message|>")),
             (true, _, None) if !enable_thinking => (Some("low"), Some(" to=user<|message|>")),
@@ -794,6 +836,7 @@ impl JinjaTemplate {
             Some(effort) => minijinja::context! { reasoning_effort => effort, ..base },
             None => base,
         };
+        let open_answer = open_answer.filter(|_| tools.is_empty());
         let mut out = on_deep_stack(|| tpl.render(base).map_err(|e| format!("{e:#}")))?;
         if let Some(suffix) = open_answer {
             if add_generation_prompt {
@@ -952,11 +995,20 @@ pub fn resolve_template(
     // empty `<think></think>` without thinking), it always renders a system turn, and tools use its own XML layout.
     // Relic-Y2K (`xml_enc`): lists its tools as XML instead of JSON, and has no switch for thinking.
     // ZAYA1.5 (`<zyphra_tool_call>`): always a system turn, and tools in an XML layout of its own.
-    const OWN: [&str; 4] = [
+    // Phi-4 (`<|im_sep|>`): a separator token instead of the newline after the role, and nothing between turns.
+    // Neutrino-2 (`suppress_thinking`): Inkling's layout with a system turn of its own, and a switch for thinking.
+    // LFM3 (`<additional_tools>`): every reply after a `<think>` block, empty without thinking, and tools without
+    // instructions, called in XML.
+    // SmolLM3 (`xml_tools`): the system turn names the reasoning mode and explains how to think.
+    const OWN: [&str; 8] = [
         "Reasoning effort is set to",
         "truncate_history_thinking",
         "macro xml_enc(",
         "<zyphra_tool_call>",
+        "<|im_sep|>",
+        "suppress_thinking",
+        "<additional_tools>",
+        "set reasoning_mode",
     ];
     let own_template = chat_template.is_some_and(|t| OWN.iter().any(|m| t.contains(m)));
     if !own_template && !matches!(fam, TemplateFamily::Zephyr | TemplateFamily::Llama2 | TemplateFamily::Raw) {
@@ -1091,6 +1143,9 @@ mod think_tests {
         // Qwen3: an empty block when thinking is off and nothing otherwise (the model opens it itself).
         let qwen3 = "{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n    {%- if enable_thinking is defined and enable_thinking is false %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- endif %}\n{%- endif %}";
         assert!(!opens_think_on_request(Some(qwen3)));
+        // Both kinds can answer without reasoning; a template without the switch cannot.
+        assert!(super::can_skip_think(Some(ornith)) && super::can_skip_think(Some(qwen3)));
+        assert!(!super::can_skip_think(Some("{{- '<|im_start|>assistant\n' }}")) && !super::can_skip_think(None));
     }
 
     #[test]
@@ -1195,6 +1250,20 @@ mod jinja_tests {
     }
 
     #[test]
+    fn answer_is_not_opened_when_the_model_may_call_tools() {
+        let user = ChatMessage::new("user", "hi");
+        let tools = ChatMessage::new("tool_declare", r#"{"type":"function","function":{"name":"f"}}"#);
+        // gpt-oss: with thinking off the reply starts in the final channel, where no call can be written.
+        let src = "{# <|channel|>analysis<|message|> <|channel|>final<|message|> #}{{ reasoning_effort }}<|start|>assistant";
+        let t = JinjaTemplate::new(src, "", "").unwrap();
+        assert_eq!(
+            t.render(std::slice::from_ref(&user), true, false).unwrap(),
+            "low<|start|>assistant<|channel|>final<|message|>"
+        );
+        assert_eq!(t.render(&[tools, user], true, false).unwrap(), "low<|start|>assistant");
+    }
+
+    #[test]
     fn think_split_keeps_a_balanced_fence() {
         let t = JinjaTemplate::new("{% for m in messages %}[{{ m.content.split('</think>')[-1] }}]{% endfor %}", "", "").unwrap();
         let msg = |c: &str| ChatMessage {
@@ -1252,6 +1321,38 @@ mod jinja_tests {
     }
 
     #[test]
+    fn neutrino_skips_thinking_only_without_tools() {
+        const T: &str = "{%- set suppress_thinking = enable_thinking is sameas false -%}{%- if tools -%}T{%- endif -%}{%- for m in messages -%}<|message_user|>{{ m.content }}{%- endfor -%}[{{ reasoning_effort | default('auto') }}]{%- if suppress_thinking -%}<|message_model|><|content_text|>{%- endif -%}";
+        let (fam, t) = resolve_template(Some(T), "", "", false);
+        assert_eq!(fam, TemplateFamily::Jinja);
+        let t = t.unwrap();
+        let msg = |role: &str, content: &str| ChatMessage {
+            role: role.into(),
+            content: content.into(),
+            ..Default::default()
+        };
+        let (chat, tools) = ([msg("user", "hi")], [msg("tool_declare", r#"[{"name":"f"}]"#), msg("user", "hi")]);
+        let open = "<|message_model|><|content_text|>";
+        for (think, effort) in [(false, None), (true, Some("off")), (true, Some("none"))] {
+            let out = t.render_with(&chat, true, think, effort).unwrap();
+            assert!(out.ends_with(&format!("[auto]{open}")), "{out}");
+            let out = t.render_with(&tools, true, think, effort).unwrap();
+            assert!(out.starts_with('T') && out.ends_with("[minimal]"), "{out}");
+        }
+        assert!(t.render_with(&chat, true, true, Some("high")).unwrap().ends_with("[high]"));
+    }
+
+    #[test]
+    fn phi4_keeps_its_separator_token() {
+        const PHI4: &str = "{% for message in messages %}{% if (message['role'] == 'system') %}{{'<|im_start|>system<|im_sep|>' + message['content'] + '<|im_end|>'}}{% elif (message['role'] == 'user') %}{{'<|im_start|>user<|im_sep|>' + message['content'] + '<|im_end|>'}}{% elif (message['role'] == 'assistant') %}{{'<|im_start|>assistant<|im_sep|>' + message['content'] + '<|im_end|>'}}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant<|im_sep|>' }}{% endif %}";
+        let (fam, t) = resolve_template(Some(PHI4), "<|endoftext|>", "<|im_end|>", false);
+        assert_eq!(fam, TemplateFamily::Jinja);
+        let out = render_resolved(fam, t.as_deref(), &msgs(), true, true);
+        assert!(out.starts_with("<|im_start|>system<|im_sep|>"), "{out}");
+        assert!(out.ends_with("<|im_end|><|im_start|>assistant<|im_sep|>"), "{out}");
+    }
+
+    #[test]
     fn builtin_families_are_untouched_and_bad_templates_fall_back() {
         let (fam, t) = resolve_template(Some("<|im_start|>{{ x }}"), "", "", true);
         assert_eq!(fam, TemplateFamily::ChatMl);
@@ -1268,6 +1369,28 @@ mod jinja_tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_723), (2024, 1, 1));
         assert_eq!(strftime_now("%Y").len(), 4);
+    }
+
+    #[test]
+    fn tojson_takes_separators() {
+        // Expected text from Python's `json.dumps`. Spark X2.6 writes its tools with `(',', ':')`.
+        let x = serde_json::json!({"a": {}, "b": [1, "a, b: c"]});
+        for (args, want) in [
+            ("separators=(',', ':')", r#"{"a":{},"b":[1,"a, b: c"]}"#),
+            ("separators=(', ', ': ')", r#"{"a": {}, "b": [1, "a, b: c"]}"#),
+            ("separators=[',', ':'], sort_keys=true", r#"{"a":{},"b":[1,"a, b: c"]}"#),
+            ("separators=none", r#"{"a": {}, "b": [1, "a, b: c"]}"#),
+            (
+                "separators=(',', ':'), indent=1",
+                "{\n \"a\":{},\n \"b\":[\n  1,\n  \"a, b: c\"\n ]\n}",
+            ),
+        ] {
+            let t = JinjaTemplate::new(&format!("{{{{ x | tojson({args}) }}}}"), "", "").unwrap();
+            let got = t.env.get_template("chat").unwrap().render(minijinja::context! { x => x });
+            assert_eq!(got.unwrap(), want, "{args}");
+        }
+        let t = JinjaTemplate::new("{{ 1 | tojson(separators=(',',)) }}", "", "").unwrap();
+        assert!(t.render(&[], false, false).is_err());
     }
 
     #[test]

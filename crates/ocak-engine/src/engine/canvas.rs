@@ -23,7 +23,7 @@ impl NativeEngine {
     /// `decode_solo` for a canvas model.
     pub(super) fn decode_canvas<F>(&mut self, req: &GenRequest, st: SoloState, on_chunk: F) -> Result<GenResult, EngineError>
     where
-        F: FnMut(u32, &str) -> bool,
+        F: FnMut(u32, &str, &[TokenLogprob]) -> bool,
     {
         let mut pages = st.pages.clone();
         let r = self.write_canvases(req, st, &mut pages, on_chunk);
@@ -39,7 +39,7 @@ impl NativeEngine {
         mut on_chunk: F,
     ) -> Result<GenResult, EngineError>
     where
-        F: FnMut(u32, &str) -> bool,
+        F: FnMut(u32, &str, &[TokenLogprob]) -> bool,
     {
         let SoloState {
             mut tokens,
@@ -79,7 +79,7 @@ impl NativeEngine {
                     break text;
                 }
                 // A canvas can take many seconds.
-                if !on_chunk(0, "") {
+                if !on_chunk(0, "", &[]) {
                     break 'gen;
                 }
             };
@@ -100,7 +100,7 @@ impl NativeEngine {
                 if stop {
                     finish = FinishReason::Stop;
                 }
-                if (!out.is_empty() && !on_chunk(tok, &out)) || stop || gen_tokens.len() >= req.max_tokens {
+                if (!out.is_empty() && !on_chunk(tok, &out, &[])) || stop || gen_tokens.len() >= req.max_tokens {
                     break 'gen;
                 }
             }
@@ -110,7 +110,7 @@ impl NativeEngine {
             tail.push_str(&stopf.flush());
             if !tail.is_empty() {
                 full_text.push_str(&tail);
-                let _ = on_chunk(0, &tail);
+                let _ = on_chunk(0, &tail, &[]);
             }
         }
         let kept = &tokens[..eval_len];

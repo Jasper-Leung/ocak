@@ -1,6 +1,66 @@
 //! Attention kernels: paged / split-K / flash prefill, SWA, MLA and Inkling attention, KV writes.
 use crate::*;
 
+/// Scratch bytes of one context split of MLA attention for `rows` (token, head) pairs.
+fn mla_split_bytes(rows: u32, latent: u32) -> u64 {
+    rows as u64 * (latent as u64 + 2) * 4
+}
+
+/// What the attention of an Inkling layer has in common for all tokens.
+struct InklingAttn {
+    n_head: u32,
+    n_head_kv: u32,
+    n_rel: u32,
+    n_extent: u32,
+    n_swa: u32,
+    is_swa: bool,
+    cap: u32,
+    kv_slot_off: u32,
+    qk_clip: f32,
+    rel_clip: f32,
+}
+
+/// A token: where its inputs are, its position and its temperature.
+struct InklingRow {
+    q_off: u32,
+    r_off: u32,
+    s_off: u32,
+    g_off: u32,
+    pos: u32,
+    tau: f32,
+    /// Its sequence's keys and values.
+    kv: [vk::Buffer; 2],
+}
+
+/// Whether inkling_attn_split.comp takes this shape, as `Recorder::inkling_attn_slots` needs.
+pub fn inkling_attn_splits(n_head: u32, n_head_kv: u32, hd: u32, n_rel: u32) -> bool {
+    let kv = n_head_kv.max(1);
+    hd == 128 && n_rel <= 16 && n_head.is_multiple_of(kv) && (1..=4).contains(&(n_head / kv))
+}
+
+/// Temperature of the token at `pos`.
+fn inkling_tau(pos: u32, log_alpha: f32, log_floor: f32) -> f32 {
+    1.0 + log_alpha * ((pos as f32 + 1.0) / log_floor).max(1.0).ln()
+}
+
+impl InklingAttn {
+    fn splits(&self, hd: u32) -> bool {
+        inkling_attn_splits(self.n_head, self.n_head_kv, hd, self.n_rel)
+    }
+
+    /// First key, keys per split and splits for the token at `pos`.
+    fn ranges(&self, pos: u32) -> (u32, u32, u32) {
+        let t_start = if self.is_swa { (pos + 1).saturating_sub(self.n_swa) } else { 0 };
+        let t_len = pos + 1 - t_start;
+        let chunk = t_len.div_ceil(t_len.div_ceil(256).clamp(1, 32));
+        (t_start, chunk, t_len.div_ceil(chunk))
+    }
+
+    fn part_floats(&self, pos: u32) -> u64 {
+        self.ranges(pos).2 as u64 * self.n_head as u64 * 130
+    }
+}
+
 impl<'a> Recorder<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn mla_attn(
@@ -73,30 +133,11 @@ impl<'a> Recorder<'a> {
             return;
         }
         let max_nt = pos + batch; // longest context in the batch (token b attends pos + b + 1)
-                                  // Smaller chunks for short contexts keep enough workgroups in flight (each covers 8 heads).
-        let mla_chunk: u32 = if max_nt <= 1024 { 16 } else { 64 };
         let scratch = self.ctx.attn_scratch;
         let gx = nh.div_ceil(8);
-        if max_nt <= mla_chunk {
-            let pc = [key_dim, nope, n_rot, latent, pos, kv_layer_off, kq_scale.to_bits(), max_nt, 0, nh];
-            self.dispatch_raw(
-                &self.ctx.pipelines.mla_attn,
-                &[q_lat.buf, q_full.buf, kv_cache.buf, out.buf, scratch],
-                bytemuck::cast_slice(&pc),
-                gx,
-                batch,
-                1,
-            );
-            return;
-        }
-        // Split-K over context chunks (each workgroup: 8 heads x one chunk), then merge per (token, head).
-        let per_split = nh as u64 * batch as u64 * (latent as u64 + 2) * 4;
-        let mut n_splits = max_nt.div_ceil(mla_chunk);
-        while n_splits > 1 && per_split * n_splits as u64 > self.ctx.attn_scratch_bytes {
-            n_splits = n_splits.div_ceil(2);
-        }
-        if n_splits <= 1 {
-            // Large batch: (heads/8 x batch) workgroups already fill the GPU, and a single split
+        let (n_splits, chunk) = self.mla_splits(max_nt, nh * batch, latent);
+        if n_splits == 1 {
+            // A short context, or a large batch whose (heads/8 x batch) workgroups already fill the GPU: a single split
             // writes normalized output directly (the merge pass would read unwritten scratch).
             let pc = [key_dim, nope, n_rot, latent, pos, kv_layer_off, kq_scale.to_bits(), max_nt, 0, nh];
             self.dispatch_raw(
@@ -109,8 +150,8 @@ impl<'a> Recorder<'a> {
             );
             return;
         }
-        let chunk = max_nt.div_ceil(n_splits);
-        let bytes = per_split * n_splits as u64;
+        // Split-K over context chunks (each workgroup: 8 heads x one chunk), then merge per (token, head).
+        let bytes = mla_split_bytes(nh * batch, latent) * n_splits as u64;
         if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
             self.barrier();
             self.scratch_cursor = 0;
@@ -148,6 +189,97 @@ impl<'a> Recorder<'a> {
             latent.div_ceil(128),
             1,
         );
+    }
+
+    /// (splits, keys per split) of MLA attention over `n_keys` keys for `rows` (token, head) pairs.
+    fn mla_splits(&self, n_keys: u32, rows: u32, latent: u32) -> (u32, u32) {
+        // Smaller chunks for short contexts keep enough workgroups in flight (each covers 8 heads).
+        let chunk: u32 = if n_keys <= 1024 { 16 } else { 64 };
+        let mut n = n_keys.div_ceil(chunk);
+        while n > 1 && mla_split_bytes(rows, latent) * n as u64 > self.ctx.attn_scratch_bytes {
+            n = n.div_ceil(2);
+        }
+        (n, n_keys.div_ceil(n))
+    }
+
+    /// `mla_attn` for `rows` tokens from `pos` on, each split over the context as it would be alone, so that every row is
+    /// bit-identical to its single step. For checking drafts; `mla_attn_batch` is faster for more tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_attn_rows(
+        &mut self,
+        q_lat: &Buffer,
+        q_full: &Buffer,
+        kv_cache: &Buffer,
+        out: &Buffer,
+        nh: u32,
+        key_dim: u32,
+        nope: u32,
+        n_rot: u32,
+        latent: u32,
+        pos: u32,
+        kv_layer_off: u32,
+        kq_scale: f32,
+        rows: u32,
+    ) {
+        assert!(latent <= 512 && n_rot <= 128, "mla_attn supports latent <= 512, n_rot <= 128");
+        let scratch = self.ctx.attn_scratch;
+        let mut merges: Vec<[u32; 5]> = Vec::new();
+        for row in 0..rows {
+            let (n_splits, chunk) = self.mla_splits(pos + row + 1, nh, latent);
+            let mut scratch_off = 0;
+            if n_splits > 1 {
+                let bytes = mla_split_bytes(nh, latent) * n_splits as u64;
+                if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
+                    self.mla_merge_rows(&mut merges, out, nh);
+                    self.barrier();
+                    self.scratch_cursor = 0;
+                }
+                scratch_off = off_u32(self.scratch_cursor / 4);
+                self.scratch_cursor += bytes;
+                merges.push([scratch_off, row * nh * latent, latent, n_splits, 0]);
+            }
+            let pc = [
+                key_dim,
+                nope,
+                n_rot,
+                latent,
+                pos + row,
+                kv_layer_off,
+                kq_scale.to_bits(),
+                chunk,
+                scratch_off,
+                nh,
+                row,
+            ];
+            self.dispatch_raw(
+                &self.ctx.pipelines.mla_attn_row,
+                &[q_lat.buf, q_full.buf, kv_cache.buf, out.buf, scratch],
+                bytemuck::cast_slice(&pc),
+                nh.div_ceil(8),
+                1,
+                n_splits,
+            );
+        }
+        self.mla_merge_rows(&mut merges, out, nh);
+    }
+
+    fn mla_merge_rows(&mut self, merges: &mut Vec<[u32; 5]>, out: &Buffer, nh: u32) {
+        if merges.is_empty() {
+            return;
+        }
+        self.dep_barrier();
+        let scratch = self.ctx.attn_scratch;
+        for pc in merges.drain(..) {
+            assert!(pc[3] <= 1024, "attention_merge supports <= 1024 splits");
+            self.dispatch_raw(
+                &self.ctx.pipelines.attention_merge,
+                &[scratch, out.buf, out.buf],
+                bytemuck::cast_slice(&pc),
+                nh,
+                pc[2].div_ceil(128),
+                1,
+            );
+        }
     }
 
     /// Whether `mla_mha_prefill` is available (see `VkContext::has_mla_mha_prefill`).
@@ -317,11 +449,12 @@ impl<'a> Recorder<'a> {
         head_ch: u32,
     ) {
         self.inkling_conv_batch(
-            inp, inp_off, n_ch, wt, dy, dy_off, 0, hist, hist_off, out, out_off, n_ch, n_ch, n_conv, has_dyn, head_ch, 1,
+            inp, inp_off, n_ch, wt, dy, dy_off, 0, hist, hist_off, out, out_off, n_ch, n_ch, n_conv, has_dyn, head_ch, 1, None,
         );
     }
     /// Short convolution over `n_tok` consecutive tokens (rows inp_stride / dy_stride / out_stride
-    /// apart), updating the history once at the end.
+    /// apart), updating the history once at the end. For at most `CONV_LOG` tokens, `log` (`nh + CONV_LOG` floats per
+    /// channel from the offset) lets `hist_back` undo a part of them.
     pub fn inkling_conv_batch(
         &mut self,
         inp: &Buffer,
@@ -341,6 +474,7 @@ impl<'a> Recorder<'a> {
         has_dyn: bool,
         head_ch: u32,
         n_tok: u32,
+        log: Option<(&Buffer, u64)>,
     ) {
         assert!(n_conv <= 9, "inkling_conv supports n_conv <= 9");
         let pc = [
@@ -356,13 +490,58 @@ impl<'a> Recorder<'a> {
             inp_stride,
             dy_stride,
             out_stride,
+            log.map_or(0, |l| off_u32(l.1)),
+            n_conv - 1 + CONV_LOG,
         ];
+        if let Some((log, _)) = log {
+            assert!(n_tok <= CONV_LOG);
+            let bufs = [inp.buf, wt.buf, dy.buf, hist.buf, out.buf, log.buf];
+            self.dispatch_raw(
+                &self.ctx.pipelines.inkling_conv_log,
+                &bufs,
+                bytemuck::cast_slice(&pc),
+                n_ch.div_ceil(32),
+                1,
+                1,
+            );
+            return;
+        }
         self.dispatch_raw(
             &self.ctx.pipelines.inkling_conv,
             &[inp.buf, wt.buf, dy.buf, hist.buf, out.buf],
-            bytemuck::cast_slice(&pc),
+            bytemuck::cast_slice(&pc[..12]),
             n_ch.div_ceil(32),
             1,
+            1,
+        );
+    }
+
+    /// `out[t][c] = sum over i < 4 of x[i][t][c] * w[i][c]` for `rows` tokens of `n` channels, `x[i]` being `x_part` floats
+    /// apart.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tap_mix(&mut self, x: &Buffer, x_off: u64, x_part: u32, w: &Buffer, out: &Buffer, out_off: u64, n: u32, rows: u32) {
+        let pc = [n, off_u32(x_off), x_part, off_u32(out_off)];
+        self.dispatch_raw(
+            &self.ctx.pipelines.tap_mix,
+            &[x.buf, w.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            n.div_ceil(256),
+            rows,
+            1,
+        );
+    }
+
+    /// Sets `n_ch` convolution histories of `nh` inputs to what they were after `keep` tokens of the last `inkling_conv_batch`
+    /// that logged to `log`.
+    pub fn hist_back(&mut self, log: &Buffer, hist: &Buffer, n_ch: u32, nh: u32, keep: u32) {
+        let pc = [n_ch, nh, nh + CONV_LOG, keep];
+        let (gx, gy) = super::ops::groups_1d(n_ch * nh, 256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.hist_back,
+            &[log.buf, hist.buf],
+            bytemuck::cast_slice(&pc),
+            gx,
+            gy,
             1,
         );
     }
@@ -444,6 +623,35 @@ impl<'a> Recorder<'a> {
         log_floor: f32,
         n_tok: u32,
     ) {
+        // The kernels below cost the same for one token as for a full tile.
+        let shape = InklingAttn {
+            n_head,
+            n_head_kv,
+            n_rel,
+            n_extent,
+            n_swa,
+            is_swa,
+            cap,
+            kv_slot_off,
+            qk_clip,
+            rel_clip,
+        };
+        let row = |t: u32| InklingRow {
+            q_off: qs.0 + t * qs.1,
+            r_off: rs.0 + t * rs.1,
+            s_off: ss.0 + t * ss.1,
+            g_off: gs.0 + t * gs.1,
+            pos: pos + t,
+            tau: inkling_tau(pos + t, log_alpha, log_floor),
+            kv: [k_cache.buf, v_cache.buf],
+        };
+        if n_tok <= CONV_LOG && shape.splits(hd) {
+            let rows: Vec<InklingRow> = (0..n_tok).map(row).collect();
+            if rows.iter().map(|r| shape.part_floats(r.pos)).sum::<u64>() * 4 <= self.ctx.attn_scratch_bytes {
+                self.inkling_attn_rows(&shape, [q, r, sinks, q_clip, r_clip, r_bias], gate, out, &rows);
+                return;
+            }
+        }
         // Flash-style kernel: head_dim 128, n_rel <= 16, and 64 / group query tokens per tile
         // small enough that the staged relative-bias rows cover the tile (group >= 2).
         let group = n_head / n_head_kv.max(1);
@@ -545,6 +753,118 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// `inkling_attn_batch` for a token of each of `seqs` (at most `CONV_LOG`): the buffers of its sequence's keys and values,
+    /// which start with this layer's, and its position. Only for shapes that `inkling_attn_splits` takes.
+    /// `bufs`: q, relative positions, sinks, gate, the clips of q and of the relative positions, and their bias.
+    pub fn inkling_attn_slots(
+        &mut self,
+        bufs: [&Buffer; 7],
+        out: &Buffer,
+        [qs, rs, ss, gs]: [(u32, u32); 4],
+        [n_head, n_head_kv]: [u32; 2],
+        [n_rel, n_extent, n_swa]: [u32; 3],
+        ring: Option<u32>,
+        [qk_clip, rel_clip, log_alpha, log_floor]: [f32; 4],
+        seqs: &[(&Buffer, &Buffer, u32)],
+    ) {
+        assert!(seqs.len() <= CONV_LOG as usize && inkling_attn_splits(n_head, n_head_kv, 128, n_rel));
+        let shape = InklingAttn {
+            n_head,
+            n_head_kv,
+            n_rel,
+            n_extent,
+            n_swa,
+            is_swa: ring.is_some(),
+            cap: ring.unwrap_or(0),
+            kv_slot_off: 0,
+            qk_clip,
+            rel_clip,
+        };
+        let row = |(t, &(k, v, pos)): (u32, &(&Buffer, &Buffer, u32))| InklingRow {
+            q_off: qs.0 + t * qs.1,
+            r_off: rs.0 + t * rs.1,
+            s_off: ss.0 + t * ss.1,
+            g_off: gs.0 + t * gs.1,
+            pos,
+            tau: inkling_tau(pos, log_alpha, log_floor),
+            kv: [k.buf, v.buf],
+        };
+        let rows: Vec<InklingRow> = (0u32..).zip(seqs).map(row).collect();
+        let [q, r, sinks, gate, q_clip, r_clip, r_bias] = bufs;
+        self.inkling_attn_rows(&shape, [q, r, sinks, q_clip, r_clip, r_bias], gate, out, &rows);
+    }
+
+    /// Split attention of single tokens whose keys and values are stored: all their partial passes side by side, then a
+    /// merge for each. Row `i` of `out` gets the result of `rows[i]`. `bufs`: q, relative positions, sinks, their clips and
+    /// bias, as `inkling_attn` takes them. Without a sliding window, tokens of a sequence that split their keys the same
+    /// way share a dispatch in which they read each key range side by side: at 45K tokens the reads of one token (1.5 GB
+    /// for all layers of Neutrino-2) are limited by VRAM, and the others then find them in the GPU's caches.
+    fn inkling_attn_rows(&mut self, a: &InklingAttn, bufs: [&Buffer; 6], gate: &Buffer, out: &Buffer, rows: &[InklingRow]) {
+        const HD: u32 = 128;
+        let bytes = rows.iter().map(|r| a.part_floats(r.pos)).sum::<u64>() * 4;
+        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
+            self.barrier();
+            self.scratch_cursor = 0;
+        }
+        let scratch = self.ctx.attn_scratch;
+        let mut parts = Vec::with_capacity(rows.len());
+        let [q, rel, sinks, q_clip, r_clip, r_bias] = bufs.map(|b| b.buf);
+        let mut rest = rows;
+        while let Some(r) = rest.first() {
+            let part_off = off_u32(self.scratch_cursor / 4);
+            let (t_start, chunk, splits) = a.ranges(r.pos);
+            let bound = [q, rel, sinks, q_clip, r_clip, r_bias, r.kv[0], r.kv[1], scratch];
+            let alike = |o: &&InklingRow| !a.is_swa && o.kv == r.kv && a.ranges(o.pos) == (t_start, chunk, splits);
+            let n = rest.iter().take_while(alike).count().clamp(1, CONV_LOG as usize);
+            let part_stride = splits * a.n_head * (HD + 2);
+            self.scratch_cursor += n as u64 * part_stride as u64 * 4;
+            parts.extend((0..n as u32).map(|i| (splits, part_off + i * part_stride)));
+            let mut pc = vec![
+                r.q_off,
+                r.r_off,
+                r.s_off,
+                a.n_head,
+                a.n_head_kv,
+                a.n_rel,
+                a.n_extent,
+                a.is_swa as u32,
+                a.cap,
+                r.pos,
+                a.kv_slot_off,
+                a.qk_clip.to_bits(),
+                a.rel_clip.to_bits(),
+                r.tau.to_bits(),
+                t_start,
+                chunk,
+                part_off,
+            ];
+            if n > 1 {
+                let o = &rest[1];
+                pc.extend([o.q_off - r.q_off, o.r_off - r.r_off, o.s_off - r.s_off, part_stride]);
+                pc.extend((0..CONV_LOG as usize).map(|i| rest[i.min(n - 1)].tau.to_bits()));
+                pc.push(n as u32);
+                let p = &self.ctx.pipelines.inkling_attn_split_rows;
+                self.dispatch_raw(p, &bound, bytemuck::cast_slice(&pc), (n as u32).div_ceil(2), a.n_head_kv, splits);
+            } else {
+                let p = &self.ctx.pipelines.inkling_attn_split;
+                self.dispatch_raw(p, &bound, bytemuck::cast_slice(&pc), a.n_head_kv, splits, 1);
+            }
+            rest = &rest[n..];
+        }
+        self.dep_barrier();
+        for (i, (r, (splits, part_off))) in rows.iter().zip(parts).enumerate() {
+            let pc = [r.g_off, a.n_head, splits, part_off, i as u32 * a.n_head * HD];
+            self.dispatch_raw(
+                &self.ctx.pipelines.inkling_attn_merge,
+                &[scratch, gate.buf, out.buf],
+                bytemuck::cast_slice(&pc),
+                a.n_head,
+                1,
+                1,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn inkling_attn(
         &mut self,
@@ -582,91 +902,50 @@ impl<'a> Recorder<'a> {
         // Split-K path: store K/V (inkling_kv_store), partial attention per (kv head, key range)
         // for all query heads of the group, merge with sink + gate. The single-kernel version
         // below runs one workgroup per head over the whole context (decode halved at 5.7k tokens).
-        let group = n_head / n_head_kv.max(1);
-        if hd == 128 && n_rel <= 16 && n_head.is_multiple_of(n_head_kv) && (1..=4).contains(&group) {
-            let t_start = if is_swa && pos + 1 > n_swa { pos + 1 - n_swa } else { 0 };
-            let t_len = pos + 1 - t_start;
-            let splits = t_len.div_ceil(256).clamp(1, 32);
-            let chunk = t_len.div_ceil(splits);
-            let splits = t_len.div_ceil(chunk);
-            let part_floats = (splits * n_head * (hd + 2)) as u64;
-            if part_floats * 4 <= self.ctx.attn_scratch_bytes {
-                let bytes = part_floats * 4;
-                if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
-                    self.barrier();
-                    self.scratch_cursor = 0;
-                }
-                let part_off = off_u32(self.scratch_cursor / 4);
-                self.scratch_cursor += bytes;
-                let scratch = self.ctx.attn_scratch;
-                self.inkling_kv_store(
-                    k_cur,
-                    0,
-                    v_cur,
-                    0,
-                    k_cache,
-                    v_cache,
-                    n_head_kv * hd,
-                    n_head_kv,
-                    hd,
-                    is_swa,
-                    cap,
-                    pos,
-                    kv_slot_off,
-                    qk_clip,
-                    eps,
-                    1,
-                );
-                self.dep_barrier();
-                let pc = [
-                    q_off,
-                    r_off,
-                    s_off,
-                    n_head,
-                    n_head_kv,
-                    n_rel,
-                    n_extent,
-                    is_swa as u32,
-                    cap,
-                    pos,
-                    kv_slot_off,
-                    qk_clip.to_bits(),
-                    rel_clip.to_bits(),
-                    tau.to_bits(),
-                    t_start,
-                    chunk,
-                    part_off,
-                ];
-                self.dispatch_raw(
-                    &self.ctx.pipelines.inkling_attn_split,
-                    &[
-                        q.buf,
-                        r.buf,
-                        sinks.buf,
-                        q_clip.buf,
-                        r_clip.buf,
-                        r_bias.buf,
-                        k_cache.buf,
-                        v_cache.buf,
-                        scratch,
-                    ],
-                    bytemuck::cast_slice(&pc),
-                    n_head_kv,
-                    splits,
-                    1,
-                );
-                self.dep_barrier();
-                let pcm = [g_off, n_head, splits, part_off];
-                self.dispatch_raw(
-                    &self.ctx.pipelines.inkling_attn_merge,
-                    &[scratch, gate.buf, out.buf],
-                    bytemuck::cast_slice(&pcm),
-                    n_head,
-                    1,
-                    1,
-                );
-                return;
-            }
+        let row = InklingRow {
+            q_off,
+            r_off,
+            s_off,
+            g_off,
+            pos,
+            tau,
+            kv: [k_cache.buf, v_cache.buf],
+        };
+        let shape = InklingAttn {
+            n_head,
+            n_head_kv,
+            n_rel,
+            n_extent,
+            n_swa,
+            is_swa,
+            cap,
+            kv_slot_off,
+            qk_clip,
+            rel_clip,
+        };
+        if shape.splits(hd) && shape.part_floats(pos) * 4 <= self.ctx.attn_scratch_bytes {
+            self.inkling_kv_store(
+                k_cur,
+                0,
+                v_cur,
+                0,
+                k_cache,
+                v_cache,
+                n_head_kv * hd,
+                n_head_kv,
+                hd,
+                is_swa,
+                cap,
+                pos,
+                kv_slot_off,
+                qk_clip,
+                eps,
+                1,
+            );
+            self.dep_barrier();
+            let bufs = [q, r, sinks, q_clip, r_clip, r_bias];
+            self.inkling_attn_rows(&shape, bufs, gate, out, &[row]);
+            return;
         }
         let pc = [
             q_off,
@@ -889,7 +1168,7 @@ impl<'a> Recorder<'a> {
             self.dep_barrier();
         }
         self.dispatch_raw(
-            &self.ctx.pipelines.attn_sparse,
+            self.ctx.pipelines.attn_sparse.as_ref().expect("attn_sparse requires shaderFloat16"),
             &[q.buf, kv.buf, page_table.buf, ids.buf, cnt.buf, out.buf, scratch],
             bytemuck::cast_slice(&pc),
             n_kv_heads,
@@ -1008,6 +1287,13 @@ impl<'a> Recorder<'a> {
                 batch,
             );
             return;
+        };
+        let cm = self.ctx.pipelines.attention_prefill_cm.as_ref();
+        let (pipe, rows) = match cm {
+            Some(cm) if crate::coopmat_attn::fits(head_dim, group, sliding_window, self.attn_sinks.is_some()) => {
+                (cm, crate::coopmat_attn::ROWS)
+            }
+            _ => (pipe, rows),
         };
         let has_sinks = self.attn_sinks.is_some() as u32;
         let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
@@ -1183,7 +1469,12 @@ impl<'a> Recorder<'a> {
         // is the one the split below uses (GQA grows it with the context).
         let group = n_heads / n_kv_heads.max(1);
         let gqa = attn_gqa_enabled() && group >= 2 && n_heads.is_multiple_of(n_kv_heads) && head_dim <= 512 && head_dim.is_multiple_of(2);
-        let chunk = if gqa { attn_gqa_chunk(n_t) } else { attn_split_chunk(n_t) };
+        let small_gpu = self.ctx.is_small_gpu();
+        let chunk = if gqa {
+            attn_gqa_chunk(n_t, small_gpu)
+        } else {
+            attn_split_chunk(n_t)
+        };
         let max_split_bytes = n_heads as u64 * n_t.div_ceil(chunk) as u64 * (head_dim as u64 + 2) * 4;
         if !self.attn_split || n_t <= attn_split_min_tokens() || max_split_bytes > self.ctx.attn_scratch_bytes || pos < self.attn_vis_end {
             if let Some(bs) = kv_hadamard_k_bs(head_dim) {
@@ -1246,7 +1537,7 @@ impl<'a> Recorder<'a> {
                 None
             };
         let chunk = if gqa_pipe.is_some() {
-            attn_gqa_chunk(n_t)
+            attn_gqa_chunk(n_t, small_gpu)
         } else {
             attn_split_chunk(n_t)
         };
@@ -1323,6 +1614,101 @@ impl<'a> Recorder<'a> {
             self.dep_barrier();
             self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, 1, true, None);
         }
+    }
+
+    /// Attention for the tokens at `pos` and `pos + 1` (adjacent rows of `q` and `out`) in one split pass that reads the
+    /// KV cache once. Only between `hold_attn_merges` and `finish_attn_merges`, without a sliding window. Returns false,
+    /// with nothing recorded, where the two have to go through `attention_swa` one by one.
+    pub fn attention_pair(
+        &mut self,
+        q: &Buffer,
+        q_off: u64,
+        kv: &Buffer,
+        layer_kv_off: u64,
+        page_table: &Buffer,
+        pt_off: u64,
+        out: &Buffer,
+        out_off: u64,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        pos: u32,
+    ) -> bool {
+        let group = n_heads / n_kv_heads.max(1);
+        // More than 256 would need twice the registers of the wide build.
+        let gqa = attn_gqa_enabled() && group >= 2 && n_heads.is_multiple_of(n_kv_heads) && head_dim <= 256 && head_dim.is_multiple_of(4);
+        let small_gpu = self.ctx.is_small_gpu();
+        let n_t = pos + 1;
+        let chunk = attn_gqa_chunk(n_t, small_gpu);
+        let n_splits = n_t.div_ceil(chunk);
+        let row_floats = n_heads as u64 * n_splits as u64 * (head_dim as u64 + 2);
+        let bytes = 2 * row_floats * 4;
+        if !gqa
+            || (group > 4 && attn_gqa_hpw() != 4)
+            || !self.attn_split
+            || self.held_merges.is_none()
+            || n_t <= attn_split_min_tokens()
+            || pos < self.attn_vis_end
+            || bytes > self.ctx.attn_scratch_bytes
+            || kv_hadamard_k_bs(head_dim).is_some()
+            || kv_hadamard_v_bs(head_dim).is_some()
+            // Both tokens must be split as they would be alone, or the sums round differently.
+            || attn_gqa_chunk(n_t + 1, small_gpu) != chunk
+            || (n_t + 1).div_ceil(chunk) != n_splits
+        {
+            return false;
+        }
+        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
+            self.run_held_merges();
+            self.barrier();
+            self.scratch_cursor = 0;
+        }
+        let scratch_off = off_u32(self.scratch_cursor / 4);
+        self.scratch_cursor += bytes;
+        let scratch = self.ctx.attn_scratch;
+        let pc = [
+            off_u32(q_off),
+            off_u32(layer_kv_off),
+            off_u32(pt_off),
+            scratch_off,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            pos,
+            0,
+            chunk,
+            self.attn_softcap.to_bits(),
+        ];
+        let pipe = if head_dim <= 128 {
+            &self.ctx.pipelines.attention_split_gqa4_pair_n1
+        } else {
+            &self.ctx.pipelines.attention_split_gqa4_pair
+        };
+        self.dispatch_raw(
+            pipe,
+            &[q.buf, kv.buf, page_table.buf, scratch],
+            bytemuck::cast_slice(&pc),
+            n_kv_heads * group.div_ceil(4),
+            n_splits,
+            1,
+        );
+        let has_sinks = self.attn_sinks.is_some() as u32;
+        let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
+        for t in 0..2u64 {
+            let merge = AttnMerge {
+                bufs: [scratch, out.buf, sinks_buf],
+                pc: [
+                    scratch_off + off_u32(t * row_floats),
+                    off_u32(out_off + t * (n_heads * head_dim) as u64),
+                    head_dim,
+                    n_splits,
+                    has_sinks,
+                ],
+                n_heads,
+            };
+            self.held_merges.as_mut().unwrap().push(merge);
+        }
+        true
     }
 
     fn attention_merge(&mut self, m: AttnMerge) {

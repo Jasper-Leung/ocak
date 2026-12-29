@@ -7,7 +7,9 @@
 // One workgroup per token, one thread per expert (n_exp <= 256): O(n_used) subgroup-max selection
 // with exact tie-breaking (lowest index wins, NaN ranks last); iteration 0 yields global max.
 // Uses 2-slot ping-pong shared reduction (1 barrier per selected expert instead of 2), active_sg
-// bound, and computes exp(mv - max) during selection so only n_used + 1 barriers total are needed.
+// bound: n_used + 2 barriers in all.
+// use_escale == 2: binding 3 holds an expert cache's state (see moe_cache_resolve.comp) instead of output scales, and the
+// selection favours resident experts (cache_bias) or drops light ones that are not resident (miss_skip).
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
 layout(set = 0, binding = 1) writeonly buffer Ids { uint ids[]; };
@@ -18,24 +20,33 @@ layout(push_constant) uniform PC {
     uint n_used;
     float scale;
     uint use_escale;
+    float cache_bias;
+    float miss_skip;
+    uint k_active;
 } pc;
 shared float wv[2][16];
 shared uint wi[2][16];
 shared uint sel_id[256];
 shared float sel_p[256];
+shared float sel_w[256];
 void main() {
     uint b = gl_WorkGroupID.y;
     uint e = gl_LocalInvocationID.x;
     uint lg_off = b * pc.n_exp;
     uint out_off = b * pc.n_used;
     bool alive = e < pc.n_exp;
+    bool cecar = (pc.use_escale == 2u) && (pc.cache_bias > 0.0 || pc.miss_skip > 0.0 || pc.k_active > 0u);
+    float orig_v = -3.402823466e38;
     float v = -3.402823466e38;
     if (alive) {
         float lv = logits[lg_off + e];
-        v = isnan(lv) ? -3.402823466e38 : lv;
+        orig_v = isnan(lv) ? -3.402823466e38 : lv;
+        v = orig_v;
+        if (cecar && pc.cache_bias > 0.0 && floatBitsToUint(escale[1u + e]) != 0u) {
+            v += pc.cache_bias;
+        }
     }
     uint active_sg = min(gl_NumSubgroups, (pc.n_exp + gl_SubgroupSize - 1u) / gl_SubgroupSize);
-    float max0 = 0.0;
     for (uint k = 0u; k < pc.n_used; k++) {
         uint pp = k & 1u;
         float cur = alive ? v : -3.402823466e38;
@@ -60,22 +71,41 @@ void main() {
         }
         // No candidate left (every remaining logit -inf or NaN): any valid expert, never an index outside the tables.
         mi = min(mi, pc.n_exp - 1u);
-        if (e == 0u) {
-            if (k == 0u) max0 = mv;
-            ids[out_off + k] = mi;
-            sel_id[k] = mi;
-            sel_p[k] = (k == 0u) ? 1.0 : exp(mv - max0);
-        }
         if (e == mi) {
+            sel_id[k] = mi;
+            // CECAR: keep original logit for softmax weighting (selection only used cache bonus).
+            sel_p[k] = orig_v;
             alive = false;
         }
     }
     barrier();
+    float wsum = 0.0;
     if (e < pc.n_used) {
-        float wsum = 0.0;
-        for (uint k = 0u; k < pc.n_used; k++) wsum += sel_p[k];
+        float m0 = sel_p[0];
+        for (uint k = 1u; k < pc.n_used; k++) {
+            if (sel_p[k] > m0) m0 = sel_p[k];
+        }
+        wsum = 0.0;
+        for (uint k = 0u; k < pc.n_used; k++) wsum += exp(sel_p[k] - m0);
+        float w_raw = exp(sel_p[e] - m0);
         uint id = sel_id[e];
-        float es = (pc.use_escale != 0u && id < pc.n_exp) ? escale[id] : 1.0;
-        weights[out_off + e] = sel_p[e] * (pc.scale / (wsum + 1e-20)) * es;
+        // CASE: skip low-contribution cold experts (rank >= min_keep, not cached, weight < miss_skip).
+        // Redirect skipped id to sel_id[0] with weight 0.0 so moe_cache_resolve copies 0 bytes over PCIe.
+        uint min_keep = max(4u, pc.n_used / 2u);
+        // Past k_active nothing runs: the id only has to be valid.
+        bool drop_k = cecar && pc.k_active > 0u && e >= pc.k_active;
+        bool skip_cold = drop_k || (cecar && pc.miss_skip > 0.0 && e >= min_keep
+            && floatBitsToUint(escale[1u + id]) == 0u && w_raw < pc.miss_skip * wsum);
+        sel_w[e] = skip_cold ? 0.0 : w_raw;
+        ids[out_off + e] = skip_cold ? sel_id[0] : id;
+    }
+    barrier();
+    if (e < pc.n_used) {
+        float kept_sum = 0.0;
+        for (uint k = 0u; k < pc.n_used; k++) kept_sum += sel_w[k];
+        if (cecar && pc.k_active > 0u) kept_sum = wsum; // the dropped experts keep their share (arXiv:2609.04575)
+        uint id = sel_id[e];
+        float es = (pc.use_escale == 1u && id < pc.n_exp) ? escale[id] : 1.0;
+        weights[out_off + e] = sel_w[e] * (pc.scale / (kept_sum + 1e-20)) * es;
     }
 }

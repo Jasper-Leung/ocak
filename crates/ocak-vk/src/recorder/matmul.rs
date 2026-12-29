@@ -136,14 +136,14 @@ impl<'a> Recorder<'a> {
     pub(crate) fn quantize_q8_mode(&mut self, x: &Buffer, x_off: u64, k: u32, rows: u32, g256: bool) -> Option<u64> {
         let n = rows as u64 * k as u64;
         let bytes = (n + n / 2).next_multiple_of(256);
-        if !self.mmq || !x_off.is_multiple_of(4) || !k.is_multiple_of(32) || bytes > Q8_SCRATCH_BYTES {
+        if !self.mmq || !x_off.is_multiple_of(4) || !k.is_multiple_of(32) || bytes > self.ctx.q8_scratch_bytes {
             return None;
         }
         let key = (x.buf, x_off, k | ((g256 as u32) << 31), rows);
         if let Some(q_off) = self.q8_cache_get(key) {
             return Some(q_off);
         }
-        if self.q8_cursor + bytes > Q8_SCRATCH_BYTES {
+        if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
             // Earlier matmuls may still read the region being reused.
             self.barrier();
             self.q8_cursor = 0;
@@ -197,14 +197,14 @@ impl<'a> Recorder<'a> {
         }
         let n = rows as u64 * k as u64;
         let bytes = (n + n / 2).next_multiple_of(256);
-        if bytes > Q8_SCRATCH_BYTES {
+        if bytes > self.ctx.q8_scratch_bytes {
             return None;
         }
         let key = (act.buf, act_off, k, rows);
         if let Some(q_off) = self.q8_cache_get(key) {
             return Some(q_off);
         }
-        if self.q8_cursor + bytes > Q8_SCRATCH_BYTES {
+        if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
             self.barrier();
             self.q8_cursor = 0;
         }
@@ -243,7 +243,7 @@ impl<'a> Recorder<'a> {
         }
         let n = rows as u64 * k as u64;
         let bytes = (n + n / 2).next_multiple_of(256);
-        if bytes > Q8_SCRATCH_BYTES {
+        if bytes > self.ctx.q8_scratch_bytes {
             return;
         }
         let key = (x.buf, x_off, k, rows);
@@ -251,7 +251,7 @@ impl<'a> Recorder<'a> {
             return;
         }
         let mut saved = std::mem::take(&mut self.q8_cache);
-        if self.q8_cursor + bytes > Q8_SCRATCH_BYTES {
+        if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
             self.barrier();
             self.q8_cursor = 0;
             saved.clear();
@@ -410,9 +410,13 @@ impl<'a> Recorder<'a> {
         let Some(q_off) = self.quantize_q8_mode(x, x_off, k, batch, g256) else {
             return false;
         };
+        // The matrix units, when on, have no build for 256-value activation groups and lose on short prompts.
+        let cm = self.ctx.coopmat && !g256 && batch > QMMT_BN;
         // One smaller tile covers a short prompt; the wide one would be half empty.
         let short = self.ctx.use_tn16 && batch <= QMMT_BN && !g256;
-        let pipe = if g256 {
+        let pipe = if cm {
+            &self.ctx.pipelines.qmmqcm[qi]
+        } else if g256 {
             &self.ctx.pipelines.qmmq256[qi]
         } else if short {
             &self.ctx.pipelines.qmmq_short[qi]
@@ -422,7 +426,7 @@ impl<'a> Recorder<'a> {
         let n = batch as u64 * k as u64;
         let q8 = self.ctx.q8_scratch;
         // Formats with a block minimum keep the smaller tile (`HAS_MIN` in qmm_q8.comp).
-        let bn = if self.ctx.use_tn16 && !short && !matches!(ty, WType::Q4K | WType::Q5K | WType::Q2K | WType::Q5_1) {
+        let bn = if cm || self.ctx.use_tn16 && !short && !matches!(ty, WType::Q4K | WType::Q5K | WType::Q2K | WType::Q5_1) {
             QMMQ_BN
         } else {
             QMMT_BN
@@ -431,7 +435,7 @@ impl<'a> Recorder<'a> {
         let kblocks = k / 32;
         // Small m (e.g. 48-row gate projections, 1024-row KV projections) gives too few
         // workgroups: split the K blocks across workgroup z and sum the partials.
-        let target = crate::select::qmm_splitk_target(kblocks, self.ctx.is_amd_apu());
+        let target = crate::select::qmm_splitk_target(kblocks, self.ctx.is_small_gpu());
         let splits = if gx * gy < target {
             (target / (gx * gy)).min(kblocks / 32).min(32)
         } else {
@@ -564,8 +568,14 @@ impl<'a> Recorder<'a> {
             let p = &self.ctx.pipelines.qmmt[qmmt_index(ty)];
             let (gx, gy) = (m.div_ceil(QMMT_BM), batch.div_ceil(QMMT_BN));
             // Small m with large k (e.g. 24-row hyper-connection / router weights) gives only a
-            // few workgroups: split K across workgroup z and sum the partials.
-            let splits = if gx * gy < 40 { (160 / (gx * gy)).min(k / 512).min(32) } else { 1 };
+            // few workgroups: split K across workgroup z and sum the partials. On AMD APUs (2-16 CUs),
+            // use smaller thresholds so medium K/V projections do not over-split.
+            let (split_thresh, split_target) = if self.ctx.is_small_gpu() { (16u32, 32u32) } else { (40u32, 160u32) };
+            let splits = if gx * gy < split_thresh {
+                (split_target / (gx * gy)).min(k / 512).min(32)
+            } else {
+                1
+            };
             let part = batch as u64 * m as u64 * 4;
             if splits >= 2 && self.scratch_cursor.is_multiple_of(4) && part * splits as u64 <= self.ctx.attn_scratch_bytes {
                 let bytes = part * splits as u64;

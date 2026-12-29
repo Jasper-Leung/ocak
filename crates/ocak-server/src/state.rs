@@ -2,7 +2,7 @@
 use crate::*;
 use ocak_engine::{EngineOptions, NativeEngine};
 use ocak_federation::{hip_probe, HipProbe, LlamaBridgeHandle, ManagedLlamaBridge, MergenBridge, StrataBridge};
-use ocak_gguf::catalog::{is_speech_arch, scan, CatalogEntry};
+use ocak_gguf::catalog::{is_encoder_arch, is_speech_arch, is_tts_arch, scan, CatalogEntry};
 use ocak_gguf::preset::Presets;
 use ocak_sysfs::{
     cpu_info, discover_amd_gpu, host_memory, Admission, CpuInfo, GpuDevice, GpuTelemetry, HostMemory, ModelResidencyState,
@@ -36,6 +36,9 @@ pub struct AppState {
     pub(crate) load_lock: Mutex<()>,
     pub(crate) native: Mutex<Option<ActiveNative>>,
     pub(crate) asr: Mutex<Option<(String, ocak_engine::audio::asr::AsrEngine)>>,
+    /// Text to speech. Runs on the CPU, so it takes nothing from the VRAM budget.
+    pub(crate) tts: Mutex<Option<(String, ocak_engine::audio::tts::TtsEngine)>>,
+    pub(crate) encoder: Mutex<Option<(String, ocak_engine::text_encoder::TextEncoder)>>,
     /// Loaded Qwen3-VL vision encoder, keyed by the decoder model it belongs to.
     pub(crate) vision: Mutex<Option<(String, Arc<ocak_engine::vision::VisionEncoder>)>>,
     /// Hugging Face downloads started from the web UI.
@@ -77,6 +80,8 @@ pub struct AppState {
 pub(crate) struct ModelTemplate {
     pub(crate) jinja: Option<std::sync::Arc<ocak_tok::template::JinjaTemplate>>,
     pub(crate) opens_think: bool,
+    /// The template has a switch that closes the block before the reply.
+    pub(crate) can_skip_think: bool,
     pub(crate) tool_dialect: Option<crate::tools::ToolDialect>,
     /// The context length the model was last loaded with (the engine clamps it to the free VRAM).
     pub(crate) max_ctx: usize,
@@ -147,11 +152,75 @@ pub(crate) fn resolve_draft_choice(
 }
 
 pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
-    if ocak_engine::is_native_arch(&e.arch) || is_speech_arch(&e.arch) {
+    if is_tts_arch(&e.arch) || is_encoder_arch(&e.arch) {
+        "native-cpu"
+    } else if ocak_engine::is_native_arch(&e.arch) || is_speech_arch(&e.arch) {
         "native-vulkan"
     } else {
         "bridge-llama"
     }
+}
+
+fn speech_cannot_chat(entry: &CatalogEntry) -> String {
+    format!(
+        "`{}` turns speech into text and cannot chat; send audio to /v1/audio/transcriptions",
+        entry.id
+    )
+}
+
+/// Why a model that is not a chat decoder cannot answer chat requests.
+pub(crate) fn not_a_chat_model(entry: &CatalogEntry) -> Option<String> {
+    if entry.is_speech() {
+        return Some(speech_cannot_chat(entry));
+    }
+    if entry.is_tts() {
+        return Some(format!(
+            "`{}` turns text into speech and cannot chat; send text to /v1/audio/speech",
+            entry.id
+        ));
+    }
+    if entry.is_reranker {
+        return Some(format!("`{}` scores documents and cannot chat; send text to /v1/rerank", entry.id));
+    }
+    if entry.is_encoder() {
+        return Some(format!(
+            "`{}` makes embeddings and cannot chat; send text to /v1/embeddings",
+            entry.id
+        ));
+    }
+    if entry.is_decision {
+        return Some(format!(
+            "`{}` answers typed questions and cannot chat; send requests to /v1/systemone",
+            entry.id
+        ));
+    }
+    None
+}
+
+/// Why a model cannot produce embeddings on `/v1/embeddings`.
+pub(crate) fn not_an_embedding_model(entry: &CatalogEntry) -> Option<String> {
+    if entry.is_reranker {
+        return Some(format!("`{}` scores documents; use /v1/rerank", entry.id));
+    }
+    if entry.is_decision {
+        return Some(format!(
+            "`{}` answers typed questions and makes no embeddings; use /v1/systemone",
+            entry.id
+        ));
+    }
+    if entry.is_speech() {
+        return Some(format!(
+            "`{}` turns speech into text and makes no embeddings; use /v1/audio/transcriptions",
+            entry.id
+        ));
+    }
+    if entry.is_tts() {
+        return Some(format!(
+            "`{}` turns text into speech and makes no embeddings; use /v1/audio/speech",
+            entry.id
+        ));
+    }
+    None
 }
 
 /// `--sleep-idle-seconds` unless set, and what replaces it on an APU running on battery.
@@ -161,12 +230,15 @@ const BATTERY_SLEEP_SECS: u64 = 30;
 impl AppState {
     /// The vision projector of a decoder that the native engine serves with image input (`native_vision` on, a
     /// projector of the model's family, see `probe_vision_mmproj`: `qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` /
-    /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer[-1.5]` for Muse Glimmer; not the ASR model).
+    /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer[-1.5]` for Muse Glimmer, `inkling2v` for
+    /// Inkling-2 / Neutrino-2; not the ASR model).
     pub(crate) fn vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
         if !self.cfg.native_vision
-            || !matches!(e.arch.as_str(), "qwen3vl" | "qwen4exp" | "gemma3" | "gemma4" | "muse-glimmer")
+            || !matches!(e.arch.as_str(), "qwen3vl" | "qwen4exp" | "qwen35" | "qwen35moe" | "gemma3" | "gemma4" | "muse-glimmer" | "inkling2_loop")
             || e.is_mmproj
             || e.id.to_lowercase().contains("asr")
+            // The HIP executors of these have no image path.
+            || (self.cfg.backend == BackendKind::Hip && (e.arch.starts_with("qwen35") || e.arch == "inkling2_loop"))
         {
             return None;
         }
@@ -198,7 +270,11 @@ impl AppState {
                         "gemma4" => matches!(ty, Some("gemma4v" | "gemma4uv")),
                         "gemma3" => ty == Some("gemma3"),
                         "muse-glimmer" => matches!(ty, Some("muse-glimmer" | "muse-glimmer-1.5")),
-                        _ => ty == Some("qwen3vl_merger"),
+                        "inkling2_loop" => ty == Some("inkling2v"),
+                        // The same encoder, but only Qwen3-VL takes DeepStack features from it.
+                        a => {
+                            ty == Some("qwen3vl_merger") && (a == "qwen3vl") == g.tensors.iter().any(|t| t.name.starts_with("v.deepstack"))
+                        }
                     };
                     family && width.is_none_or(|w| g.get_u64("clip.vision.projection_dim").is_none_or(|d| d == w))
                 })
@@ -232,6 +308,18 @@ impl AppState {
         }
         if e.is_speech() {
             return vec!["audio"];
+        }
+        if e.is_tts() {
+            return vec!["speech"];
+        }
+        if e.is_reranker {
+            return vec!["rerank"];
+        }
+        if e.is_decision {
+            return vec!["decisions"];
+        }
+        if e.is_encoder() {
+            return vec!["embedding"];
         }
         let mut out = vec!["text"];
         if let Some(mmproj) = self.vision_mmproj(e) {
@@ -333,6 +421,23 @@ impl AppState {
         let enc = Arc::new(enc);
         *slot = Some((entry.id.clone(), Arc::clone(&enc)));
         Ok(Some(enc))
+    }
+
+    /// Validates that `entry` accepts the media parts in `messages` and that the encoded media payloads are valid,
+    /// before loading (and possibly evicting) a model.
+    pub(crate) fn check_media(&self, entry: &CatalogEntry, messages: &[serde_json::Value]) -> Result<(), (axum::http::StatusCode, String)> {
+        use axum::http::StatusCode;
+        if !crate::routes::has_image_parts(messages) {
+            return Ok(());
+        }
+        if self.vision_mmproj(entry).is_none() {
+            return Err((StatusCode::BAD_REQUEST, crate::routes::IMAGE_UNSUPPORTED.to_string()));
+        }
+        let sources = crate::vision::extract_media(messages, false).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        if sources.iter().any(|m| matches!(m, crate::vision::Media::Audio(_))) && !self.modalities(entry).contains(&"audio") {
+            return Err((StatusCode::BAD_REQUEST, "this model takes no audio input".to_string()));
+        }
+        Ok(())
     }
 
     /// Decodes the images and audio clips of a chat request and runs the vision / audio encoder on each. The error carries the HTTP
@@ -448,22 +553,8 @@ impl AppState {
         let catalog = scan(&cfg.models_dirs);
         let presets = Presets::load(&cfg.presets_path);
         let gpu = discover_amd_gpu();
-        let vram_total = gpu
-            .as_ref()
-            .map(|g| {
-                let t = g.telemetry();
-                if t.is_apu() && ocak_engine::amd_apu_selected() {
-                    let host = ocak_sysfs::amdgpu::host_memory().available_bytes;
-                    if host > 0 {
-                        t.effective_total_bytes().min(host)
-                    } else {
-                        t.effective_total_bytes()
-                    }
-                } else {
-                    t.effective_total_bytes()
-                }
-            })
-            .unwrap_or(12 << 30);
+        let vk_devices = ocak_engine::list_gpu_devices();
+        let vram_total = selected_vram_total(&vk_devices, gpu.as_ref(), ocak_engine::preferred_gpu().as_deref());
         let sleep_secs = if cfg.sleep_idle_seconds > 0 {
             cfg.sleep_idle_seconds
         } else {
@@ -483,7 +574,7 @@ impl AppState {
             catalog: std::sync::RwLock::new(Arc::new(catalog)),
             presets,
             gpu,
-            vk_devices: ocak_engine::list_gpu_devices(),
+            vk_devices,
             hip: hip_probe(),
             strata: StrataBridge::probe(),
             mergen: MergenBridge::default(),
@@ -492,6 +583,8 @@ impl AppState {
             load_lock: Mutex::new(()),
             native: Mutex::new(None),
             asr: Mutex::new(None),
+            tts: Mutex::new(None),
+            encoder: Mutex::new(None),
             vision: Mutex::new(None),
             audio: Mutex::new(None),
             downloads: Default::default(),
@@ -562,27 +655,101 @@ impl AppState {
         *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(fresh);
         self.vision_mmproj_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.audio_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.warn_alias_conflicts();
         n
     }
 
+    /// The preset aliases of a model; a projector has none.
+    fn preset_aliases(&self, e: &CatalogEntry) -> std::collections::BTreeSet<&str> {
+        if e.is_mmproj {
+            Default::default()
+        } else {
+            self.presets.aliases(&e.id)
+        }
+    }
+
+    /// The context window to ask for: `--max-ctx`, then the preset's `ctx-size` (`0`: the training context), then the
+    /// default. For a model that is not in the catalog, `id` is empty and only `[*]` applies.
+    pub(crate) fn requested_ctx(&self, id: &str, n_ctx_train: u64) -> usize {
+        if let Some(n) = self.cfg.max_ctx {
+            return n;
+        }
+        let Some(v) = self.presets.ctx_size(id) else {
+            return crate::DEFAULT_MAX_CTX;
+        };
+        match v.parse::<usize>() {
+            Ok(0) if n_ctx_train > 0 => n_ctx_train as usize,
+            Ok(0) => crate::DEFAULT_MAX_CTX,
+            Ok(n) => n,
+            Err(_) => {
+                tracing::warn!(model = id, value = v, "ignoring an invalid ctx-size in the preset file");
+                crate::DEFAULT_MAX_CTX
+            }
+        }
+    }
+
+    /// One message per alias that is already the id or an alias of another model. That model keeps the name.
+    pub(crate) fn alias_conflicts(&self) -> Vec<String> {
+        let mut ignored = std::collections::BTreeMap::<_, (String, Vec<String>)>::new();
+        for e in self.catalog().iter() {
+            for alias in self.preset_aliases(e) {
+                if let Some(other) = self.find_model(alias).filter(|m| m.id != e.id) {
+                    ignored
+                        .entry(alias.to_string())
+                        .or_insert((other.id, Vec::new()))
+                        .1
+                        .push(e.id.clone());
+                }
+            }
+        }
+        ignored
+            .into_iter()
+            .map(|(alias, (id, models))| format!("alias '{alias}' stands for model '{id}', ignored for '{}'", models.join("', '")))
+            .collect()
+    }
+
+    pub fn warn_alias_conflicts(&self) {
+        for c in self.alias_conflicts() {
+            tracing::warn!("{c}");
+        }
+    }
+
+    /// The aliases that lead to this model, without those another model has.
+    fn aliases_of(&self, e: &CatalogEntry) -> Vec<String> {
+        let leads_here = |a: &&str| self.find_model(a).is_some_and(|m| m.id == e.id);
+        self.preset_aliases(e).into_iter().filter(leads_here).map(String::from).collect()
+    }
+
+    /// Looks a model up by id or path, then by preset alias, then by its id in any case, then by a part of its id.
     pub fn find_model(&self, id: &str) -> Option<CatalogEntry> {
         let clean = id.trim_end_matches(".gguf");
+        // An empty name would match every model in the substring fallback below.
+        if clean.is_empty() {
+            return None;
+        }
         let catalog = self.catalog();
-        catalog
-            .iter()
-            .find(|e| e.id == clean || e.id.eq_ignore_ascii_case(clean) || e.path.as_os_str() == id)
+        let models = || catalog.iter().filter(|e| !e.is_mmproj);
+        models()
+            .find(|e| e.id == clean || e.path.as_os_str() == id)
+            .or_else(|| models().find(|e| self.preset_aliases(e).contains(id)))
+            .or_else(|| models().find(|e| e.id.eq_ignore_ascii_case(clean)))
             .or_else(|| {
                 // Substring fallback: lowercase the query once, not per catalog entry.
                 let q = clean.to_lowercase();
-                let hit = |e: &&CatalogEntry| !e.is_mmproj && e.id.to_lowercase().contains(&q);
+                let hit = |e: &&CatalogEntry| e.id.to_lowercase().contains(&q);
                 // A part of a name means a chat model when there is one.
-                catalog
-                    .iter()
-                    .filter(|e| !is_speech_arch(&e.arch))
+                models()
+                    .filter(|e| !e.is_speech() && !is_tts_arch(&e.arch) && !is_encoder_arch(&e.arch) && !e.is_reranker && !e.is_decision)
                     .find(hit)
-                    .or_else(|| catalog.iter().find(hit))
+                    .or_else(|| models().find(hit))
             })
             .cloned()
+    }
+
+    /// Like `find_model`, but only by the exact id or an alias: a part of a name must not load or unload a model.
+    pub(crate) fn find_model_exact(&self, name: &str) -> Option<CatalogEntry> {
+        self.find_model(name)
+            .filter(|e| !e.is_mmproj && (e.id == name || self.preset_aliases(e).contains(name)))
     }
 
     /// Puts `id` to warm sleep. Serialized with model loads; callers already holding `load_lock`
@@ -621,6 +788,20 @@ impl AppState {
                     let _ = tokio::task::spawn_blocking(move || drop(old)).await;
                     unloaded = true;
                 }
+            }
+        }
+        {
+            let mut tts = self.tts.lock().await;
+            if tts.as_ref().map(|(tid, _)| tid.as_str()) == Some(id) {
+                *tts = None;
+                unloaded = true;
+            }
+        }
+        {
+            let mut enc = self.encoder.lock().await;
+            if enc.as_ref().map(|(eid, _)| eid.as_str()) == Some(id) {
+                *enc = None;
+                unloaded = true;
             }
         }
         {
@@ -745,6 +926,11 @@ impl AppState {
         self.templates.read().unwrap().get(id).is_some_and(|t| t.opens_think)
     }
 
+    /// Whether the chat template of model `id` can close the `<think>` block before the reply (`enable_thinking: false`).
+    pub(crate) fn template_can_skip_think(&self, id: &str) -> bool {
+        self.templates.read().unwrap().get(id).is_some_and(|t| t.can_skip_think)
+    }
+
     /// Whether model `id` reasons when a request does not say.
     pub(crate) fn thinks_by_default(&self, id: &str) -> bool {
         let templates = self.templates.read().unwrap();
@@ -762,22 +948,25 @@ impl AppState {
             .unwrap_or_else(|| crate::tools::ToolDialect::for_model(fam, arch))
     }
 
-    /// The GPU device was lost (driver reset): drop the loaded engine so the next request reloads
-    /// the model on a fresh device instead of failing forever. Called from the batcher thread.
     /// The context length `id` was last loaded with, or 0 when it never was. Per model, unlike `active_max_ctx`, which
     /// a request for another model can change between this model's load and its use.
     pub(crate) fn max_ctx_of(&self, id: &str) -> usize {
         self.templates.read().unwrap().get(id).map_or(0, |t| t.max_ctx)
     }
 
-    pub(crate) fn forget_native_after_device_loss(&self, guard: &mut Option<ActiveNative>, id: &str) {
+    /// The GPU device was lost (driver reset): drop the loaded engine so the next request reloads
+    /// the model on a fresh device instead of failing forever. Called from the batcher thread. True when the GPU had run
+    /// out of host memory: the next load leaves more of it free.
+    pub(crate) fn forget_native_after_device_loss(&self, guard: &mut Option<ActiveNative>, id: &str) -> bool {
         tracing::error!(model = %id, "GPU device lost; unloading the model, it reloads on the next request");
+        let was_short = ocak_engine::gpu_mem::note_device_lost(); // reads the memory use, so before the engine is dropped
         *guard = None;
         *self.active_meta.write().unwrap() = None;
         self.active_max_ctx.store(0, Ordering::Relaxed);
         self.governor
             .blocking_lock()
             .set_state(id, 0, ModelResidencyState::ColdCatalog, Instant::now());
+        was_short
     }
 
     /// Renders `msgs` with the loaded model's chat template.
@@ -804,12 +993,75 @@ impl AppState {
         ocak_tok::template::render_resolved_effort(fam, jinja.as_deref(), msgs, true, enable_thinking, effort)
     }
 
+    /// Runs `f` with the text-to-speech model, loaded if it is not. Blocks: call it off the async workers.
+    pub(crate) fn with_tts<T>(
+        &self,
+        entry: &CatalogEntry,
+        f: impl FnOnce(&mut ocak_engine::audio::tts::TtsEngine) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let load = |e: &CatalogEntry| ocak_engine::audio::tts::TtsEngine::load(&e.path, None);
+        self.with_cpu_model(&self.tts, entry, load, f)
+    }
+
+    /// Runs `f` with the text encoder (embeddings or scores), loaded if it is not. Blocks: call it off the async workers.
+    pub(crate) fn with_encoder<T>(
+        &self,
+        entry: &CatalogEntry,
+        f: impl FnOnce(&mut ocak_engine::text_encoder::TextEncoder) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let load = |e: &CatalogEntry| ocak_engine::text_encoder::TextEncoder::load(&e.path);
+        self.with_cpu_model(&self.encoder, entry, load, f)
+    }
+
+    fn with_cpu_model<M, T>(
+        &self,
+        slot: &Mutex<Option<(String, M)>>,
+        entry: &CatalogEntry,
+        load: impl FnOnce(&CatalogEntry) -> Result<M, ocak_engine::EngineError>,
+        f: impl FnOnce(&mut M) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut slot = slot.blocking_lock();
+        let state = |id: &str, s| self.governor.blocking_lock().set_state(id, 0, s, Instant::now());
+        if slot.as_ref().map(|(id, _)| id.as_str()) != Some(entry.id.as_str()) {
+            if let Some((old, _)) = slot.take() {
+                state(&old, ModelResidencyState::WarmSleep);
+            }
+            let model = load(entry).map_err(|e| e.to_string())?;
+            state(&entry.id, ModelResidencyState::ActiveGpu);
+            *slot = Some((entry.id.clone(), model));
+        }
+        let (_, model) = slot.as_mut().ok_or("the model is not loaded")?;
+        let out = f(model);
+        self.governor.blocking_lock().touch(&entry.id, Instant::now());
+        out
+    }
+
+    /// Runs `f` with the loaded native engine, when that is `id`. Blocks: call it off the async workers.
+    pub(crate) fn with_native_blocking<T>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut NativeEngine) -> Result<T, ocak_engine::EngineError>,
+    ) -> Result<T, String> {
+        let mut guard = self.native.blocking_lock();
+        let Some(active) = guard.as_mut() else {
+            return Err("native engine unloaded before request ran".to_string());
+        };
+        if active.id != id {
+            return Err(format!("model mismatch: requested '{id}' but '{}' is loaded", active.id));
+        }
+        let out = f(&mut active.engine).map_err(|e| {
+            if e.is_device_lost() {
+                self.forget_native_after_device_loss(&mut guard, id);
+            }
+            e.to_string()
+        });
+        self.governor.blocking_lock().touch(id, Instant::now());
+        out
+    }
+
     pub async fn ensure_native(&self, entry: &CatalogEntry) -> Result<(ocak_tok::TemplateFamily, bool), String> {
-        if is_speech_arch(&entry.arch) {
-            return Err(format!(
-                "`{}` turns speech into text and cannot chat; send audio to /v1/audio/transcriptions",
-                entry.id
-            ));
+        if entry.is_speech() {
+            return Err(speech_cannot_chat(entry));
         }
         // Fast lock-free check so concurrent requests can join the continuous batcher immediately!
         let fast = self.active_meta.read().unwrap().clone();
@@ -837,12 +1089,14 @@ impl AppState {
                     let (fam, jinja) = resolve_for(&a.engine.tokenizer);
                     let multi = a.engine.supports_multi_slot();
                     let opens = ocak_tok::template::opens_think_on_request(a.engine.tokenizer.chat_template());
+                    let skips = ocak_tok::template::can_skip_think(a.engine.tokenizer.chat_template());
                     let tool_dialect = crate::tools::ToolDialect::from_template(a.engine.tokenizer.chat_template());
                     self.templates.write().unwrap().insert(
                         entry.id.clone(),
                         ModelTemplate {
                             jinja,
                             opens_think: opens,
+                            can_skip_think: skips,
                             tool_dialect,
                             max_ctx: a.engine.max_ctx(),
                         },
@@ -893,20 +1147,21 @@ impl AppState {
 
         let path = entry.path.clone();
         // Room for two full-length contexts on discrete/large-RAM hosts (prefix cache + concurrent slots).
-        // On <= 16 GiB APUs, default to one full context (+ 16 pages) to avoid reserving ~1.4-2.6 GiB
-        // of unified RAM upfront for a second unused context.
+        // On <= 16 GiB APUs or <= 4 GiB discrete GPUs, default to one full context (+ 16 pages) to avoid reserving
+        // ~1.4-2.6 GiB of unified RAM or ~720 MiB of scarce VRAM upfront for a second unused context.
         let low_ram_uma = self.gpu.as_ref().is_some_and(|g| g.telemetry().is_apu())
             && ocak_engine::amd_apu_selected()
             && ocak_sysfs::amdgpu::host_memory().total_bytes <= (16u64 << 30);
-        let default_kv_pages = if low_ram_uma {
-            (self.cfg.max_ctx.div_ceil(16) + 16).max(256)
-        } else {
-            (self.cfg.max_ctx / 16 * 2).max(1024)
-        };
+        let low_vram_discrete = ocak_engine::resolve_gpu_index(&self.vk_devices, ocak_engine::preferred_gpu().as_deref())
+            .ok()
+            .and_then(|i| self.vk_devices.iter().find(|d| d.index == i))
+            .is_some_and(|d| d.discrete && d.vram_bytes > 0 && d.vram_bytes <= (4u64 << 30));
+        let max_ctx = self.requested_ctx(&entry.id, entry.n_ctx_train);
+        let default_kv_pages = default_kv_pages(max_ctx, low_ram_uma, low_vram_discrete);
         let kv_pages = self.cfg.kv_pages.unwrap_or(default_kv_pages);
         let opts = EngineOptions {
             backend: self.cfg.backend,
-            max_ctx: self.cfg.max_ctx,
+            max_ctx,
             kv_pages,
         };
         let res = tokio::task::spawn_blocking(move || NativeEngine::load_with_draft(&path, opts, draft))
@@ -927,12 +1182,14 @@ impl AppState {
         let vram = eng.estimated_vram_bytes();
         let (fam, jinja) = resolve_for(&eng.tokenizer);
         let opens = ocak_tok::template::opens_think_on_request(eng.tokenizer.chat_template());
+        let skips = ocak_tok::template::can_skip_think(eng.tokenizer.chat_template());
         let tool_dialect = crate::tools::ToolDialect::from_template(eng.tokenizer.chat_template());
         self.templates.write().unwrap().insert(
             entry.id.clone(),
             ModelTemplate {
                 jinja,
                 opens_think: opens,
+                can_skip_think: skips,
                 tool_dialect,
                 max_ctx: eng.max_ctx(),
             },
@@ -958,6 +1215,22 @@ impl AppState {
     }
 
     pub async fn ensure_bridge(&self, entry: &CatalogEntry) -> Result<String, String> {
+        if entry.is_speech() {
+            return Err(speech_cannot_chat(entry));
+        }
+        if entry.is_encoder() {
+            return Err(format!(
+                "`{}` cannot chat; it is for /v1/{}",
+                entry.id,
+                if entry.is_reranker { "rerank" } else { "embeddings" }
+            ));
+        }
+        if is_tts_arch(&entry.arch) {
+            return Err(format!(
+                "`{}` turns text into speech and cannot chat; send text to /v1/audio/speech",
+                entry.id
+            ));
+        }
         {
             let br = self.bridges.lock().await;
             if let Some(h) = br.get(&entry.id) {
@@ -1018,6 +1291,7 @@ impl AppState {
                 .zip(mods)
                 .map(|((e, kind), modalities)| ModelStatus {
                     id: e.id.clone(),
+                    aliases: self.aliases_of(e),
                     arch: e.arch.clone(),
                     quant: e.quant_summary.clone(),
                     size_bytes: e.size_bytes,
@@ -1040,7 +1314,7 @@ impl AppState {
             match cached {
                 Some(hit) => hit,
                 None => {
-                    let g = self.gpu.as_ref().map(|d| d.telemetry());
+                    let g = self.live_gpu_telemetry();
                     let hm = host_memory();
                     let ci = cpu_info();
                     let mut guard = self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1089,6 +1363,8 @@ impl AppState {
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelStatus {
     pub id: String,
+    /// Other names from the preset file (`alias`) that requests can use.
+    pub aliases: Vec<String>,
     pub arch: String,
     pub quant: String,
     pub size_bytes: u64,
@@ -1096,7 +1372,7 @@ pub struct ModelStatus {
     pub engine: String,
     pub residency: ModelResidencyState,
     pub is_mmproj: bool,
-    /// Inputs a chat model accepts (`text`, `image`, `audio`); empty for projector files.
+    /// Inputs a chat model accepts (`text`, `image`, `audio`); `speech` for a text-to-speech model; empty for projector files.
     pub modalities: Vec<&'static str>,
 }
 
@@ -1176,6 +1452,23 @@ impl AppState {
         (mem, busy)
     }
 
+    /// Live GPU telemetry matching the currently selected Vulkan device (AMD sysfs or NVIDIA NVML).
+    fn live_gpu_telemetry(&self) -> Option<GpuTelemetry> {
+        let selected = ocak_engine::resolve_gpu_index(&self.vk_devices, ocak_engine::preferred_gpu().as_deref())
+            .ok()
+            .and_then(|i| self.vk_devices.iter().find(|d| d.index == i));
+        match selected {
+            Some(d) if d.vendor_id == 0x10de => ocak_sysfs::discover_nvidia_gpu(Some(&d.name)).map(|g| g.telemetry()),
+            Some(d) if d.vendor_id == 0x1002 => self.gpu.as_ref().map(|g| g.telemetry()),
+            Some(_) => None,
+            None => self
+                .gpu
+                .as_ref()
+                .map(|g| g.telemetry())
+                .or_else(|| ocak_sysfs::discover_nvidia_gpu(None).map(|g| g.telemetry())),
+        }
+    }
+
     /// Returns `(selected_gpu_override, gpu_devices)` for status/settings responses.
     pub(crate) fn gpu_devices_status(&self) -> (Option<String>, Vec<GpuDeviceStatus>) {
         let sel = ocak_engine::preferred_gpu();
@@ -1215,16 +1508,26 @@ impl AppState {
             self.sleep_model_locked(&id).await;
             unloaded = true;
         }
-        if self.vision.lock().await.take().is_some() {
+        if let Some(old) = self.vision.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
             unloaded = true;
         }
-        if self.audio.lock().await.take().is_some() {
+        if let Some(old) = self.audio.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
             unloaded = true;
         }
-        if self.asr.lock().await.take().is_some() {
+        if let Some((asr_id, old)) = self.asr.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+            self.governor
+                .lock()
+                .await
+                .set_state(&asr_id, 0, ModelResidencyState::WarmSleep, Instant::now());
             unloaded = true;
         }
         ocak_engine::set_preferred_gpu(clean);
+        let vram_total = selected_vram_total(&self.vk_devices, self.gpu.as_ref(), ocak_engine::preferred_gpu().as_deref());
+        self.governor.lock().await.cfg.vram_total_bytes = vram_total;
+        *self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(unloaded)
     }
 }
@@ -1295,4 +1598,145 @@ pub struct StatusSnapshot {
     pub models: Vec<ModelStatus>,
     /// Effective settings of the currently resident native model (after VRAM/RAM clamping).
     pub active: Option<ActiveEngineStatus>,
+}
+
+fn amd_vram_total(g: &GpuDevice) -> u64 {
+    let t = g.telemetry();
+    if t.is_apu() && ocak_engine::amd_apu_selected() {
+        let host = ocak_sysfs::amdgpu::host_memory().available_bytes;
+        if host > 0 {
+            return t.effective_total_bytes().min(host);
+        }
+    }
+    t.effective_total_bytes()
+}
+
+fn vram_total_for_selected(selected: Option<&ocak_engine::GpuDeviceInfo>, amd_bytes: Option<u64>, nv_bytes: Option<u64>) -> u64 {
+    const FALLBACK: u64 = 12 << 30;
+    let positive = |b: Option<u64>| b.filter(|&v| v > 0);
+    match selected {
+        Some(d) if d.vendor_id == 0x10de => positive(nv_bytes).or_else(|| positive(Some(d.vram_bytes))).unwrap_or(FALLBACK),
+        Some(d) if d.vendor_id == 0x1002 => positive(amd_bytes).or_else(|| positive(Some(d.vram_bytes))).unwrap_or(FALLBACK),
+        Some(d) => positive(Some(d.vram_bytes)).unwrap_or(FALLBACK),
+        None => positive(amd_bytes).or_else(|| positive(nv_bytes)).unwrap_or(FALLBACK),
+    }
+}
+
+fn selected_vram_total(vk_devices: &[ocak_engine::GpuDeviceInfo], amd_gpu: Option<&GpuDevice>, selector: Option<&str>) -> u64 {
+    let selected = ocak_engine::resolve_gpu_index(vk_devices, selector)
+        .ok()
+        .and_then(|i| vk_devices.iter().find(|d| d.index == i));
+    let amd_bytes = match selected {
+        Some(d) if d.vendor_id == 0x1002 => amd_gpu.map(amd_vram_total),
+        None => amd_gpu.map(amd_vram_total),
+        Some(_) => None,
+    };
+    let nv_bytes = match selected {
+        Some(d) if d.vendor_id == 0x10de => ocak_sysfs::discover_nvidia_gpu(Some(&d.name)).map(|g| g.telemetry().vram_total_bytes),
+        None => ocak_sysfs::discover_nvidia_gpu(None).map(|g| g.telemetry().vram_total_bytes),
+        Some(_) => None,
+    };
+    vram_total_for_selected(selected, amd_bytes, nv_bytes)
+}
+
+fn default_kv_pages(max_ctx: usize, low_ram_uma: bool, low_vram_discrete: bool) -> usize {
+    if low_ram_uma || low_vram_discrete {
+        (max_ctx.div_ceil(16) + 16).max(256)
+    } else {
+        (max_ctx / 16 * 2).max(1024)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{default_kv_pages, vram_total_for_selected, AppState};
+    use crate::ServerConfig;
+    use ocak_engine::GpuDeviceInfo;
+    use ocak_sysfs::{cpu_info, HostMemory};
+    use std::time::Instant;
+
+    #[test]
+    fn default_kv_pages_scales_for_low_vram_and_uma() {
+        // Standard >4 GiB discrete GPU keeps 2x context (at least 1024 pages).
+        assert_eq!(default_kv_pages(4096, false, false), 1024);
+        assert_eq!(default_kv_pages(16384, false, false), 2048);
+        // <=4 GiB discrete GPU defaults to 1x context + 16 pages (at least 256).
+        assert_eq!(default_kv_pages(4096, false, true), 272);
+        assert_eq!(default_kv_pages(2048, false, true), 256);
+        // <=16 GiB APU keeps the same 1x context + 16 pages default.
+        assert_eq!(default_kv_pages(4096, true, false), 272);
+    }
+
+    #[test]
+    fn vram_total_matches_selected_device_vendor() {
+        const GIB: u64 = 1 << 30;
+        let dev = |vendor_id, vram_bytes| GpuDeviceInfo {
+            index: 0,
+            name: "test".into(),
+            vendor_id,
+            subgroup_size: 32,
+            vram_bytes,
+            discrete: true,
+        };
+        let nv = dev(0x10de, 8 * GIB);
+        let amd = dev(0x1002, 12 * GIB);
+        let intel = dev(0x8086, 16 * GIB);
+        let empty_intel = dev(0x8086, 0);
+        // NVIDIA prefers NVML reading, else Vulkan heap, else 12 GiB fallback.
+        assert_eq!(vram_total_for_selected(Some(&nv), Some(24 * GIB), Some(6 * GIB)), 6 * GIB);
+        assert_eq!(vram_total_for_selected(Some(&nv), Some(24 * GIB), None), 8 * GIB);
+        // AMD prefers sysfs reading, else Vulkan heap.
+        assert_eq!(vram_total_for_selected(Some(&amd), Some(10 * GIB), Some(6 * GIB)), 10 * GIB);
+        assert_eq!(vram_total_for_selected(Some(&amd), None, Some(6 * GIB)), 12 * GIB);
+        // Intel / other vendors use their Vulkan heap, never an unrelated AMD/NVIDIA reading.
+        assert_eq!(vram_total_for_selected(Some(&intel), Some(10 * GIB), Some(6 * GIB)), 16 * GIB);
+        assert_eq!(vram_total_for_selected(Some(&empty_intel), Some(10 * GIB), Some(6 * GIB)), 12 * GIB);
+        // No Vulkan selection falls back AMD -> NVIDIA -> 12 GiB.
+        assert_eq!(vram_total_for_selected(None, Some(10 * GIB), Some(6 * GIB)), 10 * GIB);
+        assert_eq!(vram_total_for_selected(None, None, Some(6 * GIB)), 6 * GIB);
+        assert_eq!(vram_total_for_selected(None, None, None), 12 * GIB);
+    }
+
+    #[tokio::test]
+    async fn set_gpu_refreshes_vram_budget_and_clears_telemetry_cache() {
+        struct Restore(Option<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ocak_engine::set_preferred_gpu(self.0.take());
+            }
+        }
+        let _restore = Restore(ocak_engine::preferred_gpu());
+        const GIB: u64 = 1 << 30;
+        let dir = std::env::temp_dir().join(format!("ocak-set-gpu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState::new(ServerConfig {
+            models_dirs: vec![dir.clone()],
+            ..Default::default()
+        });
+        std::sync::Arc::get_mut(&mut state).unwrap().vk_devices = vec![
+            GpuDeviceInfo {
+                index: 0,
+                name: "Intel Arc A".into(),
+                vendor_id: 0x8086,
+                subgroup_size: 16,
+                vram_bytes: 8 * GIB,
+                discrete: true,
+            },
+            GpuDeviceInfo {
+                index: 1,
+                name: "Intel Arc B".into(),
+                vendor_id: 0x8086,
+                subgroup_size: 16,
+                vram_bytes: 16 * GIB,
+                discrete: true,
+            },
+        ];
+        ocak_engine::set_preferred_gpu(Some("0".into()));
+        *state.telemetry_cache.lock().unwrap() = Some((Instant::now(), None, HostMemory::default(), cpu_info()));
+        state.set_gpu(Some("1".into())).await.unwrap();
+        assert_eq!(state.governor.lock().await.cfg.vram_total_bytes, 16 * GIB);
+        assert!(state.telemetry_cache.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

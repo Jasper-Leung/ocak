@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the licence notices of the crates compiled into ocak / ocakd for the host platform.
+"""Writes the licence notices of the crates compiled into ocak / ocakd for the host platform, and THIRD_PARTY.md.
 
 Usage: ci/third_party_licenses.py OUTPUT (run by the release workflow, from the repository root)
 """
@@ -45,6 +45,7 @@ def main():
         lines += [f"- {m}" for m in missing]
     for text, owners in texts.items():
         lines += ["", "=" * 80, ", ".join(dict.fromkeys(owners)), "=" * 80, "", text]
+    lines += ["", "=" * 80, pathlib.Path("THIRD_PARTY.md").read_text(encoding="utf-8")]
     pathlib.Path(sys.argv[1]).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     print(f"{len(crates)} crates, {len(texts)} licence texts, {len(missing)} without a licence file")
 

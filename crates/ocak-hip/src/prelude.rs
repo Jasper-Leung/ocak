@@ -380,6 +380,11 @@ __device__ __forceinline__ float dequant_elem(
         u8 q = row[b + 8u + (l & 15u)];
         u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
         return (float)(nib | (((qh >> l) & 1u) << 4)) * f16at_u8(row, b) + f16at_u8(row, b + 2u);
+    } else if (wtype == 25u) {
+        // Q2_0: 18 bytes / 64
+        u32 b = (col >> 6) * 18u, l = col & 63u;
+        u32 q = (row[b + 2u + (l >> 2)] >> (2u * (l & 3u))) & 3u;
+        return f16at_u8(row, b) * (float)((i32)q - 1);
     } else {
         // PTQ1_0 (wtype == 23): 28 bytes / 128 (qs[24] + qh[2] + f16 d)
         static const u8 POW3[5] = {1u, 3u, 9u, 27u, 81u};
@@ -458,19 +463,20 @@ pub fn needs_portable_prelude(gfx_arch: &str) -> bool {
     gfx_arch.starts_with("gfx11") || gfx_arch.starts_with("gfx12")
 }
 
-/// Rewrites the RDNA2-only pieces of the prelude for RDNA3 / RDNA4: a byte-wise `sdot4`, the plain-builtin
+/// Rewrites the RDNA2-only pieces of the prelude for RDNA3 / RDNA4: `sdot4` on the iu8 dot, the plain-builtin
 /// `sdot4_zero` branch (via a prepended define) and a `__syncthreads` based `lds_barrier`. It is applied to the
 /// source only for those targets, because even comment-only edits to the shared prelude shift RDNA2 code
-/// generation by ~1.7% on dense decode. Compile-checked for gfx1100 and gfx1201 but not run on that hardware.
+/// generation by ~1.7% on dense decode. Run on gfx1200, only compile-checked for gfx1100 and gfx1201.
 pub fn portable_for_rdna3(src: &str) -> String {
     let dot = "return __builtin_amdgcn_sdot4((i32)a, (i32)b, acc, false);";
     let dot_zero = "return __builtin_amdgcn_sdot4((i32)a, (i32)b, 0, false);";
     let barrier = "asm volatile(\"s_waitcnt lgkmcnt(0)\\n\\ts_barrier\" ::: \"memory\");";
-    let portable_dot = "i32 r = acc;\n    for (u32 k = 0; k < 4; k++) r += (i32)(signed char)((a >> (8 * k)) & 0xFFu) * (i32)(signed char)((b >> (8 * k)) & 0xFFu);\n    return r;";
+    // Both operands signed: the same integer as `sdot4`.
+    let iu8_dot = "return __builtin_amdgcn_sudot4(true, (i32)a, true, (i32)b, acc, false);";
     let mut out = String::with_capacity(src.len() + 256);
     out.push_str("#define OCAK_SDOT4_ZERO_BUILTIN 1\n");
     out.push_str(
-        &src.replace(dot, portable_dot)
+        &src.replace(dot, iu8_dot)
             .replace(dot_zero, "return sdot4(a, b, 0);")
             .replace(barrier, "__syncthreads();"),
     );
@@ -487,6 +493,12 @@ mod tests {
         assert!(
             !out.contains("__builtin_amdgcn_sdot4((i32)a, (i32)b, 0"),
             "sdot4_zero builtin left in"
+        );
+        assert_eq!(
+            out.matches("__builtin_amdgcn_sudot4(true, (i32)a, true, (i32)b, acc, false)")
+                .count(),
+            1,
+            "sdot4 must be one instruction"
         );
         assert!(!out.contains("s_waitcnt lgkmcnt"), "lgkmcnt asm left in");
         assert!(

@@ -20,7 +20,7 @@ pub struct ChatOpts {
     pub system: Option<String>,
     pub api_key: Option<String>,
     pub models_dir: Option<PathBuf>,
-    pub max_ctx: usize,
+    pub max_ctx: Option<usize>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
 }
@@ -110,7 +110,47 @@ fn install_sigint() {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+unsafe extern "system" fn on_ctrl_event(ctrl_type: u32) -> i32 {
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    if ctrl_type != CTRL_C_EVENT && ctrl_type != CTRL_BREAK_EVENT {
+        return 0;
+    }
+    if STREAMING.load(Ordering::SeqCst) {
+        STOP.store(true, Ordering::SeqCst);
+        return 1;
+    }
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
+        fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    let pid = SERVER_PID.load(Ordering::SeqCst);
+    if pid > 0 {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid as u32);
+        if !h.is_null() {
+            TerminateProcess(h, 1);
+            CloseHandle(h);
+        }
+    }
+    eprint!("\x1b[0m\n");
+    std::process::exit(130);
+}
+
+#[cfg(windows)]
+fn install_sigint() {
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+    // SAFETY: `on_ctrl_event` matches `PHANDLER_ROUTINE` and only accesses atomics and Win32 process/exit calls.
+    unsafe {
+        SetConsoleCtrlHandler(Some(on_ctrl_event), 1);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn install_sigint() {}
 
 /// A server we started ourselves; killed when the chat ends.
@@ -145,7 +185,10 @@ fn start_server(opts: &ChatOpts, port: &str) -> Result<Spawned> {
         .map(|p| p.with_file_name(format!("ocakd{}", std::env::consts::EXE_SUFFIX)));
     let program = exe.filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("ocakd"));
     let mut cmd = Command::new(&program);
-    cmd.args(["--host", "127.0.0.1", "--port", port, "--max-ctx", &opts.max_ctx.to_string()]);
+    cmd.args(["--host", "127.0.0.1", "--port", port]);
+    if let Some(n) = opts.max_ctx {
+        cmd.arg("--max-ctx").arg(n.to_string());
+    }
     if let Some(d) = &opts.models_dir {
         cmd.arg("--models-dir").arg(d);
     }
@@ -157,6 +200,11 @@ fn start_server(opts: &ChatOpts, port: &str) -> Result<Spawned> {
     // Its own process group: Ctrl+C in the terminal stops a reply, not the server.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NEW_PROCESS_GROUP);
+    }
     let child = cmd
         .spawn()
         .with_context(|| format!("starting {} (is ocakd installed next to ocak?)", program.display()))?;

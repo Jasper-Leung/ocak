@@ -1,0 +1,73 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+// Product of a matrix of BITS-wide codes (Neutrino-2's attention; layout: ocak-cpu/src/packed.rs) with vectors from
+// packed_rot.comp. The codes index a table of int8 values, a group of GROUP columns has a scale per row. An invocation
+// takes a row and multiplies it with up to NV vectors.
+// After inkling2_nf.comp of https://github.com/danslo/neutrino2-vulkan (MIT licence, Copyright (c) 2026 Daniel Oliveira,
+// Copyright (c) 2023-2026 The ggml authors; see THIRD_PARTY.md).
+#define ROWS 64u
+#define HEAD 32u // words with the scales of a vector, one per 128 values
+#define STEP 64u // codes at a time
+#define BLOCK 4u // vectors that are in scalar registers at a time
+#define WORDS (STEP / 32u * BITS)
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer T { uint table[]; };
+layout(set = 0, binding = 2) readonly buffer Y { uint y[]; };
+layout(set = 0, binding = 3) writeonly buffer D { float d[]; };
+layout(push_constant) uniform PC { uint m; uint groups; uint n; uint y_off; uint d_off; } pc;
+const uint FIRST = BITS == 3u ? 0u : BITS == 4u ? 64u : 320u; // the values of all pairs of codes
+const uint SIZE = 1u << (2u * BITS);
+const uint GROUP_WORDS = 16u + GROUP * BITS; // of 32 rows
+shared uint tab[SIZE]; // a copy, shared memory is faster
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    uint v0 = gl_WorkGroupID.y * NV;
+    for (uint i = gl_LocalInvocationIndex; i < SIZE; i += ROWS) tab[i] = table[FIRST + i];
+    barrier();
+    if (row >= pc.m) return;
+    uint lane = row % 32u;
+    uint base = (row / 32u) * pc.groups * GROUP_WORDS;
+    uint yo[NV];
+    float sum[NV];
+    [[unroll]] for (uint v = 0u; v < NV; v++) {
+        yo[v] = pc.y_off + min(v0 + v, pc.n - 1u) * (HEAD + pc.groups * GROUP / 4u);
+        sum[v] = 0.0;
+    }
+    for (uint g = 0u; g < pc.groups; g++) {
+        uint off = base + g * GROUP_WORDS;
+        float scale = unpackHalf2x16(w[off + lane / 2u])[lane & 1u];
+        int isum[NV];
+        [[unroll]] for (uint v = 0u; v < NV; v++) isum[v] = 0;
+        for (uint u = 0u; u < GROUP / STEP; u++) {
+            uint c[WORDS + 1u];
+            [[unroll]] for (uint j = 0u; j < WORDS; j++) c[j] = w[off + 16u + (u * WORDS + j) * 32u + lane];
+            c[WORDS] = 0u;
+            int wv[STEP / 4u];
+            [[unroll]] for (uint i = 0u; i < STEP / 4u; i++) {
+                uint pair[2];
+                [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                    uint pos = (2u * i + j) * 2u * BITS;
+                    uint s = pos % 32u;
+                    uint code = s + 2u * BITS > 32u ? (c[pos / 32u] >> s) | (c[pos / 32u + 1u] << (32u - s)) : c[pos / 32u] >> s;
+                    pair[j] = tab[code & (SIZE - 1u)];
+                }
+                wv[i] = int(pair[0] | (pair[1] << 16));
+            }
+            [[unroll]] for (uint b = 0u; b < NV; b += BLOCK) {
+                if (NV == 1 || v0 + b < pc.n) {
+                    [[unroll]] for (uint v = b; v < min(b + BLOCK, uint(NV)); v++)
+                        [[unroll]] for (uint i = 0u; i < STEP / 4u; i++)
+                            isum[v] += dotPacked4x8EXT(wv[i], int(y[yo[v] + HEAD + (g * GROUP + u * STEP) / 4u + i]));
+                }
+            }
+        }
+        [[unroll]] for (uint v = 0u; v < NV; v++)
+            sum[v] += float(isum[v]) * scale * uintBitsToFloat(y[yo[v] + g * GROUP / 128u]);
+    }
+    float norm = uintBitsToFloat(table[1344u + BITS - 3u]);
+    [[unroll]] for (uint v = 0u; v < NV; v++)
+        if (v0 + v < pc.n) d[pc.d_off + (v0 + v) * pc.m + row] = sum[v] * norm;
+}

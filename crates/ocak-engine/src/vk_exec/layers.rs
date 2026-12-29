@@ -509,10 +509,15 @@ impl VkExec {
         if let Some(io) = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             io.due = None;
         }
+        let mut last_split = None;
         let taps = self.tap_buf.as_ref().filter(|_| self.tap_steps && !self.tap_layers.is_empty());
         for (li, l) in self.layers.iter().enumerate() {
-            if split_at == Some(li) && li > 0 {
+            // Later on, submit again whenever the GPU has run out of work before the recording is done: many small layers
+            // (Bienenelfe's 50: 200 -> 230 tok/s). Where the GPU is still busy, another submit only costs time (about 1%).
+            let dry = |rec: &Recorder<'_>, at: usize| li >= at + 4 && rec.can_split() && !rec.split_running().unwrap_or(true);
+            if li > 0 && (split_at == Some(li) || last_split.is_some_and(|at| dry(&rec, at))) {
                 rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
+                last_split = Some(li);
             }
             if let (Some(tbuf), Some(ti)) = (taps, self.tap_layers.iter().position(|&x| x == li)) {
                 rec.copy(&self.x, 0, tbuf, (ti * self.prefill_max * c.n_embd) as u64, ne);
@@ -1068,6 +1073,10 @@ impl VkExec {
                             );
                             rec.barrier();
                         }
+                        let causal_layer = self.cfg.both_ways == BothWays::FullLayers && *sliding_window > 0;
+                        if causal_layer {
+                            rec.set_attn_vis_end(0);
+                        }
                         if self.denoising && *sliding_window > 0 {
                             // Every row of a canvas has the window of the first (rounded to whole pages), so the keys
                             // before it are cut off by starting there.
@@ -1149,7 +1158,34 @@ impl VkExec {
                             // split-K parallelism over long contexts.
                             rec.set_attn_sinks(attn_sinks.as_ref());
                             rec.hold_attn_merges();
+                            // Long contexts: two tokens per pass, so the KV cache is read half as often.
+                            let pairs = *sliding_window == 0
+                                && self.image_vis_end == 0
+                                && self.ctx.attn_pairs_pay(nh, *n_head_kv, hd, chunk.len(), pos0);
+                            let mut paired = false;
                             for b in 0..chunk.len() {
+                                if std::mem::take(&mut paired) {
+                                    continue;
+                                }
+                                if pairs && b + 1 < chunk.len() {
+                                    paired = rec.attention_pair(
+                                        &self.q,
+                                        (b * qd as usize) as u64,
+                                        kv_buf,
+                                        0,
+                                        self.pt_for(*sliding_window),
+                                        0,
+                                        &self.attn,
+                                        (b * qd as usize) as u64,
+                                        nh,
+                                        *n_head_kv,
+                                        hd,
+                                        (pos0 + b) as u32,
+                                    );
+                                    if paired {
+                                        continue;
+                                    }
+                                }
                                 // Each token of a drafting block sees the whole block.
                                 let last = self.image_vis_end.checked_sub(1).unwrap_or((pos0 + b) as u32);
                                 rec.attention_swa(
@@ -1171,6 +1207,7 @@ impl VkExec {
                             rec.finish_attn_merges();
                         }
                     }
+                    rec.set_attn_vis_end(self.image_vis_end);
                     rec.set_attn_sinks(None);
                     rec.barrier();
                     if *gated_q || attn_gate_w.is_some() {

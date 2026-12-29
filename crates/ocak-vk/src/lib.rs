@@ -2,6 +2,8 @@
 
 mod buffer;
 mod context;
+mod coopmat;
+mod coopmat_attn;
 mod copyq;
 mod pipelines;
 mod profile;

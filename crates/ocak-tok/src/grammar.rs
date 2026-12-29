@@ -1,25 +1,43 @@
 use crate::tokenizer::Tokenizer;
 
-/// Enforces a token budget inside `<think>...</think>` blocks.
+/// Enforces a token budget inside `<think>...</think>` blocks. The opening tag may take several tokens; the first
+/// closing token ends the block, and a forced close writes `ending`, which holds them all.
 pub struct ThinkingGovernor {
-    think_open: u32,
+    think_open: Vec<u32>,
     think_close: u32,
+    /// What a forced close writes.
+    ending: Vec<u32>,
     max_tokens: usize,
     in_thinking: bool,
+    /// Tokens of `think_open` seen so far.
+    opened: usize,
     used: usize,
-    forced_done: bool,
+    /// Tokens of `ending` already written; 0 when no forced close is under way.
+    forced: usize,
 }
 
 impl ThinkingGovernor {
-    pub fn new(think_open: u32, think_close: u32, max_reasoning_tokens: usize) -> Self {
+    pub fn new(think_open: Vec<u32>, think_close: Vec<u32>, max_reasoning_tokens: usize) -> Self {
         Self {
             think_open,
-            think_close,
+            think_close: think_close[0],
+            ending: think_close,
             max_tokens: max_reasoning_tokens,
             in_thinking: false,
+            opened: 0,
             used: 0,
-            forced_done: false,
+            forced: 0,
         }
+    }
+
+    /// Writes `before` and `after` around the closing tokens of a forced close. `before` counts as reasoning.
+    pub fn with_ending(mut self, before: &[u32], after: &[u32]) -> Self {
+        if before.len() < self.max_tokens {
+            self.max_tokens -= before.len();
+            self.ending.splice(0..0, before.iter().copied());
+        }
+        self.ending.extend_from_slice(after);
+        self
     }
 
     /// For prompts that already end inside an open `<think>` block (templates that open it for
@@ -30,10 +48,22 @@ impl ThinkingGovernor {
     }
 
     pub fn observe(&mut self, tok: u32) {
-        if tok == self.think_open {
+        if self.forced_next() == Some(tok) {
+            self.in_thinking = false;
+            self.opened = 0;
+            self.forced = (self.forced + 1) % self.ending.len();
+            return;
+        }
+        if tok != self.think_open[self.opened] {
+            self.opened = 0;
+        }
+        if tok == self.think_open[self.opened] {
+            self.opened += 1;
+        }
+        if self.opened == self.think_open.len() {
             self.in_thinking = true;
+            self.opened = 0;
             self.used = 0;
-            self.forced_done = false;
         } else if tok == self.think_close {
             self.in_thinking = false;
         } else if self.in_thinking {
@@ -41,13 +71,10 @@ impl ThinkingGovernor {
         }
     }
 
-    pub fn forced_next(&mut self) -> Option<u32> {
-        if self.in_thinking && self.max_tokens > 0 && self.used >= self.max_tokens && !self.forced_done {
-            self.forced_done = true;
-            self.in_thinking = false;
-            return Some(self.think_close);
-        }
-        None
+    /// The token that must come next. Only `observe` moves on: with drafts the same position is asked for twice.
+    pub fn forced_next(&self) -> Option<u32> {
+        let limit = self.in_thinking && self.max_tokens > 0 && self.used >= self.max_tokens;
+        (limit || self.forced > 0).then(|| self.ending[self.forced])
     }
 
     pub fn in_thinking(&self) -> bool {
@@ -60,6 +87,8 @@ impl ThinkingGovernor {
 pub struct JsonGrammar {
     stack: Vec<Frame>,
     state: State,
+    /// Whitespace bytes since the last JSON token, see `max_ws`.
+    ws: usize,
     /// Last vocabulary mask (bit set = token allowed) and the exact grammar state it was built
     /// for: inside strings / numbers consecutive tokens usually see the same state, so masking is
     /// a bitset apply instead of stepping every token's bytes.
@@ -75,6 +104,7 @@ impl Clone for JsonGrammar {
         Self {
             stack: self.stack.clone(),
             state: self.state,
+            ws: self.ws,
             mask_cache: std::cell::RefCell::new(Vec::new()),
             top_object: self.top_object,
         }
@@ -91,10 +121,18 @@ struct MaskCache {
     stack: Vec<Frame>,
     state: State,
     bits: Vec<u64>,
+    /// Allowed tokens that start with whitespace, and how many bytes of it: whether they fit depends on `ws`, which
+    /// is not part of the key (every indentation would need a mask of its own).
+    ws_led: Vec<(u32, usize)>,
 }
 
 /// Deepest bracket nesting `json_object` mode accepts (stack frames; an object level briefly holds two).
 const MAX_STACK: usize = 128;
+
+/// Whitespace allowed between two JSON tokens: without a limit a model can write nothing else until `max_tokens`.
+/// The base is llama.cpp's limit, the rest leaves room for an indentation of 4 at any depth.
+const MAX_WS_BASE: usize = 20;
+const MAX_WS_PER_LEVEL: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Frame {
@@ -142,6 +180,7 @@ impl JsonGrammar {
         Self {
             stack: Vec::new(),
             state: State::ExpectValue,
+            ws: 0,
             mask_cache: Default::default(),
             top_object: false,
         }
@@ -164,16 +203,28 @@ impl JsonGrammar {
         matches!(self.state, State::AfterValue | State::InNumber { need_digit: false, .. })
     }
 
+    /// Longest whitespace run here, also after the document: only the end of the reply is left then.
+    fn max_ws(&self) -> usize {
+        MAX_WS_BASE + MAX_WS_PER_LEVEL * self.stack.len()
+    }
+
+    fn step_ws(&mut self) -> bool {
+        self.ws += 1;
+        self.ws <= self.max_ws()
+    }
+
     pub fn feed_byte(&mut self, b: u8) -> bool {
         // Roll back on rejection in O(1) without cloning `self.stack` (`step` performs at most
         // one push, pop, or top-element overwrite).
         let saved_len = self.stack.len();
         let saved_top = self.stack.last().copied();
         let saved_state = self.state;
+        let saved_ws = self.ws;
         if self.step(b) {
             true
         } else {
             self.state = saved_state;
+            self.ws = saved_ws;
             self.stack.truncate(saved_len);
             if self.stack.len() < saved_len {
                 if let Some(top) = saved_top {
@@ -365,8 +416,9 @@ impl JsonGrammar {
             }
             State::ExpectValue => {
                 if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-                    return true;
+                    return self.step_ws();
                 }
+                self.ws = 0;
                 if self.top_object && self.stack.is_empty() && b != b'{' {
                     return false;
                 }
@@ -440,8 +492,9 @@ impl JsonGrammar {
             }
             State::AfterValue => {
                 if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-                    return true;
+                    return self.step_ws();
                 }
+                self.ws = 0;
                 match self.stack.last().copied() {
                     None => false, // trailing non-whitespace garbage
                     Some(Frame::ObjectKeyOrEnd) => {
@@ -534,10 +587,12 @@ impl JsonGrammar {
                 cache.insert(0, e);
             }
             None => {
+                let (bits, ws_led) = self.build_mask(tok, n);
                 let e = MaskCache {
                     stack: self.stack.clone(),
                     state: self.state,
-                    bits: self.build_mask(tok, n),
+                    bits,
+                    ws_led,
                 };
                 cache.insert(0, e);
                 cache.truncate(MASK_CACHE_ENTRIES);
@@ -565,15 +620,24 @@ impl JsonGrammar {
                 inv &= inv - 1;
             }
         }
+        let ws_left = self.max_ws().saturating_sub(self.ws);
+        for &(id, lead) in &cache[0].ws_led {
+            if lead > ws_left {
+                logits[id as usize] = f32::NEG_INFINITY;
+            }
+        }
     }
 
-    /// Allowed-token bitset for the current state over a vocabulary of `n` ids.
-    pub(crate) fn build_mask(&self, tok: &Tokenizer, n: usize) -> Vec<u64> {
+    /// Allowed-token bitset for the current state over a vocabulary of `n` ids, before the whitespace limit, and the
+    /// tokens which that limit concerns.
+    pub(crate) fn build_mask(&self, tok: &Tokenizer, n: usize) -> (Vec<u64>, Vec<(u32, usize)>) {
         let mut bits = vec![0u64; n.div_ceil(64)];
+        let mut ws_led = Vec::new();
         let complete = self.is_complete();
         let mut g = JsonGrammar {
             stack: Vec::with_capacity(self.stack.len() + 8),
             state: self.state,
+            ws: 0,
             mask_cache: Default::default(),
             top_object: self.top_object,
         };
@@ -581,6 +645,7 @@ impl JsonGrammar {
             g.stack.clear();
             g.stack.extend_from_slice(&self.stack);
             g.state = self.state;
+            g.ws = 0;
         };
         // First bytes the current state accepts: most tokens fail on their first byte outside
         // strings, which is then one table lookup instead of a state reset + step.
@@ -716,6 +781,10 @@ impl JsonGrammar {
                     };
                     if ok {
                         w |= 1u64 << (i & 63);
+                        let lead = full.iter().take_while(|b| b" \t\n\r".contains(b)).count();
+                        if lead > 0 {
+                            ws_led.push((i as u32, lead));
+                        }
                     }
                 }
                 bits[wi] = w;
@@ -733,7 +802,7 @@ impl JsonGrammar {
                 }
             }
         }
-        bits
+        (bits, ws_led)
     }
 }
 
@@ -794,6 +863,94 @@ mod tests {
             b"\"\x80\"",         // stray continuation byte
         ] {
             assert!(!accepts(d), "accepted {:?}", d);
+        }
+    }
+
+    /// `[[..0..]]` with `depth` levels, one bracket per line and `indent` spaces per level.
+    fn pretty(depth: usize, indent: usize) -> String {
+        let line = |level: usize, s: &str| format!("\r\n{}{s}", " ".repeat(level * indent));
+        let open: String = (0..depth).map(|l| line(l, "[")).collect();
+        let close: String = (0..depth).rev().map(|l| line(l, "]")).collect();
+        format!("{open}{}{close}", line(depth, "0"))
+    }
+
+    #[test]
+    fn whitespace_between_tokens_is_limited() {
+        let mut g = JsonGrammar::new_object();
+        assert_eq!((0..1000).take_while(|_| g.feed_byte(b'\n')).count(), super::MAX_WS_BASE);
+        assert!(!g.clone().feed_byte(b' '), "a clone keeps the count");
+        assert!(g.feed_byte(b'{'), "the document can still start");
+        assert!(
+            g.feed_byte(b' '),
+            "a rejected byte leaves the grammar usable, a token starts a new run"
+        );
+
+        for indent in [2, 4] {
+            assert!(accepts(pretty(16, indent).as_bytes()));
+            assert!(accepts(pretty(100, indent).as_bytes()));
+        }
+        let long = " ".repeat(1000);
+        assert!(accepts(format!("{{\"a{long}\": \"{long}\"}}").as_bytes()));
+        assert!(!accepts(format!("{{}}{long}").as_bytes()), "also after the document");
+        assert!(!accepts(format!("[1{long}]").as_bytes()));
+    }
+
+    /// Tokenizer with these tokens (U+2581 stands for a space); token 0 ends the generation.
+    fn tokenizer(tokens: &[&str]) -> super::Tokenizer {
+        fn s(out: &mut Vec<u8>, t: &str) {
+            out.extend((t.len() as u64).to_le_bytes());
+            out.extend(t.as_bytes());
+        }
+        let (u32_type, string, array) = (4u32, 8u32, 9u32);
+        let mut f = b"GGUF".to_vec();
+        f.extend(3u32.to_le_bytes());
+        f.extend(0u64.to_le_bytes());
+        f.extend(2u64.to_le_bytes());
+        s(&mut f, "tokenizer.ggml.tokens");
+        f.extend(array.to_le_bytes());
+        f.extend(string.to_le_bytes());
+        f.extend((tokens.len() as u64).to_le_bytes());
+        tokens.iter().for_each(|t| s(&mut f, t));
+        s(&mut f, "tokenizer.ggml.eos_token_id");
+        f.extend(u32_type.to_le_bytes());
+        f.extend(0u32.to_le_bytes());
+        let p = std::env::temp_dir().join(format!("ocak-grammar-{}.gguf", std::process::id()));
+        std::fs::write(&p, f).unwrap();
+        let tok = super::Tokenizer::from_gguf(&ocak_gguf::GgufFile::open(&p).unwrap()).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        tok
+    }
+
+    /// The token mask agrees with feeding the bytes, at every whitespace count and with a warm cache.
+    #[test]
+    fn mask_applies_the_whitespace_limit() {
+        let run = |n: usize| "\u{2581}".repeat(n);
+        let toks: Vec<String> = [1, 2, 7, 20, 21, 24, 25, 40]
+            .iter()
+            .flat_map(|&n| ["", "{", "}", "\"", "1", ",", "]"].map(|end| run(n) + end))
+            .chain(["</s>", "{", "}", "[", "]", "\"", ":", ",", "1", "\n", "a"].map(String::from))
+            .chain([format!("{{{}\"", run(24)), format!("{{{}\"", run(25))])
+            .collect();
+        let mut toks: Vec<&str> = toks.iter().map(String::as_str).collect();
+        toks.sort_by_key(|t| *t != "</s>");
+        let tok = tokenizer(&toks);
+        for prefix in ["", "{", "{\"a\"", "{\"a\":", "{\"a\": [", "{\"a\": [1", "{\"a\": [1,", "{\"a", "{}"] {
+            let mut g = JsonGrammar::new_object();
+            assert!(prefix.bytes().all(|b| g.feed_byte(b)));
+            loop {
+                let mut logits = vec![0.0; toks.len()];
+                g.mask_logits(&tok, &mut logits);
+                assert!(logits.contains(&0.0), "nothing allowed after {prefix:?} + {} spaces", g.ws);
+                for (i, &l) in logits.iter().enumerate().skip(1) {
+                    let mut fed = g.clone();
+                    let ok = tok.token_bytes_ref(i as u32).iter().all(|&b| fed.feed_byte(b));
+                    assert_eq!(l == 0.0, ok, "{:?} after {prefix:?} + {} spaces", toks[i], g.ws);
+                }
+                assert_eq!(logits[0] == 0.0, g.is_complete());
+                if prefix == "{\"a" || !g.feed_byte(b' ') {
+                    break;
+                }
+            }
         }
     }
 }

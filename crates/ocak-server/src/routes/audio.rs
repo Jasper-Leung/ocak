@@ -20,20 +20,6 @@ fn multipart_delimiter(body: &[u8]) -> Option<&[u8]> {
     (end > 2 && end < 200).then(|| &body[..end])
 }
 
-/// Byte offset where the multipart part containing `pos` ends (just before the next delimiter),
-/// or the end of the body when it is not multipart.
-fn multipart_part_end(body: &[u8], pos: usize) -> usize {
-    let Some(delim) = multipart_delimiter(body) else {
-        return body.len();
-    };
-    let mut needle = b"\r\n".to_vec();
-    needle.extend_from_slice(delim);
-    body[pos..]
-        .windows(needle.len())
-        .position(|w| w == needle.as_slice())
-        .map_or(body.len(), |p| pos + p)
-}
-
 /// Value of a simple text field `name` in a multipart/form-data body. Only part headers are
 /// matched, so a file's bytes can never be mistaken for a field.
 pub(crate) fn multipart_field(body: &[u8], name: &str) -> Option<String> {
@@ -67,7 +53,7 @@ pub(crate) fn multipart_field(body: &[u8], name: &str) -> Option<String> {
 }
 
 /// The uploaded file of a multipart body: its byte range and the extension of its `filename`. The part named `file` is
-/// preferred; otherwise the first part that has a `filename`.
+/// preferred, also without a `filename`; otherwise the first part that has one.
 fn multipart_file(body: &[u8]) -> Option<(std::ops::Range<usize>, Option<String>)> {
     let delim = multipart_delimiter(body)?;
     let mut sep = b"\r\n".to_vec();
@@ -89,8 +75,9 @@ fn multipart_file(body: &[u8]) -> Option<(std::ops::Range<usize>, Option<String>
             break;
         };
         let disp = headers.lines().find(|l| l.to_ascii_lowercase().starts_with("content-disposition:"));
-        if let Some(d) = disp.filter(|d| d.to_ascii_lowercase().contains("filename=")) {
-            let low = d.to_ascii_lowercase();
+        let low = disp.unwrap_or_default().to_ascii_lowercase();
+        let is_file = low.split(';').any(|p| p.trim() == "name=\"file\"");
+        if is_file || low.contains("filename=") {
             let ext = low
                 .split("filename=")
                 .nth(1)
@@ -98,7 +85,7 @@ fn multipart_file(body: &[u8]) -> Option<(std::ops::Range<usize>, Option<String>
                 .and_then(|f| f.rsplit_once('.').map(|(_, e)| e.trim().to_string()))
                 .filter(|e| !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
             let found = (data_start..data_start + len, ext);
-            if low.split(';').any(|p| p.trim() == "name=\"file\"") {
+            if is_file {
                 return Some(found);
             }
             first_file.get_or_insert(found);
@@ -106,6 +93,14 @@ fn multipart_file(body: &[u8]) -> Option<(std::ops::Range<usize>, Option<String>
         pos = data_start + len + sep.len();
     }
     first_file
+}
+
+/// The audio of a transcription request: the uploaded file of a multipart body, otherwise the whole body.
+fn uploaded_audio(body: &[u8]) -> Option<(std::ops::Range<usize>, Option<String>)> {
+    if multipart_delimiter(body).is_some() {
+        return multipart_file(body);
+    }
+    (!body.is_empty()).then_some((0..body.len(), None))
 }
 
 /// `HH:MM:SS,mmm` (SRT) or `HH:MM:SS.mmm` (WebVTT).
@@ -179,80 +174,78 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
         );
     }
     let standalone = ocak_gguf::catalog::is_speech_arch(&entry.arch);
-    // Native path: the audio file, then the projector alongside the model. A WAV is found by its RIFF header (also
-    // streamed ones whose size field is 0); anything else (MP3, FLAC, Ogg Vorbis / Opus, M4A / AAC, ALAC, WebM) is the
-    // multipart `file` part, or the whole body when the request is not multipart.
-    let riff_pos = body.windows(12).position(|w| &w[0..4] == b"RIFF" && &w[8..12] == b"WAVE");
-    let audio: Option<(Vec<u8>, Option<String>)> = if let Some(riff_pos) = riff_pos {
-        // The RIFF size field bounds the file: inside multipart, the closing boundary follows it.
-        let riff_size = body
-            .get(riff_pos + 4..riff_pos + 8)
-            .and_then(|s| s.try_into().ok())
-            .map(u32::from_le_bytes)
-            .unwrap_or(0) as usize;
-        // Streamed WAVs write 0 or 0xFFFFFFFF as the size: use everything up to the end of the part.
-        let wav_end = if riff_size < 4 || riff_size == u32::MAX as usize {
-            multipart_part_end(&body, riff_pos)
+    let mmproj_path = ocak_engine::audio::asr::find_mmproj(&entry.path).filter(|_| !standalone);
+    // Decode the audio before loading an ASR model: a damaged upload must be a 400 without
+    // loading (and evicting) a model. A bridge still gets the original bytes.
+    let mut native_audio = None;
+    if standalone || mmproj_path.is_some() {
+        if let Some((range, ext_hint)) = uploaded_audio(&body) {
+            let audio_bytes = body[range].to_vec();
+            let decoded = tokio::task::spawn_blocking(move || {
+                ocak_engine::audio::decode::decode_audio_mono_16k_hinted(&audio_bytes, ext_hint.as_deref())
+            })
+            .await;
+            match decoded {
+                Ok(Ok(samples)) => native_audio = Some(samples),
+                Ok(Err(e)) if standalone => return oai_error(StatusCode::BAD_REQUEST, e.to_string()),
+                Ok(Err(e)) => tracing::warn!(error = %e, "native ASR decode failed, falling back to bridge"),
+                Err(e) => {
+                    if standalone {
+                        return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+                    }
+                    tracing::warn!(error = %e, "native ASR decode failed, falling back to bridge");
+                }
+            }
+        }
+    }
+    // Native path: the decoded audio, then the projector alongside the model.
+    if let Some(samples) = native_audio {
+        if let Err(e) = st.ensure_asr(&entry, mmproj_path.as_deref()).await {
+            if standalone {
+                return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+            tracing::warn!(error = %e, "native ASR load failed, falling back to bridge");
         } else {
-            riff_pos.saturating_add(riff_size).saturating_add(8).min(body.len())
-        };
-        Some((body[riff_pos..wav_end].to_vec(), Some("wav".into())))
-    } else if multipart_delimiter(&body).is_some() {
-        multipart_file(&body).map(|(r, ext)| (body[r].to_vec(), ext))
-    } else {
-        (!body.is_empty()).then(|| (body.to_vec(), None))
-    };
-    if let Some((audio_bytes, ext_hint)) = audio {
-        let mmproj_path = ocak_engine::audio::asr::find_mmproj(&entry.path).filter(|_| !standalone);
-        if standalone || mmproj_path.is_some() {
-            if let Err(e) = st.ensure_asr(&entry, mmproj_path.as_deref()).await {
-                if standalone {
-                    return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+            let st_c = Arc::clone(&st);
+            let model_id = entry.id.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let mut guard = st_c.asr.blocking_lock();
+                let Some((aid, eng)) = guard.as_mut() else {
+                    return Err("ASR engine unloaded".to_string());
+                };
+                if aid != &model_id {
+                    return Err("ASR model swapped".to_string());
                 }
-                tracing::warn!(error = %e, "native ASR load failed, falling back to bridge");
-            } else {
-                let st_c = Arc::clone(&st);
-                let model_id = entry.id.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    let mut guard = st_c.asr.blocking_lock();
-                    let Some((aid, eng)) = guard.as_mut() else {
-                        return Err("ASR engine unloaded".to_string());
-                    };
-                    if aid != &model_id {
-                        return Err("ASR model swapped".to_string());
+                let out = eng.transcribe(&samples, language.as_deref());
+                match out {
+                    Ok(text) => {
+                        st_c.governor.blocking_lock().touch(&model_id, Instant::now());
+                        Ok(text)
                     }
-                    let out = ocak_engine::audio::decode::decode_audio_mono_16k_hinted(&audio_bytes, ext_hint.as_deref())
-                        .and_then(|samples| eng.transcribe(&samples, language.as_deref()));
-                    match out {
-                        Ok(text) => {
-                            st_c.governor.blocking_lock().touch(&model_id, Instant::now());
-                            Ok(text)
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if e.is_device_lost() {
+                            // Dead device: drop the ASR engine so the next request reloads it.
+                            tracing::error!(model = %model_id, "GPU device lost in ASR; it reloads on the next request");
+                            *guard = None;
+                            st_c.governor.blocking_lock().set_state(
+                                &model_id,
+                                0,
+                                ocak_sysfs::ModelResidencyState::ColdCatalog,
+                                Instant::now(),
+                            );
                         }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            if e.is_device_lost() {
-                                // Dead device: drop the ASR engine so the next request reloads it.
-                                tracing::error!(model = %model_id, "GPU device lost in ASR; it reloads on the next request");
-                                *guard = None;
-                                st_c.governor.blocking_lock().set_state(
-                                    &model_id,
-                                    0,
-                                    ocak_sysfs::ModelResidencyState::ColdCatalog,
-                                    Instant::now(),
-                                );
-                            }
-                            Err(msg)
-                        }
+                        Err(msg)
                     }
-                })
-                .await;
-                match res {
-                    Ok(Ok(t)) => return transcript_response(&t, &format),
-                    // Nothing else can run these models.
-                    Ok(Err(e)) if standalone => return oai_error(StatusCode::BAD_REQUEST, e),
-                    Err(e) if standalone => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-                    _ => {}
                 }
+            })
+            .await;
+            match res {
+                Ok(Ok(t)) => return transcript_response(&t, &format),
+                // Nothing else can run these models.
+                Ok(Err(e)) if standalone => return oai_error(StatusCode::BAD_REQUEST, e),
+                Err(e) if standalone => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                _ => {}
             }
         }
     }
@@ -367,11 +360,52 @@ mod tests {
         assert!(multipart_file(b"--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nx\r\n--B--\r\n").is_none());
     }
 
+    /// `(Content-Disposition parameters, data)` of each part -> the audio found and its extension.
+    fn audio_of(parts: &[(&str, &[u8])]) -> Option<(Vec<u8>, Option<String>)> {
+        let mut b = Vec::new();
+        for (disposition, data) in parts {
+            b.extend_from_slice(format!("--B\r\nContent-Disposition: form-data; {disposition}\r\n\r\n").as_bytes());
+            b.extend_from_slice(data);
+            b.extend_from_slice(b"\r\n");
+        }
+        b.extend_from_slice(b"--B--\r\n");
+        uploaded_audio(&b).map(|(r, ext)| (b[r].to_vec(), ext))
+    }
+
+    const MODEL: (&str, &[u8]) = ("name=\"model\"", b"asr-1");
+    const STREAMED_WAV: &[u8] = b"RIFF\0\0\0\0WAVEdata";
+
     #[test]
-    fn streamed_wav_extent_stops_at_the_part_boundary() {
-        let b = body(false);
-        let riff = b.windows(4).position(|w| w == b"RIFF").unwrap();
-        let end = multipart_part_end(&b, riff);
-        assert!(b[riff..end].ends_with(b"evil"), "{:?}", String::from_utf8_lossy(&b[riff..end]));
+    fn a_wav_ends_with_its_part() {
+        // The size fields: 0 (streamed), then 1000, more than the file has.
+        for wav in [STREAMED_WAV, b"RIFF\xE8\x03\0\0WAVEdata"] {
+            let (audio, ext) = audio_of(&[("name=\"file\"; filename=\"a.wav\"", wav), MODEL]).unwrap();
+            assert_eq!(audio, wav);
+            assert_eq!(ext.as_deref(), Some("wav"));
+        }
+    }
+
+    #[test]
+    fn a_wav_header_in_a_text_field_is_not_the_upload() {
+        let prompt = ("name=\"prompt\"", STREAMED_WAV);
+        let (audio, ext) = audio_of(&[prompt, ("name=\"file\"; filename=\"a.mp3\"", b"ID3")]).unwrap();
+        assert_eq!(audio, b"ID3");
+        assert_eq!(ext.as_deref(), Some("mp3"));
+        assert_eq!(audio_of(&[prompt]), None);
+    }
+
+    #[test]
+    fn a_wav_header_inside_another_format_does_not_cut_it() {
+        let mp3 = b"ID3 RIFF\0\0\0\0WAVE tag";
+        assert_eq!(audio_of(&[("name=\"file\"; filename=\"a.mp3\"", mp3)]).unwrap().0, mp3);
+        assert_eq!(uploaded_audio(mp3), Some((0..mp3.len(), None)));
+        assert_eq!(uploaded_audio(b""), None);
+    }
+
+    #[test]
+    fn a_file_part_needs_no_filename() {
+        for data in [STREAMED_WAV, b"ID3"] {
+            assert_eq!(audio_of(&[MODEL, ("name=\"file\"", data)]).unwrap().0, data);
+        }
     }
 }

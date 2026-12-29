@@ -29,6 +29,7 @@ pub(crate) fn hip_wtype(ty: GgmlType) -> Result<HipWType, EngineError> {
         GgmlType::IQ4XS => Ok(HipWType::IQ4XS),
         GgmlType::PTQ1_0 => Ok(HipWType::PTQ1_0),
         GgmlType::MXFP4 => Ok(HipWType::MXFP4),
+        GgmlType::Q2_0 => Ok(HipWType::Q2_0),
         other => Err(EngineError::Unsupported(format!(
             "HIP backend does not yet support weight format {other:?}"
         ))),
@@ -835,7 +836,14 @@ impl HipExec {
         } else {
             upload_weight(&mut slab, &g, req_tensor(&g, "token_embd.weight")?, hdmd)?
         };
-        let out_norm = upload_f32(&mut slab, &g, &cfg.output_norm_name)?;
+        let out_norm = if cfg.logit_scale != 1.0 {
+            // The head is linear: the multiplier goes into the final norm.
+            let mut w = g.tensor_to_f32(req_tensor(&g, &cfg.output_norm_name)?);
+            w.iter_mut().for_each(|v| *v *= cfg.logit_scale);
+            slab.alloc_and_upload(bytemuck::cast_slice(&w))?
+        } else {
+            upload_f32(&mut slab, &g, &cfg.output_norm_name)?
+        };
         let rope_factors = if let Some(f) = cfg.rope_factor_table(&g) {
             slab.alloc_and_upload(bytemuck::cast_slice(&f))?
         } else {
@@ -893,8 +901,10 @@ impl HipExec {
             (None, Vec::new(), None)
         };
         let ones = {
-            let b = mk_f32(512)?;
-            b.upload_at(0, bytemuck::cast_slice(&vec![1.0f32; 512]))
+            // Per-head norms (<= 512) and the embedding norm (Muse Glimmer).
+            let n = if cfg.embd_norm { cfg.n_embd.max(512) } else { 512 };
+            let b = mk_f32(n)?;
+            b.upload_at(0, bytemuck::cast_slice(&vec![1.0f32; n]))
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
             b
         };
@@ -912,6 +922,7 @@ impl HipExec {
                             wv,
                             wo,
                             head_gate_w,
+                            attn_gate_w,
                             ..
                         } => {
                             wq.ty.is_iq()
@@ -919,6 +930,7 @@ impl HipExec {
                                 || wv.ty.is_iq()
                                 || wo.ty.is_iq()
                                 || head_gate_w.as_ref().is_some_and(|w| w.ty.is_iq())
+                                || attn_gate_w.as_ref().is_some_and(|w| w.ty.is_iq())
                         }
                         HipMixer::ShortConv { in_proj, out_proj, .. } => in_proj.ty.is_iq() || out_proj.ty.is_iq(),
                         HipMixer::DeltaNet {

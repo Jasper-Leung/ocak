@@ -1,0 +1,13 @@
+#version 460
+// Convolution histories after the first `keep` tokens of a chunk that inkling_conv.comp ran with LOG:
+// hist[c][nh] = log[c][keep..keep + nh] for all channels c < n_ch.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer L { float hlog[]; };
+layout(set = 0, binding = 1) writeonly buffer H { float hist[]; };
+layout(push_constant) uniform PC { uint n_ch; uint nh; uint log_w; uint keep; } pc;
+void main() {
+    uint i = gl_WorkGroupID.y * 65535u * 256u + gl_GlobalInvocationID.x;
+    if (i >= pc.n_ch * pc.nh) return;
+    uint c = i / pc.nh;
+    hist[i] = hlog[c * pc.log_w + pc.keep + i % pc.nh];
+}

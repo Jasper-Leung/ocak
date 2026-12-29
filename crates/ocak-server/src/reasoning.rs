@@ -340,7 +340,12 @@ pub fn split_reasoning(raw: &str, started_in_think: bool) -> (Option<String>, St
             } else {
                 Some(before_clean.to_string())
             };
-            return (r_opt, after.trim_start().to_string());
+            // After a reasoning limit some models close the block once more. The stream drops that tag too.
+            let mut after = after.trim_start();
+            while let Some(rest) = after.strip_prefix(close_tag) {
+                after = rest.trim_start();
+            }
+            return (r_opt, after.to_string());
         }
     }
 
@@ -659,6 +664,10 @@ mod tests {
             (Some("France -> Paris".into()), "Paris".into())
         );
         // Xing (started inside <think>)
+        assert_eq!(
+            split_reasoning("Thinking...</think>\n\n</think>\n\nParis", true),
+            (Some("Thinking...".into()), "Paris".into())
+        );
         assert_eq!(
             split_reasoning("Thinking...\n</think>\nParis", true),
             (Some("Thinking...".into()), "Paris".into())

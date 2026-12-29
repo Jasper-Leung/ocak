@@ -94,6 +94,11 @@ impl HipExec {
             self.ops
                 .hadamard(s, &self.x, signs, &self.x, ne, self.hdmd_block_size, batch, true, None)?;
         }
+        if scale && self.cfg.embd_norm {
+            // Image embeddings arrive normalized.
+            self.kernels
+                .rms_norm(s, &self.x, &self.ones, &self.x, self.cfg.n_embd as u32, batch, self.cfg.eps)?;
+        }
         Ok(())
     }
 
@@ -127,6 +132,11 @@ impl HipExec {
         eps: f32,
     ) -> Result<(), ocak_hip::HipError> {
         match (post_norm, next_norm) {
+            (Some(pn), Some(nn)) if self.cfg.post_eps != eps => {
+                self.kernels.rms_norm(s, &self.o, pn, &self.o, ne, 1, self.cfg.post_eps)?;
+                self.ops
+                    .add_rms_norm_q8(s, &self.x, &self.o, nn, &self.xn, &self.xq, &self.xsc, ne, eps)
+            }
             (Some(pn), Some(nn)) => self
                 .hops
                 .post_rms_add_rms_norm_q8(s, &self.x, &self.o, pn, nn, &self.xn, &self.xq, &self.xsc, ne, eps),
@@ -134,7 +144,7 @@ impl HipExec {
                 .ops
                 .add_rms_norm_q8(s, &self.x, &self.o, nn, &self.xn, &self.xq, &self.xsc, ne, eps),
             (Some(pn), None) => {
-                self.kernels.rms_norm(s, &self.o, pn, &self.o, ne, 1, eps)?;
+                self.kernels.rms_norm(s, &self.o, pn, &self.o, ne, 1, self.cfg.post_eps)?;
                 self.ops.add(s, &self.x, &self.o, &self.x, ne)?;
                 self.pre_norm(s, None, ne, 1, true)
             }

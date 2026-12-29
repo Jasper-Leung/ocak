@@ -1,5 +1,7 @@
 target/
 *.spv
 .cargo-home/
+perf_artifacts/
 
 __pycache__/
+/result

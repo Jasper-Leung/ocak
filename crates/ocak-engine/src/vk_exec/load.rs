@@ -2,11 +2,11 @@
 
 use super::*;
 
-/// Prefill batch of a MoE model whose batch buffers take `row_bytes` per token, with `free` bytes of VRAM left.
+/// Prefill batch, at most `most`, of a model whose batch buffers take `row_bytes` per token, with `free` bytes of VRAM left.
 /// `ring_chunk`: sliding-window layers keep a ring of pages, which has room for the window and this many tokens; a larger
 /// batch would overwrite keys that its first rows still attend to.
-pub(super) fn moe_prefill_batch(free: u64, row_bytes: u64, ring_chunk: Option<usize>) -> usize {
-    let mut pb = ring_chunk.map_or(PREFILL_BATCH_MOE, |c| c.min(PREFILL_BATCH_MOE));
+pub(super) fn fit_prefill_batch(most: usize, free: u64, row_bytes: u64, ring_chunk: Option<usize>) -> usize {
+    let mut pb = ring_chunk.map_or(most, |c| c.min(most));
     while pb > PREFILL_BATCH_TIGHT && pb as u64 * row_bytes + PREFILL_BATCH_MARGIN > free {
         pb /= 2;
     }
@@ -335,15 +335,16 @@ impl VkExec {
         // physical system RAM, so caching or staging GTT experts into "VRAM" only wastes RAM and bandwidth.
         let (resident_layers, cache_slots) = match (&cfg.moe, g4_moe) {
             // A canvas is too many tokens for the cache.
-            (Some(m), _) if moe_gtt_layers > 0 && !uma && cfg.canvas.is_none() => crate::expert_cache::plan(
-                true,
-                crate::expert_cache::TARGET_QWEN3_GEMMA4,
-                cfg.n_layer,
-                cfg.n_layer.saturating_sub(moe_gtt_layers),
-                m.n_expert,
-                m.n_used,
-                None,
-            ),
+            (Some(m), _) if moe_gtt_layers > 0 && !uma && cfg.canvas.is_none() => {
+                let bytes = |i: usize, n: &str| g.tensor(&format!("blk.{i}.{n}")).map_or(0, |t| t.n_bytes);
+                let layer_bytes: Vec<u64> = (0..cfg.n_layer).map(|i| stage_names.iter().map(|n| bytes(i, n)).sum()).collect();
+                crate::expert_cache::plan_for_host(
+                    cfg.n_layer.saturating_sub(moe_gtt_layers),
+                    m,
+                    &layer_bytes,
+                    crate::gpu_mem::free_host_visible(&ctx),
+                )
+            }
             _ => (cfg.n_layer.saturating_sub(moe_gtt_layers), 0),
         };
         if cache_slots > 0 {
@@ -406,13 +407,13 @@ impl VkExec {
             cfg.n_layer
         } else {
             let need = crate::fit::DenseLayout::new(&g, &cfg, swa_plan.as_ref(), n_pages);
-            let discrete_reserve = need.reserve();
+            let discrete_reserve = need.reserve(Some(ctx.vram_bytes()), !ctx.is_integrated());
             // On an APU / integrated GPU, weights and KV share system RAM: reserve the KV cache + 512 MiB (at least
             // 768 MiB) so weights do not crowd out the KV cache or the desktop compositor.
             let uma_reserve = if std::env::var("OCAK_VRAM_RESERVE_MB").is_ok_and(|v| v.parse::<u64>().is_ok()) {
                 discrete_reserve
             } else {
-                discrete_reserve.max(768u64 << 20)
+                need.reserve(None, false).max(768u64 << 20)
             };
             let (free, reserve) = match crate::gpu_mem::amd_telemetry(&ctx) {
                 // On an APU, RADV splits unified memory into a DEVICE_LOCAL heap (ctx.vram_bytes()) and a smaller
@@ -1067,7 +1068,7 @@ impl VkExec {
         };
         // Everything large is allocated by now, so the free VRAM is what the batch buffers below can use.
         let pb = match crate::gpu_mem::free_vram(&ctx) {
-            Some(free) if cfg.moe.is_some() => {
+            Some(free) if cfg.moe.is_some() || cfg.both_ways != BothWays::No => {
                 let row_floats = (7 + cfg.n_deepstack.max(1)) * cfg.n_embd
                     + 5 * qd
                     + 2 * cfg.kv_dim()
@@ -1078,9 +1079,16 @@ impl VkExec {
                     + 2 * max_conv_ch
                     + 3 * max_v_dim
                     + 2 * max_v_heads;
-                let pb = moe_prefill_batch(free, row_floats as u64 * 4, swa_plan.as_ref().map(|p| p.chunk));
+                let most = if cfg.both_ways == BothWays::No {
+                    PREFILL_BATCH_MOE
+                } else {
+                    PREFILL_BATCH_BOTH_WAYS
+                        .min((n_pages * crate::seq_store::PAGE_TOKENS).next_power_of_two())
+                        .max(PREFILL_BATCH_TIGHT)
+                };
+                let pb = fit_prefill_batch(most, free, row_floats as u64 * 4, swa_plan.as_ref().map(|p| p.chunk));
                 // An integrated GPU copies no experts, and is slow enough for one layer over 2048 rows to take seconds.
-                if crate::gpu_mem::is_uma(&ctx) {
+                if crate::gpu_mem::is_uma(&ctx) && cfg.moe.is_some() {
                     pb.min(PREFILL_BATCH)
                 } else {
                     pb
@@ -1247,6 +1255,7 @@ impl VkExec {
             hidden_buf2: mk(max_verify() * cfg.n_embd)?,
             logits_buf2: mk(max_verify() * cfg.n_vocab)?,
             multi_logits_buf: None,
+            batch_logits_buf: None,
             argmax_buf: mk(max_verify())?,
             hdmd_block_size,
             hdmd_signs,

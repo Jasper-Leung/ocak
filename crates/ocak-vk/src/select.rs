@@ -1,4 +1,5 @@
 //! Kernel-selection helpers, tuning knobs (environment variables read once) and tile sizes.
+use crate::pipelines::AttnSg16;
 use crate::*;
 
 /// Weight formats with a tiled prefill matmul (`qmm_tiled.comp`), in `Pipelines::qmmt` order.
@@ -106,8 +107,54 @@ pub(crate) fn qmv_int8_enabled() -> bool {
     }
 }
 
-/// Device scratch for int8-quantized activations (bump-allocated per recording).
+/// Default device scratch for int8-quantized activations (bump-allocated per recording).
 pub(crate) const Q8_SCRATCH_BYTES: u64 = 64 * 1024 * 1024;
+/// Reduced scratch and staging sizes for low-VRAM (<=4 GiB) GPUs.
+pub(crate) const LOW_VRAM_THRESHOLD: u64 = 4u64 << 30;
+pub(crate) const SMALL_GPU_VRAM_THRESHOLD: u64 = 2u64 << 30;
+pub(crate) const LOW_VRAM_ATTN_SCRATCH_BYTES: u64 = 8 << 20;
+pub(crate) const LOW_VRAM_Q8_SCRATCH_BYTES: u64 = 16 << 20;
+pub(crate) const LOW_VRAM_STAGING_SIZE: u64 = 16 << 20;
+
+/// Whether a discrete GPU has a small reported VRAM budget (<=4 GiB).
+/// Integrated GPUs (APUs) are excluded because `vram_bytes` may only reflect the fixed BIOS UMA aperture.
+pub(crate) fn is_low_vram(vram_bytes: u64, discrete: bool) -> bool {
+    discrete && vram_bytes > 0 && vram_bytes <= LOW_VRAM_THRESHOLD
+}
+
+/// Whether split-K heuristics should use smaller targets (AMD APUs or <=2 GiB discrete GPUs).
+pub(crate) fn is_small_gpu(amd_apu: bool, discrete: bool, vram_bytes: u64) -> bool {
+    amd_apu || (discrete && vram_bytes > 0 && vram_bytes <= SMALL_GPU_VRAM_THRESHOLD)
+}
+
+/// Split-K attention scratch buffer size in bytes.
+pub(crate) fn attn_scratch_bytes(vram_bytes: u64, discrete: bool, light: bool) -> u64 {
+    if light || is_low_vram(vram_bytes, discrete) {
+        LOW_VRAM_ATTN_SCRATCH_BYTES
+    } else {
+        crate::context::ATTN_SCRATCH_BYTES
+    }
+}
+
+/// Int8 activation scratch buffer size in bytes.
+pub(crate) fn q8_scratch_bytes(vram_bytes: u64, discrete: bool) -> u64 {
+    if is_low_vram(vram_bytes, discrete) {
+        LOW_VRAM_Q8_SCRATCH_BYTES
+    } else {
+        Q8_SCRATCH_BYTES
+    }
+}
+
+/// Host staging buffer size in bytes.
+pub(crate) fn staging_size(vram_bytes: u64, discrete: bool, light: bool) -> u64 {
+    if light {
+        8 << 20
+    } else if !discrete || is_low_vram(vram_bytes, discrete) {
+        LOW_VRAM_STAGING_SIZE
+    } else {
+        crate::context::STAGING_SIZE
+    }
+}
 
 /// Whether batched (prefill) matmuls of this weight format use a tiled kernel. Formats without
 /// one fall back to a per-token matvec loop, so callers should keep prefill chunks small.
@@ -183,7 +230,9 @@ pub fn idx_score_slice() -> u32 {
 /// Measured (daemon, 64K-token prefill, adjacent pairs): on 939.6/944.4 vs off
 /// 896.6/921.2 tok/s (+2.5..4.8%), but a 185K-token prompt gave 512 tok of `!`.
 /// Likely NaN: the product of a chunk's gates could underflow to 0 and was divided
-/// by; it is a sum of logs now. Off until that prompt is measured again (on in tests).
+/// by; it is a sum of logs now. That prompt was not measured again.
+/// RX 9060 XT (RADV), Qwen4 35B-A3B IQ3_XXS, medians of 3: on 1522 vs off 1789 tok/s at
+/// 16K tokens (-15%), 1439 vs 1679 at 64K (-14%). Off by default for that (on in tests).
 pub(crate) fn deltanet_chunk() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| cfg!(test) || std::env::var("OCAK_DELTANET_CHUNK").is_ok_and(|v| v != "0"))
@@ -276,6 +325,36 @@ fn qmm_any_width_default(vendor_id: u32, integrated: bool) -> bool {
     vendor_id == 0x8086 && integrated
 }
 
+/// Whether the DeltaNet and prompt attention kernels run at 16 lanes by default. At 32 lanes they run out of registers on
+/// Intel Xe: on an Iris Xe a 976-token prompt of Ornith-1.5-35B-A3B Q4_K_M went from 101 to 163 tok/s (issue #9). Only on
+/// Intel's integrated GPUs that can be pinned to 16 lanes; Arc cards are unmeasured.
+fn sg16_default(vendor_id: u32, integrated: bool, can_pin: bool) -> bool {
+    vendor_id == 0x8086 && integrated && can_pin
+}
+
+/// 16-lane DeltaNet kernels; `OCAK_VK_DELTANET_SG16=0|1` overrides the default.
+pub(crate) fn deltanet_sg16(vendor_id: u32, integrated: bool, can_pin: bool) -> bool {
+    match std::env::var("OCAK_VK_DELTANET_SG16").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => sg16_default(vendor_id, integrated, can_pin),
+    }
+}
+
+/// 16-lane prompt attention, in packed fp16 where the GPU has it; `OCAK_VK_ATTN_SG16=0|1|2` overrides the default.
+pub(crate) fn attn_sg16(vendor_id: u32, integrated: bool, can_pin: bool, fp16: bool) -> AttnSg16 {
+    match std::env::var("OCAK_VK_ATTN_SG16").as_deref() {
+        Ok("0") => AttnSg16::Off,
+        Ok("1") => AttnSg16::On,
+        Ok("2") => AttnSg16::Packed,
+        _ => match (sg16_default(vendor_id, integrated, can_pin), fp16) {
+            (false, _) => AttnSg16::Off,
+            (true, false) => AttnSg16::On,
+            (true, true) => AttnSg16::Packed,
+        },
+    }
+}
+
 /// Pinned to 32 lanes, the tiled matmuls never pay on Intel's integrated GPUs: on an Iris Xe the matvecs are 2.9x / 2.3x / 2.9x as fast for 35 /
 /// 183 / 976 tokens (Ornith-1.5-35B-A3B Q4_K_M, issue #9). Arc cards are unmeasured: only short batches avoid them.
 fn qmmt_default(vendor_id: u32, integrated: bool, any_width: bool) -> u32 {
@@ -325,5 +404,55 @@ mod tests {
         assert!(super::use_mmq_prefill_default(0x1002, false, false));
         assert!(super::use_mmq_prefill_default(0x8086, true, false));
         assert!(super::use_mmq_prefill_default(0x10de, false, true));
+    }
+
+    #[test]
+    fn sixteen_lanes_only_on_intel_integrated_gpus() {
+        assert!(super::sg16_default(0x8086, true, true));
+        // Arc cards, a driver that cannot pin 16 lanes, AMD APUs and NVIDIA.
+        for (vendor, integrated, can_pin) in [
+            (0x8086, false, true),
+            (0x8086, true, false),
+            (0x1002, true, true),
+            (0x10de, false, true),
+        ] {
+            assert!(!super::sg16_default(vendor, integrated, can_pin));
+        }
+    }
+
+    #[test]
+    fn low_vram_scratch_and_small_gpu_thresholds() {
+        let half_gb = 512u64 << 20;
+        let two_gb = 2u64 << 30;
+        let four_gb = 4u64 << 30;
+        let twelve_gb = 12u64 << 30;
+        assert_eq!(super::attn_scratch_bytes(two_gb, true, false), 8 << 20);
+        assert_eq!(super::attn_scratch_bytes(four_gb, true, false), 8 << 20);
+        assert_eq!(
+            super::attn_scratch_bytes(twelve_gb, true, false),
+            crate::context::ATTN_SCRATCH_BYTES
+        );
+        assert_eq!(super::attn_scratch_bytes(twelve_gb, true, true), 8 << 20);
+        // Integrated GPUs with a small BIOS UMA aperture keep the full scratch buffers.
+        assert_eq!(super::attn_scratch_bytes(half_gb, false, false), crate::context::ATTN_SCRATCH_BYTES);
+
+        assert_eq!(super::q8_scratch_bytes(two_gb, true), 16 << 20);
+        assert_eq!(super::q8_scratch_bytes(four_gb, true), 16 << 20);
+        assert_eq!(super::q8_scratch_bytes(twelve_gb, true), super::Q8_SCRATCH_BYTES);
+        assert_eq!(super::q8_scratch_bytes(half_gb, false), super::Q8_SCRATCH_BYTES);
+
+        assert_eq!(super::staging_size(two_gb, true, false), 16 << 20);
+        assert_eq!(super::staging_size(four_gb, true, false), 16 << 20);
+        assert_eq!(super::staging_size(twelve_gb, false, false), 16 << 20);
+        assert_eq!(super::staging_size(twelve_gb, true, false), crate::context::STAGING_SIZE);
+        assert_eq!(super::staging_size(twelve_gb, true, true), 8 << 20);
+
+        assert!(super::is_small_gpu(true, false, half_gb));
+        assert!(super::is_small_gpu(true, true, twelve_gb));
+        assert!(super::is_small_gpu(false, true, two_gb));
+        assert!(!super::is_small_gpu(false, false, half_gb));
+        assert!(!super::is_small_gpu(false, true, four_gb));
+        assert!(!super::is_small_gpu(false, true, twelve_gb));
+        assert!(!super::is_small_gpu(false, true, 0));
     }
 }

@@ -262,8 +262,34 @@ fn vk_elementwise_rope_embed_and_paged_attention() {
         }
     }
 
-    // embed check across quantized / BF16 formats
-    for wt in [WType::Q4K, WType::Q5_1, WType::IQ4NL, WType::IQ4XS, WType::BF16] {
+    // embed check across all quantized / float formats
+    for wt in [
+        WType::F32,
+        WType::F16,
+        WType::BF16,
+        WType::Q8_0,
+        WType::Q4_0,
+        WType::Q5_0,
+        WType::Q5_1,
+        WType::Q2K,
+        WType::Q3K,
+        WType::Q4K,
+        WType::Q5K,
+        WType::Q6K,
+        WType::IQ2XXS,
+        WType::IQ2XS,
+        WType::IQ2S,
+        WType::IQ3XXS,
+        WType::IQ3S,
+        WType::IQ1S,
+        WType::IQ1M,
+        WType::IQ4NL,
+        WType::IQ4XS,
+        WType::MXFP4,
+        WType::NVFP4,
+        WType::PTQ1_0,
+        WType::Q2_0,
+    ] {
         let w = rand_weights(wt, 512, 5, &mut rng);
         let bw = c.create_device_buffer(w.len() as u64).unwrap();
         let bo = c.create_device_buffer(512 * 4).unwrap();
@@ -568,6 +594,51 @@ fn vk_argmax_first_max() {
         rec.finish_and_wait().unwrap();
         c.download(&bo, 0, bytemuck::cast_slice_mut(&mut out)).unwrap();
         assert_eq!(out[0], u32::MAX, "argmax of NaN n={n}");
+    }
+}
+
+#[test]
+fn vk_top_prob_matches_softmax() {
+    let c = ctx();
+    let mut rng = Lcg(2025);
+    for n in [7usize, 300, 32_826] {
+        let mut x: Vec<f32> = (0..n + 3).map(|_| rng.f() * 4.0).collect();
+        x[3 + n / 2] = 9.0;
+        x[0] = 90.0; // before the offset
+        let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+        c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
+        let bo = c.create_device_buffer(16).unwrap();
+        let mut rec = c.begin();
+        rec.top_prob(&bx, 3, &bo, 1, n as u32);
+        rec.finish_and_wait().unwrap();
+        let mut out = [0f32; 2];
+        c.download(&bo, 0, bytemuck::cast_slice_mut(&mut out)).unwrap();
+        let want = 1.0 / x[3..].iter().map(|&v| (v - 9.0).exp()).sum::<f32>();
+        assert!((out[1] - want).abs() < 1e-3 * want, "n={n}: {} != {want}", out[1]);
+    }
+}
+
+#[test]
+fn vk_add_scaled_rows_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(77);
+    let (m, rows) = (40usize, 23usize);
+    let mut v = |n: usize| (0..n).map(|_| rng.f() * 2.0 - 1.0).collect::<Vec<f32>>();
+    // Three rows past the end stay as they are.
+    let (a, b, s) = (v(m * (rows + 3)), v(m * (rows + 3)), v(m));
+    let bufs = [&a, &b, &s].map(|x| {
+        let buf = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+        c.upload(&buf, 0, bytemuck::cast_slice(x)).unwrap();
+        buf
+    });
+    let mut rec = c.begin();
+    rec.add_scaled_rows(&bufs[0], &bufs[1], &bufs[2], m as u32, rows as u32);
+    rec.finish_and_wait().unwrap();
+    let mut out = vec![0f32; a.len()];
+    c.download(&bufs[0], 0, bytemuck::cast_slice_mut(&mut out)).unwrap();
+    for (i, &got) in out.iter().enumerate() {
+        let want = if i < m * rows { a[i] + b[i] * s[i % m] } else { a[i] };
+        assert!((got - want).abs() < 1e-6, "{i}: {got} != {want}");
     }
 }
 
@@ -904,6 +975,52 @@ fn vk_mla_attn_prefill_matches_split() {
                 oa[i],
                 ob[i]
             );
+        }
+    }
+}
+
+/// Checking drafts: every row of `mla_attn_rows` is the same bits as that token's own step, also where the split of the
+/// context changes from one row to the next (16, 1024 keys) and where the scratch has to be reused.
+#[test]
+fn vk_mla_attention_rows_match_single_bitwise() {
+    let c = ctx();
+    let mut rng = Lcg(91);
+    let (nh, key_dim, nope, n_rot, latent, rows) = (20usize, 256usize, 192usize, 64usize, 512usize, 8usize);
+    let n_keys = 3000usize;
+    let up = |v: &[f32]| {
+        let b = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+        b
+    };
+    let ql: Vec<f32> = (0..rows * nh * latent).map(|_| rng.f() * 2.0).collect();
+    let qf: Vec<f32> = (0..rows * nh * key_dim).map(|_| rng.f() * 2.0).collect();
+    let kv: Vec<u32> = (0..n_keys * (latent + n_rot) / 2)
+        .map(|_| (f16::from_f32(rng.f()).to_bits() as u32) | ((f16::from_f32(rng.f()).to_bits() as u32) << 16))
+        .collect();
+    let bkv = c.create_device_buffer((kv.len() * 4) as u64).unwrap();
+    c.upload(&bkv, 0, bytemuck::cast_slice(&kv)).unwrap();
+    let (bql, bqf) = (up(&ql), up(&qf));
+    let shape = (nh as u32, key_dim as u32, nope as u32, n_rot as u32, latent as u32);
+    let (h, kd, np, rot, lat) = shape;
+    for pos in [0usize, 5, 13, 200, 1020, 2100, n_keys - rows] {
+        let bo = c.create_device_buffer((ql.len() * 4) as u64).unwrap();
+        let mut rec = c.begin();
+        rec.mla_attn_rows(&bql, &bqf, &bkv, &bo, h, kd, np, rot, lat, pos as u32, 0, 0.07, rows as u32);
+        rec.finish_and_wait().unwrap();
+        let mut all = vec![0f32; ql.len()];
+        c.download(&bo, 0, bytemuck::cast_slice_mut(&mut all)).unwrap();
+        for r in 0..rows {
+            let (q1, q2) = (
+                up(&ql[r * nh * latent..][..nh * latent]),
+                up(&qf[r * nh * key_dim..][..nh * key_dim]),
+            );
+            let mut rec = c.begin();
+            rec.mla_attn(&q1, &q2, &bkv, &bo, h, kd, np, rot, lat, (pos + r) as u32, 0, 0.07);
+            rec.finish_and_wait().unwrap();
+            let mut one = vec![0f32; nh * latent];
+            c.download(&bo, 0, bytemuck::cast_slice_mut(&mut one)).unwrap();
+            assert!(one.iter().any(|&v| v != 0.0));
+            assert!(one == all[r * nh * latent..][..nh * latent], "pos {pos}, row {r}");
         }
     }
 }
@@ -1401,6 +1518,9 @@ fn vk_qwen4_indexer_matches_cpu() {
 #[test]
 fn vk_qwen4_attn_sparse_all_blocks_equals_dense() {
     let c = ctx();
+    if !c.has_fp16() {
+        return;
+    }
     let mut rng = Lcg(77);
     let (nh, nkv, hd, kpool) = (16usize, 2usize, 256usize, 4usize);
     let (pos0, batch) = (61usize, 6usize);
@@ -1681,6 +1801,8 @@ fn vk_qmm_tiled_bench() {
         WType::IQ4XS,
         WType::IQ4NL,
         WType::NVFP4,
+        WType::Q5_1,
+        WType::MXFP4,
     ] {
         if only.as_deref().is_some_and(|o| !o.split(',').any(|t| t == format!("{wt:?}"))) {
             continue;
@@ -1878,6 +2000,85 @@ fn vk_attention_prefill_matches_batch() {
         assert!(
             maxerr < 2e-3,
             "attention_prefill mismatch nh={nh} nkv={nkv} hd={hd} pos0={pos0} ntok={ntok} sw={sw} softcap={softcap}: max err {maxerr}"
+        );
+    }
+}
+
+/// Needs `OCAK_QMM_COOPMAT=1 OCAK_ATTN_COOPMAT=1` on RDNA4, passes without checking anything elsewhere.
+#[test]
+fn vk_attention_prefill_coopmat_matches_batch() {
+    let c = VkContext::new().expect("vulkan init");
+    if c.pipelines.attention_prefill_cm.is_none() {
+        eprintln!("skipped: no prefill attention on the matrix units");
+        return;
+    }
+    let mut s = 0x51ED_2701u64;
+    let mut rnd = || -> f32 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+    };
+    // (n_heads, n_kv_heads, head_dim, pos0, n_tok, sliding_window, softcap, vis_end, query range)
+    for &(nh, nkv, hd, pos0, ntok, sw, softcap, vis, qr) in &[
+        (16u32, 4u32, 128u32, 37u32, 75u32, 0u32, 0.0f32, 0u32, 2.0f32),
+        // One token, one head per KV head, a partial tile of keys
+        (8, 8, 128, 0, 1, 0, 0.0, 0, 2.0),
+        (8, 8, 128, 0, 70, 0, 0.0, 0, 2.0),
+        // Heads per KV head that do not divide the 64 rows
+        (12, 4, 128, 500, 70, 0, 0.0, 0, 2.0),
+        (32, 8, 128, 1000, 512, 0, 0.0, 0, 2.0),
+        // Large queries: one key takes nearly all the weight
+        (16, 4, 128, 1000, 75, 0, 0.0, 0, 60.0),
+        (16, 4, 128, 37, 75, 0, 50.0, 0, 2.0),
+        (8, 4, 128, 0, 70, 0, 0.0, 40, 2.0),
+    ] {
+        let n_ctx = (pos0 + ntok) as usize;
+        let n_pages = n_ctx.div_ceil(16);
+        // Paged KV cache (whichever layout is active) with a shuffled page table, filled through kv_write.
+        let kv_dim = (nkv * hd) as usize;
+        let pt: Vec<u32> = (0..n_pages as u32).rev().collect();
+        let kf: Vec<f32> = (0..n_ctx * kv_dim).map(|_| rnd()).collect();
+        let vf: Vec<f32> = (0..n_ctx * kv_dim).map(|_| rnd()).collect();
+        let bk = c.create_device_buffer((kf.len() * 4) as u64).unwrap();
+        let bv = c.create_device_buffer((vf.len() * 4) as u64).unwrap();
+        c.upload(&bk, 0, bytemuck::cast_slice(&kf)).unwrap();
+        c.upload(&bv, 0, bytemuck::cast_slice(&vf)).unwrap();
+        let qv: Vec<f32> = (0..(ntok * nh * hd) as usize).map(|_| rnd() * qr).collect();
+        let bkv = c
+            .create_device_buffer((n_pages * kv_page_words(nkv as usize, hd as usize) * 4) as u64)
+            .unwrap();
+        let bpt = c.create_device_buffer((pt.len() * 4).max(16) as u64).unwrap();
+        c.upload(&bpt, 0, bytemuck::cast_slice(&pt)).unwrap();
+        let bq = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
+        c.upload(&bq, 0, bytemuck::cast_slice(&qv)).unwrap();
+        // The Hadamard KV layouts rotate the queries in place: each kernel gets its own copy.
+        let bq2 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
+        c.upload(&bq2, 0, bytemuck::cast_slice(&qv)).unwrap();
+        // Rows after the output must stay as they are.
+        let guard = vec![7.0f32; 64 * hd as usize];
+        let bo1 = c.create_device_buffer(((qv.len() + guard.len()) * 4) as u64).unwrap();
+        c.upload(&bo1, (qv.len() * 4) as u64, bytemuck::cast_slice(&guard)).unwrap();
+        let bo2 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
+        let mut rec = c.begin();
+        rec.set_attn_softcap(softcap);
+        rec.set_attn_vis_end(vis);
+        rec.kv_write_batch(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, 0, kv_dim as u32, hd, n_ctx as u32);
+        rec.barrier();
+        rec.attention_prefill(&bq, 0, &bkv, 0, &bpt, 0, &bo1, 0, nh, nkv, hd, pos0, sw, ntok);
+        rec.attention_batch(&bq2, 0, &bkv, 0, &bpt, 0, &bo2, 0, nh, nkv, hd, pos0, sw, ntok);
+        rec.finish_and_wait().unwrap();
+        let mut o1 = vec![0f32; qv.len() + guard.len()];
+        let mut o2 = vec![0f32; qv.len()];
+        c.download(&bo1, 0, bytemuck::cast_slice_mut(&mut o1)).unwrap();
+        c.download(&bo2, 0, bytemuck::cast_slice_mut(&mut o2)).unwrap();
+        assert!(
+            o1[qv.len()..] == guard[..],
+            "attention_prefill_cm wrote past its output: ntok={ntok}"
+        );
+        let maxerr = o1.iter().zip(&o2).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        eprintln!("nh={nh} nkv={nkv} pos0={pos0} ntok={ntok} softcap={softcap} vis={vis} qr={qr}: max err {maxerr:.2e}");
+        assert!(
+            maxerr < 2e-3,
+            "attention_prefill_cm mismatch nh={nh} nkv={nkv} hd={hd} pos0={pos0} ntok={ntok} sw={sw} softcap={softcap}: max err {maxerr}"
         );
     }
 }
@@ -2141,8 +2342,19 @@ fn vk_decode_shapes_bench() {
 
 #[test]
 fn vk_qmm_grouped_matches_qmv() {
+    // The matrix units, when on, take over above 128 tokens.
+    for batch in [45, 150] {
+        qmm_grouped_matches_qmv(batch);
+    }
+}
+
+fn qmm_grouped_matches_qmv(batch: usize) {
     let c = VkContext::new().expect("vulkan init");
-    let (k, m, n_exp, n_used, batch) = (512usize, 70usize, 6usize, 2usize, 45usize);
+    if !c.has_fp16() {
+        return;
+    }
+    eprintln!("{}, matrix units: {:?}", c.device_name(), c.coopmat);
+    let (k, m, n_exp, n_used) = (512usize, 70usize, 6usize, 2usize);
     let mut s = 0x9E37_79B9u64;
     let mut next = || -> u32 {
         s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -2185,13 +2397,20 @@ fn vk_qmm_grouped_matches_qmv() {
         WType::IQ1M,
         WType::Q5_0,
         WType::Q4_0,
+        WType::Q5K,
+        WType::Q2K,
+        WType::Q3K,
+        WType::IQ4XS,
+        WType::Q5_1,
+        WType::MXFP4,
     ]
     .into_iter()
     .flat_map(|wt| [(wt, false), (wt, true)])
     {
         let rb = wt.row_bytes(k as u32) as usize;
         let slice = m * rb;
-        let raw: Vec<u8> = (0..n_exp * slice).map(|_| (next() & 0x3F) as u8).collect();
+        let mut raw: Vec<u8> = (0..n_exp * slice).map(|_| (next() & 0x3F) as u8).collect();
+        fix_mxfp4_exponents(wt, &mut raw);
         let bw = c.create_device_buffer(raw.len() as u64).unwrap();
         c.upload(&bw, 0, &raw).unwrap();
         // Expert mode: entry e = t * n_used + slot reads X row t.
@@ -2236,6 +2455,7 @@ fn vk_qmm_grouped_matches_qmv() {
         c.download(&by_g, 0, bytemuck::cast_slice_mut(&mut yg)).unwrap();
         c.download(&by_r, 0, bytemuck::cast_slice_mut(&mut yr)).unwrap();
         let scale = yr.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-3);
+        assert!(scale > 1e-3, "{wt:?}: values too small to compare");
         // fp16 tiles: ~5e-4 of scale; int8 activations: ~2e-4 mean, up to ~1e-2 per element.
         let tol = if mmq && qmmq_index(wt).is_some() { 2e-2 } else { 3e-3 };
         for i in 0..n_ent * m {
@@ -2579,12 +2799,30 @@ fn vk_qmm_tiled_matches_qmv() {
     }
 }
 
+/// Gives random MXFP4 blocks (an exponent byte, then 16 bytes of values) the exponents of real weights. With random ones all
+/// products are far below the tolerance, and a kernel that returns zeros passes.
+fn fix_mxfp4_exponents(wt: WType, raw: &mut [u8]) {
+    if wt == WType::MXFP4 {
+        for b in raw.chunks_exact_mut(17) {
+            b[0] = 112 + (b[0] & 0x0F);
+        }
+    }
+}
+
 #[test]
 fn vk_qmm_int8_matches_qmv() {
     let c = VkContext::new().expect("vulkan init");
+    eprintln!("{}, matrix units: {:?}", c.device_name(), c.coopmat);
     // m and batch not multiples of the 64x128 tile; k spans two 256-blocks. The second shape
-    // (small m, large k) takes the split-K path; the others are short prompts (one narrow tile).
-    for (k, m, batch) in [(512usize, 70usize, 150usize), (4608, 48, 200), (512, 70, 75), (4608, 48, 128)] {
+    // (small m, large k) takes the split-K path; the third and fourth are short prompts (one narrow tile).
+    for (k, m, batch) in [
+        (512usize, 70usize, 150usize),
+        (4608, 48, 200),
+        (512, 70, 75),
+        (4608, 48, 128),
+        (512, 64, 512),
+        (2560, 129, 257),
+    ] {
         let mut s = 0x0BAD_F00Du64;
         let mut next_u8 = || -> u8 {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -2602,7 +2840,11 @@ fn vk_qmm_int8_matches_qmv() {
             .collect();
         let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
         c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
-        let by_a = c.create_device_buffer((batch * m * 4) as u64).unwrap();
+        // Filled with a marker, plus a margin: rows the kernel skips and writes past the end both show.
+        const UNWRITTEN: f32 = -777.0;
+        const MARGIN: usize = 1024;
+        let marks = vec![UNWRITTEN; batch * m + MARGIN];
+        let by_a = c.create_device_buffer((marks.len() * 4) as u64).unwrap();
         let by_b = c.create_device_buffer((batch * m * 4) as u64).unwrap();
         let by_ref = c.create_device_buffer((batch * m * 4) as u64).unwrap();
         for wt in [
@@ -2627,11 +2869,14 @@ fn vk_qmm_int8_matches_qmv() {
             WType::Q5_0,
             WType::Q4_0,
             WType::Q5_1,
+            WType::MXFP4,
         ] {
             let rb = wt.row_bytes(k as u32) as usize;
-            let raw: Vec<u8> = (0..m * rb).map(|_| next_u8() & 0x3F).collect();
+            let mut raw: Vec<u8> = (0..m * rb).map(|_| next_u8() & 0x3F).collect();
+            fix_mxfp4_exponents(wt, &mut raw);
             let bw = c.create_device_buffer(raw.len() as u64).unwrap();
             c.upload(&bw, 0, &raw).unwrap();
+            c.upload(&by_a, 0, bytemuck::cast_slice(&marks)).unwrap();
             let mut rec = c.begin();
             rec.set_defer_barriers(true);
             assert!(rec.qmm_int8(wt, &bw, 0, &bx, 0, &by_a, 0, k as u32, m as u32, batch as u32));
@@ -2644,15 +2889,23 @@ fn vk_qmm_int8_matches_qmv() {
             }
             rec.barrier();
             rec.finish_and_wait().unwrap();
-            let mut ya = vec![0f32; batch * m];
+            let mut ya = vec![0f32; marks.len()];
             let mut yb = vec![0f32; batch * m];
             let mut yr = vec![0f32; batch * m];
             c.download(&by_a, 0, bytemuck::cast_slice_mut(&mut ya)).unwrap();
             c.download(&by_b, 0, bytemuck::cast_slice_mut(&mut yb)).unwrap();
             c.download(&by_ref, 0, bytemuck::cast_slice_mut(&mut yr)).unwrap();
+            let past = ya.split_off(batch * m);
+            assert!(
+                past.iter().all(|&v| v == UNWRITTEN),
+                "{wt:?} k={k} m={m} batch={batch}: wrote past the output"
+            );
+            let skipped = ya.iter().filter(|&&v| v == UNWRITTEN).count();
+            assert_eq!(skipped, 0, "{wt:?} k={k} m={m} batch={batch}: values never written");
             assert_eq!(ya, yb, "{wt:?}: reused quantization differs");
             // int8 activations (like llama.cpp's q8_1 MMQ): error ~ amax/254 per element.
             let scale = yr.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-3);
+            assert!(scale > 1e-3, "{wt:?}: values too small to compare");
             let mut sum_err = 0f64;
             for i in 0..batch * m {
                 let e = (ya[i] - yr[i]).abs();
@@ -2992,6 +3245,63 @@ fn vk_held_attention_merges_match_bitwise() {
         o
     };
     assert_eq!(run(false), run(true), "{rows} rows");
+}
+
+/// Two tokens per split pass against one at a time: head sizes of both builds, groups of 2, 4, 6 (idle rows) and 8, and
+/// key counts around the edges of a split and of a page. The later token's key must not reach the earlier one.
+#[test]
+fn vk_paired_attention_matches_single_bitwise() {
+    let c = ctx();
+    let mut rng = Lcg(78);
+    let n_tok = 1500usize;
+    for (nh, nkv, hd) in [(8usize, 4usize, 128usize), (16, 4, 64), (12, 2, 128), (16, 2, 256), (16, 4, 256)] {
+        let kv_dim = nkv * hd;
+        let n_pages = n_tok.div_ceil(16);
+        let up = |v: &[f32]| {
+            let b = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+            c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+            b
+        };
+        let mut rand = |n: usize| (0..n).map(|_| rng.f()).collect::<Vec<f32>>();
+        let (bk, bv) = (up(&rand(n_tok * kv_dim)), up(&rand(n_tok * kv_dim)));
+        let bpt = c.create_device_buffer((n_pages * 4) as u64).unwrap();
+        c.upload(&bpt, 0, bytemuck::cast_slice(&(0..n_pages as u32).rev().collect::<Vec<_>>()))
+            .unwrap();
+        let bkv = c.create_device_buffer((n_pages * kv_page_words(nkv, hd) * 4) as u64).unwrap();
+        let mut rec = c.begin();
+        rec.kv_write_batch(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, 0, kv_dim as u32, hd as u32, n_tok as u32);
+        rec.finish_and_wait().unwrap();
+        let q = rand(2 * nh * hd);
+        let (h, k, d) = (nh as u32, nkv as u32, hd as u32);
+        let mut n_paired = 0;
+        for pos in [40u32, 62, 63, 64, 700, 701, 702, 703, 1278, 1279, 1280, 1497] {
+            let run = |pair: bool| {
+                let (bq, bo) = (up(&q), c.create_device_buffer((q.len() * 4) as u64).unwrap());
+                let mut rec = c.begin();
+                rec.hold_attn_merges();
+                let paired = pair && rec.attention_pair(&bq, 0, &bkv, 0, &bpt, 0, &bo, 0, h, k, d, pos);
+                if !paired {
+                    for t in 0..2u32 {
+                        let off = (t * h * d) as u64;
+                        rec.attention(&bq, off, &bkv, 0, &bpt, 0, &bo, off, h, k, d, pos + t);
+                    }
+                }
+                rec.finish_attn_merges();
+                rec.finish_and_wait().unwrap();
+                let mut o = vec![0f32; q.len()];
+                c.download(&bo, 0, bytemuck::cast_slice_mut(&mut o)).unwrap();
+                (o, paired)
+            };
+            let (single, (both, paired)) = (run(false).0, run(true));
+            assert_eq!(single, both, "nh {nh}, nkv {nkv}, hd {hd}, pos {pos}");
+            n_paired += paired as usize;
+        }
+        // Skipped only where the second token would be split differently, or with the grouped kernel off.
+        assert!(
+            n_paired >= 6 || !attn_gqa_enabled() || kv_hadamard_v_bs(d).is_some(),
+            "nh {nh}, nkv {nkv}, hd {hd}: {n_paired} pairs"
+        );
+    }
 }
 
 /// The expert cache (moe_cache_resolve + moe_cache_fill) against a CPU model of the same LRU policy: slot
@@ -3621,7 +3931,7 @@ fn vk_rms_norm_quant_matches_plain() {
             ctx: c.clone(),
             buf: c.q8_scratch,
             mem: ash::vk::DeviceMemory::null(),
-            size: crate::select::Q8_SCRATCH_BYTES,
+            size: c.q8_scratch_bytes,
         });
         let total = (batch * stride) as u64;
         let qbytes = (total + total / 2).next_multiple_of(256);
@@ -3713,7 +4023,7 @@ fn vk_add_rms_norm_quant_matches_plain() {
             ctx: c.clone(),
             buf: c.q8_scratch,
             mem: ash::vk::DeviceMemory::null(),
-            size: crate::select::Q8_SCRATCH_BYTES,
+            size: c.q8_scratch_bytes,
         });
         let total = (batch * n) as u64;
         let qbytes = (total + total / 2).next_multiple_of(256);
@@ -4367,6 +4677,221 @@ fn vk_canvas_sample_and_soft_embedding() {
         let top = soft.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
         for (a, b) in out.iter().zip(&soft) {
             assert!((a - b).abs() < 1e-3 * top, "row {r}: {a} {b}");
+        }
+    }
+}
+
+/// Neutrino-2's packed matrices against the CPU kernels (`ocak_cpu::packed`), one vector at a time and in batches.
+#[test]
+fn packed_matrices_match_cpu() {
+    use ocak_cpu::packed;
+    let c = ctx();
+    c.prepare_packed().unwrap();
+    let mut s = 7u32;
+    let mut r = move || {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        s
+    };
+    let up = |v: &[u32]| {
+        let b = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+        b
+    };
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    let check = |name: &str, got: &Buffer, want: &[f32]| {
+        let mut g = vec![0f32; want.len()];
+        c.download(got, 0, bytemuck::cast_slice_mut(&mut g)).unwrap();
+        let top = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let worst = g.iter().zip(want).fold(0f32, |m, (g, w)| m.max((g - w).abs()));
+        assert!(
+            worst < 2e-2 * top && g.iter().all(|v| v.is_finite()),
+            "{name}: off by {worst} of {top}"
+        );
+    };
+    // Householder matrices are orthogonal.
+    let order = |n: usize| -> Vec<f32> { (0..n * n).map(|i| f32::from(u8::from(i % n == i / n)) - 2.0 / n as f32).collect() };
+    let codebook: Vec<u32> = (0..1024)
+        .map(|_| u32::from_le_bytes(std::array::from_fn(|_| ((r() % 201) as i32 - 100) as i8 as u8)))
+        .collect();
+    let states = packed::expand_codebook(&codebook);
+    let b_codebook = up(&codebook);
+
+    // Trellis: 6 matrices of all rates; tokens with 2 experts each, most of them the first.
+    let (n_exp, n_used, m) = (6usize, 2usize, 96usize);
+    for (k, x_div, batch) in [(2304usize, n_used, 40usize), (1152, 1, 40), (2304, n_used, 7), (1152, 1, 4)] {
+        let tiles = k / packed::TILE;
+        let input = PackedInput::pick(k, 9, true).unwrap();
+        let (mut words, mut index) = (Vec::new(), Vec::new());
+        for e in 0..n_exp {
+            let rate = 4 + e % 5;
+            index.extend([words.len() as u32, rate as u32]);
+            words.extend((0..m * tiles * packed::tile_words(rate)).map(|_| r()));
+        }
+        let scale: Vec<f32> = (0..n_exp * m).map(|_| 0.01 + (r() % 100) as f32 * 1e-4).collect();
+        let sign: Vec<f32> = (0..k).map(|_| if r() % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let q = order(9);
+        let ids: Vec<u32> = (0..batch).flat_map(|t| [0, 1 + (t % (n_exp - 1)) as u32]).collect();
+        let n = batch * n_used;
+        let x: Vec<f32> = (0..n / x_div * k).map(|_| (r() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let mut want = vec![0f32; n * m];
+        for (e, out) in want.chunks_mut(m).enumerate() {
+            let v = e / x_div;
+            let mut y = vec![0f32; k];
+            packed::rotate(&x[v * k..(v + 1) * k], &sign, &q, 9, &mut y);
+            let y = packed::quantize(&y, packed::TILE);
+            let a = ids[e] as usize;
+            let (first, rate) = (index[2 * a] as usize, index[2 * a + 1] as usize);
+            for (b, out) in out.chunks_mut(packed::LANES).enumerate() {
+                packed::trellis_rows(&states, &words[first..], rate, &y, &scale[a * m..], b * packed::LANES, out);
+            }
+        }
+        let w = TrellisBuffers {
+            words: &up(&words),
+            index: &up(&index),
+            scale: &up(&bits(&scale)),
+            codebook: &b_codebook,
+        };
+        let (bx, bs, bq, bids) = (up(&bits(&x)), up(&bits(&sign)), up(&bits(&q)), up(&ids));
+        let by = up(&vec![0; n / x_div * input.words() as usize]);
+        let blist = up(&vec![0; n_exp * (batch + 1)]);
+        let work = Recorder::max_moe_tiles(batch as u32, n as u32, n_exp as u32);
+        let btiles = up(&vec![0; work as usize]);
+        let (one, many) = (up(&vec![0; n * m]), up(&vec![0; n * m]));
+        let mut rec = c.try_begin().unwrap();
+        rec.packed_rot(input, &bx, 0, &bs, &bq, &by, 0, (n / x_div) as u32);
+        rec.moe_group(&bids, &blist, n as u32, n_exp as u32, batch as u32);
+        rec.barrier();
+        rec.moe_tiles(&blist, n_exp as u32, batch as u32, n as u32, &btiles);
+        rec.barrier();
+        rec.trellis_mv(&w, &bids, n as u32, &by, 0, x_div as u32, &one, 0, m as u32, tiles as u32);
+        rec.trellis_mm(
+            &w,
+            &blist,
+            n_exp as u32,
+            batch as u32,
+            (&btiles, work),
+            &by,
+            0,
+            x_div as u32,
+            &many,
+            0,
+            m as u32,
+            tiles as u32,
+        );
+        rec.finish_and_wait().unwrap();
+        check("trellis_mv", &one, &want);
+        check("trellis_mm", &many, &want);
+    }
+
+    // Codes of 3 to 5 bits.
+    let mut table = Vec::new();
+    for b in 3..=5u32 {
+        let value = |c: u32| (c as i32 * 7 - (1 << (b - 1)) * 7) as i8 as u8 as u32;
+        table.extend((0..1u32 << (2 * b)).map(|p| value(p & ((1 << b) - 1)) | value(p >> b) << 8));
+    }
+    table.extend(bits(&[1.0, 0.5, 0.25]));
+    let b_table = up(&table);
+    for (nb, group, k, nq) in [(3, 128, 2304, 9), (4, 128, 2304, 9), (5, 64, 2304, 9), (4, 128, 3072, 3)] {
+        let input = PackedInput::pick(k, nq, false).unwrap();
+        let groups = k / group;
+        let nw = packed::nf_words(nb, group);
+        let mut words: Vec<u32> = (0..m / packed::LANES * groups * nw).map(|_| r()).collect();
+        for g in words.chunks_mut(nw) {
+            let mut f = || half::f16::from_f32(0.1 + (r() % 100) as f32 * 0.01).to_bits() as u32;
+            g[..16].iter_mut().for_each(|w| *w = f() | f() << 16);
+        }
+        let sign: Vec<f32> = (0..k).map(|_| if r() % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let q = order(nq);
+        for n in [1usize, 3, 8, 37] {
+            let x: Vec<f32> = (0..n * k).map(|_| (r() % 2001) as f32 / 1000.0 - 1.0).collect();
+            let mut want = vec![0f32; n * m];
+            for (x, out) in x.chunks(k).zip(want.chunks_mut(m)) {
+                let mut y = vec![0f32; k];
+                packed::rotate(x, &sign, &q, nq, &mut y);
+                let y = packed::quantize(&y, packed::NF_BLOCK);
+                for (b, out) in out.chunks_mut(packed::LANES).enumerate() {
+                    packed::nf_rows(&table, &words, nb, group, &y, b * packed::LANES, out);
+                }
+            }
+            let (bx, bs, bq, bw) = (up(&bits(&x)), up(&bits(&sign)), up(&bits(&q)), up(&words));
+            let by = up(&vec![0; n * input.words() as usize]);
+            let out = up(&vec![0; n * m]);
+            let mut rec = c.try_begin().unwrap();
+            rec.packed_rot(input, &bx, 0, &bs, &bq, &by, 0, n as u32);
+            rec.barrier();
+            rec.nf_mm(nb as u32, &bw, &b_table, &by, 0, n as u32, &out, 0, m as u32, groups as u32);
+            rec.finish_and_wait().unwrap();
+            check(&format!("nf {nb} bits, {k} columns, {n} vectors"), &out, &want);
+        }
+    }
+}
+
+/// A logged convolution can go back to the state after any of its tokens, and gives the same results.
+#[test]
+fn logged_convolution_goes_back() {
+    let c = ctx();
+    let mut rng = Lcg(5);
+    let (n_ch, n_conv, n_tok) = (70u32, 4u32, CONV_LOG);
+    let nh = n_conv - 1;
+    let mut up = |n: u32| {
+        let v: Vec<f32> = (0..n).map(|_| rng.f()).collect();
+        let b = c.create_device_buffer(4 * n as u64).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(&v)).unwrap();
+        (b, v)
+    };
+    let ((inp, _), (wt, _), (hist, start)) = (up(n_ch * n_tok), up(n_ch * n_conv), up(n_ch * nh));
+    let (log, out) = (up(n_ch * (nh + CONV_LOG)).0, up(n_ch * n_tok).0);
+    let read = |b: &Buffer| {
+        let mut v = vec![0f32; (b.size() / 4) as usize];
+        c.download(b, 0, bytemuck::cast_slice_mut(&mut v)).unwrap();
+        v
+    };
+    let run = |n: u32, log: Option<(&Buffer, u64)>| {
+        c.upload(&hist, 0, bytemuck::cast_slice(&start)).unwrap();
+        let mut rec = c.begin();
+        rec.inkling_conv_batch(
+            &inp, 0, n_ch, &wt, &inp, 0, 0, &hist, 0, &out, 0, n_ch, n_ch, n_conv, false, 1, n, log,
+        );
+        rec.finish_and_wait().unwrap();
+        (read(&hist), read(&out))
+    };
+    let plain: Vec<_> = (1..=n_tok).map(|n| run(n, None)).collect();
+    assert_eq!(run(n_tok, Some((&log, 0))), plain[n_tok as usize - 1]);
+    for keep in 1..=n_tok {
+        let mut rec = c.begin();
+        rec.hist_back(&log, &hist, n_ch, nh, keep);
+        rec.finish_and_wait().unwrap();
+        assert_eq!(read(&hist), plain[keep as usize - 1].0, "after {keep} tokens");
+    }
+}
+
+/// A few activation channels can be larger than FP16 can hold.
+#[test]
+fn tiled_float_matmul_takes_large_activations() {
+    let c = ctx();
+    let mut rng = Lcg(77);
+    let (k, m, nb) = (256usize, 96usize, 64usize);
+    let mut x: Vec<f32> = (0..nb * k).map(|_| rng.f()).collect();
+    (0..nb).for_each(|t| x[t * k + 7] = 100_000.0);
+    let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+    c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
+    let by = c.create_device_buffer((nb * m * 4) as u64).unwrap();
+    for ty in [WType::BF16, WType::F16, WType::F32] {
+        let w = rand_weights(ty, k, m, &mut rng);
+        let bw = c.create_device_buffer(w.len() as u64).unwrap();
+        c.upload(&bw, 0, &w).unwrap();
+        let mut rec = c.begin();
+        rec.qmm(ty, &bw, 0, &bx, 0, &by, 0, k as u32, m as u32, nb as u32);
+        rec.finish_and_wait().unwrap();
+        let (mut got, mut want) = (vec![0f32; nb * m], vec![0f32; m]);
+        c.download(&by, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
+        for t in 0..nb {
+            ocak_cpu::gemv_f32(ty.ggml(), &w, &x[t * k..(t + 1) * k], &mut want, k, m);
+            for (g, w) in got[t * m..].iter().zip(&want) {
+                assert!((g - w).abs() < 1e-3 * w.abs() + 0.1, "{ty:?} token {t}: {g} vs {w}");
+            }
         }
     }
 }

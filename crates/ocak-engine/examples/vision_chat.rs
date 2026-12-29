@@ -63,6 +63,7 @@ fn main() {
                     "gemma4" => "<|image><|image|><image|>",
                     "gemma3" => "<start_of_image><image_soft_token><end_of_image>",
                     "muse-glimmer" => "<|image_start|><|patch|><|image_end|>",
+                    "inkling2_loop" => "<|unused_200054|>",
                     _ => "<|vision_start|><|image_pad|><|vision_end|>",
                 };
                 raw.replace("<__media__>", marker)

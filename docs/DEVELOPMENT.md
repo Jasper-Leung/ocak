@@ -2,9 +2,9 @@
 
 ## Requirements
 
-- **Rust**, stable (the CI pins 1.97.0 for clippy).
-- **Vulkan 1.3** loader and driver with `shaderInt8`, `storageBuffer8BitAccess`, `shaderFloat16`
-  and integer dot products. Developed on Mesa RADV (RDNA 2); other drivers are untested.
+- **Rust**, stable (the CI pins 1.97.1 for clippy).
+- **Vulkan 1.3** loader and driver with `shaderInt8`, `storageBuffer8BitAccess`
+  and integer dot products. `shaderFloat16` is optional: without it prompts are slower and Qwen4 is not supported. Developed on Mesa RADV (RDNA 2); users run it on NVIDIA, Intel and AMD's Windows driver.
 - **Shader compiler**: `glslc` (shaderc) or `glslangValidator`; `build.rs` compiles all kernels to
   SPIR-V in parallel.
 - *Optional* — HIP backend: the ROCm runtime and HIPRTC (`libamdhip64.so`, `libhiprtc.so` in the
@@ -50,7 +50,7 @@ ci/gpu_check.sh --bench    # also benchmark every model against ci/bench-baselin
 ```
 
 After changing the KV layout, attention or `kv_write` shaders, also run the Vulkan kernel tests on the 4-bit caches
-(`OCAK_KV_QUANT=q4` and `k8v4`, a process-wide switch, so a separate run each); the default run covers the 8-bit one:
+(`OCAK_KV_QUANT=q4` and `k8v4`, and after changes to the rotated ones `hq4`, `hk8v4` and `hk4v2`; a process-wide switch, so a separate run each); the default run covers the 8-bit one:
 
 ```bash
 cargo test --release -p ocak-vk                                             # Q8
@@ -109,9 +109,13 @@ validation layer) after changing pipelines, push constants or synchronization.
 
 ## CI
 
+`ci/local_check.sh` runs the same checks on your PC in about half a minute once everything is built (more after changes to
+many crates). It skips the tests that load real models from `~/models`; `--full` includes them (about 5 minutes more on
+an RX 6700 XT). Use `--full` for changes to the engine, executors or kernels.
+
 GitHub Actions (`.github/workflows/ci.yml`) runs on every push on a GitHub-hosted machine:
-clippy with warnings as errors, a check without the GPU features, the CPU unit tests and the
-server's loopback tests (`cargo test -p ocak-server --lib loopback`).
+formatting, clippy with warnings as errors, a check without the GPU features, the third-party licence list, the tests that
+need neither a GPU nor models (`cargo test --workspace --exclude ocak-vk`), the shaders' shared-memory limits, and a Windows build with its tests.
 
 The clippy command used there:
 
@@ -140,6 +144,9 @@ describes the tools:
 - `cargo test --release -p ocak-vk vk_qmm_tiled_bench -- --ignored --nocapture` (matmul
   micro-benchmark; `OCAK_BENCH_SHAPE=k,m,batch`, `OCAK_BENCH_TYPES=Q4K,Q6K`).
 - `MESA_SHADER_CACHE_DISABLE=true RADV_DEBUG=shaders,shaderstats` for register use and ISA.
+
+- `scripts/compare_builds.py OLD NEW model.gguf ...`: prompt and decode speed of two builds (or one build with and
+  without a setting, `--new-env NAME=VALUE`) on a short, a code-copying and a long prompt, and whether the text is the same.
 
 Add a line to PERFORMANCE.md for every experiment, including the ones that did not work.
 
@@ -178,10 +185,11 @@ because that is when the machine is in use.
 
 Decided against, or not possible here, with the reason:
 
-- **Xing / Inkling concurrent requests**: separate MoE executors that keep no exportable recurrent state;
-  batching them is a per-executor rewrite, and with experts partly in host memory a batch gains little.
+- **Xing concurrent requests**: a separate MoE executor that keeps no exportable recurrent state;
+  batching it is a rewrite, and with experts partly in host memory a batch gains little (Inkling-2-Mini, which has slots, is
+  7-20% slower in total with 2 to 8 chats on a 12 GB card than one after another; they start within 1-5 s instead of 3-21).
 - **HIP Q8 KV for head sizes that are not a multiple of 32**: the HIP Q8 KV layout is opt-in
-  (`OCAK_HIP_Q8_KV`) and falls back to FP16 for such heads (checked at load). Supporting them means a
+  (`OCAK_HIP_Q8_KV=1`, or `OCAK_KV_QUANT` with one of `q8`, `k8v4`, `hk8v4`, `q4`, `hq4`, `hk4v2`) and falls back to FP16 for such heads (checked at load). Supporting them means a
   padded per-head layout in every writer and reader kernel, for models that are rare.
 - **Vulkan `Recorder` buffer lifetimes**: a recording is consumed by `finish_and_wait` in the scope that
   owns its buffers. Making the compiler prove it (`&'a Buffer` on every op) was tried: it only fails on
@@ -195,7 +203,7 @@ Decided against, or not possible here, with the reason:
   `-O` fails on the 32 mixed-float-dot shaders, so those stay unoptimized. On RADV this makes no difference (same speed
   on 7 models, same results within rounding: the driver optimizes them itself). Not measured on AMD's Windows
   driver, NVIDIA or Intel. If Windows speeds look low, try running `spirv-opt -O` on the shaders in the release build.
-- **Vision (Qwen3-VL)**: image requests draft with the executor's own MTP head (Qwen4: the drafter is warmed from the text after the last image, 82% of drafts accepted on a chart question against 87% on text; the separate `MtpDrafter` path still skips images), prompt-lookup speculation and slot batching work, and the GPU vision encoder is built for
+- **Vision (Qwen3-VL, Qwen3.5 family, Qwen4)**: image requests draft with the MTP head (warmed from the text after the last image; Qwen4: 82% of drafts accepted on a chart question against 87% on text), prompt-lookup speculation and slot batching work, and the GPU vision encoder is built for
   64- and 72-wide attention heads (Qwen3-VL 2B/4B and 8B; other widths fall back to the CPU encoder). See docs/VISION-PLAN.md.
 - **Vision (Gemma 3 / Gemma 4)**: `vision_gemma.rs` (CPU reference for the `gemma4v`, `gemma4uv` and `gemma3`
   projectors, checked against llama.cpp `llama-mtmd-debug` to 0.005-0.03 % of the checksum) and `vision_gemma_vk.rs`
@@ -235,8 +243,27 @@ Decided against, or not possible here, with the reason:
   come from a forced alignment with the CTC head; transcribe.cpp's port was the reference for the prompt and the layers.
   GPU against CPU: `audio::cohere::tests::gpu_matches_cpu` with `OCAK_TEST_COHERE_MODEL`. Not done: the "clean" transcript
   style, word times and the 10 ms boundary head.
-- **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
-  `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
+- **Kokoro (`kokoro`)**: `audio/kokoro.rs` (phoneme encoder, prosody, vocoder), `audio/conv.rs` (AVX2 convolutions, also used as
+  matrix products, there and in `text_encoder.rs`) and `audio/tts.rs` (cutting the text, WAV). English becomes phonemes in the model's own `tts` template with
+  its dictionaries; `ocak_tok::tts` has llama.cpp's three functions for that. Checked against llama.cpp fd36a77: the same phonemes on
+  5302 of 5308 lines of documentation text (the other 6 all have the unknown word "KleidiAI"), the same number of samples,
+  and waveforms that differ less than those of llama.cpp with and without its random noise. Qwen3-ASR writes the same words for both.
+  MP3 is `chelys-mp3` (MIT, no `unsafe`): at 96 kbit/s closer to the original than LAME (SNR 34 against 22 dB), 80x real time.
+  Not done: text in other languages, a GPU version.
+- **Text encoders (`bert`, `nomic-bert`)**: `text_encoder.rs` on the matrix products of `audio/conv.rs`, and the WordPiece and
+  unigram tokenizers in `ocak_tok::encoder_vocab`. Checked against llama.cpp fd36a77: cosine 1.0000 on F16 files, 0.999 on Q8_0
+  (llama.cpp also rounds the activations there). WordPiece gives the same tokens as Hugging Face's `tokenizers` on 455 KB
+  of docs and random text in many scripts, where llama.cpp differs on some accents; unigram the same as llama.cpp. Pairs of texts are
+  joined as in training (second token type, end marks), which llama.cpp leaves out for BERT: ms-marco-MiniLM-L6 gives the
+  scores on its model card (8.604 and -4.310; card 8.607 and -4.320). Not done: a GPU version, `jina-bert-v2`, ModernBERT.
+- **Decision models**: `decision.rs` (questions, prompts, labels, answers) and `NativeEngine::prompt_logits`. Models with
+  `attention.causal` = false read the prompt in one batch with `Executor::forward_both_ways`; in LFM3 only the layers without a
+  sliding window look ahead. Checked against llama.cpp fd36a77 on 6 requests with 20 questions, up to 3000 tokens each
+  (`set_size` 1): the same prompt lengths and answers, probabilities within 0.013 on d1-2B Q8_0, 0.027 on T-Decision-1-2B Q4_K_M
+  and 0.005 on Nemotron 3.5 Decision 8B Q4_K_M (17 questions) on Vulkan. lev and nimble only on ggml-org's tiny random models; openjev and lfm2-d1
+  untested. Control tokens spelled in a request get a zero-width space, for every type (llama.cpp: d1 only).
+- **Qwen3-Reranker**: `NativeEngine::score_document`, the classifier on the last hidden state of the file's own rerank prompt.
+- **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts), HIP and the CPU executor. On a 12 GB card the
   experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are
   read over PCIe by the small-batch matvecs; prefill (batches of 32+) DMA-copies a layer's experts into a VRAM
   staging buffer and runs the expert-grouped tiled matmuls. Qwen3-30B-A3B Q4_K_M with 24 of 48 layers host-resident:
@@ -292,11 +319,29 @@ Decided against, or not possible here, with the reason:
   tokens per depth: GigaChat KL 0.009 / 0.023 / 0.012 at 300 / 1500 / 4000 tokens (top-1 equal on 31-32), Raon 0.003 /
   0.003 / 0.006; our CPU 0.009 and 0.003 at 300. `delta_mla_cpu_and_vk_match` runs both on small synthetic models. The
   per-head key projection reads 128 of every 192 query values: its input stride is the key width, not the matrix width.
+  GigaChat's MTP head (`delta_mla_vk/mtp.rs`) drafts through `Executor::self_draft`, so the engine times drafted against
+  plain steps and prompt lookup stays available. The executor keeps the last 256 outputs on the GPU; the head catches up on
+  them when it drafts, in a KV cache of its own that may start anywhere. It uses the model's token tables: its own copies
+  in the file are the same tables in Q8_0. Verified rows go through the MLA layers one by one, because `mla_attn_batch`
+  splits the keys by the number of rows, which changes the rounding (greedy text would differ from plain decoding).
 - **Flint (`flint`)**, **Aion / Relic-Y2K (`aion`)** and **SenseNova Loop (`sensenova_loop`)**: `ArchSpec` entries on the
   generic executors. Same check: Loop KL 0.009-0.012, Relic 0.0003-0.001. Loop's two residual streams are `two_streams`.
   Flint Q4_K_M: 0.01-0.025 at 300 to 700 tokens, but 0.1-0.7 on windows that hold a few unstable tokens (KL above 1 on
   each of them). Our exact CPU, integer CPU and Vulkan runs disagree with each other by as much on the same tokens, so
   this looks like its router reacting to rounding; it was not confirmed with a higher-precision file (43 GB in Q8_0).
+- **Granite (`granite`, `granitemoe`)**: `ArchSpec` entries. `GraniteScales` (`config.rs`) turns the four constants into
+  what the executors have: the residual scale goes away with the embedding scale and the norms' epsilon divided by it,
+  the attention scale rides on the RoPE table's magnitude, the logit scale is folded into the final norm. KL against
+  llama.cpp: 0.0001 to 0.0015 with BF16 weights, 0.01 to 0.03 with Q4_K_M. **Granite 4.0-H (`granitehybrid`)** runs on the
+  Nemotron-H executors: one of its blocks is two of their ops, the FFNs have a SiLU gate and a softmax router. H-350M BF16
+  0.0001 to 0.0004, H-Tiny Q4_K_M 0.005 to 0.015 with the experts in VRAM, in host memory with and without the cache, and
+  on the CPU; H-Small Q4_K_M 0.002 to 0.006, H-1B and H-Micro 0.005 to 0.02 on Vulkan and the CPU.
+- **Nemotron-H and Granite 4.0-H on the CPU** (`nemotron_h_exec.rs`): one path for single tokens and prompt chunks (64
+  tokens, 128 with experts). The Mamba2 scan runs one head after the other over the whole chunk, heads in parallel
+  (`ops::ssm_scan_row`), and each expert reads its weights once for all of its tokens (`routed_experts`, also used by the
+  Vulkan path for Granite's experts on the CPU). Ryzen 5 5600, Q4_K_M, 1354-token prompt, prompt / decode tok/s before
+  and after: H-1B 24 / 22 -> 218 / 33, H-Micro 15 / 13 -> 104 / 17, H-Tiny 24 / 20 -> 193 / 31. Vulkan with half of
+  H-Tiny's experts on the CPU: prompts 407 -> 769 tok/s, same text.
 - **Nemotron-H (`nemotron_h_moe`, `nemotron_h`)**: `nemotron_h_exec.rs` (CPU reference) and `nemotron_h_vk.rs`
   (Vulkan): Mamba2 layers with `mamba2_conv` (strided xBC input, conv bias) and `mamba2_scan` (one workgroup per head,
   the state in registers, the `D` skip and `silu(z)` gate fused; head_dim <= 64, d_state <= 128), no-RoPE GQA on the
@@ -323,7 +368,7 @@ Decided against, or not possible here, with the reason:
   512-wide layers; E4B ~57 tok/s short / 44 tok/s at 8k tokens vs 78 / 71 on Vulkan, same text as llama.cpp).
   Every step, including single-token decode, goes through the batched layer loop (batch of
   one): prompt-lookup drafts work (3x on repetitive text) and concurrent requests decode as one batch, one row per slot with its own position and page table (split-K attention is on: 8k-token decode 24 -> 71 tok/s on E4B). The 512-wide
-  global heads use `attention_wide.comp` (the plain attention kernel with 8 register slots per lane, one workgroup
+  global heads use `attention.comp` built with `NJ=8` (the plain attention kernel with 8 register slots per lane, one workgroup
   per head and token). The attention scale 1.0 is folded into the query-norm weights at load. Verified against
   llama.cpp (logit cosine > 0.9987, greedy text, tokenizer incl. the new `gemma4` BPE, sliding window past 512
   tokens). Image and audio input work (see the Gemma vision and audio entries below).
@@ -349,17 +394,17 @@ Decided against, or not possible here, with the reason:
   query-norm weights at load; ~3.5 tok/s here with half the weights in host memory); the 4B+ models take images (see below). On HIP prompt-lookup drafts are off for
   models with post-norms (Gemma, LFM3): the decode path fuses post-norm + residual + norm + Q8 quantize and the
   batched verify pass does not reproduce it bit for bit, so drafts would not be lossless. Vulkan has no such gap.
-- **Intel and NVIDIA GPUs**: never run (no hardware here). The Vulkan path pins subgroup sizes, which is
-  the part most likely to need work there; HIP is AMD-only.
+- **Intel and NVIDIA GPUs**: no hardware here, so changes to their kernels are tested by running them on AMD
+  (`OCAK_ATTN_QREG=light`, `OCAK_NO_FDOT2=1`, `OCAK_VK_SHARED_MAX`) or on lavapipe (16-lane subgroups), and on real cards by users. HIP is AMD-only.
 - **Phi-3, OLMo 2, Gemma 2 (added 2026-12-02, see docs/COMPATIBILITY.md)**: Phi-3, OLMo 2,
   and Gemma 2 all run on Vulkan, HIP and CPU. Attention logit soft-capping runs in all attention kernels on both Vulkan (including flash prefill `attention_prefill.comp`) and HIP (split-K, flash prefill, plain, and slots). Gemma 2 27B is rejected (its query scale cannot be folded into QK-norm weights
   because Gemma 2 has no QK-norm).
 - **HIP on RDNA3 / RDNA4**: all kernel modules compile for gfx1100 and gfx1201 through a source rewrite applied only
-  on those targets (`prelude::portable_for_rdna3`); never run on that hardware.
+  on those targets (`prelude::portable_for_rdna3`). Run on an RX 9060 XT (gfx1200); never run on RDNA3 or gfx1201.
 - **Vulkan memory sub-allocation** (suggested in a review): not done. The largest models here have ~1000 tensors, so
   ~1100 `vkAllocateMemory` calls against a driver limit of 4096 (NVIDIA, AMD and Intel all report at least that),
   and per-allocation padding is a fraction of a percent of VRAM. A sub-allocator also has to give blocks back when a
   model unloads (blocks referenced weakly, tails wasted), which costs about what it saves. Revisit if a model with
   more than ~3000 tensors shows up.
-- **Vulkan `VkContext::begin`**: engine call sites now use `try_begin` and return an error on a lost device; the
-  panicking `begin` remains for tests and one `()`-returning helper (`XingExec::mv_hybrid`).
+- **Vulkan `VkContext::begin`**: the engine uses `try_begin` and returns an error on a lost device; the
+  panicking `begin` remains for tests.

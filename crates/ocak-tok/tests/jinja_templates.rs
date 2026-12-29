@@ -1,6 +1,6 @@
 //! Real chat templates of popular model families (copied from their tokenizer_config.json),
 //! rendered through the Jinja path.
-use ocak_tok::template::{render_resolved, resolve_template};
+use ocak_tok::template::{render_resolved, resolve_template, JinjaTemplate};
 use ocak_tok::{ChatMessage, TemplateFamily};
 
 fn conv(system: bool) -> Vec<ChatMessage> {
@@ -99,4 +99,12 @@ fn deepseek_r1_distill() {
 fn llama3_stays_builtin() {
     let (fam, _) = render("Llama-3.2-1B-Instruct", "<|begin_of_text|>", "<|eot_id|>", true);
     assert_eq!(fam, TemplateFamily::Llama3);
+}
+
+/// As in Python: a tool definition or a state reaches the model the way its sender wrote it.
+#[test]
+fn json_keys_keep_their_order() {
+    let t = JinjaTemplate::new("{{ v | tojson }}{% for k in v %} {{ k }}{% endfor %}", "", "").unwrap();
+    let v = serde_json::json!({ "v": { "b": { "z": 1, "y": 2 }, "a": 3 } });
+    assert_eq!(t.render_values(&v).unwrap(), r#"{"b": {"z": 1, "y": 2}, "a": 3} b a"#);
 }

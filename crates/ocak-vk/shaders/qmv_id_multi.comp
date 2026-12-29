@@ -8,6 +8,7 @@
 // Y at y_off + s * m. Same push-constant layout as the hand-written qmv_*_id shaders.
 layout(local_size_x = 32, local_size_y = 4) in;
 layout(set = 0, binding = 0) readonly buffer W { uint8_t w[]; };
+layout(set = 0, binding = 0) readonly buffer W32 { uint w32[]; };
 layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 layout(set = 0, binding = 3) readonly buffer T { uint tbl[]; };

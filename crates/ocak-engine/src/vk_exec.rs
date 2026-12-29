@@ -1,5 +1,5 @@
 use crate::canvas::{CanvasGuess, CanvasStep};
-use crate::config::{LayerKind, ModelConfig, PrismHadamardConfig};
+use crate::config::{BothWays, LayerKind, ModelConfig, PrismHadamardConfig};
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::expert_cache::copy_experts_first;
 use crate::fit::{CpuSplit, Rates};
@@ -20,7 +20,8 @@ use canvas::Canvas;
 use kv::{dequant_q8_words, quant_q8_words};
 use layers::pre_norm;
 #[cfg(test)]
-use load::moe_prefill_batch;
+#[cfg(test)]
+use load::fit_prefill_batch;
 use load::{qk_norm_dims, upload_f32, upload_weight};
 use lora::MaskLora;
 
@@ -56,6 +57,8 @@ const PREFILL_BATCH_TIGHT: usize = 256;
 /// all of them to VRAM once per batch. RX 6700 XT, 2.5K-token prompts, 256 -> 1024 -> 2048: Qwen3-30B-A3B 397 -> 963 ->
 /// 1173 tok/s, MiniCPM5-15B-A2.5B 1764 -> 2336 -> 2418. Dense models gain nothing.
 const PREFILL_BATCH_MOE: usize = 2048;
+/// Longest prompt of a model that reads it both ways, VRAM permitting.
+const PREFILL_BATCH_BOTH_WAYS: usize = 4096;
 /// VRAM left free next to the batch buffers of a MoE model.
 const PREFILL_BATCH_MARGIN: u64 = 384 << 20;
 /// Most layers recorded per queue submit during batched prefill; `SubmitPacer` lowers it as the context grows.
@@ -111,6 +114,8 @@ fn max_verify() -> usize {
         .max(DEFAULT_MAX_VERIFY)
 }
 const SLOW_PREFILL_CHUNK: usize = 16;
+/// Largest logits buffer of `forward_batch_logits` (64 rows of a 262144-token vocabulary).
+const BATCH_LOGITS_BYTES: usize = 64 << 20;
 
 fn env_usize(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.parse().ok()
@@ -512,6 +517,8 @@ pub struct VkExec {
     hidden_buf2: Buffer,
     logits_buf2: Buffer,
     multi_logits_buf: Option<(usize, Buffer)>,
+    /// Rows and buffer of `forward_batch_logits`, made on its first use.
+    batch_logits_buf: Option<(usize, Buffer)>,
     argmax_buf: Buffer,
     hdmd_block_size: u32,
     hdmd_signs: HashMap<u32, Arc<Buffer>>,
@@ -618,6 +625,59 @@ impl Executor for VkExec {
             offset += chunk.len();
         }
         Ok(())
+    }
+
+    fn forward_batch_logits(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+        f: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<(), EngineError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if page_table.len() > self.max_pages {
+            return Err(EngineError::Context("page table exceeds GPU capacity".into()));
+        }
+        self.upload_pt(page_table)?;
+        if self.batch_logits_buf.is_none() {
+            let row = self.cfg.n_vocab * 4;
+            let rows = (BATCH_LOGITS_BYTES / row).clamp(1, self.prefill_max);
+            let buf = self
+                .ctx
+                .create_device_buffer((rows * row) as u64)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            self.batch_logits_buf = Some((rows, buf));
+        }
+        let mut host = Vec::new();
+        let mut offset = 0;
+        while offset < tokens.len() {
+            let rows = self.pacer.rows(self.prefill_chunk.clamp(1, self.prefill_max), pos0 + offset);
+            let chunk = &tokens[offset..(offset + rows).min(tokens.len())];
+            self.batch_logits_chunk(chunk, pos0 + offset, &mut host, f)?;
+            offset += chunk.len();
+        }
+        Ok(())
+    }
+
+    fn both_ways_max(&self) -> usize {
+        self.prefill_max
+    }
+
+    fn forward_both_ways(&mut self, tokens: &[u32], page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        if tokens.len() > self.prefill_max || page_table.len() > self.max_pages {
+            return Err(EngineError::Context(format!("{} tokens do not fit one batch", tokens.len())));
+        }
+        self.upload_pt(page_table)?;
+        self.image_vis_end = tokens.len() as u32;
+        let r = self.forward_batch_chunk(tokens, 0, out, None);
+        self.image_vis_end = 0;
+        r
+    }
+
+    fn collects_hiddens(&self) -> bool {
+        true
     }
 
     fn forward_batch_collect_hiddens(
@@ -1562,7 +1622,7 @@ impl Executor for VkExec {
             return Err(EngineError::Unsupported("image batch does not fit this model".into()));
         }
         // Gemma has no single-token image path: a batch of one goes through the batched layer loop.
-        if !linear && (embds.len() <= 1 || self.cfg.is_hybrid) {
+        if !linear && embds.len() <= 1 {
             for i in 0..embds.len() {
                 let last = i + 1 == embds.len();
                 self.forward_image_embd(
@@ -1843,20 +1903,19 @@ impl VkExec {
         Ok(all.chunks_exact(c.n_vocab).map(|ch| ch.to_vec()).collect())
     }
 
-    /// Runs the layers of a batch from `l0` on in submits that stay short, up to the last ones that fit in one, which the
+    /// Runs the layers `l0..end` of a batch in submits that stay short, up to the last ones that fit in one, which the
     /// caller records with what follows them; returns the first of those.
-    fn submit_layers(&mut self, chunk: &[u32], pos0: usize, mut l0: usize) -> Result<usize, EngineError> {
+    fn submit_layers(&mut self, chunk: &[u32], pos0: usize, mut l0: usize, end: usize) -> Result<usize, EngineError> {
         // Small batches (decode-time verify / commit) stay in one submit unless the context makes them slow: each extra
         // submit costs a CPU-GPU round trip.
         let split = chunk.len() > 1;
-        let n_layer = self.layers.len();
         // A batch costs about 64 rows' worth of attention on top of its own rows.
         let (rows, most) = match chunk.len() {
-            n @ 0..=63 => (n + 64, n_layer),
+            n @ 0..=63 => (n + 64, self.layers.len()),
             n => (n + 64, LAYERS_PER_SUBMIT),
         };
         let keys = pos0 + chunk.len();
-        while split && n_layer - l0 > self.pacer.layers_up_to(rows, keys, most) {
+        while split && end - l0 > self.pacer.layers_up_to(rows, keys, most) {
             let n = self.pacer.layers_up_to(rows, keys, most);
             let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.set_attn_softcap(self.cfg.attn_softcap);
@@ -1870,6 +1929,19 @@ impl VkExec {
             l0 += n;
         }
         Ok(l0)
+    }
+
+    /// Moves row `row` of a batch to row 0, with its per-layer inputs for `layers`, to go on with that row alone.
+    fn record_keep_row(&self, rec: &mut ocak_vk::Recorder<'_>, row: usize, layers: std::ops::Range<usize>) {
+        let (ne, d) = (self.cfg.n_embd, self.cfg.per_layer_dim);
+        rec.copy(&self.x, (row * ne) as u64, &self.x, 0, ne as u32);
+        if self.ple_tok.is_some() {
+            for l in layers {
+                let at = l * self.prefill_max * d;
+                rec.copy(&self.ple_buf, (at + row * d) as u64, &self.ple_buf, at as u64, d as u32);
+            }
+        }
+        rec.barrier();
     }
 
     fn forward_batch_chunk(
@@ -1907,7 +1979,16 @@ impl VkExec {
             }
             l0 = n_layer;
         }
-        l0 = self.submit_layers(chunk, pos0, l0)?;
+        // Gemma 4 E2B / E4B: the last layers only read the KV cache of earlier ones, so they run for the prompt's last token
+        // alone, and not at all when nothing reads this chunk's output.
+        let readers = self.cfg.first_kv_reader();
+        let last_alone = l0 == 0
+            && readers < n_layer
+            && chunk.len() > 1
+            && collect_hiddens.is_none()
+            && self.tap_buf.is_none()
+            && self.image_batch.is_none();
+        l0 = self.submit_layers(chunk, pos0, l0, if last_alone { readers } else { n_layer })?;
         let c = &self.cfg;
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
@@ -1929,10 +2010,19 @@ impl VkExec {
                 rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
                 self.record_batch_layers(&mut rec, chunk, pos0, false, sp..n_layer, last_ffn)?;
             }
+            None if last_alone => {
+                self.record_batch_layers(&mut rec, chunk, pos0, false, l0..readers, LastFfn::All)?;
+                if out.logits || out.hidden {
+                    let last = chunk.len() - 1;
+                    self.record_keep_row(&mut rec, last, readers..n_layer);
+                    rec.set_attn_split(true);
+                    self.record_batch_layers(&mut rec, &chunk[last..], pos0 + last, false, readers..n_layer, LastFfn::All)?;
+                }
+            }
             None => self.record_batch_layers(&mut rec, chunk, pos0, false, l0..n_layer, last_ffn)?,
         }
 
-        let last_off = ((chunk.len() - 1) * c.n_embd) as u64;
+        let last_off = if last_alone { 0 } else { ((chunk.len() - 1) * c.n_embd) as u64 };
         if collect_hiddens.is_some() {
             rec.rms_norm_batch(&self.x, 0, &self.out_norm, 0, &self.xn, 0, ne, c.eps, chunk.len() as u32);
             rec.barrier();
@@ -1978,6 +2068,43 @@ impl VkExec {
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
         }
         self.collect_taps(chunk.len())?;
+        Ok(())
+    }
+
+    /// One chunk of `forward_batch_logits`: all layers at once, then the LM head for as many rows at a time as
+    /// `batch_logits_buf` holds.
+    fn batch_logits_chunk(
+        &mut self,
+        chunk: &[u32],
+        pos0: usize,
+        host: &mut Vec<f32>,
+        f: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<(), EngineError> {
+        let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
+        let l0 = self.submit_layers(chunk, pos0, 0, self.layers.len())?;
+        let (ne, nv) = (self.cfg.n_embd, self.cfg.n_vocab);
+        let (cap, buf) = self.batch_logits_buf.as_ref().expect("made by forward_batch_logits");
+        host.resize(chunk.len().min(*cap) * nv, 0.0);
+        for first in (0..chunk.len()).step_by(*cap) {
+            let n = (chunk.len() - first).min(*cap);
+            let mut rec = self.ctx.try_begin().map_err(be)?;
+            rec.set_defer_barriers(true);
+            if first == 0 {
+                rec.set_attn_softcap(self.cfg.attn_softcap);
+                rec.set_attn_vis_end(self.image_vis_end);
+                rec.set_attn_split(chunk.len() == 1 && self.cfg.spec().batched_decode);
+                self.record_batch_layers(&mut rec, chunk, pos0, false, l0..self.layers.len(), LastFfn::All)?;
+                let rows = chunk.len() as u32;
+                rec.rms_norm_batch(&self.x, 0, &self.out_norm, 0, &self.xn, 0, ne as u32, self.cfg.eps, rows);
+                rec.barrier();
+            }
+            self.record_lm_head(&mut rec, &self.xn, (first * ne) as u64, buf, n as u32, true);
+            let out = &mut host[..n * nv];
+            rec.finish_and_read(&mut [(buf, 0, bytemuck::cast_slice_mut(out))]).map_err(be)?;
+            for (t, row) in out.chunks_exact(nv).enumerate() {
+                f(pos0 + first + t, row);
+            }
+        }
         Ok(())
     }
 

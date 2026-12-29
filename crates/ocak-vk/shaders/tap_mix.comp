@@ -1,0 +1,15 @@
+#version 460
+// Mixes four states of each token with a weight per channel: o[t][c] = sum over i of x[i][t][c] * w[i][c].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n; uint x_off; uint x_part; uint o_off; } pc;
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.n) return;
+    uint at = gl_WorkGroupID.y * pc.n + c;
+    float s = 0.0;
+    for (uint i = 0u; i < 4u; i++) s += x[pc.x_off + i * pc.x_part + at] * w[i * pc.n + c];
+    o[pc.o_off + at] = s;
+}

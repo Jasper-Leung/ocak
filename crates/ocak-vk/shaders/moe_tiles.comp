@@ -1,0 +1,25 @@
+#version 460
+// Column tiles of `per` entries that the experts of a moe_group.comp list need: tiles[i] = expert << 16 | tile, all ones for
+// the unused rest. Lets trellis_mm.comp start only workgroups with something to do.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer L { uint list[]; };
+layout(set = 0, binding = 1) writeonly buffer T { uint tiles[]; };
+layout(push_constant) uniform PC { uint n_groups; uint n_tiles; uint per; } pc;
+shared uint first[512];
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    for (uint i = tid; i < pc.n_tiles; i += 256u) tiles[i] = 0xFFFFFFFFu;
+    if (tid == 0u) {
+        uint at = 0u;
+        for (uint g = 0u; g < pc.n_groups; g++) {
+            first[g] = at;
+            at += (list[g] + pc.per - 1u) / pc.per;
+        }
+    }
+    memoryBarrierBuffer();
+    barrier();
+    for (uint g = tid; g < pc.n_groups; g += 256u) {
+        uint n = (list[g] + pc.per - 1u) / pc.per;
+        for (uint i = 0u; i < n; i++) if (first[g] + i < pc.n_tiles) tiles[first[g] + i] = g << 16 | i;
+    }
+}

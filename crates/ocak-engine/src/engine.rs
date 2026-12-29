@@ -1,5 +1,6 @@
-use crate::config::ModelConfig;
+use crate::config::{BothWays, ModelConfig};
 use crate::cpu_exec::CpuExec;
+use crate::decision::Decision;
 use crate::exec::{EngineError, Executor, Out, SlotStep, NO_TOKEN};
 #[cfg(feature = "hip")]
 use crate::hip_exec::HipExec;
@@ -40,6 +41,8 @@ use generate::{token_logprob, SoloState, LOOKUP_MAX_DRAFTS, LOOKUP_MAX_DRAFTS_AD
 use images::ImageSpan;
 pub use images::{audio_pad_token, image_pad_token};
 use json::JsonGate;
+#[cfg(test)]
+pub(crate) use memory::kv_budget_margin;
 use memory::placement_free_vram;
 #[cfg(test)]
 use memory::{cap_kv_pages_for_vulkan, choose_n_cpu_moe, kv_page_bytes, vram_total_free, VK_MAX_KV_BYTES};
@@ -50,8 +53,8 @@ pub(crate) use prefix::RecSnapCache;
 #[cfg(test)]
 use prefix::{copy_slot_to_host, evaluated_history, parked_lru_index, slot_park_match, vacant_park_id};
 use prefix::{
-    end_snap_arch, park_max, rec_budget_bytes, rec_every_tokens, rec_min_tokens, slot_prefix_enabled, slot_turn_snap, turn_snap_arch,
-    ParkedSeq,
+    end_snap_arch, end_snap_holds, park_max, rec_budget_bytes, rec_every_tokens, rec_min_tokens, slot_prefix_enabled, slot_turn_snap,
+    turn_snap_arch, ParkedSeq,
 };
 #[cfg(test)]
 use slots::invalidate_interleaved;
@@ -195,6 +198,14 @@ pub struct ThinkingCfg {
     pub max_tokens: usize,
 }
 
+/// What to make an embedding of.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EmbedInput {
+    Text(String),
+    /// The model's own token ids, run as they are: no BOS, EOS or other mark is added.
+    Tokens(Vec<u32>),
+}
+
 #[derive(Debug, Clone)]
 pub struct GenRequest {
     pub prompt: std::sync::Arc<str>,
@@ -206,7 +217,7 @@ pub struct GenRequest {
     /// With `json_mode`: constrain the output to this JSON Schema (see `ocak_tok::SchemaGrammar`).
     pub json_schema: Option<std::sync::Arc<serde_json::Value>>,
     /// `Some(k)`: record the log-probability of every generated token and its `k` most likely
-    /// alternatives (OpenAI `logprobs` / `top_logprobs`). Turns speculative decoding off for the request.
+    /// alternatives (OpenAI `logprobs` / `top_logprobs`).
     pub logprobs: Option<usize>,
     pub thinking: Option<ThinkingCfg>,
     /// Vision-encoder outputs, one per `<|image_pad|>` marker in the prompt (in order). The marker expands to
@@ -276,6 +287,14 @@ fn ensure_page(pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize) -> Resu
 pub struct NativeEngine {
     pub cfg: ModelConfig,
     pub tokenizer: Tokenizer,
+    /// The text embedding is the last token's hidden state, not the mean (`pooling_type` 3).
+    last_token_embeddings: bool,
+    /// A reranker's prompt with `{query}` and `{document}`, and its `[label][n_embd]` classifier.
+    rerank: Option<(String, Vec<f32>)>,
+    /// How a decision model is asked, or why this one cannot be.
+    decision: Result<std::sync::Arc<Decision>, String>,
+    /// The next prompt's logits are kept here (`prompt_logits`).
+    kept_logits: Option<Vec<f32>>,
     exec: Box<dyn Executor>,
     mtp: Option<crate::mtp::MtpDrafter>,
     /// The executor's own MTP drafter (Qwen4) is attached and has verify state.
@@ -320,7 +339,7 @@ pub struct NativeEngine {
     verify_stop_rollbacks: usize,
     prompt_lookup: bool,
     /// Which prompt-lookup drafts are worth a verify on this model.
-    lookup_gate: LookupGate,
+    lookup_gates: [LookupGate; 2],
     /// Times the drafts of a model that drafts for itself (`Executor::self_draft`).
     self_gate: crate::draft_gate::DraftGate,
     /// Drafted tokens per verify whose state is reserved (speculative decoding limit).
@@ -385,7 +404,7 @@ impl NativeEngine {
                 DraftChoice::Model { tokens: Some(t), .. } => (*t).clamp(1, 12),
                 _ => draft_tokens_per_step(),
             }
-        } else if !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan) && prompt_lookup_on {
+        } else if !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan | BackendKind::CpuAvx2) && prompt_lookup_on {
             LOOKUP_MAX_DRAFTS_ADAPTIVE
         } else {
             LOOKUP_MAX_DRAFTS
@@ -413,7 +432,7 @@ impl NativeEngine {
             }
         } else if self_drafts > 0 {
             self_drafts + 1
-        } else if !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan) && prompt_lookup_on {
+        } else if !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan | BackendKind::CpuAvx2) && prompt_lookup_on {
             LOOKUP_MAX_DRAFTS_ADAPTIVE + 1
         } else {
             0
@@ -434,6 +453,7 @@ impl NativeEngine {
             opts.max_ctx,
             opts.kv_pages,
             placement_free_vram(opts.backend),
+            memory::selected_gpu_info(),
             true,
         )?;
         let vram_bytes = g.file_len() + kv_bytes + 32 * 1024 * 1024;
@@ -446,7 +466,7 @@ impl NativeEngine {
                 None => eprintln!("ocak: LongRoPE factors kept for the requested context (model file shared)"),
             }
         }
-        let mut exec: Box<dyn Executor> = if cfg.arch.starts_with("nemotron_h") {
+        let mut exec: Box<dyn Executor> = if crate::nemotron_h_exec::is_nemotron_h(&cfg.arch) {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
                 BackendKind::Vulkan => match crate::nemotron_h_vk::NemotronHVkExec::new(Arc::clone(&g), max_ctx) {
@@ -587,10 +607,16 @@ impl NativeEngine {
             let leases = crate::swa_pool::SwaLeases::new(p.n_leases);
             (p, leases)
         });
+        let mtp_off = std::env::var_os("OCAK_DISABLE_MTP").is_some();
         let mut mtp = if matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
-            crate::mtp::MtpDrafter::try_load(Arc::clone(&g), cfg.clone(), max_ctx)
-                .ok()
-                .flatten()
+            match crate::mtp::MtpDrafter::try_load(Arc::clone(&g), cfg.clone(), max_ctx) {
+                // A mixture-of-experts head runs on Vulkan only, and a DFlash drafter drafts more tokens.
+                Ok(m) => m.filter(|m| !m.is_moe() || (matches!(opts.backend, BackendKind::Vulkan) && !has_dflash && !mtp_off)),
+                Err(e) => {
+                    eprintln!("ocak: MTP head not used: {e}");
+                    None
+                }
+            }
         } else {
             None
         };
@@ -609,8 +635,13 @@ impl NativeEngine {
         }
         #[cfg(feature = "vulkan")]
         if let (Some(m), Some((ctx, hb, hty, hk, hm))) = (mtp.as_mut(), exec.mtp_gpu_shared()) {
-            if let Err(e) = m.attach_gpu(ctx, hb, hty, hk, hm) {
-                eprintln!("ocak: MTP head could not be placed on the GPU ({e}); drafting on CPU");
+            if let Err(e) = m.attach_gpu(ctx, hb, hty, hk, hm, n_cpu_moe > 0) {
+                if m.is_moe() {
+                    eprintln!("ocak: MTP disabled: head could not be placed on the GPU ({e})");
+                    mtp = None;
+                } else {
+                    eprintln!("ocak: MTP head could not be placed on the GPU ({e}); drafting on CPU");
+                }
             }
         }
         #[cfg(feature = "hip")]
@@ -654,7 +685,9 @@ impl NativeEngine {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(2)
                 .clamp(1, 3);
-            verify_cap = exec.reserve_verify_state(want);
+            // Copied passages are drafted by prompt lookup next to such a head.
+            let copies = prompt_lookup_on && mtp.as_ref().is_some_and(|m| m.is_moe());
+            verify_cap = exec.reserve_verify_state(if copies { want.max(LOOKUP_MAX_DRAFTS) } else { want });
             if verify_cap == 0 {
                 eprintln!("ocak: MTP disabled: no VRAM left for its verify state");
                 mtp = None;
@@ -705,9 +738,25 @@ impl NativeEngine {
         let linear_export =
             cfg_hybrid && !rec_ok && (turn_snap_arch(&cfg.arch) || cfg.arch == "nemochonk") && exec.export_linear_state()?.is_some();
         let rec_budget = rec_budget_bytes();
+        let rerank = match (g.tensor("cls.output.weight"), g.get_str("tokenizer.chat_template.rerank")) {
+            (Some(t), Some(prompt)) if t.ne[0] == cfg.n_embd as u64 => {
+                let w = g.try_tensor_to_f32(t).map_err(|e| EngineError::Gguf(e.to_string()))?;
+                Some((prompt.to_string(), w))
+            }
+            _ => None,
+        };
+        let decision = match Decision::from_gguf(&g, &tokenizer) {
+            Ok(Some(d)) => Ok(std::sync::Arc::new(d)),
+            Ok(None) => Err("this is no decision model".to_string()),
+            Err(e) => Err(e.to_string()),
+        };
         Ok(Self {
             cfg,
             tokenizer,
+            last_token_embeddings: g.arch_u64("pooling_type") == Some(3),
+            rerank,
+            decision,
+            kept_logits: None,
             exec,
             mtp,
             native_mtp,
@@ -731,7 +780,7 @@ impl NativeEngine {
             verify_stop_rollbacks: 0,
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
-            lookup_gate: LookupGate::default(),
+            lookup_gates: Default::default(),
             self_gate: Default::default(),
             draft,
             #[cfg(feature = "vulkan")]
@@ -787,12 +836,7 @@ impl NativeEngine {
         // A draft model or a DFlash drafter also lives on the single-request path (they only exist in `generate`).
         let drafter = self.draft.is_some() || self.has_dflash();
         // So do prompt lookup and a model's own drafts. An image request would not move to a slot from there.
-        let lookup = (self.prompt_lookup || self.exec.self_drafts() > 0)
-            && self.verify_cap > 0
-            && !req.json_mode
-            && req.thinking.is_none()
-            && req.logprobs.is_none()
-            && req.images.is_empty();
+        let lookup = (self.prompt_lookup || self.exec.self_drafts() > 0) && self.verify_cap > 0 && req.images.is_empty();
         (self.cfg.is_hybrid || drafter || lookup) && solo
     }
 
@@ -831,11 +875,37 @@ impl NativeEngine {
         self.pager.stats()
     }
 
-    /// The tokens that open and close a reasoning block: `<think>`, or Gemma 4's thinking channel.
-    fn think_tokens(&self) -> Option<(u32, u32)> {
-        [("<think>", "</think>"), ("<|channel>", "<channel|>")]
+    /// The tokens that open and close a reasoning block: `<think>`, Gemma 4's thinking channel, Mistral's `[THINK]`, or
+    /// gpt-oss's `analysis` channel, whose close also opens the `final` one for the answer.
+    fn think_tokens(&self) -> Option<(Vec<u32>, Vec<u32>)> {
+        const TAGS: [(&[&str], &[&str]); 4] = [
+            (&["<think>"], &["</think>"]),
+            (&["<|channel>"], &["<channel|>"]),
+            (&["[THINK]"], &["[/THINK]"]),
+            (
+                &["<|channel|>", "analysis", "<|message|>"],
+                &["<|end|>", "<|start|>", "assistant", "<|channel|>", "final", "<|message|>"],
+            ),
+        ];
+        let ids = |tag: &[&str]| tag.iter().map(|t| self.tokenizer.token_id(t)).collect::<Option<Vec<_>>>();
+        TAGS.iter().find_map(|(open, close)| Some((ids(open)?, ids(close)?)))
+    }
+
+    /// The reasoning limit of a request. Models with `<think>` or `[THINK]` that are cut in the middle of a sentence often
+    /// go on thinking in the answer and write the closing tag again, so the cut gets an ending of its own.
+    fn think_governor(&self, cfg: &ThinkingCfg, in_think: bool) -> Option<ThinkingGovernor> {
+        let (open, close) = self.think_tokens()?;
+        let tagged = ["</think>", "[/THINK]"]
             .iter()
-            .find_map(|(open, close)| Some((self.tokenizer.token_id(open)?, self.tokenizer.token_id(close)?)))
+            .any(|t| self.tokenizer.token_id(t) == Some(close[0]));
+        let mut gov = ThinkingGovernor::new(open, close, cfg.max_tokens);
+        if tagged {
+            let ids = |t: &str| self.tokenizer.encode(t, false, false);
+            let before = [ids("\n\nI have to give the answer now.\n"), ids("\n")];
+            let before = before.into_iter().find(|b| b.len() < cfg.max_tokens).unwrap_or_default();
+            gov = gov.with_ending(&before, &ids("\n\n"));
+        }
+        Some(gov.starting_in_thinking(in_think))
     }
 
     /// Whether the prompt ends inside an open reasoning block (opened by the chat template for
@@ -844,8 +914,8 @@ impl NativeEngine {
         let Some((open, close)) = self.think_tokens() else {
             return false;
         };
-        let last_open = tokens.iter().rposition(|&t| t == open);
-        let last_close = tokens.iter().rposition(|&t| t == close);
+        let last_open = tokens.windows(open.len()).rposition(|w| w == open);
+        let last_close = tokens.iter().rposition(|&t| t == close[0]);
         last_open.is_some() && last_open > last_close
     }
 
@@ -1030,58 +1100,239 @@ impl NativeEngine {
         })
     }
 
-    /// Mean-pooled, L2-normalized hidden state of `text`, plus the number of tokens it ran.
-    pub fn embed_text(&mut self, text: &str) -> Result<(Vec<f32>, usize), EngineError> {
-        self.scratch_eval(|e| e.embed_text_inner(text))
+    /// Evaluates `tokens` from scratch and calls `f(pos, logits)` for every `pos` in `emit_from..tokens.len()`: the
+    /// prediction for `tokens[pos + 1]`. The tokens before `emit_from` run without the LM head. At prefill speed on the
+    /// dense, hybrid and MoE models of `VkExec`; elsewhere one token at a time.
+    pub fn eval_all_logits(&mut self, tokens: &[u32], emit_from: usize, f: &mut dyn FnMut(usize, &[f32])) -> Result<(), EngineError> {
+        let (context, scored) = tokens.split_at(emit_from.min(tokens.len()));
+        self.scratch_eval(|e| {
+            e.exec.reset_recurrent()?;
+            let _ = e.exec.set_rope_delta(0);
+            let pages = e.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
+            let out = Out {
+                logits: false,
+                hidden: false,
+            };
+            let r = e
+                .exec
+                .forward_batch(context, 0, &pages, out)
+                .and_then(|()| e.exec.forward_batch_logits(scored, context.len(), &pages, f));
+            e.pager.release(&pages);
+            r
+        })
     }
 
-    fn embed_text_inner(&mut self, text: &str) -> Result<(Vec<f32>, usize), EngineError> {
-        let mut tokens = self.tokenizer.encode(text, true, false);
-        if tokens.is_empty() {
-            if let Some(b) = self.tokenizer.bos() {
-                tokens.push(b);
-            } else {
-                tokens.push(0);
+    /// L2-normalized embedding of `input`, plus the number of tokens it ran: the last token's hidden state for models
+    /// made for that (`pooling_type` 3, such as Qwen3-Embedding), else the mean over all tokens.
+    pub fn embed(&mut self, input: &EmbedInput) -> Result<(Vec<f32>, usize), EngineError> {
+        let tokens = match input {
+            EmbedInput::Text(t) => self.embed_tokens(t),
+            EmbedInput::Tokens(t) => self.tokenizer.cut_tokens(t, self.max_ctx),
+        };
+        self.scratch_eval(|e| e.embed_inner(&tokens))
+    }
+
+    /// How well a document answers a query, 0 to 1 (Qwen3-Reranker: the probability of its first label, "yes"), and the
+    /// number of tokens read. The end of a document that does not fit the context is left out.
+    pub fn score_document(&mut self, query: &str, document: &str) -> Result<(f32, usize), EngineError> {
+        let Some((prompt, _)) = &self.rerank else {
+            return Err(EngineError::Unsupported("this model cannot score documents".into()));
+        };
+        let (max, mut doc) = (self.max_ctx, document);
+        let tokens = loop {
+            let text = fill_rerank_prompt(prompt, query, doc);
+            let tokens = self.tokenizer.encode(&text, true, true);
+            if tokens.len() <= max {
+                break tokens;
             }
+            if doc.is_empty() {
+                return Err(EngineError::Unsupported("the query is longer than the context".into()));
+            }
+            let mut keep = (doc.len() as f64 * (max as f64 / tokens.len() as f64) * 0.95) as usize;
+            while !doc.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            doc = &doc[..keep];
+        };
+        let hidden = self.scratch_eval(|e| e.last_hidden(&tokens))?;
+        let labels = self.rerank.iter().flat_map(|(_, w)| w.chunks_exact(hidden.len()));
+        let logits: Vec<f32> = labels.map(|w| w.iter().zip(&hidden).map(|(w, h)| w * h).sum()).collect();
+        let first = logits.first().copied().unwrap_or(0.0);
+        let score = if logits.len() < 2 {
+            1.0 / (1.0 + (-first).exp())
+        } else {
+            1.0 / logits.iter().map(|l| (l - first).exp()).sum::<f32>()
+        };
+        Ok((score, tokens.len()))
+    }
+
+    /// Answers the questions of a `/v1/systemone` request, by question, and the number of prompt tokens. `None` when
+    /// `stop` said so.
+    pub fn decide(&mut self, body: &serde_json::Value, stop: &dyn Fn() -> bool) -> Result<Option<(serde_json::Value, usize)>, EngineError> {
+        let d = self.decision.clone().map_err(EngineError::Unsupported)?;
+        let request = d.parse(body)?;
+        let (mut answers, mut n) = (serde_json::Map::new(), 0);
+        for i in 0..request.len() {
+            let mut scores = Vec::new();
+            for p in d.prompts(&self.tokenizer, &request, i)? {
+                if stop() {
+                    return Ok(None);
+                }
+                n += p.tokens.len();
+                scores.push(p.scores(&self.prompt_logits(&p.tokens)?));
+            }
+            answers.extend([d.answer(&request, i, &scores)?]);
         }
-        self.check_tokens(&tokens)?;
-        if tokens.len() > self.max_ctx {
-            tokens.truncate(self.max_ctx);
+        Ok(Some((answers.into(), n)))
+    }
+
+    /// The logits after a prompt that is only read. Causal models take the start of the prompt from the prefix cache.
+    fn prompt_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
+        self.check_tokens(tokens)?;
+        let both_ways = self.cfg.both_ways != BothWays::No;
+        let most = if both_ways {
+            self.exec.both_ways_max().min(self.max_ctx)
+        } else {
+            self.max_ctx - 1
+        };
+        if tokens.is_empty() || tokens.len() > most {
+            return Err(EngineError::Context(format!(
+                "the prompt has {} tokens, and this model can read {most} at once here",
+                tokens.len()
+            )));
         }
+        if both_ways {
+            let logits = self.scratch_eval(|e| {
+                e.exec.reset_recurrent()?;
+                let _ = e.exec.set_rope_delta(0);
+                let pages = e.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
+                let out = Out {
+                    logits: true,
+                    hidden: false,
+                };
+                let res = e.exec.forward_both_ways(tokens, &pages, out);
+                e.pager.release(&pages);
+                res.map(|()| e.exec.logits().to_vec())
+            })?;
+            return Ok(logits);
+        }
+        let req = GenRequest {
+            prompt: "".into(),
+            parse_special: false,
+            max_tokens: 1,
+            sampler: SamplerParams::greedy(),
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        };
+        let _ = self.exec.set_rope_delta(0);
+        self.kept_logits = Some(Vec::new());
+        let r = self.generate_impl(&req, Some(tokens), |_, _, _| true, None);
+        let logits = self.kept_logits.take().unwrap_or_default();
+        r?;
+        Ok(logits)
+    }
+
+    fn last_hidden(&mut self, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
+        self.check_tokens(tokens)?;
+        self.exec.reset_recurrent()?;
+        let _ = self.exec.set_rope_delta(0);
+        let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
+        let out = Out {
+            logits: false,
+            hidden: true,
+        };
+        let res = self.exec.forward_batch(tokens, 0, &pages, out).map(|_| self.exec.hidden().to_vec());
+        self.pager.release(&pages);
+        res
+    }
+
+    /// The tokens `embed` runs for a text. A text over the context is cut, but keeps its EOS token.
+    fn embed_tokens(&self, text: &str) -> Vec<u32> {
+        let eos = self.tokenizer.eos().filter(|_| self.tokenizer.add_eos());
+        // Some model cards say to write the EOS token into the text.
+        let text = match eos.and_then(|t| self.tokenizer.token_text(t)) {
+            Some(t) if !t.is_empty() => text.strip_suffix(t).unwrap_or(text),
+            _ => text,
+        };
+        let mut tokens = self.tokenizer.encode(text, true, false);
+        tokens.truncate(self.max_ctx - usize::from(eos.is_some()));
+        tokens.extend(eos);
+        if tokens.is_empty() {
+            tokens.push(self.tokenizer.bos().unwrap_or(0));
+        }
+        tokens
+    }
+
+    fn embed_inner(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, usize), EngineError> {
+        const ROWS: usize = 512;
+        self.check_tokens(tokens)?;
         self.exec.reset_recurrent()?;
         let _ = self.exec.set_rope_delta(0); // a vision slot may have left a non-zero delta
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
+        let out = Out {
+            logits: false,
+            hidden: true,
+        };
         let mut sum = vec![0f32; self.cfg.n_embd];
-        let mut res = Ok(());
-        for (pos, &tok) in tokens.iter().enumerate() {
-            if let Err(e) = self.exec.forward(
-                tok,
-                pos,
-                &pages,
-                Out {
-                    logits: false,
-                    hidden: true,
-                },
-            ) {
-                res = Err(e);
-                break;
+        let mut add = |row: &[f32]| sum.iter_mut().zip(row).for_each(|(s, h)| *s += h);
+        let exec = &mut self.exec;
+        let mut run = || -> Result<(), EngineError> {
+            if self.last_token_embeddings {
+                exec.forward_batch(tokens, 0, &pages, out)?;
+                add(exec.hidden());
+            } else if exec.collects_hiddens() {
+                for (i, chunk) in tokens.chunks(ROWS).enumerate() {
+                    let rows = exec.forward_batch_collect_hiddens(chunk, i * ROWS, &pages, out)?;
+                    rows.iter().for_each(|r| add(r));
+                }
+            } else {
+                for (pos, &tok) in tokens.iter().enumerate() {
+                    exec.forward(tok, pos, &pages, out)?;
+                    add(exec.hidden());
+                }
             }
-            for (s, &h) in sum.iter_mut().zip(self.exec.hidden()) {
-                *s += h;
-            }
-        }
+            Ok(())
+        };
+        let res = run();
         self.pager.release(&pages);
         res?;
-        let n = tokens.len() as f32;
-        for s in &mut sum {
-            *s /= n;
-        }
-        let norm = sum.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
-        for s in &mut sum {
-            *s /= norm;
-        }
+        normalize(&mut sum);
         Ok((sum, tokens.len()))
     }
+}
+
+/// Puts the texts into a reranker's prompt. Special tokens inside them stay plain text.
+fn fill_rerank_prompt(prompt: &str, query: &str, document: &str) -> String {
+    let mut out = String::with_capacity(prompt.len() + query.len() + document.len());
+    let mut rest = prompt;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (mark, text) = if rest.starts_with("{query}") {
+            ("{query}", query)
+        } else if rest.starts_with("{document}") {
+            ("{document}", document)
+        } else {
+            ("{", "{")
+        };
+        if mark == "{" {
+            out.push('{');
+        } else {
+            out.push_str(&ocak_tok::template::literal(text));
+        }
+        rest = &rest[mark.len()..];
+    }
+    out + rest
+}
+
+/// Scales `v` to length 1.
+pub fn normalize(v: &mut [f32]) {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+    v.iter_mut().for_each(|x| *x /= norm);
 }
 
 #[cfg(test)]

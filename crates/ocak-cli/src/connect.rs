@@ -5,6 +5,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -51,11 +52,41 @@ fn is_chat(id: &str, arch: &str) -> bool {
     let lower = id.to_ascii_lowercase();
     !matches!(
         arch,
-        "dflash" | "qwen3a" | "whisper" | "parakeet" | "cohere_v2" | "clip" | "bert" | "nomic-bert" | "jina-bert-v2" | "t5encoder"
+        "dflash"
+            | "qwen3a"
+            | "whisper"
+            | "parakeet"
+            | "cohere_v2"
+            | "kokoro"
+            | "clip"
+            | "bert"
+            | "nomic-bert"
+            | "jina-bert-v2"
+            | "t5encoder"
     ) && !lower.contains("dflash")
         && !lower.starts_with("mtp-")
         && !lower.contains("embed")
+        && !lower.contains("rerank")
         && !ocak_gguf::catalog::is_speech_model(id, arch)
+}
+
+/// A model from `/v1/models`: chat models only. When the server lists `ocak.modalities`, the model must accept text
+/// (rerankers, decision models, speech, TTS and embeddings do not); an older server without that field falls back to
+/// the id and architecture filter.
+fn server_chat(m: &Value) -> bool {
+    let id = m["id"].as_str().unwrap_or("");
+    let arch = m["ocak"]["arch"].as_str().unwrap_or("");
+    if !is_chat(id, arch) {
+        return false;
+    }
+    m["ocak"]["modalities"]
+        .as_array()
+        .is_none_or(|l| l.is_empty() || l.iter().any(|x| x == "text"))
+}
+
+/// A local catalog entry that can chat: not a companion file, reranker or decision model, and passes `is_chat`.
+fn is_chat_entry(e: &ocak_gguf::catalog::CatalogEntry) -> bool {
+    !e.is_mmproj && !e.is_reranker && !e.is_decision && is_chat(&e.id, &e.arch)
 }
 
 fn base_url(addr: &str) -> String {
@@ -94,7 +125,7 @@ fn server_models(base: &str, key: &Option<String>) -> Result<Option<Vec<Model>>>
             a.iter()
                 .filter_map(|m| {
                     let id = m["id"].as_str()?;
-                    is_chat(id, m["ocak"]["arch"].as_str().unwrap_or("")).then(|| Model {
+                    server_chat(m).then(|| Model {
                         id: id.to_string(),
                         max_ctx: m["ocak"]["max_ctx"].as_u64(),
                     })
@@ -108,7 +139,7 @@ fn server_models(base: &str, key: &Option<String>) -> Result<Option<Vec<Model>>>
 fn local_models(dir: &Path) -> Vec<Model> {
     ocak_gguf::catalog::scan(&[dir.to_path_buf()])
         .into_iter()
-        .filter(|e| !e.is_mmproj && is_chat(&e.id, &e.arch))
+        .filter(is_chat_entry)
         .map(|e| Model { id: e.id, max_ctx: None })
         .collect()
 }
@@ -403,12 +434,30 @@ fn write_json(path: &Path, v: &Value, dry_run: bool) -> Result<()> {
     replace_file(path, &text)
 }
 
+/// The file keeps its permissions, since it can hold an API key, and a symlink keeps pointing at it.
 fn replace_file(path: &Path, text: &str) -> Result<()> {
+    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let permissions = std::fs::metadata(path).ok().map(|m| m.permissions());
     let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".ocak-tmp");
+    tmp.push(format!(".ocak-tmp{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // From the start, so that nobody else can open the temporary file before `set_permissions`.
+    #[cfg(unix)]
+    if let Some(p) = &permissions {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(p.mode() & 0o777);
+    }
+    let mut file = options.open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|_| permissions.map_or(Ok(()), |p| file.set_permissions(p)));
+    drop(file); // Windows does not rename an open file
+    if let Err(e) = written.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
     Ok(())
 }
 
@@ -618,7 +667,59 @@ mod tests {
         assert!(!is_chat("dflash-Muse-Glimmer", "dflash"));
         assert!(!is_chat("LFM3-1.7B-DFlash2-Q4_0", ""));
         assert!(!is_chat("nomic-embed-text-v1.5", "nomic-bert"));
+        assert!(!is_chat("qwen3-reranker-0.6b", "qwen3"));
         assert!(is_chat("RVN-IQ2_S-mtp", "qwen35"));
+    }
+
+    fn server_model(id: &str, arch: &str, modalities: Option<Value>) -> Value {
+        let mut m = json!({"id": id, "ocak": {"arch": arch}});
+        if let Some(v) = modalities {
+            m["ocak"]["modalities"] = v;
+        }
+        m
+    }
+
+    fn entry(id: &str, arch: &str) -> ocak_gguf::catalog::CatalogEntry {
+        ocak_gguf::catalog::CatalogEntry {
+            id: id.into(),
+            path: PathBuf::new(),
+            size_bytes: 0,
+            arch: arch.into(),
+            quant_summary: String::new(),
+            n_layers: 0,
+            n_ctx_train: 0,
+            sha256: None,
+            is_mmproj: false,
+            is_reranker: false,
+            is_decision: false,
+        }
+    }
+
+    #[test]
+    fn server_models_without_text_modality_are_not_chat_models() {
+        assert!(server_chat(&server_model("Qwen3-4B", "qwen3", Some(json!(["text", "image"])))));
+        assert!(
+            server_chat(&server_model("Qwen3-4B", "qwen3", None)),
+            "older server without modalities"
+        );
+        for mods in ["rerank", "decisions", "audio", "speech", "embedding"] {
+            assert!(!server_chat(&server_model("model", "llama", Some(json!([mods])))), "{mods}");
+        }
+        assert!(!server_chat(&server_model("Qwen3-ASR-1.7B", "qwen3a", None)));
+    }
+
+    #[test]
+    fn local_models_skip_companions_rerankers_and_decision_models() {
+        assert!(is_chat_entry(&entry("Qwen3-4B-Q4_K_M", "qwen3")));
+        let mut r = entry("bge-scorer", "llama");
+        r.is_reranker = true;
+        assert!(!is_chat_entry(&r));
+        let mut d = entry("decider", "llama");
+        d.is_decision = true;
+        assert!(!is_chat_entry(&d));
+        let mut m = entry("mmproj-x", "clip");
+        m.is_mmproj = true;
+        assert!(!is_chat_entry(&m));
     }
 
     #[test]
@@ -735,6 +836,39 @@ mod tests {
         assert!(!path.exists(), "a config only Ocak used is deleted");
         std::fs::write(&path, "{ // comment\n}").unwrap();
         assert!(read_json(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_file_keeps_the_mode_and_a_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("ocak-connect-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let (file, link) = (dir.join("dotfiles").join("settings.json"), dir.join("settings.json"));
+        std::fs::write(&file, "old").unwrap();
+        symlink(&file, &link).unwrap();
+        // 0666 has bits that the usual umask takes away from a new file.
+        for mode in [0o600, 0o666] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            replace_file(&file, "direct").unwrap();
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, mode);
+        }
+        replace_file(&link, "linked").unwrap();
+        assert!(link.is_symlink(), "the link is not replaced by a file");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "linked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_file_leaves_no_temporary_file_after_an_error() {
+        let dir = std::env::temp_dir().join(format!("ocak-connect-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A directory in place of the file: the rename fails.
+        std::fs::create_dir_all(dir.join("settings.json")).unwrap();
+        assert!(replace_file(&dir.join("settings.json"), "text").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

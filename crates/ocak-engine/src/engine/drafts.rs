@@ -89,7 +89,7 @@ impl NativeEngine {
             images: Vec::new(),
         };
         let _ = self.exec.set_rope_delta(0);
-        self.generate_impl(&req, Some(ctx), |_, _| true, None)
+        self.generate_impl(&req, Some(ctx), |_, _, _| true, None)
             .map(|g| self.finished(g))
             .map(|r| r.tokens)
             .unwrap_or_default()
@@ -115,6 +115,16 @@ impl NativeEngine {
     pub fn detach_draft_model(&mut self) {
         self.draft = None;
     }
+    /// Feeds the end of the prompt to the MTP drafter at slot `pos`; returns how many pairs it took.
+    pub(super) fn warm_mtp(&mut self, hs: &[Vec<f32>], toks: &[u32], pos: usize) -> usize {
+        let taken = match self.mtp.as_mut() {
+            Some(m) => m.warmup_kv_batch(hs, toks, pos),
+            None if self.native_mtp => self.exec.mtp_warm(hs, toks, pos),
+            None => Ok(0),
+        };
+        taken.unwrap_or(0)
+    }
+
     /// Draft for the pair (`h`, `tok`) at drafter slot `pos` (the drafter's own or the executor's).
     pub(super) fn dr_draft(&mut self, h: &[f32], tok: u32, pos: usize) -> Option<u32> {
         if let Some(m) = self.mtp.as_mut() {
@@ -135,6 +145,20 @@ impl NativeEngine {
         } else {
             None
         }
+    }
+
+    /// Feeds the pairs of a copied passage to the drafter from slot `pos` on; returns the next free slot.
+    pub(super) fn dr_catch_up(&mut self, due: &mut Vec<(Vec<f32>, u32)>, pos: usize) -> usize {
+        let (hs, toks): (Vec<_>, Vec<_>) = due.drain(..).unzip();
+        match self.mtp.as_mut().filter(|_| !toks.is_empty()) {
+            Some(m) => pos + m.warmup_kv_batch(&hs, &toks, pos).unwrap_or(0),
+            None => pos,
+        }
+    }
+
+    /// Whether the last draft is likely enough to verify; `so_far` is the probability of the step's drafts together.
+    pub(super) fn dr_sure(&self, so_far: &mut f32) -> bool {
+        self.mtp.as_ref().is_none_or(|m| m.sure(so_far))
     }
 
     /// Feeds one accepted pair to the drafter's KV; true when it was taken.

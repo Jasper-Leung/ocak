@@ -24,7 +24,34 @@ fn disk_free(dir: &Path) -> Option<u64> {
         #[allow(clippy::unnecessary_cast)] // the field types differ between platforms
         Some(s.f_bavail as u64 * s.f_frsize as u64)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                dir_name: *const u16,
+                free_bytes_avail: *mut u64,
+                total_bytes: *mut u64,
+                total_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let mut p = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        while !p.exists() {
+            match p.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => p = parent,
+                _ => {
+                    p = Path::new(".");
+                    break;
+                }
+            }
+        }
+        let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut avail = 0u64;
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `avail` is a valid out-pointer; optional pointers may be null.
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
+        (ok != 0).then_some(avail)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = dir;
         None
@@ -81,4 +108,17 @@ pub fn run(model: &str, models_dir: &Path, out: Option<PathBuf>, force: bool) ->
     println!("Done. The original is untouched. Expect somewhat worse answers than from it; a Q3 file made by the model's");
     println!("publisher with an importance matrix may be better, if there is one.");
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_disk_free_reports_space() {
+        let tmp = disk_free(&std::env::temp_dir()).expect("disk_free on temp dir");
+        let cur = disk_free(Path::new("")).expect("disk_free on empty path");
+        assert!(tmp > 0);
+        assert!(cur > 0);
+    }
 }

@@ -9,6 +9,24 @@ use ocak_gguf::GgufFile;
 use ocak_vk::{Buffer, VkContext, WType};
 use std::sync::Arc;
 
+/// `(OCAK_EXPERT_K_ACTIVE, OCAK_EXPERT_K_ACTIVE_MIN_LAYER)`: from that layer on, only the first so many of a token's
+/// experts run (0 = all).
+fn active_experts() -> (u32, usize) {
+    static V: std::sync::OnceLock<(u32, usize)> = std::sync::OnceLock::new();
+    let read = |name| std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    *V.get_or_init(|| (read("OCAK_EXPERT_K_ACTIVE"), read("OCAK_EXPERT_K_ACTIVE_MIN_LAYER") as usize))
+}
+
+/// `(OCAK_CACHE_ROUTE_BIAS, OCAK_MISS_SKIP_THRESH)`, 0 = off: see `moe_topk_softmax_cecar_batch`.
+fn cache_routing() -> (f32, f32) {
+    static V: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+    let read = |name| {
+        let v = std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok());
+        v.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+    };
+    *V.get_or_init(|| (read("OCAK_CACHE_ROUTE_BIAS"), read("OCAK_MISS_SKIP_THRESH")))
+}
+
 /// Records with deferred barriers (OCAK_QWEN4_DEFER=0 turns them off): a dispatch is followed by a barrier only where
 /// the recording asks for one, so independent work in one phase (the down experts' cache fill next to the gate/up
 /// matvecs, the shared expert next to the routed ones, q/k/v and the router) can overlap on the GPU.
@@ -877,7 +895,12 @@ impl Qwen4VkExec {
         let (kh, vh, sd, k_conv) = cpu.ssm_dims();
         let (idx_heads, idx_dim, idx_top_k, idx_kpool) = cpu.idx_params();
         let _ = (idx_heads, idx_top_k);
-        // attn_sparse.comp is written for head_dim 256 and 8 query heads per KV head.
+        // attn_sparse.comp is written for head_dim 256 and 8 query heads per KV head and requires shaderFloat16.
+        if idx_dim > 0 && !ctx.has_fp16() {
+            return Err(EngineError::Unsupported(
+                "qwen4exp sparse attention requires Vulkan shaderFloat16".into(),
+            ));
+        }
         if idx_dim > 0 && (hd != 256 || n_head != 8 * n_kv) {
             return Err(EngineError::Unsupported(format!(
                 "qwen4exp sparse attention supports head_dim 256 with 8 query heads per KV head (got head_dim {hd}, {n_head} heads, {n_kv} KV heads)"
@@ -994,6 +1017,7 @@ impl Qwen4VkExec {
         };
         let room2 = stage2_room(cap);
         let vram_budget = budget_for(cap);
+        let (free_host, host_reserve) = (crate::gpu_mem::free_gtt(&ctx), crate::gpu_mem::host_reserve(1536));
         let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
             (Some(p), Some(t)) if t.is_apu() => {
                 let raw_extra = if crate::qwen4_exec::qwen4_raw_in_gtt() {
@@ -1012,14 +1036,9 @@ impl Qwen4VkExec {
                 } else {
                     0
                 };
-                t.gtt_total_bytes
-                    .saturating_sub(t.gtt_used_bytes)
-                    .saturating_sub((512 << 20) + mtp_gtt + raw_gtt)
+                free_host.saturating_sub(host_reserve + mtp_gtt + raw_gtt)
             }
-            (_, Some(t)) if t.gtt_total_bytes > 0 => t
-                .gtt_total_bytes
-                .saturating_sub(t.gtt_used_bytes)
-                .saturating_sub((512 << 20) + mtp_gtt),
+            (_, Some(t)) if t.gtt_total_bytes > 0 => free_host.saturating_sub(host_reserve + mtp_gtt),
             _ => crate::gpu_mem::clamp_to_host(14500 << 20),
         });
         let n_exp_total = cpu.n_expert_used().0;
@@ -3173,14 +3192,29 @@ impl Qwen4VkExec {
         if let Some(l) = sh {
             rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, bt * l.gate_sh.m);
         }
-        rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
+        let grouped = !multi && Self::grouped_for(e, bt);
+        let (cache_bias, miss_skip) = cache_routing();
+        let (k_max, k_from) = active_experts();
+        let k_active = if k_max < n_used && il >= k_from && !grouped && e.cache.is_some() {
+            k_max
+        } else {
+            0
+        };
+        if (cache_bias > 0.0 || miss_skip > 0.0 || k_active > 0) && !grouped {
+            if let Some(c) = &e.cache {
+                rec.moe_topk_softmax_cecar_batch(
+                    &b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, &c.state, cache_bias, miss_skip, k_active, bt,
+                );
+            } else {
+                rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
+            }
+        } else {
+            rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
+        }
         rec.barrier();
         if let (Some((buf, _)), 1) = (&self.trace, bt) {
             rec.copy_buf_region(&b.top_ids, 0, buf, (il * 32) as u64, 32);
         }
-        // Batched multi-slot decode rows are decode-sized: they always take the cache path below, never the
-        // expert-grouped prefill path (which would copy every host-resident expert to VRAM).
-        let grouped = !multi && Self::grouped_for(e, bt);
         if grouped {
             let stage = self.stage.as_ref().filter(|_| self.copies_experts(e, bt));
             let (wg, wu, wd) = match (pre.or(stage), e.in_gtt) {
@@ -3281,6 +3315,7 @@ impl Qwen4VkExec {
                 Some(c) => (&b.cache_ids, &c.bufs[0], &c.bufs[1], &c.bufs[2]),
                 None => (&b.top_ids, &e.gate.buf, &e.up.buf, &e.down.buf),
             };
+            let n_run = if k_active > 0 { k_active } else { n_used };
             for t in 0..bt {
                 let y_off = (t * n_used * n_ffe) as u64;
                 let x_off = (t * ne) as u64;
@@ -3289,7 +3324,7 @@ impl Qwen4VkExec {
                     wg,
                     ids,
                     t * n_used,
-                    n_used,
+                    n_run,
                     &b.mixed,
                     x_off,
                     0,
@@ -3304,7 +3339,7 @@ impl Qwen4VkExec {
                     wu,
                     ids,
                     t * n_used,
-                    n_used,
+                    n_run,
                     &b.mixed,
                     x_off,
                     0,
@@ -3320,7 +3355,8 @@ impl Qwen4VkExec {
                 // Uncached layer: the shared expert's down projection ran with the gate/up matvecs.
                 rec.mul_head_sigmoid_batch(&b.sh_out, &b.sg, 1, l.down_sh.m, bt);
             }
-            rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
+            let rows = if bt == 1 { n_run } else { bt * n_used };
+            rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, rows * n_ffe);
             rec.barrier();
             for t in 0..bt {
                 let a_off = (t * n_used * n_ffe) as u64;
@@ -3329,7 +3365,7 @@ impl Qwen4VkExec {
                     wd,
                     ids,
                     t * n_used,
-                    n_used,
+                    n_run,
                     &b.e_act,
                     a_off,
                     n_ffe,

@@ -7,7 +7,7 @@ layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer Part { float part[]; };
 layout(set = 0, binding = 1) readonly buffer Gate { float gate[]; };
 layout(set = 0, binding = 2) writeonly buffer Out { float o[]; };
-layout(push_constant) uniform PC { uint g_off; uint n_head; uint splits; uint part_off; } pc;
+layout(push_constant) uniform PC { uint g_off; uint n_head; uint splits; uint part_off; uint o_off; } pc;
 void main() {
     uint h = gl_WorkGroupID.x;
     uint d = gl_LocalInvocationID.x;
@@ -26,5 +26,5 @@ void main() {
         m = mn;
     }
     float gv = 1.0 / (1.0 + exp(-gate[pc.g_off + h * HD + d]));
-    o[h * HD + d] = acc / l * gv;
+    o[pc.o_off + h * HD + d] = acc / l * gv;
 }

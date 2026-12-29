@@ -86,6 +86,21 @@ async fn loopback_security_middleware_enforces_host_and_auth() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+
+    // So does every other route, whatever its prefix; only the web page and the liveness check are open.
+    for (method, uri, want) in [
+        ("POST", "/rerank", StatusCode::UNAUTHORIZED),
+        ("POST", "/v2/rerank", StatusCode::UNAUTHORIZED),
+        ("GET", "/v1/models", StatusCode::UNAUTHORIZED),
+        ("GET", "/models", StatusCode::UNAUTHORIZED),
+        ("POST", "/models/load", StatusCode::UNAUTHORIZED),
+        ("POST", "/models/unload", StatusCode::UNAUTHORIZED),
+        ("GET", "/", StatusCode::OK),
+        ("GET", "/ui", StatusCode::OK),
+        ("GET", "/health", StatusCode::OK),
+    ] {
+        assert_eq!(call(&app, method, uri, None).await.0, want, "{method} {uri}");
+    }
 }
 
 use axum::body::Body;
@@ -742,7 +757,7 @@ async fn openai_logprobs() {
         assert!(vals.windows(2).all(|w| w[0] >= w[1]), "top_logprobs sorted: {vals:?}");
         assert!((lp - vals[0]).abs() < 1e-4, "greedy picks the most likely token: {t}");
     }
-    // Greedy output is the same with and without logprobs (speculation is off for the former only).
+    // Greedy output is the same with and without logprobs (drafts are verified with full logits for the former).
     let (_, plain) = call(&app, "POST", "/v1/chat/completions", Some(body(json!({})))).await;
     let jp: Value = serde_json::from_str(&plain).unwrap();
     assert_eq!(jp["choices"][0]["message"]["content"], j["choices"][0]["message"]["content"]);
@@ -908,6 +923,8 @@ fn catalog_entry(id: &str, path: std::path::PathBuf) -> ocak_gguf::catalog::Cata
         n_ctx_train: 0,
         sha256: None,
         is_mmproj: false,
+        is_reranker: false,
+        is_decision: false,
     }
 }
 
@@ -993,7 +1010,7 @@ fn gemma4_template_renders_native_tool_turns() {
     assert!(!prompt.trim_end().ends_with("<turn|>"), "{prompt}");
 }
 
-fn tiny_gguf(path: &std::path::Path) {
+fn tiny_gguf_arch(path: &std::path::Path, arch: &str) {
     let mut b = b"GGUF".to_vec();
     b.extend_from_slice(&3u32.to_le_bytes());
     b.extend_from_slice(&0u64.to_le_bytes()); // tensors
@@ -1001,9 +1018,184 @@ fn tiny_gguf(path: &std::path::Path) {
     b.extend_from_slice(&20u64.to_le_bytes());
     b.extend_from_slice(b"general.architecture");
     b.extend_from_slice(&8u32.to_le_bytes());
-    b.extend_from_slice(&5u64.to_le_bytes());
-    b.extend_from_slice(b"llama");
+    b.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+    b.extend_from_slice(arch.as_bytes());
     std::fs::write(path, b).unwrap();
+}
+
+fn tiny_gguf(path: &std::path::Path) {
+    tiny_gguf_arch(path, "llama");
+}
+
+#[test]
+fn preset_ctx_size_per_model() {
+    let dir = std::env::temp_dir().join(format!("ocak-preset-ctx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let presets_path = dir.join("custom.ini");
+    let ctx = |ini: &str, max_ctx: Option<usize>, id: &str, n_ctx_train: u64| {
+        std::fs::write(&presets_path, ini).unwrap();
+        let state = AppState::new(ServerConfig {
+            models_dirs: vec![dir.clone()],
+            presets_path: presets_path.clone(),
+            max_ctx,
+            ..Default::default()
+        });
+        state.requested_ctx(id, n_ctx_train)
+    };
+    let ini = "[*]\nc = 8192\n[big]\nctx-size = 65536\n[full]\nc = 0\n[bad]\nc = 64k\n";
+    assert_eq!(ctx(ini, None, "big", 131072), 65536);
+    assert_eq!(ctx(ini, None, "other", 131072), 8192);
+    assert_eq!(ctx(ini, None, "", 0), 8192, "a model that is not here yet");
+    assert_eq!(ctx(ini, None, "full", 131072), 131072, "0 is the training context");
+    assert_eq!(ctx(ini, None, "full", 0), crate::DEFAULT_MAX_CTX);
+    assert_eq!(ctx(ini, None, "bad", 131072), crate::DEFAULT_MAX_CTX);
+    assert_eq!(ctx("", None, "big", 131072), crate::DEFAULT_MAX_CTX);
+    assert_eq!(ctx(ini, Some(4096), "big", 131072), 4096, "--max-ctx wins over the file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn preset_alias_names_a_model() {
+    let dir = std::env::temp_dir().join(format!("ocak-preset-alias-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["alpha-Q4", "beta-Q4", "tiny-chat"] {
+        tiny_gguf(&dir.join(format!("{name}.gguf")));
+    }
+    let presets_path = dir.join("custom.ini");
+    let with = |ini: &str| {
+        std::fs::write(&presets_path, ini).unwrap();
+        AppState::new(ServerConfig {
+            models_dirs: vec![dir.clone()],
+            presets_path: presets_path.clone(),
+            ..Default::default()
+        })
+    };
+    // `tiny` is also a part of `tiny-chat`, and `ALPHA-Q4` differs from a model's id only in case.
+    let state = with("[beta-Q4]\nalias = tiny, MiniCPM5-15B-A2.5B, ALPHA-Q4\n");
+    assert!(state.alias_conflicts().is_empty());
+    let found = |name: &str| state.find_model(name).map(|e| e.id);
+    for (name, id) in [
+        ("MiniCPM5-15B-A2.5B", Some("beta-Q4")),
+        ("minicpm5-15b-a2.5b", None),
+        ("MiniCPM5-15B-A2.5B.gguf", None),
+        ("MiniCPM5", None),
+        ("tiny", Some("beta-Q4")),
+        ("tiny-ch", Some("tiny-chat")),
+        ("ALPHA-Q4", Some("beta-Q4")),
+        ("alpha-Q4", Some("alpha-Q4")),
+        ("Alpha-q4", Some("alpha-Q4")),
+        ("", None),
+        (".gguf", None),
+    ] {
+        assert_eq!(found(name).as_deref(), id, "{name}");
+    }
+    // A model that arrives later under the name of an alias takes it over; the server goes on.
+    tiny_gguf(&dir.join("tiny.gguf"));
+    state.rescan();
+    let app = build_router(state);
+    let (st, body) = call(&app, "GET", "/v1/models", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let list: Value = serde_json::from_str(&body).unwrap();
+    let aliases = |id: &str| list["data"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap()["aliases"].clone();
+    assert_eq!(aliases("beta-Q4"), json!(["ALPHA-Q4", "MiniCPM5-15B-A2.5B"]));
+    assert_eq!(aliases("tiny"), json!([]));
+    // Deleting takes the exact id, never an alias.
+    let (st, _) = call(&app, "DELETE", "/v1/ocak/models/MiniCPM5-15B-A2.5B", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // The id of another model, an alias of another model, one alias for all models.
+    for ini in [
+        "[beta-Q4]\nalias = alpha-Q4\n",
+        "[alpha-Q4]\nalias = same\n[beta-Q4]\na = same\n",
+        "[*]\nalias = same\n",
+    ] {
+        let conflicts = with(ini).alias_conflicts();
+        assert!(
+            conflicts.len() == 1 && conflicts[0].contains("alpha-Q4") && conflicts[0].contains("beta-Q4"),
+            "{ini}: {conflicts:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn legacy_model_routes_need_the_whole_id() {
+    let dir = std::env::temp_dir().join(format!("ocak-legacy-model-lookup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("alpha-Q4.gguf"));
+    tiny_gguf(&dir.join("beta-Q4.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        backend: BackendKind::CpuAvx2,
+        ..Default::default()
+    }));
+    // A part of a model's name must not load or sleep another model.
+    for op in ["load", "sleep"] {
+        let (st, body) = call(&app, "POST", &format!("/v1/ocak/models/beta/{op}"), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{op}: {body}");
+    }
+    let (st, body) = call(&app, "POST", "/v1/ocak/models/alpha-Q4/sleep", None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body.contains("warm_sleep"), "{body}");
+    // The whole id reaches the loader (the fake model then fails to load on its own path).
+    let (st, body) = call(&app, "POST", "/v1/ocak/models/alpha-Q4/load", None).await;
+    assert_ne!(st, StatusCode::NOT_FOUND, "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn router_model_routes_as_in_llama_cpp() {
+    let dir = std::env::temp_dir().join(format!("ocak-router-models-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["alpha-Q4", "beta-Q4", "mmproj-beta"] {
+        tiny_gguf(&dir.join(format!("{name}.gguf")));
+    }
+    let presets_path = dir.join("custom.ini");
+    std::fs::write(&presets_path, "[beta-Q4]\nalias = tiny\n").unwrap();
+    let state = AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        presets_path,
+        backend: BackendKind::CpuAvx2,
+        ..Default::default()
+    });
+    let app = build_router(state.clone());
+    let set = async |s| state.governor.lock().await.set_state("beta-Q4", 0, s, Instant::now());
+    let status = async || {
+        let (st, body) = call(&app, "GET", "/models", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let list: Value = serde_json::from_str(&body).unwrap();
+        let models = list["data"].as_array().unwrap();
+        assert_eq!(models.len(), 2, "a projector is not a model");
+        models.iter().find(|m| m["id"] == "beta-Q4").unwrap()["status"]["value"].clone()
+    };
+    let post = async |op: &str, model: &str| {
+        let (st, body) = call(&app, "POST", &format!("/models/{op}"), Some(json!({ "model": model }))).await;
+        (st.as_u16(), body)
+    };
+    // Only a whole id or alias names a model here: not a part, another case, a projector or nothing.
+    for name in ["beta", "BETA-Q4", "mmproj-beta", ""] {
+        assert_eq!(post("load", name).await.0, 404, "{name}");
+        assert_eq!(post("unload", name).await.0, 400, "{name}");
+    }
+    assert_eq!(status().await, "unloaded");
+    let (st, body) = post("unload", "beta-Q4").await;
+    assert!(st == 400 && body.contains("not running"), "{body}");
+    // The file has no weights: the reason comes back, and the model is not left loading.
+    let (st, body) = post("load", "tiny").await;
+    assert!(st == 500 && body.contains("\"message\""), "{body}");
+    assert_eq!(status().await, "unloaded");
+    set(ModelResidencyState::Loading).await;
+    assert_eq!(status().await, "loading");
+    set(ModelResidencyState::ActiveGpu).await;
+    assert_eq!(status().await, "loaded");
+    let (st, body) = post("load", "beta-Q4").await;
+    assert!(st == 400 && body.contains("already running"), "{body}");
+    assert_eq!(post("unload", "tiny").await, (200, "{\"success\":true}".into()));
+    assert_eq!(status().await, "unloaded");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1045,7 +1237,7 @@ async fn document_estimate_counts_without_loading_the_model() {
     tiny_gguf(&dir.join("tiny.gguf")); // no vocabulary: the estimate falls back to chars / 4
     let cfg = ServerConfig {
         models_dirs: vec![dir.clone()],
-        max_ctx: 4096,
+        max_ctx: Some(4096),
         ..Default::default()
     };
     let app = build_router(AppState::new(cfg));
@@ -1083,6 +1275,186 @@ async fn document_estimate_counts_without_loading_the_model() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn named_tool_choice_must_reference_a_declared_tool() {
+    let dir = std::env::temp_dir().join(format!("ocak-tool-choice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+
+    let openai = json!({
+        "model": "tiny",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "known"}}],
+        "tool_choice": {"type": "function", "function": {"name": "missing"}}
+    });
+    let (st, body) = call(&app, "POST", "/v1/chat/completions", Some(openai)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+    assert!(v["error"]["message"].as_str().unwrap().contains("missing"), "{body}");
+
+    let anthropic = json!({
+        "model": "tiny",
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"name": "known", "input_schema": {"type": "object"}}],
+        "tool_choice": {"type": "tool", "name": "missing"}
+    });
+    let (st, body) = call(&app, "POST", "/v1/messages", Some(anthropic.clone())).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+    assert!(v["error"]["message"].as_str().unwrap().contains("missing"), "{body}");
+
+    let (st, body) = call(&app, "POST", "/v1/messages/count_tokens", Some(anthropic)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn malformed_tool_choice_is_rejected() {
+    let dir = std::env::temp_dir().join(format!("ocak-bad-tool-choice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"] {
+        for choice in [json!("bogus"), json!({"type": "tool"})] {
+            let req = json!({
+                "model": "tiny",
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": choice
+            });
+            let (st, body) = call(&app, "POST", path, Some(req)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{path} {choice}: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["error"]["type"], "invalid_request_error");
+            assert!(v["error"]["message"].as_str().unwrap().contains("tool_choice"), "{body}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn invalid_embeddings_input_is_rejected() {
+    let dir = std::env::temp_dir().join(format!("ocak-bad-embeddings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_tensor(&dir.join("tiny.gguf"), "token_embd.weight");
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+
+    let invalid = "non-empty string";
+    let cases = [
+        (json!(null), invalid),
+        (json!({"text": "hi"}), invalid),
+        (json!(""), invalid),
+        (json!([]), invalid),
+        (json!([""]), invalid),
+        (json!(["hi", 1]), invalid),
+        (json!([1, "hi"]), invalid),
+        (json!([[]]), invalid),
+        (json!([1, -1]), invalid),
+        (json!([1.5]), invalid),
+        (json!([[4294967296u64]]), invalid),
+        (json!([[1], [[2]]]), invalid),
+        (json!([0, 1]), "token 1"),
+        (json!(["hi", [7]]), "token 7"),
+        (json!(vec!["hi"; 257]), "at most 256"),
+        (json!(vec![[0]; 257]), "at most 256"),
+        (json!(vec![1; 257]), "token 1"),
+    ];
+    for (input, message) in cases {
+        let (st, body) = call(&app, "POST", "/v1/embeddings", Some(json!({ "model": "tiny", "input": input }))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{input}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert!(v["error"]["message"].as_str().unwrap().contains(message), "{input}: {body}");
+    }
+    let options = [
+        (json!({ "encoding_format": "int8" }), "encoding_format"),
+        (json!({ "dimensions": 0 }), "dimensions"),
+    ];
+    for (mut body, message) in options {
+        body["model"] = json!("tiny");
+        body["input"] = json!("hi");
+        let (st, reply) = call(&app, "POST", "/v1/embeddings", Some(body.clone())).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}: {reply}");
+        assert!(reply.contains(message), "{body}: {reply}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn invalid_rerank_requests_are_rejected() {
+    let dir = std::env::temp_dir().join(format!("ocak-bad-rerank-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    for (body, status, message) in [
+        (json!({ "query": "a", "documents": ["b"] }), StatusCode::NOT_FOUND, "no reranker"),
+        (
+            json!({ "model": "tiny", "query": "a", "documents": ["b"] }),
+            StatusCode::BAD_REQUEST,
+            "not a reranker",
+        ),
+        (
+            json!({ "model": "nope", "query": "a", "documents": ["b"] }),
+            StatusCode::NOT_FOUND,
+            "not found",
+        ),
+    ] {
+        let (st, reply) = call(&app, "POST", "/v1/rerank", Some(body.clone())).await;
+        assert_eq!(st, status, "{body}: {reply}");
+        assert!(reply.contains(message), "{body}: {reply}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn decisions_need_a_decision_model() {
+    let dir = std::env::temp_dir().join(format!("ocak-bad-decision-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    for (body, status, message) in [
+        (json!({ "state": "a", "questions": {} }), StatusCode::NOT_FOUND, "no decision model"),
+        (
+            json!({ "model": "tiny", "state": "a" }),
+            StatusCode::NOT_IMPLEMENTED,
+            "not a decision model",
+        ),
+        (json!({ "model": "nope", "state": "a" }), StatusCode::NOT_FOUND, "not found"),
+    ] {
+        let (st, reply) = call(&app, "POST", "/v1/systemone", Some(body.clone())).await;
+        assert_eq!(st, status, "{body}: {reply}");
+        assert!(reply.contains(message), "{body}: {reply}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1224,6 +1596,7 @@ async fn prompts_render_with_the_template_of_the_requested_model() {
             crate::state::ModelTemplate {
                 jinja: Some(tpl("A")),
                 opens_think: false,
+                can_skip_think: false,
                 tool_dialect: None,
                 max_ctx: 4096,
             },
@@ -1233,6 +1606,7 @@ async fn prompts_render_with_the_template_of_the_requested_model() {
             crate::state::ModelTemplate {
                 jinja: Some(tpl("B")),
                 opens_think: true,
+                can_skip_think: true,
                 tool_dialect: None,
                 max_ctx: 131072,
             },
@@ -1254,4 +1628,585 @@ async fn prompts_render_with_the_template_of_the_requested_model() {
         (state.max_ctx_of("model-a"), state.max_ctx_of("model-b"), state.max_ctx_of("nope")),
         (4096, 131072, 0)
     );
+}
+
+#[tokio::test]
+async fn speech_refuses_a_model_that_does_not_speak() {
+    let dir = std::env::temp_dir().join(format!("ocak-speech-model-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_arch(&dir.join("kokoro.gguf"), "kokoro");
+    tiny_gguf(&dir.join("chat.gguf"));
+    let state = AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    });
+    let app = build_router(state);
+    // A chat model requested on the speech endpoint is refused instead of speaking with another model.
+    let (status, body) = call(&app, "POST", "/v1/audio/speech", Some(json!({"model": "chat", "input": "Hi"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("not a text-to-speech model"), "{body}");
+    // OpenAI's name still means the speech model (the fake model then fails to load on its own path).
+    let (status, body) = call(&app, "POST", "/v1/audio/speech", Some(json!({"model": "tts-1", "input": "Hi"}))).await;
+    assert_ne!(status, StatusCode::BAD_REQUEST, "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn transcription_rejects_bad_audio_before_loading_the_model() {
+    let dir = std::env::temp_dir().join(format!("ocak-bad-audio-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_arch(&dir.join("whisper.gguf"), "whisper");
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    let boundary = "----ocak-bad-audio";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"bad.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\nnot audio\r\n--{boundary}--\r\n"
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/audio/transcriptions")
+        .header("host", "127.0.0.1")
+        .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("unreadable audio"), "{body}");
+    assert!(!body.contains("ASR load failed"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn speech_models_with_a_chat_decoder_are_not_loaded_for_chat() {
+    let dir = std::env::temp_dir().join(format!("ocak-asr-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_arch(&dir.join("Qwen3-ASR-1.7B.gguf"), "qwen3vl");
+    tiny_gguf_arch(&dir.join("Qwen3.5-4B.gguf"), "qwen35");
+    let state = AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    });
+    let app = build_router(state.clone());
+    // A part of a name means the chat model, not the speech model whose decoder shares its family.
+    assert_eq!(state.find_model("Qwen3").map(|e| e.id).as_deref(), Some("Qwen3.5-4B"));
+    // Chat refuses Qwen3-ASR before trying to load its decoder as a chat model.
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "Qwen3-ASR-1.7B",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("turns speech into text and cannot chat"), "{body}");
+    // Loading it through the router goes to the speech engine (which needs its projector), not the chat engine.
+    let (status, body) = call(&app, "POST", "/models/load", Some(json!({ "model": "Qwen3-ASR-1.7B" }))).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("ASR load failed") && body.contains("mmproj"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn completions_reject_too_many_or_too_long_stop_sequences() {
+    let dir = std::env::temp_dir().join(format!("ocak-completions-stop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    let send = |stop: Value| {
+        let app = app.clone();
+        async move {
+            let body = json!({ "model": "tiny", "prompt": "Hi", "max_tokens": 1, "stop": stop });
+            call(&app, "POST", "/v1/completions", Some(body)).await
+        }
+    };
+    let (status, body) = send(json!(vec!["a"; 17])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("at most 16"), "{body}");
+    let (status, body) = send(json!(["a".repeat(257)])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("256 bytes"), "{body}");
+    // A valid stop passes the checks (the fake model then fails to load on its own path).
+    let (status, body) = send(json!(["END"])).await;
+    assert_ne!(status, StatusCode::BAD_REQUEST, "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn invalid_json_schema_is_rejected_before_model_loading() {
+    let dir = std::env::temp_dir().join(format!("ocak-chat-schema-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    let send = |response_format: Value| {
+        let app = app.clone();
+        async move {
+            let body = json!({
+                "model": "tiny",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 1,
+                "response_format": response_format,
+            });
+            call(&app, "POST", "/v1/chat/completions", Some(body)).await
+        }
+    };
+    let (status, body) = send(json!({ "type": "json_schema" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("json_schema.schema"), "{body}");
+    let (status, body) = send(json!({
+        "type": "json_schema",
+        "json_schema": { "schema": { "allOf": [{ "type": "string" }] } }
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("unsupported json_schema"), "{body}");
+    // A valid schema passes the checks (the fake model then fails to load on its own path).
+    let (status, body) = send(json!({
+        "type": "json_schema",
+        "json_schema": { "schema": { "type": "object", "properties": { "a": { "type": "string" } } } }
+    }))
+    .await;
+    assert_ne!(status, StatusCode::BAD_REQUEST, "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn invalid_response_format_is_rejected_before_model_loading() {
+    let dir = std::env::temp_dir().join(format!("ocak-chat-response-format-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    let send = |response_format: Value| {
+        let app = app.clone();
+        async move {
+            let body = json!({
+                "model": "tiny",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 1,
+                "response_format": response_format,
+            });
+            call(&app, "POST", "/v1/chat/completions", Some(body)).await
+        }
+    };
+    for response_format in [json!("json_object"), json!({ "type": "xml" }), json!({})] {
+        let (status, body) = send(response_format.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response_format}: {body}");
+        assert!(body.contains("response_format.type"), "{response_format}: {body}");
+    }
+    // The known text formats pass the checks (the fake model then fails to load on its own path).
+    for response_format in [json!({ "type": "text" }), json!({ "type": "json_object" })] {
+        let (status, body) = send(response_format.clone()).await;
+        assert_ne!(status, StatusCode::BAD_REQUEST, "{response_format}: {body}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn forced_tool_choice_needs_a_declared_tool() {
+    let dir = std::env::temp_dir().join(format!("ocak-tool-choice-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    let openai = json!({
+        "model": "tiny",
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tool_choice": "required"
+    });
+    let (st, body) = call(&app, "POST", "/v1/chat/completions", Some(openai.clone())).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("at least one tool"), "{body}");
+    let anthropic = json!({
+        "model": "tiny",
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tool_choice": {"type": "any"}
+    });
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        let (st, body) = call(&app, "POST", path, Some(anthropic.clone())).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{path}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{path}: {body}");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("at least one tool"),
+            "{path}: {body}"
+        );
+    }
+    // Auto without tools is still allowed (the fake model then fails to load on its own path).
+    let mut auto = openai;
+    auto["tool_choice"] = json!("auto");
+    let (st, body) = call(&app, "POST", "/v1/chat/completions", Some(auto)).await;
+    assert_ne!(st, StatusCode::BAD_REQUEST, "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn hf_resume_unknown_download_is_not_found() {
+    let dir = std::env::temp_dir().join(format!("ocak-hf-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // A finished download is listed, but only a stopped one can be resumed.
+    let jobs = json!({
+        "jobs": [{
+            "id": 7, "repo": "o/r", "state": "done",
+            "files": [{"path": "m-Q4.gguf", "name": "m-Q4.gguf", "size": 10, "sha256": "a".repeat(64)}]
+        }]
+    });
+    std::fs::write(dir.join(".ocak-downloads.json"), jobs.to_string()).unwrap();
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        backend: BackendKind::CpuAvx2,
+        ..Default::default()
+    }));
+    // No such download: 404, like cancel.
+    for op in ["resume", "cancel"] {
+        let (st, body) = call(&app, "POST", &format!("/v1/ocak/hf/downloads/999/{op}"), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{op}: {body}");
+    }
+    // A download that is not stopped is refused with 400.
+    let (st, body) = call(&app, "POST", "/v1/ocak/hf/downloads/7/resume", None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("not stopped"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn tiny_gguf_kv_str(path: &std::path::Path, key: &str, value: &str) {
+    let mut b = b"GGUF".to_vec();
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes()); // tensors
+    b.extend_from_slice(&2u64.to_le_bytes()); // kv
+    let kv = |b: &mut Vec<u8>, k: &str, v: &str| {
+        b.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        b.extend_from_slice(k.as_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes()); // string
+        b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        b.extend_from_slice(v.as_bytes());
+    };
+    kv(&mut b, "general.architecture", "llama");
+    kv(&mut b, key, value);
+    std::fs::write(path, b).unwrap();
+}
+
+/// A model file with one tensor of one value.
+fn tiny_gguf_tensor(path: &std::path::Path, name: &str) {
+    let mut b = b"GGUF".to_vec();
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes()); // tensors
+    b.extend_from_slice(&1u64.to_le_bytes()); // kv
+    b.extend_from_slice(&20u64.to_le_bytes());
+    b.extend_from_slice(b"general.architecture");
+    b.extend_from_slice(&8u32.to_le_bytes());
+    b.extend_from_slice(&5u64.to_le_bytes());
+    b.extend_from_slice(b"llama");
+    b.extend_from_slice(&(name.len() as u64).to_le_bytes());
+    b.extend_from_slice(name.as_bytes());
+    b.extend_from_slice(&2u32.to_le_bytes()); // n_dims
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes()); // F32
+    b.extend_from_slice(&0u64.to_le_bytes()); // offset
+    let data_offset = b.len().div_ceil(32) * 32;
+    b.resize(data_offset + 4, 0);
+    std::fs::write(path, b).unwrap();
+}
+
+#[tokio::test]
+async fn chat_rejects_reranker_and_decision_models() {
+    let dir = std::env::temp_dir().join(format!("ocak-non-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_tensor(&dir.join("reranker.gguf"), "cls.output.weight");
+    tiny_gguf_kv_str(&dir.join("decider.gguf"), "llama.decision.type", "d1");
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    for (model, route) in [("reranker", "/v1/rerank"), ("decider", "/v1/systemone")] {
+        let requests = [
+            (
+                "/v1/chat/completions",
+                json!({ "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}] }),
+            ),
+            ("/v1/completions", json!({ "model": model, "max_tokens": 1, "prompt": "hi" })),
+            (
+                "/v1/messages",
+                json!({ "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}] }),
+            ),
+        ];
+        for (uri, body) in requests {
+            let (st, reply) = call(&app, "POST", uri, Some(body)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{model} {uri}: {reply}");
+            assert!(reply.contains("cannot chat"), "{model} {uri}: {reply}");
+            assert!(reply.contains(route), "{model} {uri}: {reply}");
+        }
+    }
+    // A regular model passes the check (the fake model then fails to load on its own path).
+    let (st, body) = call(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({ "model": "tiny", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}] })),
+    )
+    .await;
+    assert_ne!(st, StatusCode::BAD_REQUEST, "{body}");
+    // The reranker route still takes the reranker model (it then fails to load the fake file).
+    let (st, body) = call(
+        &app,
+        "POST",
+        "/v1/rerank",
+        Some(json!({ "model": "reranker", "query": "a", "documents": ["b"] })),
+    )
+    .await;
+    assert_ne!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(!body.contains("cannot chat"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn chat_rejects_tts_encoder_and_speech_models() {
+    let dir = std::env::temp_dir().join(format!("ocak-non-chat-more-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_arch(&dir.join("kokoro.gguf"), "kokoro");
+    tiny_gguf_arch(&dir.join("bge-embed.gguf"), "bert");
+    tiny_gguf_arch(&dir.join("whisper.gguf"), "whisper");
+    tiny_gguf_arch(&dir.join("Qwen3-ASR-1.7B.gguf"), "qwen3vl");
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    for (model, route) in [
+        ("kokoro", "/v1/audio/speech"),
+        ("bge-embed", "/v1/embeddings"),
+        ("whisper", "/v1/audio/transcriptions"),
+        ("Qwen3-ASR-1.7B", "/v1/audio/transcriptions"),
+    ] {
+        let requests = [
+            (
+                "/v1/chat/completions",
+                json!({ "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}] }),
+            ),
+            ("/v1/completions", json!({ "model": model, "max_tokens": 1, "prompt": "hi" })),
+            (
+                "/v1/messages",
+                json!({ "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}] }),
+            ),
+        ];
+        for (uri, body) in requests {
+            let (st, reply) = call(&app, "POST", uri, Some(body)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{model} {uri}: {reply}");
+            assert!(reply.contains("cannot chat"), "{model} {uri}: {reply}");
+            assert!(reply.contains(route), "{model} {uri}: {reply}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn embeddings_reject_non_embedding_models() {
+    let dir = std::env::temp_dir().join(format!("ocak-non-embed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_arch(&dir.join("kokoro.gguf"), "kokoro");
+    tiny_gguf_arch(&dir.join("whisper.gguf"), "whisper");
+    tiny_gguf_arch(&dir.join("Qwen3-ASR-1.7B.gguf"), "qwen3vl");
+    tiny_gguf_tensor(&dir.join("reranker.gguf"), "cls.output.weight");
+    tiny_gguf_kv_str(&dir.join("decider.gguf"), "llama.decision.type", "d1");
+    tiny_gguf_arch(&dir.join("bge-embed.gguf"), "bert");
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    for (model, route) in [
+        ("kokoro", "/v1/audio/speech"),
+        ("whisper", "/v1/audio/transcriptions"),
+        ("Qwen3-ASR-1.7B", "/v1/audio/transcriptions"),
+        ("reranker", "/v1/rerank"),
+        ("decider", "/v1/systemone"),
+    ] {
+        let (st, reply) = call(&app, "POST", "/v1/embeddings", Some(json!({ "model": model, "input": "hello" }))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{model}: {reply}");
+        assert!(reply.contains(route), "{model}: {reply}");
+    }
+    for model in ["bge-embed", "tiny"] {
+        let (st, reply) = call(&app, "POST", "/v1/embeddings", Some(json!({ "model": model, "input": "hello" }))).await;
+        assert_ne!(st, StatusCode::BAD_REQUEST, "{model}: {reply}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn find_model_and_routes_ignore_companion_mmproj_files() {
+    let dir = std::env::temp_dir().join(format!("ocak-mmproj-find-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mmproj = dir.join("mmproj-demo.gguf");
+    tiny_gguf_arch(&mmproj, "clip");
+    tiny_gguf(&dir.join("demo.gguf"));
+    let state = AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    });
+    assert!(state.find_model("mmproj-demo").is_none());
+    assert!(state.find_model("MMPROJ-DEMO").is_none());
+    assert!(state.find_model(&mmproj.to_string_lossy()).is_none());
+    let app = build_router(state);
+    let (st, body) = call(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({ "model": "mmproj-demo", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+    let (st, body) = call(
+        &app,
+        "POST",
+        "/v1/embeddings",
+        Some(json!({ "model": "mmproj-demo", "input": "hello" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn media_is_rejected_before_model_loading() {
+    let dir = std::env::temp_dir().join(format!("ocak-media-preload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    let (st, body) = call(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "tiny",
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+            ]}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("takes no image or audio input"), "{body}");
+    let (st, body) = call(
+        &app,
+        "POST",
+        "/v1/messages",
+        Some(json!({
+            "model": "tiny",
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+            ]}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("takes no image or audio input"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn systemone_validates_request_before_model_loading() {
+    let dir = std::env::temp_dir().join(format!("ocak-systemone-preload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_kv_str(&dir.join("decider.gguf"), "llama.decision.type", "openjev");
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    for (body, expected_status, expected_msg) in [
+        (
+            json!({ "model": 123, "state": "a", "questions": {} }),
+            StatusCode::BAD_REQUEST,
+            "`model` must be a string",
+        ),
+        (
+            json!({ "model": "decider", "questions": { "q": { "type": "noul", "instructions": "ok?" } } }),
+            StatusCode::BAD_REQUEST,
+            "`state` is missing",
+        ),
+        (
+            json!({ "model": "decider", "state": "a" }),
+            StatusCode::BAD_REQUEST,
+            "`questions` is an object",
+        ),
+        (
+            json!({ "model": "decider", "state": "a", "questions": {} }),
+            StatusCode::BAD_REQUEST,
+            "`questions` is an object",
+        ),
+        (
+            json!({ "model": "decider", "state": "a", "questions": { "q": { "type": "bool", "instructions": "ok?" } } }),
+            StatusCode::BAD_REQUEST,
+            "choice, score or noul",
+        ),
+        (
+            json!({
+                "model": "decider",
+                "state": "a",
+                "images": ["x"],
+                "questions": { "q": { "type": "noul", "instructions": "ok?" } }
+            }),
+            StatusCode::NOT_IMPLEMENTED,
+            "text only",
+        ),
+    ] {
+        let (st, reply) = call(&app, "POST", "/v1/systemone", Some(body.clone())).await;
+        assert_eq!(st, expected_status, "{body}: {reply}");
+        assert!(reply.contains(expected_msg), "{body}: {reply}");
+    }
+    // A structurally valid request passes validation and reaches model loading (failing on the fake GGUF).
+    let (st, reply) = call(
+        &app,
+        "POST",
+        "/v1/systemone",
+        Some(json!({
+            "model": "decider",
+            "state": "a",
+            "questions": { "q": { "type": "noul", "instructions": "ok?" } }
+        })),
+    )
+    .await;
+    assert_ne!(st, StatusCode::BAD_REQUEST, "{reply}");
+    assert_ne!(st, StatusCode::NOT_IMPLEMENTED, "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

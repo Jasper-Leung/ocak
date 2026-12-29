@@ -369,7 +369,14 @@ fn download(agent: &ureq::Agent, token: Option<&str>, dest_dir: &Path, d: Downlo
     check_file_name(&name)?;
     std::fs::create_dir_all(dest_dir).with_context(|| format!("creating {}", dest_dir.display()))?;
     let dest = dest_dir.join(&name);
-    if dest.exists() && (size == 0 || dest.metadata()?.len() == size) {
+    let mut there = dest.exists() && (size == 0 || dest.metadata()?.len() == size);
+    // Same size is not proof. A file that fails the check stays until its replacement is complete.
+    if let (true, Some(want)) = (there, &sha) {
+        eprint!("verifying sha256 of {}... ", dest.display());
+        there = sha256_file(&dest).with_context(|| format!("reading {}", dest.display()))? == *want;
+        eprintln!("{}", if there { "ok" } else { "mismatch, downloading again" });
+    }
+    if there {
         eprintln!(
             "{} already exists ({}), nothing to do",
             dest.display(),
@@ -560,6 +567,44 @@ mod tests {
             Spec::Url("https://huggingface.co/a/b/resolve/main/x.gguf".into())
         );
         assert!(parse_spec("justone").is_err());
+    }
+
+    #[test]
+    fn an_existing_file_is_checked_against_the_listed_sha256() {
+        let dir = std::env::temp_dir().join(format!("ocak-pull-existing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("m.gguf");
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/m.gguf", server.local_addr().unwrap());
+        let sha = Sha256::digest(b"right").iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let pull = |sha: Option<&str>| {
+            let d = Download {
+                url: url.clone(),
+                name: "m.gguf".into(),
+                size: 5,
+                sha: sha.map(str::to_string),
+            };
+            download(&agent(), None, &dir, d)
+        };
+        // Answers two requests, then refuses connections: the first download fails, the second one works.
+        let replies = std::thread::spawn(move || {
+            for reply in ["HTTP/1.1 500 Error\r\nContent-Length: 0", "HTTP/1.1 200 OK\r\nContent-Length: 5"] {
+                let (mut c, _) = server.accept().unwrap();
+                let _ = c.read(&mut [0u8; 4096]).unwrap();
+                let body = if reply.contains("200") { "right" } else { "" };
+                write!(c, "{reply}\r\nConnection: close\r\n\r\n{body}").unwrap();
+            }
+        });
+        std::fs::write(&dest, b"wrong").unwrap();
+        assert!(pull(None).is_ok(), "no sha256 listed: the size decides");
+        assert!(pull(Some(&sha)).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"wrong", "kept when the download fails");
+        pull(Some(&sha)).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"right");
+        replies.join().unwrap();
+        pull(Some(&sha)).expect("an intact file needs no download");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

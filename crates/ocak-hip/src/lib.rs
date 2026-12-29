@@ -109,7 +109,7 @@ mod tests {
                     blk[26..28].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
                 }
             }
-            GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => {
+            GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => {
                 for blk in v.chunks_exact_mut(bb) {
                     blk[0..2].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
                 }
@@ -886,6 +886,7 @@ mod tests {
             (GgmlType::F16, HipWType::F16),
             (GgmlType::BF16, HipWType::BF16),
             (GgmlType::NVFP4, HipWType::NVFP4),
+            (GgmlType::Q2_0, HipWType::Q2_0),
             (GgmlType::Q4_0, HipWType::Q4_0),
             (GgmlType::Q4_1, HipWType::Q4_1),
             (GgmlType::Q5_0, HipWType::Q5_0),
@@ -1661,6 +1662,7 @@ mod tests {
         // 1) Embed Q4K + Q6K + IQ3S + IQ4NL + IQ4XS
         let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).unwrap();
         for (ty, hty) in [
+            (GgmlType::Q2_0, HipWType::Q2_0),
             (GgmlType::Q4K, HipWType::Q4K),
             (GgmlType::Q6K, HipWType::Q6K),
             (GgmlType::IQ3S, HipWType::IQ3S),
@@ -4895,6 +4897,7 @@ mod tests {
             (GgmlType::Q4K, HipWType::Q4K),
             (GgmlType::Q6K, HipWType::Q6K),
             (GgmlType::Q8_0, HipWType::Q8_0),
+            (GgmlType::Q2_0, HipWType::Q2_0),
         ] {
             let (k, m, n_groups) = (256usize, 40usize, 4usize);
             let slice_bytes = ty.row_bytes(k).unwrap() * m;
@@ -5598,7 +5601,7 @@ mod tests {
             .qmv(HipWType::Q4K, &stream, &dummy, &dummy, &dummy, &dummy, &dummy, 100, 4, 1)
             .is_err());
 
-        // 4. NaN policy for argmax: NaNs ignored, finite value wins; all-NaN returns 0
+        // 4. NaN policy for argmax: NaNs ignored, finite value wins; all-NaN returns 0xFFFFFFFF, all -inf the first index
         let logits_nan = vec![f32::NAN, -1000.0f32, f32::NAN, -500.0f32, f32::NAN];
         let bl = ctx.buffer_from_slice(&logits_nan).unwrap();
         let bpv = ctx.alloc_buffer(256 * 4).unwrap();
@@ -5615,7 +5618,13 @@ mod tests {
         ops.argmax(&stream, &bl2, &bpv, &bpi, &bout_i, all_nan.len() as u32).unwrap();
         stream.synchronize().unwrap();
         bout_i.download(bytemuck::cast_slice_mut(&mut idx)).unwrap();
-        assert_eq!(idx[0], 0, "all-NaN argmax must return 0");
+        assert_eq!(idx[0], u32::MAX, "all-NaN argmax must return no token");
+
+        let bl3 = ctx.buffer_from_slice(&[f32::NEG_INFINITY; 16]).unwrap();
+        ops.argmax(&stream, &bl3, &bpv, &bpi, &bout_i, 16).unwrap();
+        stream.synchronize().unwrap();
+        bout_i.download(bytemuck::cast_slice_mut(&mut idx)).unwrap();
+        assert_eq!(idx[0], 0, "-inf is a number: the lowest index wins");
 
         // 5. Buffer bounds checks
         assert!(dummy.sub_buffer(200, 100).is_err());

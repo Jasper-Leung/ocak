@@ -1,6 +1,6 @@
 # Qwen4 (`qwen4exp`) support
 
-Status: Vulkan executor (`qwen4_vk.rs`) and CPU reference executor (`qwen4_exec.rs`). Model: Qwen4-35B-A3B (40 layers,
+Status: Vulkan executor (`qwen4_vk.rs`), CPU reference executor (`qwen4_exec.rs`) and a first HIP one (`qwen4_hip.rs`). Model: Qwen4-35B-A3B (40 layers,
 2048 wide, 256 experts with 8 routed + 1 shared, 3B active). The GGUF comes from `ggml-org/Qwen4-35B-A3B-GGUF`
 (`ocak pull ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M.gguf`, 33.5 GiB; the machine needs the disk and
 RAM or swap for the memory-mapped file, the 160M-row n-gram table is only touched sparsely).
@@ -108,10 +108,10 @@ kernel. The raw and pooled key caches are kept current in every chunk so a conte
 
 - Prefill on Vulkan is batched (1024-token chunks; host-resident expert layers are copied into VRAM staging once per chunk and run through the grouped matmuls); the CPU executor is token by token (about 3 tok/s). The staging copies are about 45% of a 2K-token prefill when they run in line (each chunk moves all ~14 GiB of host experts over PCIe), so with a second compute queue they run on it, two layers ahead, into two alternating staging sets (`OCAK_QWEN4_STAGE_OVERLAP`): a submission boundary before each host layer's grouped matmuls waits for its copy (timeline semaphores), and the copy into a set waits for the matmuls two host layers back. The copy is a strided shader on 3 workgroups: at full PCIe rate the host reads slowed the main kernels as much as the overlap saved. RX 6700 XT, UD-IQ4_XS: 2K/8K/16K-token prefill 653/740/762 -> 841/990/1050 tok/s, output bit-identical.
 
-- HIP falls back to Vulkan.
-- Sparse attention (indexer) is implemented on both executors; see the next section.
-- MTP (the separate `mtp-*.gguf`, Vulkan only) is on by default with one draft per step; see the MTP head section.
-- Prefix reuse (Vulkan): the engine keeps the DeltaNet conv/SSM states, PLE history and token history taken right before the last `<|im_start|>` turn of a request and resumes the next request from it when its prompt extends that prefix (chat turns re-render the final assistant turn, so the end of the previous prompt itself is not reusable). One snapshot is kept, so a different conversation in between evicts it; KV for the prefix stays in the executor. A request that extends the whole previous sequence continues in place.
+- HIP runs contexts up to the indexer's `top_k` (about 2050 tokens) and falls back to Vulkan for longer ones.
+- Sparse attention (indexer) is implemented on both executors; see the section above.
+- MTP (in the model file or a separate `mtp-*.gguf`, Vulkan only) is on by default; see [Speculative decoding](#speculative-decoding).
+- Prefix reuse (Vulkan): the engine keeps the DeltaNet conv/SSM states, PLE history and token history taken right before the last `<|im_start|>` turn of a request and resumes the next request from it when its prompt extends that prefix (chat turns re-render the final assistant turn, so the end of the previous prompt itself is not reusable). One snapshot is kept per conversation, and up to `OCAK_PARK_SEQS` conversations are parked in host memory; KV for the prefix stays in the executor. A request that extends the whole previous sequence continues in place.
 - Output near ties (a token pair within ~0.1 nat) can flip between kernel variants and against llama.cpp: the hyper-connection norm amplifies rounding, and batched, sequential and reference paths differ by up to ~0.5 nat in individual logits.
 - `reasoning_effort` (`xhigh`, `high`, `low`, `off`; written into the template's system line) is accepted on `/v1/chat/completions` (top level or inside `chat_template_kwargs`) and passed to templates that read it; `off` also turns thinking off. Anthropic requests keep `thinking: {type}` only.
 

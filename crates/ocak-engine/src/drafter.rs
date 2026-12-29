@@ -1,12 +1,20 @@
-//! Which DFlash drafter file belongs to which model, and whether Ocak can draft with it.
+//! Which drafter file (DFlash, or the draft head of Neutrino-2) belongs to which model, and whether Ocak can draft with it.
 use crate::config::ModelConfig;
 use crate::engine::{effective_backend, BackendKind};
 use ocak_gguf::GgufFile;
 use std::path::{Path, PathBuf};
 
-/// Whether a file name is a DFlash drafter's: `dflash-<model>-<quant>.gguf` or `<model>-DFlash2-<quant>.gguf`.
+/// Whether a file name is a drafter's: `dflash-<model>-<quant>.gguf`, `<model>-DFlash2-<quant>.gguf` or `neutrino-2-draft.gguf`.
 fn is_drafter_name(lower: &str) -> bool {
-    lower.starts_with("dflash-") || lower.contains("-dflash")
+    lower.starts_with("dflash-") || lower.contains("-dflash") || neutrino_draft(lower).is_some()
+}
+
+/// The model that a draft head of Neutrino is for, from its file name.
+fn neutrino_draft(lower: &str) -> Option<&str> {
+    lower
+        .split_once("-draft")
+        .map(|(base, _)| base)
+        .filter(|b| b.starts_with("neutrino-"))
 }
 
 /// Whether the drafter file `drafter` belongs to the model file stem `model` (both lower case). `<model>-dflash2-*` names
@@ -14,7 +22,7 @@ fn is_drafter_name(lower: &str) -> bool {
 /// (`Muse-Glimmer-1.5-30B-INT4-Q4_K` -> `dflash-Muse-Glimmer-1.5-30B-Q4_K_M`).
 fn drafter_fits(drafter: &str, model: &str) -> bool {
     let name = drafter.strip_prefix("dflash-").unwrap_or(drafter);
-    if let Some((base, _)) = name.split_once("-dflash") {
+    if let Some(base) = name.split_once("-dflash").map(|(base, _)| base).or(neutrino_draft(name)) {
         return !base.is_empty()
             && model
                 .strip_prefix(base)
@@ -76,14 +84,19 @@ pub(crate) fn supported(cfg: &ModelConfig, backend: BackendKind) -> bool {
 /// Whether `drafter` can draft for `model` here. Both may be headers only.
 pub fn usable(model: &GgufFile, drafter: &GgufFile, backend: BackendKind) -> bool {
     let Ok(cfg) = ModelConfig::from_gguf(model) else { return false };
-    supported(&cfg, effective_backend(model, &cfg, backend, false))
-        && drafter.architecture() == Some("dflash")
-        && drafter.arch_u64("embedding_length") == Some(cfg.n_embd as u64)
+    let backend = effective_backend(model, &cfg, backend, false);
+    #[cfg(feature = "vulkan")]
+    if cfg.arch == "inkling2_loop" {
+        return matches!(backend, BackendKind::Vulkan)
+            && crate::neutrino::is_packed(model)
+            && crate::neutrino::draft::is_draft_head(drafter, cfg.n_embd);
+    }
+    supported(&cfg, backend) && drafter.architecture() == Some("dflash") && drafter.arch_u64("embedding_length") == Some(cfg.n_embd as u64)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{drafter_fits, find, pick};
+    use super::{drafter_fits, find, is_drafter_name, pick};
 
     #[test]
     fn drafters_go_with_their_model() {
@@ -98,6 +111,11 @@ mod tests {
             assert!(!drafter_fits(d, "lfm3-1.7bx-q4_k_m"));
         }
         assert!(!drafter_fits("lfm3-1.7b-q8_0.gguf", "lfm3-1.7b-q4_k_m"));
+        for m in ["neutrino-2-trellis", "neutrino-2-packed"] {
+            assert!(drafter_fits("neutrino-2-draft.gguf", m));
+        }
+        assert!(!drafter_fits("neutrino-2-draft.gguf", "neutrino-3-packed"));
+        assert!(!is_drafter_name("qwen3-0.6b-draft") && is_drafter_name("neutrino-2-draft"));
     }
 
     #[test]

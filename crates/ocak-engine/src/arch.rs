@@ -107,6 +107,8 @@ pub struct ArchSpec {
     pub allows_custom_rope_scaling: bool,
     /// Global (non-sliding) attention layers use no positional encoding (NoPE): `bienenelfe1`.
     pub nope_global: bool,
+    /// Every n-th layer uses no positional encoding (`smollm3`); 0 = all layers have one.
+    pub nope_every: usize,
     /// The sigmoid router adds `exp_probs_b` to the raw logit for the selection (`bienenelfe1`) instead of to the
     /// sigmoid probability (MiniCPM5 / GLM-4 MoE).
     pub router_bias_on_logit: bool,
@@ -117,6 +119,8 @@ pub struct ArchSpec {
     pub post_norm_eps: f32,
     /// Logits are multiplied by `{arch}.logit_scale` before the soft-cap (`muse-glimmer`; folded into the final norm).
     pub logit_scale: bool,
+    /// IBM Granite's constants for embeddings, residuals, attention and logits (see `GraniteScales`).
+    pub granite_scales: bool,
     /// Clamped SwiGLU MoE activation (`gpt-oss`: `alpha = 1.702`, `limit = 7.0`).
     pub swiglu_oai: bool,
 }
@@ -155,10 +159,12 @@ impl ArchSpec {
             moe_vram_reserve_mb: 0,
             allows_custom_rope_scaling: false,
             nope_global: false,
+            nope_every: 0,
             router_bias_on_logit: false,
             embd_rms_norm: false,
             post_norm_eps: 0.0,
             logit_scale: false,
+            granite_scales: false,
             swiglu_oai: false,
         }
     }
@@ -174,6 +180,19 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         use_rope_factors: true,
         use_rope_mscale: true,
         ..ArchSpec::base("phi3")
+    },
+    ArchSpec {
+        rope_mode: 0,
+        granite_scales: true,
+        ..ArchSpec::base("granite")
+    },
+    ArchSpec {
+        rope_mode: 0,
+        granite_scales: true,
+        moe: MoeStyle::Softmax,
+        hip_spills_experts: true,
+        moe_vram_reserve_mb: 2048,
+        ..ArchSpec::base("granitemoe")
     },
     ArchSpec {
         pre_norms: false,
@@ -195,6 +214,21 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         hip_spills_experts: true,
         moe_vram_reserve_mb: 2048,
         ..ArchSpec::base("qwen3moe")
+    },
+    ArchSpec {
+        // JetBrains Mellum 2 / 2.1 (12B, 2.5B active): Qwen3-MoE layers, three of four with a sliding window and plain
+        // RoPE, the fourth global with YaRN.
+        layout: LayerLayout::PeriodicSwa,
+        moe: MoeStyle::Softmax,
+        hip_spills_experts: true,
+        moe_vram_reserve_mb: 2048,
+        ..ArchSpec::base("mellum")
+    },
+    ArchSpec {
+        // Hugging Face SmolLM3 3B: Llama layers, every fourth one without RoPE.
+        rope_mode: 0,
+        nope_every: 4,
+        ..ArchSpec::base("smollm3")
     },
     ArchSpec {
         layout: LayerLayout::PeriodicSwa,
@@ -276,6 +310,7 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         layout: LayerLayout::DeltaNetHybrid,
         attn_gate: AttnGateStyle::InterleavedQ,
         ffn_norm_suffix: "post_attention_norm.weight",
+        use_rope_sections: true,
         supports_mtp_drafter: true,
         ..ArchSpec::base("qwen35")
     },
@@ -336,6 +371,8 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         default_cpu_moe: 12,
         moe_vram_reserve_mb: 2560,
         allows_custom_rope_scaling: true,
+        image_linear_positions: true,
+        image_pad_token: "<|unused_200054|>",
         ..ArchSpec::base("inkling2_loop")
     },
     ArchSpec {
@@ -426,7 +463,6 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         embd_rms_norm: true,
         post_norm_eps: 1e-8,
         logit_scale: true,
-        hip_supported: false,
         // Images (`vision_muse.rs`): causal, plain sequential positions, between `<|image_start|>` and `<|image_end|>`.
         image_linear_positions: true,
         image_pad_token: "<|patch|>",
@@ -475,6 +511,13 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         custom_exec: true,
         hip_supported: false,
         ..ArchSpec::base("nemotron_h_moe")
+    },
+    ArchSpec {
+        // IBM Granite 4.0-H: the same Mamba2 and attention, FFNs with a SiLU gate, dense or with routed experts.
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("granitehybrid")
     },
     ArchSpec {
         // OpenAI gpt-oss (20B / 120B): alternating SWA(128) + full attention with per-head attention sinks,

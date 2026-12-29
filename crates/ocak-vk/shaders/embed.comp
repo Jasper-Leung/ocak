@@ -131,6 +131,21 @@ void main() {
         uint qbyte = uint(w[b + 16u + half_i * 32u + rem32]);
         uint q = (qbyte >> shift) & 3u;
         val = d * float(sc & 0xFu) * float(q) - dmin * float(sc >> 4);
+    } else if (pc.ty == 11u) { // Q3_K
+        uint blk = i >> 8;
+        uint n = i & 255u;
+        uint b = rbase + blk * 110u;
+        uint half_ = n >> 7;
+        uint g = (n >> 5) & 3u;
+        uint l = n & 31u;
+        uint is = half_ * 8u + 2u * g + (l >> 4);
+        uint lo4 = (is < 8u) ? (uint(w[b + 96u + is]) & 0xFu) : (uint(w[b + 96u + is - 8u]) >> 4);
+        uint hi2 = (uint(w[b + 104u + (is & 3u)]) >> (2u * (is >> 2))) & 3u;
+        float dl = f16_at(b + 108u) * float(int(lo4 | (hi2 << 4)) - 32);
+        uint qo = b + 32u + half_ * 32u + l;
+        uint hs = half_ * 4u + g;
+        int q = int((uint(w[qo]) >> (2u * g)) & 3u) - ((((uint(w[b + l]) >> hs) & 1u) != 0u) ? 0 : 4);
+        val = dl * float(q);
     } else if (pc.ty == 12u) { // Q4_K
         uint blk = i / 256u;
         uint sub = i % 256u;
@@ -186,6 +201,69 @@ void main() {
         int scv = int(w[sc_off + sc_i]);
         if (scv >= 128) scv -= 256;
         val = d * float(scv) * float(int(q) - 32);
+    } else if (pc.ty == 16u) { // IQ2_XXS
+        uint blk = i >> 8;
+        uint sub = i & 255u;
+        uint t = sub >> 3;
+        uint ib32 = t >> 2;
+        uint l = t & 3u;
+        uint j = sub & 7u;
+        uint b = rbase + blk * 66u;
+        uint q0 = b + 2u + ib32 * 8u;
+        uint a0 = uint(w[q0]) | (uint(w[q0 + 1u]) << 8) | (uint(w[q0 + 2u]) << 16) | (uint(w[q0 + 3u]) << 24);
+        uint a1 = uint(w[q0 + 4u]) | (uint(w[q0 + 5u]) << 8) | (uint(w[q0 + 6u]) << 16) | (uint(w[q0 + 7u]) << 24);
+        float dl = f16_at(b) * (0.5 + float(a1 >> 28)) * 0.25;
+        uint gidx = (a0 >> (8u * l)) & 0xFFu;
+        uint gw = tbl[1936u + 2u * gidx + (j >> 2)];
+        uint sg = tbl[1792u + ((a1 >> (7u * l)) & 127u)];
+        uint gv = (gw >> (8u * (j & 3u))) & 0xFFu;
+        val = dl * float(gv) * (((sg & (1u << j)) != 0u) ? -1.0 : 1.0);
+    } else if (pc.ty == 17u) { // IQ2_XS
+        uint blk = i >> 8;
+        uint sub = i & 255u;
+        uint t = sub >> 3;
+        uint ib32 = t >> 2;
+        uint l = t & 3u;
+        uint j = sub & 7u;
+        uint b = rbase + blk * 74u;
+        uint sc = uint(w[b + 66u + ib32]);
+        float dl = f16_at(b) * (0.5 + float((l < 2u) ? (sc & 0xFu) : (sc >> 4))) * 0.25;
+        uint qo = b + 2u + 2u * t;
+        uint q = uint(w[qo]) | (uint(w[qo + 1u]) << 8);
+        uint gidx = q & 511u;
+        uint gw = tbl[2u * gidx + (j >> 2)];
+        uint sg = tbl[1792u + (q >> 9)];
+        uint gv = (gw >> (8u * (j & 3u))) & 0xFFu;
+        val = dl * float(gv) * (((sg & (1u << j)) != 0u) ? -1.0 : 1.0);
+    } else if (pc.ty == 18u) { // IQ3_XXS
+        uint blk = i >> 8;
+        uint sub = i & 255u;
+        uint t = sub >> 3;
+        uint ib32 = t >> 2;
+        uint l = t & 3u;
+        uint j = sub & 7u;
+        uint b = rbase + blk * 98u;
+        uint so = b + 66u + ib32 * 4u;
+        uint aux32 = uint(w[so]) | (uint(w[so + 1u]) << 8) | (uint(w[so + 2u]) << 16) | (uint(w[so + 3u]) << 24);
+        float dl = f16_at(b) * (0.5 + float(aux32 >> 28)) * 0.5;
+        uint sg = tbl[1792u + ((aux32 >> (7u * l)) & 127u)];
+        uint gw = tbl[1024u + uint(w[b + 2u + 2u * t + (j >> 2)])];
+        uint gv = (gw >> (8u * (j & 3u))) & 0xFFu;
+        val = dl * float(gv) * (((sg & (1u << j)) != 0u) ? -1.0 : 1.0);
+    } else if (pc.ty == 19u) { // IQ1_S
+        uint blk = i >> 8;
+        uint ib = (i >> 5) & 7u;
+        uint l = (i >> 3) & 3u;
+        uint j = i & 7u;
+        uint b = rbase + blk * 50u;
+        uint qhb = uint(w[b + 34u + 2u * ib]) | (uint(w[b + 35u + 2u * ib]) << 8);
+        float dl = f16_at(b) * float(2u * ((qhb >> 12) & 7u) + 1u);
+        float delta = ((qhb & 0x8000u) != 0u) ? -0.125 : 0.125;
+        uint gidx = uint(w[b + 2u + ib * 4u + l]) | (((qhb >> (3u * l)) & 7u) << 8);
+        uint gw = tbl[4496u + 2u * gidx + (j >> 2)];
+        int s8v = int((gw >> (8u * (j & 3u))) & 0xFFu);
+        if (s8v >= 128) s8v -= 256;
+        val = dl * (float(s8v) + delta);
     } else if (pc.ty == 20u) { // IQ4_NL
         uint blk = i >> 5;
         uint sub = i & 31u;
@@ -214,6 +292,22 @@ void main() {
         uint g = tbl[1280u + idx];
         uint gv = (g >> (8u * (j & 3u))) & 0xFFu;
         val = db * float(gv) * (((sg & (1u << j)) != 0u) ? -1.0 : 1.0);
+    } else if (pc.ty == 22u) { // IQ2_S
+        uint blk = i >> 8;
+        uint sub = i & 255u;
+        uint t = sub >> 3;
+        uint ib32 = t >> 2;
+        uint l = t & 3u;
+        uint j = sub & 7u;
+        uint b = rbase + blk * 82u;
+        uint sc = uint(w[b + 74u + ib32]);
+        float dl = f16_at(b) * (0.5 + float((l < 2u) ? (sc & 0xFu) : (sc >> 4))) * 0.25;
+        uint qhb = uint(w[b + 66u + ib32]);
+        uint gidx = uint(w[b + 2u + t]) | ((qhb << (8u - 2u * l)) & 0x300u);
+        uint gw = tbl[2448u + 2u * gidx + (j >> 2)];
+        uint sg = uint(w[b + 34u + t]);
+        uint gv = (gw >> (8u * (j & 3u))) & 0xFFu;
+        val = dl * float(gv) * (((sg & (1u << j)) != 0u) ? -1.0 : 1.0);
     } else if (pc.ty == 23u) { // IQ4_XS
         uint blk = i >> 8;
         uint sub = i & 255u;
@@ -227,10 +321,50 @@ void main() {
         uint qb = uint(w[b + 8u + ib * 16u + (p & 15u)]);
         uint q = (p < 16u) ? (qb & 0xFu) : (qb >> 4);
         val = dl * float(int(tbl[1920u + q]));
+    } else if (pc.ty == 29u) { // IQ1_M
+        uint blk = i >> 8;
+        uint ib = (i >> 5) & 7u;
+        uint l = (i >> 3) & 3u;
+        uint j = i & 7u;
+        uint b = rbase + blk * 56u;
+        uint sc0 = uint(w[b + 48u]) | (uint(w[b + 49u]) << 8);
+        uint sc1 = uint(w[b + 50u]) | (uint(w[b + 51u]) << 8);
+        uint sc2 = uint(w[b + 52u]) | (uint(w[b + 53u]) << 8);
+        uint sc3 = uint(w[b + 54u]) | (uint(w[b + 55u]) << 8);
+        uint dbits = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+        float d = unpackHalf2x16(dbits).x;
+        uint s16 = (ib < 2u) ? sc0 : ((ib < 4u) ? sc1 : ((ib < 6u) ? sc2 : sc3));
+        uint ssh = 6u * (ib & 1u) + ((l < 2u) ? 0u : 3u);
+        float dl = d * float(2u * ((s16 >> ssh) & 7u) + 1u);
+        uint qb = uint(w[b + 32u + ib * 2u + (l >> 1)]);
+        uint hi = (l & 1u) == 0u ? ((qb << 8) & 0x700u) : ((qb << 4) & 0x700u);
+        uint gidx = uint(w[b + ib * 4u + l]) | hi;
+        uint dbit = (l & 1u) == 0u ? 0x08u : 0x80u;
+        float delta = ((qb & dbit) != 0u) ? -0.125 : 0.125;
+        uint gw = tbl[4496u + 2u * gidx + (j >> 2)];
+        int s8v = int((gw >> (8u * (j & 3u))) & 0xFFu);
+        if (s8v >= 128) s8v -= 256;
+        val = dl * (float(s8v) + delta);
     } else if (pc.ty == 30u) { // BF16
         uint b = rbase + i * 2u;
         uint bits = (uint(w[b]) | (uint(w[b + 1u]) << 8)) << 16;
         val = uintBitsToFloat(bits);
+    } else if (pc.ty == 40u) { // NVFP4
+        uint blk = i >> 6;
+        uint sbk = (i >> 4) & 3u;
+        uint sub16 = i & 15u;
+        uint b = rbase + blk * 36u;
+        uint sv = uint(w[b + sbk]);
+        float d = 0.0;
+        if (sv != 0u && sv != 0x7Fu) {
+            int e = int((sv >> 3) & 0xFu);
+            float mm = float(sv & 7u);
+            d = ((e == 0) ? (mm * exp2(-9.0)) : ((1.0 + mm * 0.125) * exp2(float(e - 7)))) * 0.5;
+        }
+        uint qb = uint(w[b + 4u + sbk * 8u + (sub16 & 7u)]);
+        uint q = (sub16 < 8u) ? (qb & 0xFu) : (qb >> 4);
+        float mag = float((0xC8643210u >> (4u * (q & 7u))) & 0xFu);
+        val = d * ((q >= 8u) ? -mag : mag);
     } else if (pc.ty == 42u) { // Q2_0
         uint b = rbase + (i >> 6) * 18u;
         uint p = i & 63u;

@@ -8,23 +8,27 @@ use std::collections::HashMap;
 struct Limits {
     shared_bytes: u32,
     invocations: u32,
+    uses_fp16: bool,
 }
 
-/// Workgroup shared memory and local size of a SPIR-V module.
+/// Workgroup shared memory, local size, and whether `OpCapability Float16` is declared in a SPIR-V module.
 fn limits(name: &str, spv: &[u8]) -> Limits {
     let w: Vec<u32> = spv.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
     assert_eq!(w[0], 0x0723_0203, "{name}: not SPIR-V");
     const WORKGROUP: u32 = 4;
+    const CAP_FLOAT16: u32 = 9;
     let mut size: HashMap<u32, u32> = HashMap::new(); // type id -> bytes
     let mut constant: HashMap<u32, u32> = HashMap::new();
     let mut pointee: HashMap<u32, u32> = HashMap::new(); // workgroup pointer type -> type
-    let (mut shared_bytes, mut invocations) = (0, 0);
+    let (mut shared_bytes, mut invocations, mut uses_fp16) = (0, 0, false);
     let mut i = 5;
     while i < w.len() {
         let (len, op) = ((w[i] >> 16) as usize, w[i] & 0xffff);
         assert!(len > 0 && i + len <= w.len(), "{name}: malformed SPIR-V");
         let a = &w[i + 1..i + len];
         match op {
+            // OpCapability Float16
+            17 if a.first() == Some(&CAP_FLOAT16) => uses_fp16 = true,
             // OpExecutionMode LocalSize
             16 if a[1] == 17 => invocations = a[2] * a[3] * a[4],
             // OpTypeBool, OpTypeInt / OpTypeFloat, OpTypeVector
@@ -58,7 +62,21 @@ fn limits(name: &str, spv: &[u8]) -> Limits {
         i += len;
     }
     assert!(invocations > 0, "{name}: no constant local size");
-    Limits { shared_bytes, invocations }
+    Limits {
+        shared_bytes,
+        invocations,
+        uses_fp16,
+    }
+}
+
+/// Whether a SPIR-V module name belongs to the set of pipelines gated on `has_fp16` in `Pipelines::create`.
+fn is_fp16_gated(base: &str) -> bool {
+    (base.starts_with("qmmt_") && !base.ends_with("_f32s"))
+        || base.starts_with("qmmg_")
+        || base.starts_with("attn_sparse")
+        || base.starts_with("attention_prefill_cm")
+        || base.ends_with("_f2")
+        || base.ends_with("_p16")
 }
 
 #[test]
@@ -79,6 +97,11 @@ fn shader_limits() {
         }
         // The KV layout twins (_v4, _q4, _k4v2) are chosen together with their base build.
         let base = ["_v4", "_q4", "_k4v2"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
+        if l.uses_fp16 && !is_fp16_gated(base) {
+            errors.push(format!(
+                "{name}: uses OpCapability Float16 but is not gated on `has_fp16` in Pipelines::create"
+            ));
+        }
         match OVER_32K.iter().find(|(n, _)| *n == base) {
             Some((n, max)) => {
                 seen.push(*n);

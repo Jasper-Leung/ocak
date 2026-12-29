@@ -583,11 +583,11 @@ impl Executor for HipExec {
                 )
                 .map_err(map_e)?;
             self.maybe_inv_hadamard_embd(&self.stream, chunk.len() as u32).map_err(map_e)?;
-            self.run_layers_prefill(&self.stream, pos0 + offset, false, chunk.len(), false)
-                .map_err(map_e)?;
+            let read = is_last && (out.logits || out.hidden);
+            let row = self.run_prompt_chunk(pos0 + offset, chunk.len(), read).map_err(map_e)?;
 
-            if is_last && (out.logits || out.hidden) {
-                let last_off = (chunk.len() - 1) * self.cfg.n_embd * 4;
+            if read {
+                let last_off = row * self.cfg.n_embd * 4;
                 self.hidden_buf
                     .copy_from_at_async(0, &self.xn, last_off, self.cfg.n_embd * 4, &self.stream)
                     .map_err(map_e)?;
@@ -610,6 +610,10 @@ impl Executor for HipExec {
             offset += chunk.len();
         }
         Ok(())
+    }
+
+    fn collects_hiddens(&self) -> bool {
+        true
     }
 
     fn forward_batch_collect_hiddens(
@@ -1288,7 +1292,6 @@ impl Executor for HipExec {
         let nh = self.cfg.n_head as u32;
         let hd = self.cfg.head_dim as u32;
         let qd = nh * hd;
-        let nr = self.cfg.n_rot as u32;
         let eps = self.cfg.eps;
         let mode = self.cfg.rope_mode;
 
@@ -1462,6 +1465,7 @@ impl Executor for HipExec {
                 k_norm,
                 gated_q,
                 n_head_kv,
+                n_rot: nr,
                 kv_layer_idx,
                 sliding_window,
                 rope_base,
@@ -1531,7 +1535,7 @@ impl Executor for HipExec {
                                 nh,
                                 *n_head_kv,
                                 hd,
-                                nr,
+                                *nr,
                                 // M-RoPE models shift the text positions after an image: same as the other paths.
                                 (slot.pos as i64 + slot.rope_delta) as u32,
                                 None,
@@ -1544,7 +1548,7 @@ impl Executor for HipExec {
                     }
                 } else {
                     self.ops
-                        .rope_slots(s, &self.q, &self.slot_meta, &self.slot_delta, nh, hd, nr, *rope_base, mode, b)
+                        .rope_slots(s, &self.q, &self.slot_meta, &self.slot_delta, nh, hd, *nr, *rope_base, mode, b)
                         .map_err(map_e)?;
                     self.ops
                         .rope_slots(
@@ -1554,7 +1558,7 @@ impl Executor for HipExec {
                             &self.slot_delta,
                             *n_head_kv,
                             hd,
-                            nr,
+                            *nr,
                             *rope_base,
                             mode,
                             b,
@@ -1653,14 +1657,18 @@ impl Executor for HipExec {
             }
 
             if let Some(pan) = &l.post_attn_norm {
-                self.kernels.rms_norm(s, &self.o, pan, &self.o, ne, b, eps).map_err(map_e)?;
+                self.kernels
+                    .rms_norm(s, &self.o, pan, &self.o, ne, b, self.cfg.post_eps)
+                    .map_err(map_e)?;
             }
             self.add_next_norm_batch(s, l.ffn_norm.as_ref(), ne, b).map_err(map_e)?;
 
             self.record_ffn_batch(s, l, b, false).map_err(map_e)?;
 
             if let Some(pfn) = &l.post_ffw_norm {
-                self.kernels.rms_norm(s, &self.o, pfn, &self.o, ne, b, eps).map_err(map_e)?;
+                self.kernels
+                    .rms_norm(s, &self.o, pfn, &self.o, ne, b, self.cfg.post_eps)
+                    .map_err(map_e)?;
             }
             let next_norm = if li + 1 < self.layers.len() {
                 self.layers[li + 1].attn_norm.as_ref()

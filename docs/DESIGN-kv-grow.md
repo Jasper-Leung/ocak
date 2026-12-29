@@ -127,7 +127,7 @@ conversation cache is empty; it needs the same code run in reverse plus promotio
   and riskier code path through `ocak-vk`; not chosen for the first version.
 - **Prefill batches.** `PB = 1024` and `idx_score` scale with the capacity; confirm no kernel assumes
   `stride == max_ctx / kpool + 8` beyond what is recorded.
-- **HIP.** `qwen4exp` has no HIP executor; nothing here applies to it.
+- **HIP.** `Qwen4HipExec` only takes short contexts (up to the indexer's `top_k`); nothing here applies to it.
 
 ## As built
 
@@ -135,12 +135,10 @@ conversation cache is empty; it needs the same code run in reverse plus promotio
   `min(max_ctx, 16384)` (`OCAK_QWEN4_CAP0` overrides it; tests use 256 to cross tiers in a short run). Tiers double
   (`ensure_cap`), clamped to `max_ctx`. `OCAK_QWEN4_GROW=0` allocates `max_ctx` up front as before; APUs do too (VRAM
   and GTT are one pool there).
-- **Entry points.** `ensure_cap(pos0 + len + 8)` runs at the top of `run_inputs`, `mtp_draft_step` and `mtp_warm_rows`;
-  there is no request-start reservation (a 200k prefill crosses 16k -> 32k -> 64k -> 128k -> 256k, each copy a few ms
-  to a few hundred ms).
+- **Entry points.** `ensure_cap(pos0 + len + 8)` runs at the top of `run_inputs`, `mtp_draft_step` and `mtp_warm_rows`
+  (requests reserve what their prompt needs first, see below).
 - **Planner.** `PlanInputs::plan(vram_budget)` is the old placement code, hoisted. `budget_for(cap)` is the VRAM
-  budget as a function of the capacity (free VRAM at load, minus the fixed costs, the KV/indexer pages and the MTP
-  caches for `cap`), so the initial placement is exactly today's placement for `--max-ctx = cap`.
+  budget as a function of the capacity (free VRAM at load, minus the fixed costs, the KV/indexer pages for `cap`), so the initial placement is exactly today's placement for `--max-ctx = cap`.
 - **Re-plan on growth** (`replan`). The placement is set exactly to `plan(budget_for(new_cap))`, what a fresh load with
   that context would choose; layers move in either direction (experts are not state, their weights are the mmap'd GGUF).
   Everything that changes is released before anything is allocated, and VRAM is released before any KV buffer is

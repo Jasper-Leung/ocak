@@ -23,7 +23,7 @@ pub enum EngineError {
     Nan,
 }
 
-/// What the sampler and the Vulkan argmax give instead of a token when no logit is a number.
+/// What the sampler and the GPU argmax give instead of a token when no logit is a number.
 pub const NO_TOKEN: u32 = u32::MAX;
 
 impl EngineError {
@@ -144,6 +144,29 @@ pub trait Executor: Send {
         }
         Ok(())
     }
+    /// Processes `tokens` from `pos0` on and calls `f(pos, logits)` for every one of them, in order. The default runs them
+    /// one at a time; `VkExec` runs them at prefill speed.
+    fn forward_batch_logits(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+        f: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<(), EngineError> {
+        let out = Out {
+            logits: true,
+            hidden: false,
+        };
+        for (i, &tok) in tokens.iter().enumerate() {
+            self.forward(tok, pos0 + i, page_table, out)?;
+            f(pos0 + i, self.logits());
+        }
+        Ok(())
+    }
+    /// Whether `forward_batch_collect_hiddens` returns every row (the default implementation returns none).
+    fn collects_hiddens(&self) -> bool {
+        false
+    }
     /// Like `forward_batch`, optionally returning the final-norm hidden state for every token in the batch
     /// (used to warm up MTP self-speculative drafters with prompt context).
     fn forward_batch_collect_hiddens(
@@ -229,6 +252,10 @@ pub trait Executor: Send {
     /// Most tokens the model drafts for itself per step (`self_draft`); 0 for models that do not.
     fn self_drafts(&self) -> usize {
         0
+    }
+    /// Whether copied passages go faster with drafts from the text so far than with the model's own.
+    fn copies_beside_self_drafts(&self) -> bool {
+        false
     }
     /// Positions after `pos` that `self_draft` writes to in the KV cache; the caller provides their pages.
     fn self_draft_reach(&self) -> usize {
@@ -460,6 +487,15 @@ pub trait Executor: Send {
             )?;
         }
         Ok(())
+    }
+    /// Reads a whole prompt with the attention of `ModelConfig::both_ways`, in one batch of at most `both_ways_max`.
+    fn forward_both_ways(&mut self, _tokens: &[u32], _page_table: &[u32], _out: Out) -> Result<(), EngineError> {
+        Err(EngineError::Unsupported(
+            "this backend cannot read a prompt both ways; use Vulkan or the CPU".into(),
+        ))
+    }
+    fn both_ways_max(&self) -> usize {
+        usize::MAX
     }
     fn logits(&self) -> &[f32];
     /// Final-norm hidden state of the last forward (when requested).

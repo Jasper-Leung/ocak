@@ -18,11 +18,18 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/v1/models` | Models found in the models directory; `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others; `ocak.modalities` lists the inputs it takes (`text`, `image`, `audio`) |
+| `GET` | `/v1/models` | Models found in the models directory; `aliases` are the other names from the [preset file](CONFIGURATION.md#aliases); `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others; `ocak.modalities` lists the inputs it takes (`text`, `image`, `audio`; `speech` for a text-to-speech model, `embedding` and `rerank` for text encoders, `decisions` for decision models) |
+| `GET` | `/models` | The same list, at the path of llama.cpp's router. `status.value` is `unloaded`, `loading` or `loaded` |
+| `POST` | `/models/load` | `{"model": NAME}`: load a model, as in llama.cpp's router. Takes the exact id or an alias. Answers `{"success": true}` once the model is loaded (llama.cpp answers at once), 404 for an unknown model, 400 if it is already loaded |
+| `POST` | `/models/unload` | `{"model": NAME}`: unload a model and release the GPU, after a reply that is still being written. 400 if it is unknown or not loaded |
 | `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
 | `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
-| `POST` | `/v1/embeddings` | L2-normalised mean-pooled embeddings |
+| `POST` | `/v1/embeddings` | L2-normalised embeddings, pooled as the model file says (Qwen3-Embedding: the last token; chat models: the mean over the text). `input` is a text, a list of the model's own token ids, or an array of up to 256 of them, each cut to the model's context. Token ids are read as they are, without added BOS, EOS or other marks; `dimensions` and `encoding_format` (`float`, `base64`) work as in the OpenAI API |
+| `POST` | `/v1/rerank` | Scores documents for a query, best first (also at `/rerank` and `/v2/rerank`), as in the Jina and Cohere APIs: `query`, `documents` (up to 1000 texts, or objects with a `text`), `top_n`, `return_documents`; without `model` the first reranker is used. Scores go from 0 to 1; `raw_scores: true` gives the number a `bert` model makes itself. With `texts` in place of `documents` the reply is that of text-embeddings-inference (`[{index, score}]`, `return_text`) |
+| `POST` | `/v1/systemone` | Typed answers of a [decision model](#decisions) about a text: a choice, a score or yes/no, with probabilities |
 | `POST` | `/v1/audio/transcriptions` | Speech to text with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR (multipart `file` or a raw body of up to 64 MB and 2 hours; WAV, MP3, FLAC, Ogg Vorbis / Opus, M4A / AAC, ALAC, WebM). Fields: `model` (`whisper-1` picks an installed Whisper), `language` (two-letter code, Whisper and Cohere Transcribe; detected when missing) and `response_format`: `json`, `text`, `verbose_json`, `srt` or `vtt`. Gemma 4 takes audio in chat messages instead |
+| `POST` | `/v1/audio/speech` | Text to speech with Kokoro, as in the OpenAI API: `input` (up to 100,000 characters), `voice` (`af_heart` when missing; `heart` and OpenAI's names work too), `speed` (0.25 to 4), `response_format` `wav` (default), `mp3` (96 kbit/s) or `pcm` (16-bit mono, 24 kHz). There is no Opus, AAC or FLAC encoder: requests for those get WAV, with `Content-Type: audio/wav`. `pcm` and `mp3` are sent while they are made (first sound after about 0.5 s), WAV with `"stream": true`. `model` can be `tts-1` |
+| `GET` | `/v1/audio/voices` | Voices of the text-to-speech model, the default first |
 | `POST` | `/v1/messages` | Anthropic Messages API (streaming, tools, thinking) |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token counting |
 | `GET` | `/v1/ocak/status` | Loaded model, context size, KV format and pages, GPU / host telemetry |
@@ -33,14 +40,16 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `POST` | `/v1/ocak/documents/estimate` | `{"model", "filename", "file_data"}`: the tokens an attached document adds, counted with the model's tokenizer (`tokens` is the text; a scanned PDF's page images are `images`, and `image_tokens` bounds what they cost from above), and the context it has to fit in (loaded model: the served context; otherwise an upper bound) |
 | `GET` | `/metrics` | Prometheus metrics |
 | `GET` | `/health` | Liveness check |
-| `GET` | `/ui` | Web dashboard |
+| `GET` | `/ui`, `/` | Web dashboard |
+| `POST` | `/v1/ocak/settings` | Change settings while the server runs: `sleep_idle_seconds` (at most a day) and `gpu` (as `--gpu`; a loaded model is unloaded). Answers with the current values and the list of GPUs |
 | `GET` | `/v1/ocak/hf/search?q=&sort=` | Hugging Face GGUF repositories (`sort`: `downloads`, `likes`, `trendingScore`, `lastModified`) |
-| `GET` | `/v1/ocak/hf/files?repo=owner/name` | A repository's GGUF files: size, quantization, kind (`model`, `mmproj`, `split`), already downloaded |
+| `GET` | `/v1/ocak/hf/files?repo=owner/name` | A repository's GGUF files: size, quantization, kind (`model`, `mmproj`, `dflash`, `split`), already downloaded |
 | `GET` | `/v1/ocak/starter` | Two or three tested models chosen for this PC (`best`, `middle`, `light`) with repository, files, size and fit report; what the web page and `ocak chat` offer when there is no model. Counts the memory the PC normally has free, not what a game holds right now (`vram_busy_bytes`). Needs no network |
-| `GET` | `/v1/ocak/hf/fit?repo=owner/name` | How each model file would load here (VRAM/RAM split, KV cache, context; `&ctx=N`, default `--max-ctx`). Reads one file's header, not the weights; the other quantizations are estimated from it (`exact: false`) |
+| `GET` | `/v1/ocak/hf/fit?repo=owner/name` | How each model file would load here (VRAM/RAM split, KV cache, context; `&ctx=N`, default `--max-ctx`, else `ctx-size` from `[*]` in the preset file). Reads one file's header, not the weights; the other quantizations are estimated from it (`exact: false`). `drafter` is the repository's DFlash drafter when it can be used here |
 | `POST` | `/v1/ocak/hf/download` | `{"repo", "files": [paths]}`: queue a download into the models folder |
 | `GET` | `/v1/ocak/hf/downloads` | Download jobs with progress; `POST .../downloads/{id}/cancel`, `POST .../downloads/{id}/resume` (a failed, cancelled or interrupted job again, from its partial files), `POST .../downloads/clear`. The list is kept in `.ocak-downloads.json` in the models folder: after a restart, jobs that were going show as `interrupted` and wait for Resume |
 | `PUT` | `/v1/ocak/attachments` | Store the request body; returns `{"id", "size"}` with the SHA-256 of the body as id. `GET` / `DELETE /v1/ocak/attachments/{id}` read and remove it. Used by the web UI to keep chat attachments |
+| `PUT` | `/v1/ocak/chats/{id}` | Store a chat of the web UI (a JSON object of up to 4 MB whose `id` is the id in the URL, otherwise 400). `GET /v1/ocak/chats` lists the stored chats, `DELETE /v1/ocak/chats/{id}` removes one. The newest 200 are kept |
 
 `--compat-port N` serves the same routes on a second port (handy for clients that expect a fixed
 port; Ocak does not implement Ollama's `/api/*` endpoints).
@@ -65,7 +74,7 @@ port; Ocak does not implement Ollama's `/api/*` endpoints).
 
 ## Request features
 
-**Chat templates.** ChatML (Qwen, LFM), Llama 3 and the native Xing and Inkling formats use
+**Chat templates.** ChatML (Qwen, LFM), Llama 3 and the native Xing and Inkling-2-Mini formats use
 built-in renderers. For every other model (Gemma, Phi, DeepSeek, GLM, Mistral, ...) the chat
 template stored in the GGUF is rendered with minijinja (`raise_exception`, `strftime_now` and
 Python string methods are available). If the template rejects a system message (Gemma 2), the
@@ -88,8 +97,8 @@ too deeply, ...) is rejected with a 400 naming the construct.
 log-probability under the model's own distribution (before penalties and grammar masks) and the most likely
 alternatives, in the OpenAI `choices[].logprobs.content` shape. With `stream: true` they arrive in separate chunks with an
 empty `delta` and `logprobs.content`, sent as tokens are decoded (slightly ahead of the text a stop filter may
-hold back; on single-slot models all of them come once decoding ends). Speculative decoding is off for such a
-request.
+hold back). Drafts stay on. The values come from the verify pass, so where drafts change the rounding (Inkling), they can
+differ slightly from a run without drafts.
 
 **Bridged models** (llama.cpp): `stream: true` is relayed live from llama-server's own SSE, token by token.
 
@@ -99,21 +108,21 @@ non-streaming only) returns several choices, run as concurrent requests with see
 `image`) get a 400 on native models instead of being dropped silently, except vision models (below); bridged models
 still receive them.
 
-**Images (Qwen3-VL, Qwen4, Gemma 3, Gemma 4, Muse Glimmer; native).** A decoder that has its vision `mmproj-*.gguf` in the same
+**Images (Qwen3-VL, Qwen3.5 and its family (Qwen3.8, Ornith, Qwopus), Qwen4, Gemma 3, Gemma 4, Muse Glimmer, Inkling-2-Mini, Neutrino-2; native).** A decoder that has its vision `mmproj-*.gguf` in the same
 directory is served by the native engine with image input (on by default; `--native-vision false` / `OCAK_NATIVE_VISION=0`
-keeps such models on the llama-server bridge). The decoder runs on Vulkan, HIP or the CPU (`--backend`); the vision encoder runs
+keeps such models on the llama-server bridge). The decoder runs on Vulkan, HIP (not the Qwen3.5 family, Inkling-2-Mini and Neutrino-2) or the CPU (`--backend`); the vision encoder runs
 on Vulkan whichever decoder is chosen (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up; Muse Glimmer's
 1.9B-parameter encoder takes ~1.1 s for a 286-token image and ~2.6 s for 512, ~1.5 s / ~3.6 s when the decoder has filled
-VRAM and its weights stay in host memory, versus ~25 s / ~47 s on 12 CPU threads) and
+VRAM and its weights stay in host memory, versus ~25 s / ~47 s on 12 CPU threads; Inkling-2's ~0.2 s for 256 tokens) and
 its output is cached per image; the KV pages of a prompt with an image are cached as well (keyed by the picture's
 content), so a conversation that keeps sending the same picture pays once. Images must be base64: OpenAI `image_url` / `input_image` with a `data:` URL, Anthropic `image` with a
 `base64` source; remote URLs are refused (400) rather than fetched. PNG and JPEG, up to 8 images per request.
-Each image is scaled (aspect ratio kept, sides multiples of 32; 48 for Gemma 4, 28 for Muse Glimmer) to at most `--vision-max-tokens` decoder tokens
-(default 512), so latency is bounded; streaming, `n`, sampling and stop sequences work as for text. Image
-requests skip MTP drafting. Output matches `llama-mtmd-cli` for greedy decoding on the same image.
+Each image is scaled (aspect ratio kept, sides multiples of 32; 48 for Gemma 4, 28 for Muse Glimmer; Inkling-2-Mini and Neutrino-2 keep the picture's size,
+padded to multiples of 40) to at most `--vision-max-tokens` decoder tokens (default 512), so latency is bounded; streaming, `n`, sampling and stop sequences work as for text. MTP
+heads draft for image requests too. Output matches `llama-mtmd-cli` for greedy decoding on the same image.
 
-The projector has to belong to the model's family (`qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` / `gemma4uv`
-for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer` / `muse-glimmer-1.5` for Muse Glimmer) and end in its embedding width, so several projectors can share a folder. One in
+The projector has to belong to the model's family (`qwen3vl_merger` for Qwen3-VL / Qwen3.5 / Qwen4, `gemma4v` / `gemma4uv`
+for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer` / `muse-glimmer-1.5` for Muse Glimmer, `inkling2v` for Inkling-2-Mini / Neutrino-2) and end in its embedding width, so several projectors can share a folder. One in
 the model's own folder wins; otherwise a matching projector anywhere in the models folders is used (e.g. a shared
 `gemma-mmproj/`), the one with the closest file name first. `mtp-<model>.gguf` heads are companion files too: they
 are not listed as models.
@@ -181,6 +190,7 @@ routes, `thinking` blocks on `/v1/messages`.
 - OpenAI: `chat_template_kwargs: {"enable_thinking": true|false}` switches thinking on templates
   that support it; `reasoning_max_tokens: N` caps the reasoning length.
 - Anthropic: `thinking: {"type": "enabled", "budget_tokens": N}` or `{"type": "disabled"}`.
+- gpt-oss ignores the limit in requests with tools: cut short, it often answers instead of calling one.
 
 **Tool calling.** OpenAI `tools` / `tool_calls` and Anthropic `tools` / `tool_use` are supported
 in both streaming and non-streaming mode. While a reply is streamed, text is sent as it is
@@ -189,10 +199,14 @@ generated; tool calls follow when the model emits them. `tool_choice`:
 - `"none"`: tools are left out of the prompt.
 - `"required"` / `{"type": "any"}`: the reply is started as a tool call, the model picks the tool.
 - a named function / tool: the reply is started as a call to that tool, so the model only writes
-  the arguments.
+the arguments. The name must match one of the declared `tools`; otherwise the request is rejected
+with `400 invalid_request_error`.
+
+Any other value, or a named choice without a name, is rejected with the same error.
 
 Forcing works by pre-filling the start of the reply, so it applies when the reply begins with the
-answer; when the template opens a reasoning block first, a "must call" instruction is used
+answer; when the template opens a reasoning block first, or the model's call format has no
+pre-fill (Gemma 4, gpt-oss, LFM2 and others), a "must call" instruction is used
 instead. Templates that open `<think>` only on request (Qwen3.5 family) are rendered in
 non-thinking mode for a forced call so the pre-fill applies, and a forced reply ends after its
 first call (`</tool_call>`), which keeps thinking models from continuing into an answer. The
@@ -200,21 +214,53 @@ pre-fill stops at a token boundary of the model's own call text (for example `<t
 `<tool_call>\n<function=`), since cutting a token in half made models misspell the tool name.
 
 **JSON mode.** `response_format: {"type": "json_object"}` (or `json_schema`) constrains decoding to
-a valid JSON *object*; with `json_schema` the reply is constrained to the schema (see Structured output). With reasoning models the constraint
-starts after the reasoning block.
+a valid JSON *object*; with `json_schema` the reply is constrained to the schema (see Structured output). ChatML models that can
+switch their reasoning off (Qwen, Ornith, MiniCPM, LFM3) answer directly; with other reasoning models the constraint starts after the reasoning block. Whitespace between JSON tokens and after the document is limited, so it cannot fill the reply up to `max_tokens`.
+gpt-oss and the Inkling models reason first (as set with `reasoning_effort`), and the constraint starts with the final answer. With tools in the
+request, thinking off means a short reasoning on gpt-oss, Muse Glimmer and Neutrino-2: they cannot call a tool from inside the answer.
 
 **Cancellation.** Closing the connection cancels the generation (also when tools are in use).
 
-**Concurrency.** Up to 8 requests for the same dense model (`llama` / `qwen2` / `qwen3` / `gemma3` architectures) are
+**Concurrency.** Up to 8 requests for the same dense or mixture-of-experts model are
 batched into one forward pass per step (continuous batching). The same holds for the hybrid
-models (LFM, Qwen3.5 / 3.8, Qwen4), each sequence needing extra VRAM for its
-recurrent state (~150 MiB on a 27B model; on Qwen4 its own KV and indexer caches too, about 100 MiB at 2k tokens); a lone request keeps speculative decoding and prefix
+models (LFM, Qwen3.5 / 3.8, Qwen4, and on Vulkan Nemotron-H, NemoChonk, Dory, ZAYA1, GigaChat 4, Raon-1, Inkling-2-Mini and Neutrino-2), each sequence needing extra VRAM for its
+recurrent state (~150 MiB on a 27B model; on Qwen4 its own KV and indexer caches too, about 100 MiB at 2k tokens; on Inkling-2-Mini and Neutrino-2 about 130 MiB per 1k tokens, less after the first few thousand); a lone request keeps speculative decoding and prefix
 reuse, and requests that queue up behind a running one are then decoded together (image requests on these models
-always run alone, after the running batch). Xing and Inkling
-run one request at a time; further requests queue.
+always run alone, after the running batch, except on Inkling-2-Mini and Neutrino-2). Xing, GLM-4.7-Flash and the other
+`deepseek2` models run one request at a time; further requests queue.
 
 **Errors.** OpenAI routes return `{"error": {"message", "type", "code"}}`, the Anthropic route
 returns `{"type": "error", "error": {"type", "message"}}`. Request bodies may be up to 64 MB.
+
+### Decisions
+
+Decision models answer typed questions about a text by reading the probabilities of a few label tokens. They write nothing,
+so an answer takes one pass over the prompt: about 30 ms per question for a short text with a 2B model on an RX 6700 XT.
+`/v1/systemone` follows TypeSafe's System One API, as llama.cpp's server does:
+
+```bash
+curl http://127.0.0.1:8090/v1/systemone -H 'Content-Type: application/json' -d '{
+  "state": "The app crashed while paying and I was charged twice. I want my money back!",
+  "questions": {
+    "team": { "type": "choice", "instructions": "Which team should handle this?",
+              "criteria": { "billing": "Payments and refunds", "tech": "Bugs and logins", "sales": null } },
+    "urgency": { "type": "score", "instructions": "How urgent is it?",
+                 "criteria": ["not urgent", "can wait a day", "right now"] },
+    "refund": { "type": "noul", "instructions": "Does the customer want a refund?" }
+  }
+}'
+```
+
+- `state` is a text, or any JSON object or array.
+- `choice` picks one option (up to 52 to 255, by model), `score` gives a level (2 to 10 levels, lowest first), and `noul` the
+  probability of yes; its `criteria` may describe `true` and `false`.
+- `answers` has `choice` or `score` with `probabilities` and a `confidence` from 0 to 1, or `noul`.
+- Without `model` the first decision model is used. `score_readout` (`median`, `mean`, `argmax`) works for d1.
+- Every question is read on its own. d1 models were trained with up to 16 questions in one pass, so llama.cpp's answers for
+  several questions differ a little unless it is sent `"set_size": 1`.
+- Models that read their prompt in both directions (d1, T-Decision, pplx-decider, Nemotron Decision) take it in one
+  piece: up to 4096 tokens per question, fewer when VRAM is short. They cannot chat, and do not run on HIP.
+- Not supported: images and audio, and d1's `number`, `box`, `boxes`, `multiple` and `abstain_below`.
 
 ## Security
 
@@ -222,7 +268,7 @@ By default `ocakd` listens on `127.0.0.1` and only accepts requests whose `Host`
 loopback address (protection against DNS rebinding); cross-origin browser requests are refused.
 
 - `--api-key KEY` (or `OCAK_API_KEY`) requires `Authorization: Bearer KEY` or `x-api-key: KEY` on
-  `/v1/*` and `/metrics`.
+  every route except the web page (`/`, `/ui`) and `/health`.
 - Binding a non-loopback address (`--host 0.0.0.0`) or setting `OCAK_ALLOW_REMOTE_HOST=1`
   accepts other `Host` headers. Use an API key when the server is reachable from other machines.
 
@@ -296,6 +342,9 @@ The unit runs `~/.local/bin/ocakd` on port 8090 (plus `--compat-port 11434`) and
   launch failure / illegal address) after a driver reset, the running requests get the error, the model
   is unloaded and the next request reloads it on a fresh device, instead of every request failing until
   `ocakd` restarts.
+- **NaN output.** If no logit is a number, on any backend, the request fails with "the model's output is not a
+  number (NaN)". When several requests run together, only the broken reply ends early, with finish reason
+  `length` and a line on stderr. Its KV pages are not reused.
 - **Sleep / unload.** Persisting the disk prefix cache (`OCAK_KV_CACHE_FILE`) and releasing the device
   run on a blocking thread, so other requests are served meanwhile; no model loads until the old one has
   released its VRAM.

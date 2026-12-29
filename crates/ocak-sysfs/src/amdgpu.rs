@@ -114,7 +114,47 @@ pub struct CpuInfo {
     pub logical_cpus: usize,
 }
 
-/// Physical CPU cores (Linux), counting each set of SMT siblings once.
+/// Physical CPU cores (Linux and Windows), counting each set of SMT siblings once.
+#[cfg(windows)]
+pub fn physical_cores() -> Option<usize> {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(relationship: u32, buffer: *mut u8, returned_length: *mut u32) -> i32;
+    }
+    let mut len = 0u32;
+    // SAFETY: passing null with `len = 0` queries the required buffer size.
+    unsafe {
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len);
+    }
+    if len == 0 {
+        return None;
+    }
+    let mut aligned = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: `aligned` is 8-byte aligned and at least `len` bytes long.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, aligned.as_mut_ptr() as *mut u8, &mut len) };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: `len` bytes were initialized by `GetLogicalProcessorInformationEx` within `aligned`.
+    let buf = unsafe { std::slice::from_raw_parts(aligned.as_ptr() as *const u8, len as usize) };
+    let mut cores = 0usize;
+    let mut offset = 0usize;
+    while offset + 8 <= buf.len() {
+        let rel = u32::from_ne_bytes(buf[offset..offset + 4].try_into().ok()?);
+        let size = u32::from_ne_bytes(buf[offset + 4..offset + 8].try_into().ok()?) as usize;
+        if size < 8 || offset + size > buf.len() {
+            break;
+        }
+        if rel == RELATION_PROCESSOR_CORE {
+            cores += 1;
+        }
+        offset += size;
+    }
+    (cores > 0).then_some(cores)
+}
+
+/// Physical CPU cores (Linux and Windows), counting each set of SMT siblings once.
+#[cfg(not(windows))]
 pub fn physical_cores() -> Option<usize> {
     let mut cores = std::collections::HashSet::new();
     for e in fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
@@ -280,13 +320,38 @@ pub fn on_battery_in(root: &Path) -> bool {
     false
 }
 
-/// True when the system is currently running on battery power (Linux `/sys/class/power_supply`).
+/// True when the system is currently running on battery power (Linux `/sys/class/power_supply` or Windows `GetSystemPowerStatus`).
 pub fn on_battery() -> bool {
     #[cfg(target_os = "linux")]
     {
         on_battery_in(Path::new("/sys/class/power_supply"))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemPowerStatus {
+            ac_line_status: u8,
+            battery_flag: u8,
+            battery_life_percent: u8,
+            system_status_flag: u8,
+            battery_life_time: u32,
+            battery_full_life_time: u32,
+        }
+        extern "system" {
+            fn GetSystemPowerStatus(buf: *mut SystemPowerStatus) -> i32;
+        }
+        let mut st = SystemPowerStatus {
+            ac_line_status: 255,
+            battery_flag: 0,
+            battery_life_percent: 0,
+            system_status_flag: 0,
+            battery_life_time: 0,
+            battery_full_life_time: 0,
+        };
+        // SAFETY: `st` is a correctly sized, initialized SYSTEM_POWER_STATUS.
+        unsafe { GetSystemPowerStatus(&mut st) != 0 && st.ac_line_status == 0 }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         false
     }
@@ -427,5 +492,17 @@ mod tests {
         assert_eq!(apu.effective_free_bytes_with_host(7 * GIB), 5504 * MIB);
         // Tight host RAM -> clamped to available host RAM.
         assert_eq!(apu.effective_free_bytes_with_host(4 * GIB), 4 * GIB);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_physical_cores_and_battery() {
+        let cores = physical_cores().expect("Windows physical_cores");
+        let logical = cpu_info().logical_cpus;
+        eprintln!(
+            "windows physical_cores={cores}, logical_cpus={logical}, on_battery={}",
+            on_battery()
+        );
+        assert!(cores >= 1 && cores <= logical);
     }
 }
