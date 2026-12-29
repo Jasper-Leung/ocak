@@ -706,11 +706,12 @@ impl NativeEngine {
         let mut mtp_due: Vec<(Vec<f32>, u32)> = Vec::new();
         let mtp_copies = use_mtp && self.prompt_lookup && self.mtp.as_ref().is_some_and(|m| m.is_moe());
         let n_drafts = if self.native_mtp || self.mtp.as_ref().is_some_and(|m| m.has_gpu()) {
+            let max_d = if self.native_mtp { 4 } else { 3 };
             std::env::var("OCAK_MTP_DRAFTS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(2)
-                .clamp(1, 3)
+                .clamp(1, max_d)
                 .min(self.verify_cap.max(1))
         } else {
             1

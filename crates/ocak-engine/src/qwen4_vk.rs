@@ -3753,7 +3753,7 @@ impl Qwen4VkExec {
         multi: bool,
     ) {
         let b = &self.b;
-        debug_assert!(sh.is_none() || bt <= 4);
+        debug_assert!(sh.is_none() || bt <= 5);
         let (n_exp, n_used) = self.cpu.n_expert_used();
         let (n, _, _, _, _, _) = self.cpu.dims();
         let (n_exp, n_used, ne) = (n_exp as u32, n_used as u32, n as u32);
@@ -3839,7 +3839,7 @@ impl Qwen4VkExec {
         } else {
             // Host-resident layers with a cache serve short batches from VRAM slots (up to 32 routed ids, or up to
             // `MAX_IDS_LIMIT` for the batched multi-slot decode where one pass covers several rows).
-            let max_ids = if multi {
+            let max_ids = if multi || bt <= 5 {
                 crate::expert_cache::MAX_IDS_LIMIT
             } else {
                 crate::expert_cache::MAX_IDS
@@ -4351,7 +4351,7 @@ impl Qwen4VkExec {
         };
         laps[0] = t_start.elapsed().as_secs_f64(); // CPU: PLE gather, embeddings
                                                    // Decode-sized chunks put their small inputs into the same command buffer; prefill chunks upload them first.
-        let small = bt <= 4;
+        let small = bt <= 4 || (self.vbt >= 2 && bt <= 5);
         let mut pe: Vec<f32> = Vec::new();
         if self.ple_layer.is_some() {
             if let Some(flat) = batch_pe {
@@ -5146,13 +5146,21 @@ impl Executor for Qwen4VkExec {
     }
 
     fn max_verify_drafts(&self) -> usize {
-        3
+        if std::env::var("OCAK_MTP_DRAFTS")
+            .ok()
+            .is_some_and(|v| v.parse::<usize>().ok().is_some_and(|n| n >= 4))
+        {
+            4
+        } else {
+            3
+        }
     }
 
     fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
         // Allocated now, sized for the drafts the engine will use, so a shortage turns speculation off at load
         // instead of pushing buffers out of VRAM at the first verify.
-        self.ver_cap = want_drafts.clamp(1, 3);
+        let cap_max = self.max_verify_drafts();
+        self.ver_cap = want_drafts.clamp(1, cap_max);
         if let Err(e) = self.ensure_ver(self.ver_cap) {
             eprintln!("ocak: qwen4exp verify state not allocated ({e}); speculation off");
             self.ver_cap = 0;

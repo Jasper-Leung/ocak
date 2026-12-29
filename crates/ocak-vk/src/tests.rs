@@ -4993,3 +4993,95 @@ fn vk_prepared_step_runs_and_goes_stale() {
     rec.finish_and_read(&mut [(&x, 0, bytemuck::cast_slice_mut(&mut out))]).unwrap();
     assert_eq!(out, [32.0; 64]);
 }
+
+#[test]
+fn vk_qmv_q8_dedup_64bit_mask_matches_naive() {
+    // Regression test for `1u << j` UB when `bt * n_run > 32` (`5 * 8 = 40`).
+    let c = VkContext::new().expect("vulkan init");
+    let (k, m, n_exp, bt, n_run, id_stride) = (256usize, 33usize, 10usize, 5usize, 8usize, 8usize);
+    assert!(bt * n_run > 32 && bt * n_run <= 64);
+    let rb = WType::Q4K.row_bytes(k as u32) as usize;
+    let slice_bytes = (m * rb) as u64;
+    let mut s = 0xDE00_6464u64;
+    let mut next_u8 = || -> u8 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (s >> 32) as u8
+    };
+    let raw: Vec<u8> = (0..n_exp * slice_bytes as usize).map(|_| next_u8() & 0x3F).collect();
+    let x: Vec<f32> = (0..bt * k).map(|i| ((i * 11 % 23) as f32 - 11.0) * 0.05).collect();
+    // Distinct top-k ids per token (matching the shader contract), with heavy overlap across slots >= 32 and < 32.
+    let mut ids = vec![0u32; bt * id_stride];
+    for t in 0..bt {
+        for r in 0..n_run {
+            ids[t * id_stride + r] = ((t + r) % n_exp) as u32;
+        }
+    }
+    let bw = c.create_device_buffer(raw.len() as u64).unwrap();
+    let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+    let bi = c.create_device_buffer((ids.len() * 4) as u64).unwrap();
+    let by_dedup = c.create_device_buffer((bt * n_run * m * 4) as u64).unwrap();
+    let by_ref = c.create_device_buffer((bt * n_run * m * 4) as u64).unwrap();
+    c.upload(&bw, 0, &raw).unwrap();
+    c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
+    c.upload(&bi, 0, bytemuck::cast_slice(&ids)).unwrap();
+
+    // Direct dispatch of `qmvqid[0]` (Q4_K dedup kernel with 64-bit mask_lo/mask_hi).
+    let mut rec = c.begin();
+    let q_off = rec.quantize_q8(&bx, 0, k as u32, bt as u32).expect("quantize");
+    let n = bt as u64 * k as u64;
+    let pc = [
+        0u32,
+        off_u32(q_off / 8),
+        off_u32((q_off + n) / 16),
+        0u32,
+        k as u32,
+        m as u32,
+        rb as u32,
+        bt as u32,
+        0u32,
+        off_u32(slice_bytes),
+        0u32,
+        n_run as u32,
+        id_stride as u32,
+    ];
+    rec.dispatch_raw(
+        &c.pipelines.qmvqid[0],
+        &[bw.buf, c.q8_scratch, c.q8_scratch, by_dedup.buf, c.iq_buf, bi.buf],
+        bytemuck::cast_slice(&pc),
+        (m as u32).div_ceil(4),
+        (bt * n_run) as u32,
+        1,
+    );
+    let mut out_dedup = vec![0f32; bt * n_run * m];
+    rec.finish_and_read(&mut [(&by_dedup, 0, bytemuck::cast_slice_mut(&mut out_dedup))])
+        .unwrap();
+
+    let mut rec2 = c.begin();
+    for t in 0..bt {
+        for r in 0..n_run {
+            let ex_id = ids[t * id_stride + r] as u64;
+            let ok = rec2.qmv_int8_dispatch(
+                WType::Q4K,
+                &bw,
+                ex_id * slice_bytes,
+                &bx,
+                (t * k) as u64,
+                &by_ref,
+                ((t * n_run + r) * m) as u64,
+                k as u32,
+                m as u32,
+                1,
+            );
+            assert!(ok);
+        }
+    }
+    let mut out_ref = vec![0f32; bt * n_run * m];
+    rec2.finish_and_read(&mut [(&by_ref, 0, bytemuck::cast_slice_mut(&mut out_ref))])
+        .unwrap();
+    let max_err = out_ref.iter().zip(&out_dedup).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_mag = out_ref.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+    assert!(
+        max_err <= 1e-3 * max_mag,
+        "qmv_q8_dedup 64-bit mask mismatch: max_err={max_err} max_mag={max_mag}"
+    );
+}

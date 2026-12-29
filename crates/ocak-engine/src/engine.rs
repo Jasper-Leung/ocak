@@ -725,11 +725,12 @@ impl NativeEngine {
         }
         let mut native_mtp = mtp.is_none() && exec.native_mtp();
         if native_mtp {
+            let max_d = exec.max_verify_drafts();
             let want = std::env::var("OCAK_MTP_DRAFTS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(2)
-                .clamp(1, 3);
+                .clamp(1, max_d);
             verify_cap = exec.reserve_verify_state(want);
             if verify_cap == 0 {
                 eprintln!("ocak: MTP disabled: no room for its verify state");
