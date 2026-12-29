@@ -408,14 +408,23 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
   `OCAK_HIP_PREFILL_BLAS=1` path in `Qwen4HipExec::try_blas_qmm` (called from `gpu_mm_launch` and
   `gpu_mm_launch_from_x` for n >= 64).
 - Supported weights: F32/F16/BF16. Other dense quantized weights stay on the exact HIP `qmm`
-  path; converting Q8_0 to F32 and running rocBLAS was measured slower than `qmm`.
+  path; converting Q8_0/Q5_K/IQ4_XS/Q4_K/Q6_K and running rocBLAS was measured slower than `qmm`.
+- Selection uses two measured tables generated from the full 288-case benchmark: 67 tuples where
+  FP16 total beats both FP32 total and Ocak split (`FP16_WINS`), and 90 tuples where FP32 total
+  beats Ocak split (`FP32_WINS`). Arbitrary chunk sizes use the nearest measured batch bucket
+  (64/128/256/512/1024/2048). Cases where neither BLAS path wins fall back to exact `qmm`.
 - The opt-in path is **non-bitwise** (different GEMM reduction order) and is **off by default**;
-  the exact HIP path and all goldens remain unchanged. Unit test `hip_blas_dense_matches_qmm`
-  checks F32/BF16/Q8_0/Q5_K/IQ4_XS/Q4_K/Q6_K outputs against `qmm` (tight for F32/BF16,
-  tolerance for Q8-activation types).
-- Microbenchmark `hip_qwen4_prefill_blas_bench` now includes in-process rocBLAS FP32/FP16,
-  correct FP16 `compute_type=f32`, output max-diff checks against Ocak qmm, and BF16/Q8_0
-  conversion-cost lines.
+  the exact HIP path and all goldens remain unchanged. Unit tests `hip_blas_dense_matches_qmm` and
+  `hip_blas_f16_dense_matches_qmm` check F32/BF16/F16/Q8_0/Q5_K/IQ4_XS/Q4_K/Q6_K outputs against
+  `qmm` (tight for F32/BF16/F16, tolerance for Q8-activation types).
+- Microbenchmark `hip_qwen4_prefill_blas_bench` now covers 6 shapes × 6 batches × 8 types
+  (288 cases) with Ocak split/non-split, rocBLAS FP32/FP16 totals (including dequant and
+  F32<->F16 conversions), and max-diff against Ocak qmm.
+- Corrected selection measurements on the RX 6700 XT:
+  - exact default 512/128 median (3 runs): **993.2 prefill / 79.4 decode**, MTP 74/74;
+  - opt-in `OCAK_HIP_PREFILL_BLAS=1` median (3 runs): **1003.5 prefill / 79.3 decode**, MTP 74/74
+    (runs 980.2/79.4, 1003.5/79.2, 1004.8/79.3);
+  - 6.2k exact **798.4 / 49.3**, opt-in **814.3 / 50.4**.
 - Measured in a back-to-back 745-token prefill test (same process):
   exact 744.1 / 746.7 ms vs opt-in BLAS 714.1 / 719.2 ms (~3–4% faster warm).
   A cold first `ocak bench` with BLAS enabled can be slower because rocBLAS kernel loading is
