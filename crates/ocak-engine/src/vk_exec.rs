@@ -125,7 +125,7 @@ struct AheadKey {
     argmax: bool,
 }
 
-fn max_verify() -> usize {
+pub(crate) fn max_verify() -> usize {
     crate::exec::max_verify_override()
         .unwrap_or(DEFAULT_MAX_VERIFY)
         .max(DEFAULT_MAX_VERIFY)
@@ -823,49 +823,9 @@ impl Executor for VkExec {
         pos0: usize,
         page_table: &[u32],
     ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>, EngineError> {
-        let n = tokens.len();
-        if !(2..=max_verify()).contains(&n) {
-            return Ok(None);
-        }
-        if page_table.len() > self.max_pages {
-            return Err(EngineError::Context("page table exceeds GPU capacity".into()));
-        }
-        self.ensure_rec_snaps()?;
-        self.upload_pt(page_table)?;
-        let c = &self.cfg;
-        let ne = c.n_embd as u32;
-        let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
-        rec.set_attn_softcap(self.cfg.attn_softcap);
-        rec.set_attn_vis_end(self.image_vis_end);
-        rec.set_defer_barriers(true);
-        self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All)?;
-        for t in 0..n as u64 {
-            rec.rms_norm(
-                &self.x,
-                t * ne as u64,
-                &self.out_norm,
-                0,
-                &self.hidden_buf2,
-                t * ne as u64,
-                ne,
-                c.eps,
-            );
-        }
-        rec.barrier();
-        self.record_lm_head(&mut rec, &self.hidden_buf2, 0, &self.logits_buf2, n as u32, true);
-        let mut l_all = vec![0f32; n * c.n_vocab];
-        let mut h_all = vec![0f32; n * c.n_embd];
-        rec.finish_and_read(&mut [
-            (&self.logits_buf2, 0, bytemuck::cast_slice_mut(&mut l_all)),
-            (&self.hidden_buf2, 0, bytemuck::cast_slice_mut(&mut h_all)),
-        ])
-        .map_err(|e| EngineError::Backend(e.to_string()))?;
-        let ls: Vec<Vec<f32>> = l_all.chunks(c.n_vocab).map(|l| l.to_vec()).collect();
-        let hs: Vec<Vec<f32>> = h_all.chunks(c.n_embd).map(|h| h.to_vec()).collect();
-        self.hidden.copy_from_slice(&hs[n - 1]);
-        self.logits.copy_from_slice(&ls[n - 1]);
-        self.collect_taps(n)?;
-        Ok(Some((ls, hs)))
+        Ok(self
+            .run_verify(tokens, None, pos0, page_table, false)?
+            .map(|v| (v.logits, v.hiddens)))
     }
 
     fn forward_verify_argmax(
@@ -874,61 +834,7 @@ impl Executor for VkExec {
         pos0: usize,
         page_table: &[u32],
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
-        let n = tokens.len();
-        if !(2..=max_verify()).contains(&n) {
-            return Ok(None);
-        }
-        if page_table.len() > self.max_pages {
-            return Err(EngineError::Context("page table exceeds GPU capacity".into()));
-        }
-        self.ensure_rec_snaps()?;
-        self.upload_pt(page_table)?;
-        let c = &self.cfg;
-        let ne = c.n_embd as u32;
-        let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
-        rec.set_attn_softcap(self.cfg.attn_softcap);
-        if !self.drafting {
-            rec.set_attn_vis_end(self.image_vis_end);
-        }
-        rec.set_defer_barriers(true);
-        self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All)?;
-        for t in 0..n as u64 {
-            rec.rms_norm(
-                &self.x,
-                t * ne as u64,
-                &self.out_norm,
-                0,
-                &self.hidden_buf2,
-                t * ne as u64,
-                ne,
-                c.eps,
-            );
-        }
-        rec.barrier();
-        self.record_lm_head(&mut rec, &self.hidden_buf2, 0, &self.logits_buf2, n as u32, true);
-        // Greedy: argmax of each row on the device; only n indices and the hidden states cross
-        // PCIe instead of n x n_vocab logits.
-        for t in 0..n as u32 {
-            rec.argmax_at(
-                &self.logits_buf2,
-                t as u64 * c.n_vocab as u64,
-                &self.argmax_buf,
-                t,
-                c.n_vocab as u32,
-            );
-        }
-        rec.barrier();
-        let mut idx = vec![0u32; n];
-        let mut h_all = vec![0f32; n * c.n_embd];
-        rec.finish_and_read(&mut [
-            (&self.argmax_buf, 0, bytemuck::cast_slice_mut(&mut idx)),
-            (&self.hidden_buf2, 0, bytemuck::cast_slice_mut(&mut h_all)),
-        ])
-        .map_err(|e| EngineError::Backend(e.to_string()))?;
-        let hs: Vec<Vec<f32>> = h_all.chunks(c.n_embd).map(|h| h.to_vec()).collect();
-        self.hidden.copy_from_slice(&hs[n - 1]);
-        self.collect_taps(n)?;
-        Ok(Some((idx, hs)))
+        Ok(self.run_verify(tokens, None, pos0, page_table, true)?.map(|v| (v.best, v.hiddens)))
     }
 
     fn snapshot_recurrent(&mut self) -> Result<(), EngineError> {
@@ -1811,8 +1717,106 @@ impl Executor for VkExec {
     }
 }
 
+/// What `VkExec::run_verify` finds after each token.
+#[derive(Default)]
+pub(crate) struct Verified {
+    /// The most likely next tokens (greedy), or all logits.
+    pub best: Vec<u32>,
+    pub logits: Vec<Vec<f32>>,
+    pub hiddens: Vec<Vec<f32>>,
+}
+
 /// One card's part of a model split over several (`split::SplitExec`).
 impl VkExec {
+    /// Verifies drafts: `tokens` are the current token and the drafts after it, 2..=`max_verify()` in all (else `None`).
+    /// `rows` as for `run_part`; what every card but the last returns is empty, its rows are in `hand_over`.
+    pub(crate) fn run_verify(
+        &mut self,
+        tokens: &[u32],
+        rows: Option<&[f32]>,
+        pos0: usize,
+        page_table: &[u32],
+        greedy: bool,
+    ) -> Result<Option<Verified>, EngineError> {
+        let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
+        let n = tokens.len();
+        if !(2..=max_verify()).contains(&n) {
+            return Ok(None);
+        }
+        if page_table.len() > self.max_pages {
+            return Err(EngineError::Context("page table exceeds GPU capacity".into()));
+        }
+        self.ensure_rec_snaps()?;
+        self.upload_pt(page_table)?;
+        let c = &self.cfg;
+        let (ne, nv) = (c.n_embd, c.n_vocab);
+        let mut rec = self.ctx.try_begin().map_err(be)?;
+        rec.set_attn_softcap(c.attn_softcap);
+        if !self.drafting {
+            rec.set_attn_vis_end(self.image_vis_end);
+        }
+        rec.set_defer_barriers(true);
+        if let Some(r) = rows {
+            rec.update(&self.x, 0, bytemuck::cast_slice(r));
+        }
+        self.record_batch_layers(&mut rec, tokens, pos0, true, self.span.clone(), LastFfn::All)?;
+        if self.span.end < self.layers.len() {
+            self.hand_over.resize(n * ne, 0.0);
+            rec.finish_and_read(&mut [(&self.x, 0, bytemuck::cast_slice_mut(&mut self.hand_over))])
+                .map_err(be)?;
+            self.collect_taps(n)?;
+            return Ok(Some(Verified::default()));
+        }
+        for t in 0..n as u64 {
+            let at = t * ne as u64;
+            rec.rms_norm(&self.x, at, &self.out_norm, 0, &self.hidden_buf2, at, ne as u32, c.eps);
+        }
+        rec.barrier();
+        self.record_lm_head(&mut rec, &self.hidden_buf2, 0, &self.logits_buf2, n as u32, true);
+        // Greedy: argmax of each row on the device; only n indices and the hidden states cross PCIe instead of
+        // n x n_vocab logits.
+        let mut best = vec![0u32; if greedy { n } else { 0 }];
+        let mut l_all = vec![0f32; if greedy { 0 } else { n * nv }];
+        let mut h_all = vec![0f32; n * ne];
+        let first: (&Buffer, u64, &mut [u8]) = if greedy {
+            for t in 0..n as u32 {
+                rec.argmax_at(&self.logits_buf2, t as u64 * nv as u64, &self.argmax_buf, t, nv as u32);
+            }
+            rec.barrier();
+            (&self.argmax_buf, 0, bytemuck::cast_slice_mut(&mut best))
+        } else {
+            (&self.logits_buf2, 0, bytemuck::cast_slice_mut(&mut l_all))
+        };
+        rec.finish_and_read(&mut [first, (&self.hidden_buf2, 0, bytemuck::cast_slice_mut(&mut h_all))])
+            .map_err(be)?;
+        let logits: Vec<Vec<f32>> = l_all.chunks(nv).map(|l| l.to_vec()).collect();
+        let hiddens: Vec<Vec<f32>> = h_all.chunks(ne).map(|h| h.to_vec()).collect();
+        self.hidden.copy_from_slice(&hiddens[n - 1]);
+        if let Some(l) = logits.last() {
+            self.logits.copy_from_slice(l);
+        }
+        self.collect_taps(n)?;
+        Ok(Some(Verified { best, logits, hiddens }))
+    }
+
+    /// Whether this card has the token table; the last one does when it is the output matrix too.
+    pub(crate) fn has_token_table(&self) -> bool {
+        self.span.start == 0 || self.output.is_none()
+    }
+
+    pub(crate) fn has_layer(&self, layer: usize) -> bool {
+        self.span.contains(&layer)
+    }
+
+    /// The token table: buffer, type, columns, rows.
+    pub(crate) fn token_table(&self) -> (Arc<Buffer>, WType, u32, u32) {
+        (Arc::clone(&self.embd.buf), self.embd.ty, self.embd.k, self.embd.m)
+    }
+
+    pub(crate) fn context(&self) -> &Arc<VkContext> {
+        &self.ctx
+    }
+
     /// Runs this card's layers for `tokens` at `pos`, one batch. The first card starts from the tokens, the others from
     /// `rows`: what the card before left in `hand_over`. `out` and `collect` are for the last card.
     #[allow(clippy::too_many_arguments)]
@@ -2142,6 +2146,7 @@ impl VkExec {
             self.hand_over.resize(rows, 0.0);
             rec.finish_and_read(&mut [(&self.x, 0, bytemuck::cast_slice_mut(&mut self.hand_over))])
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
+            self.collect_taps(chunk.len())?;
             return Ok(());
         }
         if collect_hiddens.is_some() {

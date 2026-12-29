@@ -42,7 +42,7 @@ fn build_draft_model(path: &Path, target_tok: &Tokenizer, opts: &EngineOptions) 
         max_ctx: opts.max_ctx,
         kv_pages: opts.kv_pages,
     };
-    let mut d = NativeEngine::load_with(path, d_opts, DraftChoice::Off)?;
+    let mut d = NativeEngine::load_with(path, d_opts, DraftChoice::Off, true)?;
     if !target_tok.accepts_draft_vocab(&d.tokenizer) {
         return Err(EngineError::Unsupported(
             "the draft model's vocabulary is not a prefix of the target model's".into(),

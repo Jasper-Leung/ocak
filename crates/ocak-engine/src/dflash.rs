@@ -181,27 +181,29 @@ fn free_vram_now(ctx: &VkContext) -> u64 {
         .unwrap_or(0)
 }
 
+/// A copy of `src` for `ctx`, in its VRAM if `in_vram` (and there is room), else in host memory.
+pub(crate) fn copy_table(from: &VkContext, src: &Buffer, ctx: &Arc<VkContext>, in_vram: bool) -> Result<Arc<Buffer>, EngineError> {
+    let dst = in_vram.then(|| ctx.create_device_buffer(src.size()).ok()).flatten();
+    let dst = match dst {
+        Some(b) => b,
+        None => ctx.create_gtt_buffer(src.size()).map_err(be)?,
+    };
+    let mut part = vec![0u8; src.size().min(32 << 20) as usize];
+    let mut off = 0;
+    while off < src.size() {
+        let n = (src.size() - off).min(part.len() as u64) as usize;
+        from.download(src, off, &mut part[..n]).map_err(be)?;
+        ctx.upload(&dst, off, &part[..n]).map_err(be)?;
+        off += n as u64;
+    }
+    Ok(Arc::new(dst))
+}
+
 /// A context on `gpu` with its own copies of the target's token table and output matrix (one copy if they are the same).
 fn own_tables(gpu: &crate::GpuDeviceInfo, target: &Shared) -> Result<Shared, EngineError> {
     let (from, eb, ety, ek, em, ob, oty, ok, om) = target;
     let ctx = VkContext::new_on(gpu.index).map_err(be)?;
-    let copy = |src: &Buffer| -> Result<Arc<Buffer>, EngineError> {
-        let in_vram = src.size() + VRAM_MARGIN <= free_vram_now(&ctx);
-        let dst = in_vram.then(|| ctx.create_device_buffer(src.size()).ok()).flatten();
-        let dst = match dst {
-            Some(b) => b,
-            None => ctx.create_gtt_buffer(src.size()).map_err(be)?,
-        };
-        let mut part = vec![0u8; src.size().min(32 << 20) as usize];
-        let mut off = 0;
-        while off < src.size() {
-            let n = (src.size() - off).min(part.len() as u64) as usize;
-            from.download(src, off, &mut part[..n]).map_err(be)?;
-            ctx.upload(&dst, off, &part[..n]).map_err(be)?;
-            off += n as u64;
-        }
-        Ok(Arc::new(dst))
-    };
+    let copy = |src: &Buffer| copy_table(from, src, &ctx, src.size() + VRAM_MARGIN <= free_vram_now(&ctx));
     let embd = copy(eb)?;
     let output = if Arc::ptr_eq(eb, ob) { Arc::clone(&embd) } else { copy(ob)? };
     Ok((ctx, embd, *ety, *ek, *em, output, *oty, *ok, *om))

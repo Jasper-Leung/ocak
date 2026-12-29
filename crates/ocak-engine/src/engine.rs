@@ -363,15 +363,16 @@ pub struct NativeEngine {
 
 impl NativeEngine {
     pub fn load(path: impl AsRef<Path>, opts: EngineOptions) -> Result<Self, EngineError> {
-        Self::load_with(path, opts, DraftChoice::FromEnv)
+        Self::load_with(path, opts, DraftChoice::FromEnv, false)
     }
 
     /// Like `load`, with an explicit draft-model choice (per-model presets).
     pub fn load_with_draft(path: impl AsRef<Path>, opts: EngineOptions, draft: DraftChoice) -> Result<Self, EngineError> {
-        Self::load_with(path, opts, draft)
+        Self::load_with(path, opts, draft, false)
     }
 
-    fn load_with(path: impl AsRef<Path>, opts: EngineOptions, draft_choice: DraftChoice) -> Result<Self, EngineError> {
+    /// `is_draft`: the model drafts for another one.
+    fn load_with(path: impl AsRef<Path>, opts: EngineOptions, draft_choice: DraftChoice, is_draft: bool) -> Result<Self, EngineError> {
         let model_path = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
         let mut gf = GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?;
         if gf
@@ -385,14 +386,6 @@ impl NativeEngine {
         let mut opts = opts;
         opts.backend = effective_backend(&g, &cfg, opts.backend, true);
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
-        #[cfg(feature = "vulkan")]
-        let split = crate::split::plan(&g, &cfg, opts.backend, opts.max_ctx, opts.kv_pages)?;
-        #[cfg(feature = "vulkan")]
-        let is_split = split.is_some();
-        #[cfg(feature = "vulkan")]
-        let own_card = crate::preferred_gpu();
-        #[cfg(not(feature = "vulkan"))]
-        let is_split = false;
         // Draft model for speculative decoding: loaded first so it gets its VRAM before the target
         // sizes its own placement (a target that has to spill anyway loses at most a layer).
         let wants_draft = match &draft_choice {
@@ -403,19 +396,14 @@ impl NativeEngine {
         if wants_draft && cfg.is_hybrid {
             eprintln!("ocak: draft model ignored: draft models are not supported on hybrid (recurrent) models yet");
         }
-        if wants_draft && is_split {
-            eprintln!("ocak: draft model ignored: a model on several cards does not use drafts yet");
-        }
-        let draft = if wants_draft && !cfg.is_hybrid && !is_split {
+        let draft = if wants_draft && !cfg.is_hybrid {
             load_draft_model(&draft_choice, &tokenizer, &opts)
         } else {
             None
         };
-        // The draft model picked a card of `--gpus` for itself: back to this model's.
+        // Also selects this model's card again when the draft model picked one of `--gpus` for itself.
         #[cfg(feature = "vulkan")]
-        if let (Some(_), Some(_), Some(card)) = (&draft, crate::gpu_list(), own_card) {
-            ocak_vk::set_preferred_gpu(Some(card));
-        }
+        let split = crate::split::plan(&g, &cfg, opts.backend, opts.max_ctx, opts.kv_pages, is_draft)?;
         let prompt_lookup_on = std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true);
         let draft_cap = if draft.is_some() {
             match &draft_choice {
@@ -429,15 +417,14 @@ impl NativeEngine {
         };
         // The executor sizes its verify buffers at construction: give it room for the drafts.
         #[cfg(feature = "vulkan")]
-        let draft_gpu = crate::draft_gpu().map_err(EngineError::Backend)?;
+        let draft_gpu = crate::draft_gpu(split.as_ref().map(|s| s.last_card())).map_err(EngineError::Backend)?;
         #[cfg(feature = "vulkan")]
-        let has_dflash =
-            !is_split && draft.is_none() && crate::drafter::supported(&cfg, opts.backend) && crate::dflash::has_dflash_for(&model_path);
+        let has_dflash = draft.is_none() && crate::drafter::supported(&cfg, opts.backend) && crate::dflash::has_dflash_for(&model_path);
         #[cfg(not(feature = "vulkan"))]
         let has_dflash = false;
         #[cfg(feature = "vulkan")]
         let self_drafts = match opts.backend {
-            BackendKind::Vulkan if !is_split => crate::vk_exec::mask_drafts(&cfg),
+            BackendKind::Vulkan if split.is_none() => crate::vk_exec::mask_drafts(&cfg),
             _ => 0,
         };
         #[cfg(not(feature = "vulkan"))]
@@ -640,7 +627,7 @@ impl NativeEngine {
             (p, leases)
         });
         let mtp_off = std::env::var_os("OCAK_DISABLE_MTP").is_some();
-        let mut mtp = if !is_split && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
+        let mut mtp = if matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
             match crate::mtp::MtpDrafter::try_load(Arc::clone(&g), cfg.clone(), max_ctx) {
                 // A mixture-of-experts head runs on Vulkan only, and a DFlash drafter drafts more tokens.
                 Ok(m) => m.filter(|m| !m.is_moe() || (matches!(opts.backend, BackendKind::Vulkan) && !has_dflash && !mtp_off)),
@@ -654,7 +641,7 @@ impl NativeEngine {
         };
         // Experimental: borrow the NextN MTP head from another GGUF of the same base model when
         // this file has none (e.g. a quant whose converter dropped blk.{n_layer}).
-        if !is_split && mtp.is_none() && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
+        if mtp.is_none() && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
             if let Ok(path) = std::env::var("OCAK_MTP_FROM") {
                 match load_foreign_mtp(&path, &cfg, max_ctx) {
                     Ok(m) => {

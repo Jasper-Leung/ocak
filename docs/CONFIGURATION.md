@@ -142,15 +142,19 @@ not speed: weights that would otherwise be read from system RAM are in VRAM. Whi
 model that fits on one GPU stays there, and a listed GPU that is not needed is left out. The division is printed when a
 model is loaded. `--gpu-split` sets it by hand and uses every GPU with a share above 0.
 
-What does not work yet on a split model: drafts (MTP heads, DFlash, draft models, prompt lookup), pictures and audio, and
-decoding several chats in one step (they take turns). These models stay on the first GPU of the list: Gemma 4 E2B / E4B,
+Drafts work as on one GPU: prompt lookup, MTP heads, DFlash drafters and draft models. MTP heads and DFlash drafters run on
+the last GPU of the split, a DFlash drafter on another one with `--draft-gpu`; a draft model goes to the GPU where it is
+fastest, before the layers are divided. Diffusion models that draft for themselves (Nemotron-Labs-Diffusion) do not do so on
+a split.
+
+What does not work yet on a split model: pictures and audio, and decoding several chats in one step (they take turns). These models stay on the first GPU of the list: Gemma 4 E2B / E4B,
 looped models, diffusion models, and all with an executor of their own (Qwen4, Nemotron-H, NemoChonk, ZAYA1, Xing, GLM-4.7-Flash,
 Inkling, GigaChat 4, Ling, Dory). `ocak assess` and the Web UI's advice count one GPU only.
 
 It has been checked with several parts on one GPU, where the results are bit-identical to the whole model, and it ran on a
 Windows laptop with an RTX 4060 and an AMD integrated GPU. There, on battery power, a 14B model was slower split (8 tok/s)
 than on the RTX 4060 with the CPU's help (12 tok/s), so compare with `--gpu` alone. Reports are welcome, with `ocak hw`,
-the lines printed at load, and `OCAK_SPLIT_TIMING=1`, which prints how long each GPU takes for a token.
+the lines printed at load, and `OCAK_SPLIT_TIMING=1`, which prints how long each GPU takes for a step.
 
 ## Environment variables
 
@@ -162,7 +166,7 @@ the lines printed at load, and `OCAK_SPLIT_TIMING=1`, which prints how long each
 | `OCAK_API_KEY` | API key (same as `--api-key`). |
 | `OCAK_GPU` | Which GPU to use (same as `--gpu`, for `ocak` and `ocakd`). |
 | `OCAK_GPUS`, `OCAK_GPU_SPLIT` | GPUs to split one model over, and the share of each (same as `--gpus` and `--gpu-split`). |
-| `OCAK_SPLIT_TIMING=1` | Print the time each GPU of `--gpus` takes per token, every 64 tokens. |
+| `OCAK_SPLIT_TIMING=1` | Print the time each GPU of `--gpus` takes per step (a token, or a token with drafts), every 64 steps. |
 | `OCAK_DRAFT_GPU` | GPU for the DFlash drafter (same as `--draft-gpu`). |
 | `OCAK_DRAFT_GPU_FORCE` | For tests on a machine with one GPU: `1` gives the drafter its own context and copies even when `OCAK_DRAFT_GPU` is the model's own GPU. |
 | `OCAK_ALLOW_REMOTE_HOST=1` | Accept non-loopback `Host` headers while bound to loopback (e.g. behind a reverse proxy). |

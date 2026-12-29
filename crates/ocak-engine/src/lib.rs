@@ -227,9 +227,10 @@ pub fn selected_gpu() -> Option<GpuDeviceInfo> {
     r
 }
 
-/// `OCAK_DRAFT_GPU` / `--draft-gpu`: the card for the DFlash drafter, if it is another one than the model's.
+/// `OCAK_DRAFT_GPU` / `--draft-gpu`: the card for the DFlash drafter, if it is another one than the model's: `last` for a
+/// model on several cards, where the drafter uses the last one's tables, else the selected card.
 /// An error when it names no card here.
-pub(crate) fn draft_gpu() -> Result<Option<GpuDeviceInfo>, String> {
+pub(crate) fn draft_gpu(last: Option<usize>) -> Result<Option<GpuDeviceInfo>, String> {
     let sel = std::env::var("OCAK_DRAFT_GPU").unwrap_or_default();
     let sel = sel.trim();
     if sel.is_empty() || sel.eq_ignore_ascii_case("auto") {
@@ -239,7 +240,7 @@ pub(crate) fn draft_gpu() -> Result<Option<GpuDeviceInfo>, String> {
     let index = resolve_gpu_index(&devs, Some(sel)).map_err(|e| format!("--draft-gpu: {}", e.replace("OCAK_GPU", "OCAK_DRAFT_GPU")))?;
     // For tests on a machine with one card: a second context with its own copies on the same card.
     let force = std::env::var("OCAK_DRAFT_GPU_FORCE").is_ok_and(|v| v == "1");
-    if !force && selected_gpu().is_some_and(|d| d.index == index) {
+    if !force && last.or_else(|| selected_gpu().map(|d| d.index)) == Some(index) {
         return Ok(None);
     }
     Ok(devs.iter().position(|d| d.index == index).map(|p| devs.swap_remove(p)))
