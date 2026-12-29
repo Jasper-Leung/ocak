@@ -9,6 +9,7 @@ use crate::qwen4_exec::{main_layers, Hc, Mat, Mixer, State};
 use ocak_cpu::{gemv, ops};
 use ocak_gguf::quant::dequantize_row;
 use ocak_gguf::{GgufFile, TensorInfo};
+use ocak_hip::blas::{BlasOps, RocBlasGemm, ROCBLAS_OPERATION_NONE, ROCBLAS_OPERATION_TRANSPOSE};
 use ocak_hip::{
     audit, HipBuffer, HipContext, HipDenseOps, HipError, HipEvent, HipGraphExec, HipHybridOps, HipIqKernels, HipKernels, HipMoeOps,
     HipQwen4Ops, HipStream, HipWType,
@@ -93,6 +94,18 @@ fn kv_reserve_mb() -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(512)
+}
+
+/// Opt-in rocBLAS dense prefill path (`OCAK_HIP_PREFILL_BLAS=1`). Off by default because it
+/// changes floating-point reduction order vs the custom HIP qmm kernels.
+fn prefill_blas_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        matches!(
+            std::env::var("OCAK_HIP_PREFILL_BLAS").ok().as_deref(),
+            Some("1") | Some("true") | Some("TRUE")
+        )
+    })
 }
 
 fn idle_grace_ms_env() -> u64 {
@@ -693,6 +706,10 @@ pub struct Qwen4HipExec {
     ops: HipDenseOps,
     hops: HipHybridOps,
     qops: HipQwen4Ops,
+    /// Opt-in rocBLAS dense prefill path (`OCAK_HIP_PREFILL_BLAS=1`).
+    blas: Option<(BlasOps, RocBlasGemm)>,
+    /// Reusable f32 weight-conversion scratch for the opt-in BLAS prefill path.
+    blas_scratch: std::cell::RefCell<Option<HipBuffer>>,
     layers: Vec<HipLayer>,
     tok_embd: Mat,
     output: Mat,
@@ -1346,6 +1363,24 @@ impl Qwen4HipExec {
         let ops = HipDenseOps::compile(&ctx).map_err(be)?;
         let hops = HipHybridOps::compile(&ctx).map_err(be)?;
         let qops = HipQwen4Ops::compile(&ctx).map_err(be)?;
+        let blas = if prefill_blas_enabled() {
+            match (BlasOps::compile(&ctx), RocBlasGemm::new(&stream)) {
+                (Ok(bops), Ok(bgemm)) => {
+                    eprintln!("ocak: qwen4exp HIP prefill BLAS enabled (rocBLAS)");
+                    Some((bops, bgemm))
+                }
+                (Err(e), _) => {
+                    eprintln!("ocak: qwen4exp HIP prefill BLAS unavailable (ops: {e}); using qmm");
+                    None
+                }
+                (_, Err(e)) => {
+                    eprintln!("ocak: qwen4exp HIP prefill BLAS unavailable (rocBLAS: {e}); using qmm");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let map_e = be;
         let mk_f32 = |n: usize| ctx.alloc_buffer(n * 4).map_err(map_e);
 
@@ -2186,6 +2221,8 @@ impl Qwen4HipExec {
             ops,
             hops,
             qops,
+            blas,
+            blas_scratch: std::cell::RefCell::new(None),
             layers,
             tok_embd,
             output,
@@ -3567,10 +3604,82 @@ impl Qwen4HipExec {
         Ok(())
     }
 
+    /// Opt-in rocBLAS dense prefill matmul (`OCAK_HIP_PREFILL_BLAS=1`). Converts the weight matrix
+    /// to f32 scratch when it is not already F32, then runs `y[n, m] = W[m, k] * x[n, k]^T`.
+    /// Returns false when disabled, unsupported, or allocation/conversion/rocBLAS fails, so the
+    /// caller falls back to the exact HIP qmm path.
+    fn try_blas_qmm(&self, w: &HipMat, n: usize, x_dev: &HipBuffer, y: &HipBuffer) -> Result<bool, EngineError> {
+        let Some((bops, bgemm)) = self.blas.as_ref() else {
+            return Ok(false);
+        };
+        if n < 64 {
+            return Ok(false);
+        }
+        // F32/F16/BF16 only: converting Q8_0 (and other quantized weights) to F32 and running
+        // rocBLAS was slower than the specialized HIP qmm kernels in measurement.
+        if !matches!(w.ty, HipWType::F32 | HipWType::F16 | HipWType::BF16) {
+            return Ok(false);
+        }
+        let (k, m) = (w.k as usize, w.m as usize);
+        if k == 0 || m == 0 {
+            return Ok(false);
+        }
+        let weight_ptr = if w.ty == HipWType::F32 {
+            w.buf.as_device_ptr()
+        } else {
+            let Some(bytes) = k.checked_mul(m).and_then(|e| e.checked_mul(4)) else {
+                return Ok(false);
+            };
+            let mut scratch = self.blas_scratch.borrow_mut();
+            if scratch.as_ref().is_none_or(|b| b.size() < bytes) {
+                match self.ctx.alloc_buffer(bytes) {
+                    Ok(b) => *scratch = Some(b),
+                    Err(e) => {
+                        eprintln!(
+                            "ocak: qwen4exp HIP prefill BLAS scratch ({:.0} MiB) unavailable ({e}); using qmm",
+                            bytes as f64 / (1024.0 * 1024.0)
+                        );
+                        return Ok(false);
+                    }
+                }
+            }
+            let buf = scratch.as_ref().unwrap();
+            if let Err(e) = bops.dequant_rows_f32(&self.stream, &w.buf, &self.iq_tbl, buf, w.m, w.k, w.ty.row_bytes(w.k), w.ty.code()) {
+                eprintln!("ocak: qwen4exp HIP prefill BLAS dequant failed ({e}); using qmm");
+                return Ok(false);
+            }
+            buf.as_device_ptr()
+        };
+        match unsafe {
+            bgemm.gemm_f32(
+                ROCBLAS_OPERATION_TRANSPOSE,
+                ROCBLAS_OPERATION_NONE,
+                m as i32,
+                n as i32,
+                k as i32,
+                weight_ptr,
+                k as i32,
+                x_dev.as_device_ptr(),
+                k as i32,
+                y.as_device_ptr(),
+                m as i32,
+            )
+        } {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                eprintln!("ocak: qwen4exp HIP prefill BLAS GEMM failed ({e}); using qmm");
+                Ok(false)
+            }
+        }
+    }
+
     /// Batched matmul of `w` against the activation in `x_dev`/`bxq`/`bxsc` (n rows) into `y`.
     /// Split-K is only enabled for full prefill chunks (`n >= 64`): small batches keep the exact
     /// non-split accumulation used by short prompts and verify paths.
     fn gpu_mm_launch_from_x(&self, w: &HipMat, n: usize, x_dev: &HipBuffer, y: &HipBuffer) -> Result<(), EngineError> {
+        if self.try_blas_qmm(w, n, x_dev, y)? {
+            return Ok(());
+        }
         let split = (n >= 64).then_some(&self.split_buf);
         if w.ty.is_iq() {
             self.iq_kernels
@@ -6090,6 +6199,9 @@ impl Qwen4HipExec {
     /// Batched matmul of `w` against the activation already in `bx`/`bxq`/`bxsc` (`n` rows), writing `n`
     /// rows of `w.m` into `y`. No synchronization: the caller decides when to download.
     fn gpu_mm_launch(&self, w: &HipMat, n: usize, y: &HipBuffer) -> Result<(), EngineError> {
+        if self.try_blas_qmm(w, n, &self.bx, y)? {
+            return Ok(());
+        }
         let split = (n >= 64).then_some(&self.split_buf);
         if w.ty.is_iq() {
             self.iq_kernels

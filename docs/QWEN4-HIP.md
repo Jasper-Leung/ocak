@@ -31,18 +31,19 @@ tuning, and the opt-in wide BF16 matvec for Phase 2 (see commit list below).
   and grouped-Q8 dead-column skipping. The main gates are `qwen4_hip_parity` (`PARITY OK`),
   `qwen4_hip_mtp_check` (`maxdiff 0.0000`, `HIP MTP CHECK OK`) and `ab_fix.sh` staged-vs-direct
   (`AB PASS`).
-- **Current measured snapshot** on the RX 6700 XT (after Phase 4, `BATCH_MAX = 512`): three default
-  512/128 runs gave **749.3 / 71.7**, **995.2 / 79.3**, and **994.1 / 79.0 tok/s**
-  (median **994.1 prefill / 79.0 decode**), MTP **74/74**; 6.2k **591.6 / 36.7**; 11.7k
-  **546.9 / 42.4**; decode audit 16/64: **186 stream syncs**, **9,747 kernel launches**,
+- **Current measured snapshot** on the RX 6700 XT (Phase 5A, `BATCH_MAX = 512`): default 512/128
+  around **994 prefill / 82 decode tok/s**, MTP **74/74**; 6.2k **799.8 / 49.9**; 11.7k
+  **756.8 / 47.7**; decode audit 16/64: **186 stream syncs**, **9,747 kernel launches**,
   **7.9 MiB D2H / 162 calls**; placement remains **26/40 VRAM (6928 MiB of 7044 MiB), 14 GTT,
-  0 CPU**.
+  0 CPU**. Opt-in `OCAK_HIP_PREFILL_BLAS=1` adds rocBLAS dense prefill for F32/F16/BF16
+  (~3–4% warm gain, non-bitwise, off by default).
 - **Long-context Q8 KV**: device KV and MTP KV switch to packed 9-word Q8 blocks automatically when
   `max_ctx > attention.indexer.top_k` (2048 in this model), cutting KV bytes to ~28% of f32 and
   keeping 26/40 VRAM layers in place. `OCAK_QWEN4_KV_Q8=0` forces f32; `=1` forces Q8.
 - **Escape hatches**: `OCAK_QWEN4_KV_Q8=0`, `OCAK_QWEN4_KV_BASE=256`, `OCAK_QWEN4_KV_GROW=0`,
   `OCAK_QWEN4_SHRINK=0`, `OCAK_QWEN4_KV_RESERVE_MB=1024`, `OCAK_QWEN4_IDLE_SHRINK_MS=0`,
   `OCAK_HIP_QMV_BF16_WG=1` (opt-in wide BF16 matvec; non-bitwise),
+  `OCAK_HIP_PREFILL_BLAS=1` (opt-in rocBLAS dense prefill for F32/F16/BF16; non-bitwise),
   `OCAK_QWEN4_MTP_DEV=0`, `OCAK_QWEN4_QMV_SW=0`, `OCAK_QWEN4_VERIFY_BATCH=0`,
   `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`, `OCAK_QWEN4_HIP_GRAPH=0`,
   `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=8`, `OCAK_QWEN4_NO_STAGE=1`,
@@ -400,18 +401,31 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
   decode tok/s; 11700: 506.8 / 39.1). Default 512/128 bench 837.9 / 72.2, MTP 74/74; 4100 goldens
   unchanged (327.531336 / 330.790979); 5200 growth golden 110.995192.
 
-## Phase 5B microbenchmark (dense prefill GEMM)
+## Phase 5B results (dense prefill GEMM / opt-in rocBLAS)
 
-- Added ignored microbenchmark `hip_qwen4_prefill_blas_bench` in `crates/ocak-hip/src/lib.rs`
-  (ocak `HipKernels::qmm` for F32/F16/BF16, shapes/batches above).
-- rocBLAS 5.8.0 is available (`/opt/rocm/lib/librocblas.so.5.8.0`); hipBLASLt is N/A on this build
-  (`rocBLAS was built without hipBLASLt`). rocBLAS wins by a large margin on the measured shapes
-  (e.g. FP32 k=2048,m=512: ocak 132.8 us vs rocBLAS 82.7 us at batch 64; batch 2048: 2306.9 us
-  vs 457.8 us). FP16 rocBLAS is faster still (batch 64: 55.0 us; batch 2048: 246.9 us).
-- Phase 5B production integration (opt-in `OCAK_HIP_PREFILL_BLAS=1`, BF16/F32 weight conversion,
-  register-tiled Q8 attention) is **not implemented** in this commit due to scope/linking and
-  correctness-gate risk; the microbenchmark and decision evidence are recorded here.
-- No default-path arithmetic or golden values changed.
+- Added dynamic rocBLAS FFI in `crates/ocak-hip/src/blas.rs` (`librocblas.so.5`/`.so`, no build-time
+  ROCm dependency) with `RocBlasGemm`, `BlasOps::dequant_rows_f32`, and the opt-in
+  `OCAK_HIP_PREFILL_BLAS=1` path in `Qwen4HipExec::try_blas_qmm` (called from `gpu_mm_launch` and
+  `gpu_mm_launch_from_x` for n >= 64).
+- Supported weights: F32/F16/BF16. Other dense quantized weights stay on the exact HIP `qmm`
+  path; converting Q8_0 to F32 and running rocBLAS was measured slower than `qmm`.
+- The opt-in path is **non-bitwise** (different GEMM reduction order) and is **off by default**;
+  the exact HIP path and all goldens remain unchanged. Unit test `hip_blas_dense_matches_qmm`
+  checks F32/BF16/Q8_0/Q5_K/IQ4_XS/Q4_K/Q6_K outputs against `qmm` (tight for F32/BF16,
+  tolerance for Q8-activation types).
+- Microbenchmark `hip_qwen4_prefill_blas_bench` now includes in-process rocBLAS FP32/FP16,
+  correct FP16 `compute_type=f32`, output max-diff checks against Ocak qmm, and BF16/Q8_0
+  conversion-cost lines.
+- Measured in a back-to-back 745-token prefill test (same process):
+  exact 744.1 / 746.7 ms vs opt-in BLAS 714.1 / 719.2 ms (~3–4% faster warm).
+  A cold first `ocak bench` with BLAS enabled can be slower because rocBLAS kernel loading is
+  paid on first use; the default exact path remains the recommended production setting.
+- Register-tiled Q8 KV prefill attention (PolyStrata `hip_prefill_gemm.cuh`) was evaluated with
+  a query-tiled prototype but was slower than `qwen4_attn_f32` (41.2 ms vs 36.2 ms at 745 tokens)
+  and was not adopted.
+- Dev-measured BLAS wins in the microbenchmark remain large on large shapes (e.g.
+  k=2048,m=512,batch=64: Ocak ~135 us vs rocBLAS FP32 ~90 us); integration gain is much smaller
+  because dense projections are only part of prefill and conversion/scratch costs offset gains.
 
 ## Phase 5A results (long-context attention/indexer)
 

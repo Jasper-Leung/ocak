@@ -624,6 +624,113 @@ mod tests {
     }
 
     #[test]
+    fn hip_blas_dense_matches_qmm() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let iq_kernels = HipIqKernels::compile(&ctx).unwrap();
+        let bops = crate::blas::BlasOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let Ok(gemm) = crate::blas::RocBlasGemm::new(&stream) else { return };
+        let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).unwrap();
+        for (k, m, batch) in [(256usize, 64usize, 16usize), (2048, 256, 100)] {
+            for (gty, hty) in [
+                (GgmlType::F32, HipWType::F32),
+                (GgmlType::BF16, HipWType::BF16),
+                (GgmlType::Q8_0, HipWType::Q8_0),
+                (GgmlType::Q5K, HipWType::Q5K),
+                (GgmlType::IQ4XS, HipWType::IQ4XS),
+                (GgmlType::Q4K, HipWType::Q4K),
+                (GgmlType::Q6K, HipWType::Q6K),
+            ] {
+                let mut rng = Lcg(0xb1a5 + hty.code() as u64);
+                let w = rand_weights(gty, k, m, &mut rng);
+                let x: Vec<f32> = (0..batch * k).map(|_| rng.f()).collect();
+                let bw = ctx.buffer_from_slice(&w).unwrap();
+                let bx = ctx.buffer_from_slice(&x).unwrap();
+                let bxq = ctx.alloc_buffer(batch * k).unwrap();
+                let bxsc = ctx.alloc_buffer((batch * k / 32) * 16).unwrap();
+                kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (batch * k / 32) as u32).unwrap();
+                let by_ref = ctx.alloc_buffer(batch * m * 4).unwrap();
+                let by_blas = ctx.alloc_buffer(batch * m * 4).unwrap();
+                if hty.is_iq() {
+                    iq_kernels
+                        .qmm_with_split(
+                            hty,
+                            &stream,
+                            &bw,
+                            &bxq,
+                            &bxsc,
+                            &by_ref,
+                            &iq_tbl,
+                            None,
+                            k as u32,
+                            m as u32,
+                            batch as u32,
+                        )
+                        .unwrap();
+                } else {
+                    kernels
+                        .qmm(hty, &stream, &bw, &bx, &bxq, &bxsc, &by_ref, k as u32, m as u32, batch as u32)
+                        .unwrap();
+                }
+                let w_scratch = ctx.alloc_buffer(k * m * 4).unwrap();
+                let wptr = if hty == HipWType::F32 {
+                    bw.as_device_ptr()
+                } else {
+                    bops.dequant_rows_f32(
+                        &stream,
+                        &bw,
+                        &iq_tbl,
+                        &w_scratch,
+                        m as u32,
+                        k as u32,
+                        hty.row_bytes(k as u32),
+                        hty.code(),
+                    )
+                    .unwrap();
+                    w_scratch.as_device_ptr()
+                };
+                unsafe {
+                    gemm.gemm_f32(
+                        crate::blas::ROCBLAS_OPERATION_TRANSPOSE,
+                        crate::blas::ROCBLAS_OPERATION_NONE,
+                        m as i32,
+                        batch as i32,
+                        k as i32,
+                        wptr,
+                        k as i32,
+                        bx.as_device_ptr(),
+                        k as i32,
+                        by_blas.as_device_ptr(),
+                        m as i32,
+                    )
+                }
+                .unwrap();
+                stream.synchronize().unwrap();
+                let mut a = vec![0f32; batch * m];
+                let mut b = vec![0f32; batch * m];
+                by_ref.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+                by_blas.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+                let scale = a.iter().fold(0f32, |acc, v| acc.max(v.abs())).max(1e-3);
+                let tol = if hty == HipWType::F32 || hty == HipWType::BF16 {
+                    2e-3 * (1.0 + scale)
+                } else {
+                    5e-2 * (1.0 + scale)
+                };
+                for i in 0..a.len() {
+                    assert!(b[i].is_finite(), "{hty:?}[{i}] non-finite");
+                    assert!(
+                        (a[i] - b[i]).abs() <= tol,
+                        "{hty:?} k={k} m={m} batch={batch} [{i}]: blas {} vs qmm {} (tol {tol})",
+                        b[i],
+                        a[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wave32_sum_reduces_every_lane_identically() {
         let Some((_g, ctx)) = try_ctx() else { return };
         if ctx.info.warp_size != 32 {
@@ -2015,6 +2122,8 @@ mod tests {
         ctx.synchronize().ok();
         let stream = ctx.create_stream().unwrap();
         let kernels = HipKernels::compile(&ctx).unwrap();
+        let bops = crate::blas::BlasOps::compile(&ctx).unwrap();
+        let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).unwrap();
         let split_buf = ctx.alloc_buffer(2 * 1024 * 1024 * 4).unwrap();
         let shapes = [
             (2048usize, 512usize),
@@ -2027,6 +2136,31 @@ mod tests {
         let batches = [64usize, 128, 256, 512, 1024, 2048];
         // Valid finite-ish weights/activations: use simple nonzero byte patterns.
         for &(k, m) in &shapes {
+            // Measure the weight -> f32 conversion cost of the opt-in BLAS path.
+            for (label, gty, hty) in [("bf16", GgmlType::BF16, HipWType::BF16), ("q8_0", GgmlType::Q8_0, HipWType::Q8_0)] {
+                let mut rng = Lcg(0x51ed + k as u64 + m as u64);
+                let w = rand_weights(gty, k, m, &mut rng);
+                let bw = ctx.buffer_from_slice(&w).unwrap();
+                let bo = ctx.alloc_buffer(k * m * 4).unwrap();
+                for _ in 0..3 {
+                    bops.dequant_rows_f32(&stream, &bw, &iq_tbl, &bo, m as u32, k as u32, hty.row_bytes(k as u32), hty.code())
+                        .unwrap();
+                }
+                stream.synchronize().unwrap();
+                let e0 = ctx.create_event(true).unwrap();
+                let e1 = ctx.create_event(true).unwrap();
+                e0.record(&stream).unwrap();
+                for _ in 0..20 {
+                    bops.dequant_rows_f32(&stream, &bw, &iq_tbl, &bo, m as u32, k as u32, hty.row_bytes(k as u32), hty.code())
+                        .unwrap();
+                }
+                e1.record(&stream).unwrap();
+                e1.synchronize().unwrap();
+                eprintln!(
+                    "dequant_{label}_f32 k={k} m={m}: {:.1} us/call",
+                    e1.elapsed_ms(&e0).unwrap() * 1000.0 / 20.0
+                );
+            }
             for &batch in &batches {
                 let bx: Vec<f32> = (0..batch * k).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
                 let bx_buf = ctx.buffer_from_slice(&bx).unwrap();
@@ -2146,6 +2280,12 @@ mod tests {
                         e1.synchronize().unwrap();
                         let ms = e1.elapsed_ms(&e0).unwrap();
                         eprintln!("rocblas_f32 k={} m={} batch={}: {:.1} us/call", k, m, batch, ms * 1000.0 / n as f32);
+                        let mut y_ref = vec![0f32; batch * m];
+                        let mut y_blas = vec![0f32; batch * m];
+                        by.download(bytemuck::cast_slice_mut(&mut y_ref)).unwrap();
+                        c_buf.download(bytemuck::cast_slice_mut(&mut y_blas)).unwrap();
+                        let maxdiff = y_ref.iter().zip(&y_blas).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        eprintln!("rocblas_f32_check k={} m={} batch={}: maxdiff={:.6}", k, m, batch, maxdiff);
                         // FP16 rocBLAS: use byte-filled 1.0 half weights/activations.
                         let a16_bytes = m * k * 2;
                         let b16_bytes = k * batch * 2;
@@ -2191,7 +2331,7 @@ mod tests {
                                     c16_buf.as_device_ptr(),
                                     crate::blas::ROCBLAS_DATATYPE_F16_R,
                                     m as i32,
-                                    crate::blas::ROCBLAS_DATATYPE_F16_R,
+                                    crate::blas::ROCBLAS_DATATYPE_F32_R,
                                 )
                             };
                             assert_eq!(st, 0, "rocblas f16 status {}", st);

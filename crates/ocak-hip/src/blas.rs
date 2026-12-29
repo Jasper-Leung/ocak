@@ -1,7 +1,9 @@
-//! Optional in-process rocBLAS FFI for benchmarking/comparison.
+//! Optional in-process rocBLAS FFI for benchmarking and the opt-in Qwen4 prefill path.
 //! Loaded dynamically from `librocblas.so*`; no build-time ROCm dependency.
+use crate::runtime::{HipBuffer, HipContext, HipFunction, HipModule, HipStream};
 use libloading::Library;
 use std::ffi::c_void;
+use std::sync::Arc;
 
 pub const ROCBLAS_STATUS_SUCCESS: i32 = 0;
 pub const ROCBLAS_OPERATION_NONE: i32 = 111;
@@ -151,6 +153,159 @@ impl RocBlas {
     pub unsafe fn destroy_handle(&self, handle: *mut c_void) {
         unsafe {
             let _ = (self.destroy_handle)(handle);
+        }
+    }
+}
+
+/// A live rocBLAS handle bound to one HIP stream.
+pub struct RocBlasGemm {
+    api: RocBlas,
+    handle: *mut c_void,
+}
+
+// The handle is only used through the rocBLAS C API, serialized by the owning executor's stream.
+unsafe impl Send for RocBlasGemm {}
+
+impl RocBlasGemm {
+    pub fn new(stream: &HipStream) -> Result<Self, String> {
+        let api = RocBlas::load()?;
+        let handle = api
+            .create_handle()
+            .map_err(|st| format!("rocblas_create_handle failed with status {st}"))?;
+        let st = unsafe { api.set_stream(handle, stream.raw) };
+        if st != ROCBLAS_STATUS_SUCCESS {
+            unsafe { api.destroy_handle(handle) };
+            return Err(format!("rocblas_set_stream failed with status {st}"));
+        }
+        Ok(Self { api, handle })
+    }
+
+    /// Y[m, n] = alpha * A[k, m]^T * B[k, n] + beta * Y[m, n] in column-major rocBLAS layout,
+    /// i.e. for row-major Ocak buffers: y[n, m] = W[m, k] * x[n, k]^T.
+    ///
+    /// # Safety
+    /// `a`, `b` and `c` must be valid device pointers for the sizes implied by `m`, `n`, `k` and
+    /// the leading dimensions, and `c` must be writable.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_f32(
+        &self,
+        transa: i32,
+        transb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        a: *const c_void,
+        lda: i32,
+        b: *const c_void,
+        ldb: i32,
+        c: *mut c_void,
+        ldc: i32,
+    ) -> Result<(), String> {
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let st = unsafe {
+            self.api.gemm_ex(
+                self.handle,
+                transa,
+                transb,
+                m,
+                n,
+                k,
+                &alpha as *const f32 as *const c_void,
+                a,
+                ROCBLAS_DATATYPE_F32_R,
+                lda,
+                b,
+                ROCBLAS_DATATYPE_F32_R,
+                ldb,
+                &beta as *const f32 as *const c_void,
+                c,
+                ROCBLAS_DATATYPE_F32_R,
+                ldc,
+                c,
+                ROCBLAS_DATATYPE_F32_R,
+                ldc,
+                ROCBLAS_DATATYPE_F32_R,
+            )
+        };
+        if st == ROCBLAS_STATUS_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("rocblas_gemm_ex failed with status {st}"))
+        }
+    }
+}
+
+impl Drop for RocBlasGemm {
+    fn drop(&mut self) {
+        unsafe { self.api.destroy_handle(self.handle) };
+    }
+}
+
+const BLAS_SRC: &str = r#"
+// Dequantize rows of a GGUF weight matrix into a contiguous f32 scratch buffer.
+extern "C" __global__ __launch_bounds__(256)
+void dequant_rows_f32(
+    const u8* __restrict__ w,
+    const u32* __restrict__ tbl,
+    float* __restrict__ out,
+    u32 cols,
+    u32 row_bytes,
+    u32 wtype
+) {
+    u32 col = blockIdx.x * 256u + threadIdx.x;
+    u32 row = blockIdx.y;
+    if (col >= cols) return;
+    out[(u64)row * cols + col] = dequant_elem(w + (u64)row * row_bytes, tbl, col, wtype);
+}
+"#;
+
+/// Small kernel bundle that converts native/quantized dense weights into f32 scratch for rocBLAS.
+pub struct BlasOps {
+    _module: Arc<HipModule>,
+    dequant_rows_f32: HipFunction,
+}
+
+impl BlasOps {
+    pub fn compile(ctx: &Arc<HipContext>) -> Result<Self, crate::ffi::HipError> {
+        let src = crate::prelude::with_prelude(BLAS_SRC, true);
+        let module = Arc::new(ctx.compile_module(&src, "ocak_hip_blas_ops.hip", &[])?);
+        Ok(Self {
+            _module: module.clone(),
+            dequant_rows_f32: module.function("dequant_rows_f32")?,
+        })
+    }
+
+    /// Dequantizes `rows` rows of `cols` values from `w` into f32 `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dequant_rows_f32(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        tbl: &HipBuffer,
+        out: &HipBuffer,
+        rows: u32,
+        cols: u32,
+        row_bytes: u32,
+        wtype: u32,
+    ) -> Result<(), crate::ffi::HipError> {
+        let mut wp = w.as_device_ptr();
+        let mut tp = tbl.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut cs = cols;
+        let mut rb = row_bytes;
+        let mut wt = wtype;
+        let mut params: [*mut c_void; 6] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut cs as *mut _ as *mut c_void,
+            &mut rb as *mut _ as *mut c_void,
+            &mut wt as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.dequant_rows_f32
+                .launch(stream, (cols.div_ceil(256), rows, 1), (256, 1, 1), 0, &mut params)
         }
     }
 }
