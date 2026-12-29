@@ -7,7 +7,7 @@ use crate::ffi::{
     HIP_PROP_R0600_GCN_ARCH_OFFSET, HIP_PROP_R0600_MIN_SIZE, HIP_STREAM_CAPTURE_MODE_RELAXED, HIP_STREAM_NON_BLOCKING,
 };
 use crate::rtc::Hiprtc;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -43,8 +43,20 @@ fn preferred_gpu() -> Option<String> {
 /// `hipErrorStreamCaptureImplicit (906)`.
 static CAPTURE_LOCK: RwLock<()> = RwLock::new(());
 
+/// Number of launch event pairs recorded before waiting and accumulating them.
+const PROFILE_EVENT_PAIRS: usize = 256;
+
+/// Reusable timing events and pending launch names for the GPU-event per-kernel profiler.
+struct ProfileEvents {
+    ctx: Arc<HipContext>,
+    events: Vec<HipEvent>,
+    pending: Vec<(String, usize)>,
+}
+
 thread_local! {
     static IN_CAPTURE: Cell<usize> = const { Cell::new(0) };
+    /// Timing events reused by the GPU-event per-kernel profiler (`OCAK_HIP_PROFILE_EVENTS=1`).
+    static PROFILE_EVENTS: RefCell<Option<ProfileEvents>> = const { RefCell::new(None) };
 }
 
 fn acquire_sync_mem_guard() -> Result<std::sync::RwLockReadGuard<'static, ()>, HipError> {
@@ -61,7 +73,7 @@ fn acquire_sync_mem_guard() -> Result<std::sync::RwLockReadGuard<'static, ()>, H
 const BUFFER_TAIL_PAD: usize = 16;
 
 pub struct HipContext {
-    pub(crate) api: HipApi,
+    pub(crate) api: Arc<HipApi>,
     pub info: DeviceInfo,
     rtc: OnceLock<Result<Hiprtc, (bool, String)>>,
 }
@@ -287,6 +299,7 @@ impl HipContext {
     /// and loads the resulting HSACO into a `HipModule`.
     pub fn compile_module(self: &Arc<Self>, source: &str, unit_name: &str, extra_opts: &[&str]) -> Result<HipModule, HipError> {
         let rtc = self.rtc()?;
+        crate::audit::record_module(unit_name, &self.info.gfx_arch, extra_opts);
         let patched;
         let source = if crate::prelude::needs_portable_prelude(&self.info.gfx_arch) {
             patched = crate::prelude::portable_for_rdna3(source);
@@ -453,6 +466,7 @@ impl HipBuffer {
         }
         let _guard = acquire_sync_mem_guard()?;
         let dst = self.device_ptr_at(byte_offset)?;
+        crate::audit::record_memcpy("h2d", src.len());
         self.alloc
             .ctx
             .api
@@ -478,6 +492,7 @@ impl HipBuffer {
         }
         let _guard = acquire_sync_mem_guard()?;
         let src = self.device_ptr_at(byte_offset)?;
+        crate::audit::record_memcpy("d2h", dst.len());
         self.alloc.ctx.api.check(unsafe {
             (self.alloc.ctx.api.memcpy)(
                 dst.as_mut_ptr() as *mut c_void,
@@ -510,6 +525,7 @@ impl HipBuffer {
             return Ok(());
         }
         let dst = self.device_ptr_at(byte_offset)?;
+        crate::audit::record_memcpy("h2d", bytes);
         self.alloc.ctx.api.check(unsafe {
             (self.alloc.ctx.api.memcpy_async)(dst, src.host_ptr as *const c_void, bytes, MemcpyKind::H2D.raw(), stream.raw)
         })
@@ -537,21 +553,22 @@ impl HipBuffer {
             return Ok(());
         }
         let src = self.device_ptr_at(byte_offset)?;
+        crate::audit::record_memcpy("d2h", bytes);
         self.alloc.ctx.api.check(unsafe {
             (self.alloc.ctx.api.memcpy_async)(dst.host_ptr, src as *const c_void, bytes, MemcpyKind::D2H.raw(), stream.raw)
         })
     }
 
-    /// Synchronously zeros the entire buffer.
+    /// Synchronously zeros the entire buffer. `hipMemset` may return before device memory is written, and other streams do
+    /// not wait for it: kernels launched right after a state reset could still read the old state, or lose their results.
     pub fn zero(&self) -> Result<(), HipError> {
         if self.size == 0 {
             return Ok(());
         }
         let _guard = acquire_sync_mem_guard()?;
-        self.alloc
-            .ctx
-            .api
-            .check(unsafe { (self.alloc.ctx.api.memset)(self.ptr, 0, self.size) })
+        let ctx = &self.alloc.ctx;
+        ctx.api.check(unsafe { (ctx.api.memset)(self.ptr, 0, self.size) })?;
+        ctx.synchronize()
     }
 
     /// Asynchronously zeros the entire buffer on `stream`.
@@ -588,6 +605,7 @@ impl HipBuffer {
         }
         let dst_p = self.device_ptr_at(dst_offset)?;
         let src_p = src.device_ptr_at(src_offset)?;
+        crate::audit::record_memcpy("d2d", bytes);
         self.alloc
             .ctx
             .api
@@ -643,7 +661,14 @@ unsafe impl Send for HipStream {}
 
 impl HipStream {
     pub fn synchronize(&self) -> Result<(), HipError> {
-        self.ctx.api.check(unsafe { (self.ctx.api.stream_sync)(self.raw) })
+        flush_profile_events();
+        if !crate::audit::enabled() {
+            return self.ctx.api.check(unsafe { (self.ctx.api.stream_sync)(self.raw) });
+        }
+        let t0 = std::time::Instant::now();
+        let r = self.ctx.api.check(unsafe { (self.ctx.api.stream_sync)(self.raw) });
+        crate::audit::record_sync(t0.elapsed().as_nanos() as u64);
+        r
     }
 
     pub fn wait_event(&self, event: &HipEvent) -> Result<(), HipError> {
@@ -734,6 +759,7 @@ impl HipStream {
         let inst_rc = unsafe { inst(&mut exec, graph_guard.graph, ptr::null_mut(), ptr::null_mut(), 0) };
         drop(graph_guard);
         self.ctx.api.check(inst_rc)?;
+        crate::audit::record_graph_capture();
         Ok(HipGraphExec {
             ctx: Arc::clone(&self.ctx),
             raw: exec,
@@ -802,7 +828,20 @@ impl HipGraphExec {
             .api
             .graph_launch
             .ok_or_else(|| HipError::Symbol("hipGraphLaunch unavailable".into()))?;
-        self.ctx.api.check(unsafe { launch(self.raw, stream.raw) })
+        let prof = hip_profile_on() && !IN_CAPTURE.with(|c| c.get() > 0);
+        if prof {
+            let _ = stream.synchronize();
+        }
+        let t0 = prof.then(std::time::Instant::now);
+        crate::audit::record_graph_launch();
+        let rc = self.ctx.api.check(unsafe { launch(self.raw, stream.raw) });
+        if prof {
+            let _ = stream.synchronize();
+            if let Some(t0) = t0 {
+                hip_profile_add("hipGraph", t0.elapsed().as_secs_f64());
+            }
+        }
+        rc
     }
 }
 
@@ -880,11 +919,27 @@ impl HipFunction {
         if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 {
             return Ok(()); // an empty grid is a no-op (the driver would reject it)
         }
-        let prof = hip_profile_on();
-        if prof {
+        crate::audit::record_launch(&self.name, grid, block, shared_bytes);
+        // A captured launch cannot synchronize; graph-level timing is recorded at HipGraphExec::launch.
+        let prof = hip_profile_on() && !IN_CAPTURE.with(|c| c.get() > 0);
+        // GPU-event mode (`OCAK_HIP_PROFILE_EVENTS=1`): time only the kernel span with timing
+        // events, batched so the GPU stays busy instead of idling between host submissions.
+        let prof_events = prof && hip_profile_events_on() && ensure_profile_events(&self.ctx);
+        if prof && !prof_events {
             let _ = stream.synchronize();
         }
-        let t0 = prof.then(std::time::Instant::now);
+        let t0 = (prof && !prof_events).then(std::time::Instant::now);
+        if prof_events {
+            if PROFILE_EVENTS.with(|cell| cell.borrow().as_ref().is_some_and(|pe| pe.pending.len() >= PROFILE_EVENT_PAIRS)) {
+                flush_profile_events();
+            }
+            PROFILE_EVENTS.with(|cell| {
+                if let Some(pe) = cell.borrow().as_ref() {
+                    let p = pe.pending.len();
+                    let _ = pe.events[2 * p].record(stream);
+                }
+            });
+        }
         let rc = unsafe {
             (self.ctx.api.module_launch_kernel)(
                 self.raw,
@@ -900,7 +955,16 @@ impl HipFunction {
                 ptr::null_mut(),
             )
         };
-        if prof {
+        if prof_events {
+            PROFILE_EVENTS.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if let Some(pe) = slot.as_mut() {
+                    let p = pe.pending.len();
+                    let _ = pe.events[2 * p + 1].record(stream);
+                    pe.pending.push((self.name.clone(), p));
+                }
+            });
+        } else if prof {
             let _ = stream.synchronize();
             if let Some(t0) = t0 {
                 hip_profile_add(&self.name, t0.elapsed().as_secs_f64());
@@ -924,7 +988,14 @@ fn hip_profile_on() -> bool {
                 v.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
                 let total: f64 = v.iter().map(|x| x.1 .1).sum();
                 eprintln!("[hip-profile] total {:.1} ms", total * 1e3);
-                for (n, (c, t)) in v.iter().take(14) {
+                if hip_profile_events_on() && std::env::var_os("OCAK_HIP_PROFILE_KERNELS").is_some() {
+                    eprintln!("[hip-profile] per-kernel times from GPU events (OCAK_HIP_PROFILE_EVENTS=1)");
+                }
+                let top = std::env::var("OCAK_HIP_PROFILE_TOP")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(14);
+                for (n, (c, t)) in v.iter().take(top) {
                     eprintln!(
                         "[hip-profile] {:>9.1} ms {:>7} calls {:>8.1} us/call  {}",
                         t * 1e3,
@@ -938,6 +1009,53 @@ fn hip_profile_on() -> bool {
         }
         on
     })
+}
+
+/// Whether per-kernel GPU-event timing is requested (`OCAK_HIP_PROFILE_EVENTS=1` with `OCAK_HIP_PROFILE=1`).
+fn hip_profile_events_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OCAK_HIP_PROFILE_EVENTS").is_ok_and(|v| v != "0" && !v.eq_ignore_ascii_case("false")))
+}
+
+/// Ensures this thread has a pool of timing events created on `ctx` for the GPU-event profiler.
+fn ensure_profile_events(ctx: &Arc<HipContext>) -> bool {
+    PROFILE_EVENTS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(pe) = slot.as_ref() {
+            if Arc::ptr_eq(&pe.ctx, ctx) {
+                return true;
+            }
+        }
+        let mut events = Vec::with_capacity(2 * PROFILE_EVENT_PAIRS);
+        for _ in 0..2 * PROFILE_EVENT_PAIRS {
+            match ctx.create_event(true) {
+                Ok(e) => events.push(e),
+                Err(_) => return false,
+            }
+        }
+        *slot = Some(ProfileEvents {
+            ctx: Arc::clone(ctx),
+            events,
+            pending: Vec::with_capacity(PROFILE_EVENT_PAIRS),
+        });
+        true
+    })
+}
+
+/// Waits for all recorded launch event pairs and adds their GPU durations to the profile.
+fn flush_profile_events() {
+    PROFILE_EVENTS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(pe) = slot.as_mut() else { return };
+        for (name, p) in pe.pending.drain(..) {
+            let start = &pe.events[2 * p];
+            let end = &pe.events[2 * p + 1];
+            let _ = end.synchronize();
+            if let Ok(ms) = end.elapsed_ms(start) {
+                hip_profile_add(&name, ms as f64 / 1000.0);
+            }
+        }
+    });
 }
 
 fn hip_profile_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u64, f64)>> {

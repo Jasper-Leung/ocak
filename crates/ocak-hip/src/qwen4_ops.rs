@@ -39,6 +39,215 @@ void rms_norm_groups_f32(
     }
 }
 
+// Two grouped RMSNorms in one launch (same block arithmetic as rms_norm_groups_f32).
+// Grid: (2 * streams, 1, 1): blocks 0..streams-1 normalize group 0, the rest group 1.
+extern "C" __global__ __launch_bounds__(256)
+void rms_norm_groups2_f32(
+    const float* __restrict__ x0,
+    const float* __restrict__ w0,
+    float* __restrict__ y0,
+    const float* __restrict__ x1,
+    const float* __restrict__ w1,
+    float* __restrict__ y1,
+    u32 n,
+    u32 streams,
+    float eps
+) {
+    __shared__ float ssum[8];
+    u32 which = blockIdx.x >= streams ? 1u : 0u;
+    u32 s = which ? (blockIdx.x - streams) : blockIdx.x;
+    u32 tid = threadIdx.x;
+    const float* x = which ? x1 : x0;
+    const float* w = which ? w1 : w0;
+    float* y = which ? y1 : y0;
+    float sum = 0.0f;
+    for (u32 d = tid; d < n; d += 256u) {
+        float v = x[(u64)s * n + d];
+        sum += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if ((tid & 31u) == 0u) ssum[tid >> 5] = sum;
+    __syncthreads();
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (int i = 0; i < 8; i++) t += ssum[i];
+        ssum[0] = t;
+    }
+    __syncthreads();
+    float inv = rsqrtf(ssum[0] / (float)n + eps);
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        y[off] = x[off] * inv * w[off];
+    }
+}
+
+// PLE gate followed by its grouped RMSNorm in one launch (bit-identical to ple_gate_f32 then
+// rms_norm_groups_f32). Grid: (streams, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void ple_gate_norm_f32(
+    const float* __restrict__ keyn,
+    const float* __restrict__ qn,
+    const float* __restrict__ value,
+    const float* __restrict__ norm_w,
+    float* __restrict__ gated,
+    float* __restrict__ nrm,
+    u32 n,
+    u32 streams,
+    float eps
+) {
+    __shared__ float ssum[8];
+    __shared__ float sgate;
+    u32 s = blockIdx.x;
+    u32 tid = threadIdx.x;
+    float dot = 0.0f;
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        dot = __fmaf_rn(keyn[off], qn[off], dot);
+    }
+    for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+    if ((tid & 31u) == 0u) ssum[tid >> 5] = dot;
+    __syncthreads();
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (int i = 0; i < 8; i++) t += ssum[i];
+        float sc = t / sqrtf((float)n);
+        float mag = sqrtf(fmaxf(fabsf(sc), 1.0e-6f));
+        float sg = (sc > 0.0f) ? 1.0f : ((sc < 0.0f) ? -1.0f : 1.0f);
+        sgate = 1.0f / (1.0f + __expf(-(sg * mag)));
+    }
+    __syncthreads();
+    float sum = 0.0f;
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        float gv = value[d] * sgate;
+        gated[off] = gv;
+        sum += gv * gv;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if ((tid & 31u) == 0u) ssum[tid >> 5] = sum;
+    __syncthreads();
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (int i = 0; i < 8; i++) t += ssum[i];
+        ssum[0] = t;
+    }
+    __syncthreads();
+    float inv = rsqrtf(ssum[0] / (float)n + eps);
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        nrm[off] = gated[off] * inv * norm_w[off];
+    }
+}
+
+
+// Fused rms_norm_groups2 (both groups) + ple_gate_norm in one launch, one block per stream.
+extern "C" __global__ __launch_bounds__(256)
+void ple_norm_fused_f32(
+    const float* __restrict__ x0,
+    const float* __restrict__ w0,
+    float* __restrict__ y0,
+    const float* __restrict__ x1,
+    const float* __restrict__ w1,
+    float* __restrict__ y1,
+    const float* __restrict__ value,
+    const float* __restrict__ norm_w,
+    float* __restrict__ gated,
+    float* __restrict__ nrm,
+    u32 n,
+    u32 streams,
+    float eps
+) {
+    (void)streams;
+    __shared__ float ssum[8];
+    __shared__ float sgate;
+    u32 s = blockIdx.x;
+    u32 tid = threadIdx.x;
+    // group 0 (key)
+    float sum0 = 0.0f;
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        float v = x0[off];
+        sum0 += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum0 += __shfl_xor(sum0, off, 32);
+    if ((tid & 31u) == 0u) ssum[tid >> 5] = sum0;
+    __syncthreads();
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (int i = 0; i < 8; i++) t += ssum[i];
+        ssum[0] = t;
+    }
+    __syncthreads();
+    float inv0 = rsqrtf(ssum[0] / (float)n + eps);
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        y0[off] = x0[off] * inv0 * w0[off];
+    }
+    // Every warp has read ssum[0] before the next group reuses it.
+    __syncthreads();
+    // group 1 (query)
+    float sum1 = 0.0f;
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        float v = x1[off];
+        sum1 += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum1 += __shfl_xor(sum1, off, 32);
+    if ((tid & 31u) == 0u) ssum[tid >> 5] = sum1;
+    __syncthreads();
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (int i = 0; i < 8; i++) t += ssum[i];
+        ssum[0] = t;
+    }
+    __syncthreads();
+    float inv1 = rsqrtf(ssum[0] / (float)n + eps);
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        y1[off] = x1[off] * inv1 * w1[off];
+    }
+    __syncthreads();
+    // ple_gate_norm
+    float dot = 0.0f;
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        dot = __fmaf_rn(y0[off], y1[off], dot);
+    }
+    for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+    if ((tid & 31u) == 0u) ssum[tid >> 5] = dot;
+    __syncthreads();
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (int i = 0; i < 8; i++) t += ssum[i];
+        float sc = t / sqrtf((float)n);
+        float mag = sqrtf(fmaxf(fabsf(sc), 1.0e-6f));
+        float sg = (sc > 0.0f) ? 1.0f : ((sc < 0.0f) ? -1.0f : 1.0f);
+        sgate = 1.0f / (1.0f + __expf(-(sg * mag)));
+    }
+    __syncthreads();
+    float sum2 = 0.0f;
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        float gv = value[d] * sgate;
+        gated[off] = gv;
+        sum2 += gv * gv;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum2 += __shfl_xor(sum2, off, 32);
+    if ((tid & 31u) == 0u) ssum[tid >> 5] = sum2;
+    __syncthreads();
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (int i = 0; i < 8; i++) t += ssum[i];
+        ssum[0] = t;
+    }
+    __syncthreads();
+    float inv2 = rsqrtf(ssum[0] / (float)n + eps);
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        nrm[off] = gated[off] * inv2 * norm_w[off];
+    }
+}
+
 // li -> lo = silu(li*inv) for the low-rank rows, inj = li*inv for the last `n_inj` rows.
 extern "C" __global__ __launch_bounds__(256)
 void hc_lo_f32(
@@ -324,6 +533,155 @@ void ple_conv_f32(
     hist[(u64)(hl - 1u) * ch + c] = nrm[c];
 }
 
+// Batched PLE norm/gate: one workgroup per (stream, token) over a [batch][streams*n] batch.
+// Same arithmetic and accumulation order as ple_norm_fused_f32; intermediate key/query norms live
+// in dynamic shared memory instead of per-token global scratch.
+extern "C" __global__ __launch_bounds__(256)
+void ple_norm_batch_f32(
+    const float* __restrict__ key,
+    const float* __restrict__ norm_key,
+    const float* __restrict__ res,
+    const float* __restrict__ norm_query,
+    const float* __restrict__ value,
+    const float* __restrict__ norm_conv,
+    float* __restrict__ gated,
+    float* __restrict__ nrm,
+    u32 n,
+    u32 streams,
+    float eps
+) {
+    extern __shared__ float sm[];
+    __shared__ float ssum[8];
+    __shared__ float sgate;
+    u32 s = blockIdx.x;
+    u32 t = blockIdx.y;
+    u32 tid = threadIdx.x;
+    u64 ch = (u64)streams * n;
+    u64 soff = (u64)t * ch + (u64)s * n;
+    u64 woff = (u64)s * n;
+    const float* x0 = key + soff;
+    const float* x1 = res + soff;
+    const float* vp = value + (u64)t * n;
+    const float* w0 = norm_key + woff;
+    const float* w1 = norm_query + woff;
+    const float* wn = norm_conv + woff;
+    float* gp = gated + soff;
+    float* np = nrm + soff;
+    float* y0 = sm;
+    float* y1 = sm + n;
+    // group 0 (key)
+    float sum0 = 0.0f;
+    for (u32 d = tid; d < n; d += 256u) {
+        float v = x0[d];
+        sum0 += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum0 += __shfl_xor(sum0, off, 32);
+    if ((tid & 31u) == 0u) ssum[tid >> 5] = sum0;
+    __syncthreads();
+    if (tid == 0u) {
+        float t0 = 0.0f;
+        for (int i = 0; i < 8; i++) t0 += ssum[i];
+        ssum[0] = t0;
+    }
+    __syncthreads();
+    float inv0 = rsqrtf(ssum[0] / (float)n + eps);
+    for (u32 d = tid; d < n; d += 256u) {
+        y0[d] = x0[d] * inv0 * w0[d];
+    }
+    // Every warp has read ssum[0] before the next group reuses it.
+    __syncthreads();
+    // group 1 (query)
+    float sum1 = 0.0f;
+    for (u32 d = tid; d < n; d += 256u) {
+        float v = x1[d];
+        sum1 += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum1 += __shfl_xor(sum1, off, 32);
+    if ((tid & 31u) == 0u) ssum[tid >> 5] = sum1;
+    __syncthreads();
+    if (tid == 0u) {
+        float t1 = 0.0f;
+        for (int i = 0; i < 8; i++) t1 += ssum[i];
+        ssum[0] = t1;
+    }
+    __syncthreads();
+    float inv1 = rsqrtf(ssum[0] / (float)n + eps);
+    for (u32 d = tid; d < n; d += 256u) {
+        y1[d] = x1[d] * inv1 * w1[d];
+    }
+    __syncthreads();
+    // ple_gate_norm
+    float dot = 0.0f;
+    for (u32 d = tid; d < n; d += 256u) {
+        dot = __fmaf_rn(y0[d], y1[d], dot);
+    }
+    for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+    if ((tid & 31u) == 0u) ssum[tid >> 5] = dot;
+    __syncthreads();
+    if (tid == 0u) {
+        float t0 = 0.0f;
+        for (int i = 0; i < 8; i++) t0 += ssum[i];
+        float sc = t0 / sqrtf((float)n);
+        float mag = sqrtf(fmaxf(fabsf(sc), 1.0e-6f));
+        float sg = (sc > 0.0f) ? 1.0f : ((sc < 0.0f) ? -1.0f : 1.0f);
+        sgate = 1.0f / (1.0f + __expf(-(sg * mag)));
+    }
+    __syncthreads();
+    float sum2 = 0.0f;
+    for (u32 d = tid; d < n; d += 256u) {
+        float gv = vp[d] * sgate;
+        gp[d] = gv;
+        sum2 += gv * gv;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum2 += __shfl_xor(sum2, off, 32);
+    if ((tid & 31u) == 0u) ssum[tid >> 5] = sum2;
+    __syncthreads();
+    if (tid == 0u) {
+        float t2 = 0.0f;
+        for (int i = 0; i < 8; i++) t2 += ssum[i];
+        ssum[0] = t2;
+    }
+    __syncthreads();
+    float inv2 = rsqrtf(ssum[0] / (float)n + eps);
+    for (u32 d = tid; d < n; d += 256u) {
+        np[d] = gp[d] * inv2 * wn[d];
+    }
+}
+
+// Batched PLE conv: same per-channel recurrence as ple_conv_f32, carrying history across the
+// batch tokens in order (one thread per channel).
+extern "C" __global__ __launch_bounds__(256)
+void ple_conv_batch_f32(
+    float* __restrict__ hist,
+    const float* __restrict__ nrm,
+    const float* __restrict__ conv_w,
+    const float* __restrict__ gated,
+    float* __restrict__ res,
+    u32 ch,
+    u32 batch,
+    u32 kern,
+    u32 dil
+) {
+    u32 c = blockIdx.x * 256u + threadIdx.x;
+    if (c >= ch) return;
+    u32 hl = (kern - 1u) * dil;
+    for (u32 t = 0u; t < batch; t++) {
+        const float* nrm_t = nrm + (u64)t * ch;
+        const float* gated_t = gated + (u64)t * ch;
+        float* res_t = res + (u64)t * ch;
+        float conv = 0.0f;
+        for (u32 k = 0; k < kern; k++) {
+            u32 back = (kern - 1u - k) * dil;
+            float x = (back == 0u) ? nrm_t[c] : hist[(u64)(hl - back) * ch + c];
+            conv = __fmaf_rn(conv_w[(u64)c * kern + k], x, conv);
+        }
+        float out = conv / (1.0f + __expf(-conv));
+        res_t[c] += gated_t[c] + out;
+        for (u32 r = 0; r + 1u < hl; r++) hist[(u64)r * ch + c] = hist[(u64)(r + 1u) * ch + c];
+        hist[(u64)(hl - 1u) * ch + c] = nrm_t[c];
+    }
+}
+
 // Dot product of two length-n float vectors, result written to out[0].
 extern "C" __global__ __launch_bounds__(256)
 void qwen4_dot_f32(
@@ -387,6 +745,10 @@ void gated_rms_norm_sigmoid_f32(
 pub struct HipQwen4Ops {
     _module: Arc<HipModule>,
     rms_norm_groups_f32: HipFunction,
+    rms_norm_groups2_f32: HipFunction,
+    ple_gate_norm_f32: HipFunction,
+    ple_norm_fused_f32: HipFunction,
+    ple_norm_batch_f32: HipFunction,
     hc_lo_f32: HipFunction,
     hc_gate_mix_f32: HipFunction,
     hc_combine_f32: HipFunction,
@@ -396,6 +758,7 @@ pub struct HipQwen4Ops {
     qwen4_dot_f32: HipFunction,
     ple_gate_f32: HipFunction,
     ple_conv_f32: HipFunction,
+    ple_conv_batch_f32: HipFunction,
     qwen4_rope_pos_f32: HipFunction,
     qwen4_kv_write_pos_buf_f32: HipFunction,
     qwen4_attention_dense_pos_buf_f32: HipFunction,
@@ -407,6 +770,10 @@ impl HipQwen4Ops {
         let module = Arc::new(ctx.compile_module(&src, "ocak_hip_qwen4_ops.hip", &[])?);
         Ok(Self {
             rms_norm_groups_f32: module.function("rms_norm_groups_f32")?,
+            rms_norm_groups2_f32: module.function("rms_norm_groups2_f32")?,
+            ple_gate_norm_f32: module.function("ple_gate_norm_f32")?,
+            ple_norm_fused_f32: module.function("ple_norm_fused_f32")?,
+            ple_norm_batch_f32: module.function("ple_norm_batch_f32")?,
             hc_lo_f32: module.function("hc_lo_f32")?,
             hc_gate_mix_f32: module.function("hc_gate_mix_f32")?,
             hc_combine_f32: module.function("hc_combine_f32")?,
@@ -416,6 +783,7 @@ impl HipQwen4Ops {
             qwen4_dot_f32: module.function("qwen4_dot_f32")?,
             ple_gate_f32: module.function("ple_gate_f32")?,
             ple_conv_f32: module.function("ple_conv_f32")?,
+            ple_conv_batch_f32: module.function("ple_conv_batch_f32")?,
             qwen4_rope_pos_f32: module.function("qwen4_rope_pos_f32")?,
             qwen4_kv_write_pos_buf_f32: module.function("qwen4_kv_write_pos_buf_f32")?,
             qwen4_attention_dense_pos_buf_f32: module.function("qwen4_attention_dense_pos_buf_f32")?,
@@ -452,6 +820,134 @@ impl HipQwen4Ops {
             self.rms_norm_groups_f32
                 .launch(stream, (streams, 1, 1), (256, 1, 1), 0, &mut params)
         }
+    }
+
+    /// Two grouped RMSNorms in one launch (bit-identical to two `rms_norm_groups` calls).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_groups2(
+        &self,
+        stream: &HipStream,
+        x0: &HipBuffer,
+        w0: &HipBuffer,
+        y0: &HipBuffer,
+        x1: &HipBuffer,
+        w1: &HipBuffer,
+        y1: &HipBuffer,
+        n: u32,
+        streams: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        let mut x0p = x0.as_device_ptr();
+        let mut w0p = w0.as_device_ptr();
+        let mut y0p = y0.as_device_ptr();
+        let mut x1p = x1.as_device_ptr();
+        let mut w1p = w1.as_device_ptr();
+        let mut y1p = y1.as_device_ptr();
+        let mut nn = n;
+        let mut ss = streams;
+        let mut ee = eps;
+        let mut params: [*mut std::ffi::c_void; 9] = [
+            &mut x0p as *mut _ as *mut _,
+            &mut w0p as *mut _ as *mut _,
+            &mut y0p as *mut _ as *mut _,
+            &mut x1p as *mut _ as *mut _,
+            &mut w1p as *mut _ as *mut _,
+            &mut y1p as *mut _ as *mut _,
+            &mut nn as *mut _ as *mut _,
+            &mut ss as *mut _ as *mut _,
+            &mut ee as *mut _ as *mut _,
+        ];
+        unsafe {
+            self.rms_norm_groups2_f32
+                .launch(stream, (2u32 * streams, 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// PLE gate + grouped RMSNorm in one launch (bit-identical to `ple_gate` then `rms_norm_groups`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gate_norm(
+        &self,
+        stream: &HipStream,
+        keyn: &HipBuffer,
+        qn: &HipBuffer,
+        value: &HipBuffer,
+        norm_w: &HipBuffer,
+        gated: &HipBuffer,
+        nrm: &HipBuffer,
+        n: u32,
+        streams: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        let mut kp = keyn.as_device_ptr();
+        let mut qp = qn.as_device_ptr();
+        let mut vp = value.as_device_ptr();
+        let mut wp = norm_w.as_device_ptr();
+        let mut gp = gated.as_device_ptr();
+        let mut np = nrm.as_device_ptr();
+        let mut nn = n;
+        let mut ss = streams;
+        let mut ee = eps;
+        let mut params: [*mut std::ffi::c_void; 9] = [
+            &mut kp as *mut _ as *mut _,
+            &mut qp as *mut _ as *mut _,
+            &mut vp as *mut _ as *mut _,
+            &mut wp as *mut _ as *mut _,
+            &mut gp as *mut _ as *mut _,
+            &mut np as *mut _ as *mut _,
+            &mut nn as *mut _ as *mut _,
+            &mut ss as *mut _ as *mut _,
+            &mut ee as *mut _ as *mut _,
+        ];
+        unsafe { self.ple_gate_norm_f32.launch(stream, (streams, 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_norm_fused(
+        &self,
+        stream: &HipStream,
+        x0: &HipBuffer,
+        w0: &HipBuffer,
+        y0: &HipBuffer,
+        x1: &HipBuffer,
+        w1: &HipBuffer,
+        y1: &HipBuffer,
+        value: &HipBuffer,
+        norm_w: &HipBuffer,
+        gated: &HipBuffer,
+        nrm: &HipBuffer,
+        n: u32,
+        streams: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        let mut p0 = x0.as_device_ptr();
+        let mut p1 = w0.as_device_ptr();
+        let mut p2 = y0.as_device_ptr();
+        let mut p3 = x1.as_device_ptr();
+        let mut p4 = w1.as_device_ptr();
+        let mut p5 = y1.as_device_ptr();
+        let mut p6 = value.as_device_ptr();
+        let mut p7 = norm_w.as_device_ptr();
+        let mut p8 = gated.as_device_ptr();
+        let mut p9 = nrm.as_device_ptr();
+        let mut pn = n;
+        let mut ps = streams;
+        let mut pe = eps;
+        let mut params: [*mut std::ffi::c_void; 13] = [
+            &mut p0 as *mut _ as *mut _,
+            &mut p1 as *mut _ as *mut _,
+            &mut p2 as *mut _ as *mut _,
+            &mut p3 as *mut _ as *mut _,
+            &mut p4 as *mut _ as *mut _,
+            &mut p5 as *mut _ as *mut _,
+            &mut p6 as *mut _ as *mut _,
+            &mut p7 as *mut _ as *mut _,
+            &mut p8 as *mut _ as *mut _,
+            &mut p9 as *mut _ as *mut _,
+            &mut pn as *mut _ as *mut _,
+            &mut ps as *mut _ as *mut _,
+            &mut pe as *mut _ as *mut _,
+        ];
+        unsafe { self.ple_norm_fused_f32.launch(stream, (streams, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -687,6 +1183,103 @@ impl HipQwen4Ops {
         ];
         unsafe {
             self.ple_conv_f32
+                .launch(stream, (ch.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Batched `ple_norm_fused` over `batch` tokens: `key`/`res` are `[batch][streams*n]`,
+    /// `value` is `[batch][n]`, and outputs `gated`/`nrm` are `[batch][streams*n]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_norm_batch(
+        &self,
+        stream: &HipStream,
+        key: &HipBuffer,
+        norm_key: &HipBuffer,
+        res: &HipBuffer,
+        norm_query: &HipBuffer,
+        value: &HipBuffer,
+        norm_conv: &HipBuffer,
+        gated: &HipBuffer,
+        nrm: &HipBuffer,
+        n: u32,
+        streams: u32,
+        batch: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        if n == 0 || streams == 0 || batch == 0 {
+            return Ok(());
+        }
+        let mut kp = key.as_device_ptr();
+        let mut nkp = norm_key.as_device_ptr();
+        let mut rp = res.as_device_ptr();
+        let mut nqp = norm_query.as_device_ptr();
+        let mut vp = value.as_device_ptr();
+        let mut ncp = norm_conv.as_device_ptr();
+        let mut gp = gated.as_device_ptr();
+        let mut np = nrm.as_device_ptr();
+        let mut nn = n;
+        let mut ss = streams;
+        let mut ee = eps;
+        let mut params: [*mut std::ffi::c_void; 11] = [
+            &mut kp as *mut _ as *mut _,
+            &mut nkp as *mut _ as *mut _,
+            &mut rp as *mut _ as *mut _,
+            &mut nqp as *mut _ as *mut _,
+            &mut vp as *mut _ as *mut _,
+            &mut ncp as *mut _ as *mut _,
+            &mut gp as *mut _ as *mut _,
+            &mut np as *mut _ as *mut _,
+            &mut nn as *mut _ as *mut _,
+            &mut ss as *mut _ as *mut _,
+            &mut ee as *mut _ as *mut _,
+        ];
+        let shared = 2u32 * n * 4;
+        unsafe {
+            self.ple_norm_batch_f32
+                .launch(stream, (streams, batch, 1), (256, 1, 1), shared, &mut params)
+        }
+    }
+
+    /// Batched `ple_conv` over `batch` tokens updating the shared history in token order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_conv_batch(
+        &self,
+        stream: &HipStream,
+        hist: &HipBuffer,
+        nrm: &HipBuffer,
+        conv_w: &HipBuffer,
+        gated: &HipBuffer,
+        res: &HipBuffer,
+        ch: u32,
+        batch: u32,
+        kern: u32,
+        dil: u32,
+    ) -> Result<(), HipError> {
+        if ch == 0 || batch == 0 {
+            return Ok(());
+        }
+        let mut hp = hist.as_device_ptr();
+        let mut np = nrm.as_device_ptr();
+        let mut wp = conv_w.as_device_ptr();
+        let mut gp = gated.as_device_ptr();
+        let mut rp = res.as_device_ptr();
+        let mut c = ch;
+        let mut b = batch;
+        let mut k = kern;
+        let mut d = dil;
+        let mut params: [*mut std::ffi::c_void; 9] = [
+            &mut hp as *mut _ as *mut _,
+            &mut np as *mut _ as *mut _,
+            &mut wp as *mut _ as *mut _,
+            &mut gp as *mut _ as *mut _,
+            &mut rp as *mut _ as *mut _,
+            &mut c as *mut _ as *mut _,
+            &mut b as *mut _ as *mut _,
+            &mut k as *mut _ as *mut _,
+            &mut d as *mut _ as *mut _,
+        ];
+        unsafe {
+            self.ple_conv_batch_f32
                 .launch(stream, (ch.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
         }
     }

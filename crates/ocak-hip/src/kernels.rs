@@ -184,6 +184,168 @@ void rms_norm_f32(
 // ---------------------------------------------------------------------------
 // 2. Quantize activations to int8 blocks of 32 (GROUP32 and opt-in GROUP256)
 // ---------------------------------------------------------------------------
+// Hyper-connection low-rank epilogue over `batch` rows: scale by 1/hc, silu the head rows into `inp`,
+// and (when `inject`) move the trailing `hc` rows of each row to `inj` (not silu'd).
+extern "C" __global__ __launch_bounds__(256)
+void hc_lo_f32(
+    const float* __restrict__ li,
+    float* __restrict__ inp,
+    float* __restrict__ inj,
+    u32 rows,
+    u32 hc,
+    u32 inject,
+    u32 batch
+) {
+    u32 head = rows - (inject ? hc : 0u);
+    u32 gid = blockIdx.x * 256u + threadIdx.x;
+    u32 t = gid / rows;
+    u32 i = gid - t * rows;
+    if (t >= batch) return;
+    float inv = 1.0f / (float)hc;
+    const float* l = li + (u64)t * rows;
+    if (i < head) {
+        float v = l[i] * inv;
+        inp[(u64)t * head + i] = v / (1.0f + expf(-v));
+    } else {
+        inj[(u64)t * hc + (i - head)] = l[i] * inv;
+    }
+}
+
+// Hyper-connection low-rank epilogue + Q8 of the head: scale by 1/hc, silu the head rows into
+// `inp` and quantize them (same warp_quant_q8_block as quant_q8), move the inject tail to `inj`.
+// Requires (n - hc) % 32 == 0 when inject (one batch row) so the Q8 collective is warp-uniform.
+extern "C" __global__ __launch_bounds__(256)
+void hc_lo_q8_f32(
+    const float* __restrict__ li,
+    float* __restrict__ inp,
+    float* __restrict__ inj,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n,
+    u32 hc,
+    u32 inject
+) {
+    u32 head = n - (inject ? hc : 0u);
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= n) return;
+    float inv = 1.0f / (float)hc;
+    float v = li[i] * inv;
+    if (i < head) {
+        float sv = v / (1.0f + expf(-v));
+        inp[i] = sv;
+        warp_quant_q8_block(sv, i & 31u, i >> 5, xq, xsc);
+    } else {
+        inj[i - head] = v;
+    }
+}
+
+// Hyper-connection reduce: mixed[d] = (1/hc) * sum_s xn[s*n+d] * sigmoid(gate[s*n+d]).
+extern "C" __global__ __launch_bounds__(256)
+void hc_reduce_f32(
+    const float* __restrict__ xn,
+    const float* __restrict__ gate,
+    float* __restrict__ mixed,
+    u32 n,
+    u32 hc
+) {
+    u32 d = blockIdx.x * 256u + threadIdx.x;
+    if (d >= n) return;
+    float acc = 0.0f;
+    for (u32 s = 0u; s < hc; s++) {
+        float g = gate[s * n + d];
+        acc = __fmaf_rn(xn[s * n + d], 1.0f / (1.0f + __expf(-g)), acc);
+    }
+    mixed[d] = acc * (1.0f / (float)hc);
+}
+
+// Hyper-connection combine: res[s*n+d] += y[d] * 2*sigmoid(inject[s]) for every stream s.
+extern "C" __global__ __launch_bounds__(256)
+void hc_combine_f32(
+    float* __restrict__ res,
+    const float* __restrict__ y,
+    const float* __restrict__ inject,
+    u32 n,
+    u32 hc
+) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= n * hc) return;
+    u32 s = i / n;
+    u32 d = i - s * n;
+    res[i] = __fmaf_rn(2.0f / (1.0f + __expf(-inject[s])), y[d], res[i]);
+}
+
+// Batched hyper-connection reduce over `batch` rows: mixed[t][d] = mean_s(xn[t][s*n+d] * sigmoid(gate[t][s*n+d])).
+extern "C" __global__ __launch_bounds__(256)
+void hc_reduce_batch_f32(
+    const float* __restrict__ xn,
+    const float* __restrict__ gate,
+    float* __restrict__ mixed,
+    u32 n,
+    u32 hc,
+    u32 batch
+) {
+    u32 d = blockIdx.x * 256u + threadIdx.x;
+    u32 t = blockIdx.y;
+    if (d >= n || t >= batch) return;
+    const float* xr = xn + (u64)t * hc * n;
+    const float* gr = gate + (u64)t * hc * n;
+    float acc = 0.0f;
+    for (u32 s = 0u; s < hc; s++) {
+        float g = gr[(u64)s * n + d];
+        acc = __fmaf_rn(xr[(u64)s * n + d], 1.0f / (1.0f + __expf(-g)), acc);
+    }
+    mixed[(u64)t * n + d] = acc * (1.0f / (float)hc);
+}
+
+// Batched hyper-connection combine over `batch` rows:
+// res[t][s*n+d] += y[t][d] * 2*sigmoid(inject[t][s]).
+extern "C" __global__ __launch_bounds__(256)
+void hc_combine_batch_f32(
+    float* __restrict__ res,
+    const float* __restrict__ y,
+    const float* __restrict__ inject,
+    u32 n,
+    u32 hc,
+    u32 batch
+) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    u32 t = blockIdx.y;
+    u32 total = n * hc;
+    if (i >= total || t >= batch) return;
+    u32 s = i / n;
+    u32 d = i - s * n;
+    u64 ro = (u64)t * hc * n;
+    float w = 2.0f / (1.0f + __expf(-inject[(u64)t * hc + s]));
+    res[ro + i] = __fmaf_rn(w, y[(u64)t * n + d], res[ro + i]);
+}
+
+// Batched sigmoid dot: out[t] = sigmoid(sum_i x[t*n+i] * w[i]) (shared-expert scalar gate).
+extern "C" __global__ __launch_bounds__(256)
+void dot_sig_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    u32 n,
+    u32 batch
+) {
+    __shared__ float sm[8];
+    u32 t = blockIdx.x;
+    if (t >= batch) return;
+    u32 lid = threadIdx.x;
+    const float* xr = x + (u64)t * n;
+    float ss = 0.0f;
+    for (u32 i = lid; i < n; i += 256u) ss = __fmaf_rn(xr[i], w[i], ss);
+    ss = wave32_sum_f32(ss);
+    if ((lid & 31u) == 0u) sm[lid >> 5] = ss;
+    lds_barrier();
+    if (lid == 0u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (u32 k = 0u; k < 8u; k++) tot += sm[k];
+        out[t] = 1.0f / (1.0f + __expf(-tot));
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void quant_q8(
     const f32x4* __restrict__ x4,
@@ -714,6 +876,72 @@ DEFINE_QMV_FLOAT_EXACT(qmv6_bf16, u16, bf16_bits_to_f32, 6u)
 DEFINE_QMV_FLOAT_EXACT(qmv7_bf16, u16, bf16_bits_to_f32, 7u)
 DEFINE_QMV_FLOAT_EXACT(qmv8_bf16, u16, bf16_bits_to_f32, 8u)
 #undef CVT_F32
+
+// Wide BF16 matvec: one 256-thread workgroup per output row, 128-bit weight/activation loads,
+// batch 1..4. Mirrors Vulkan's qmv_bf16_wg.comp. Not bitwise-identical to the 32-lane exact path
+// (different reduction tree); selected only when OCAK_HIP_QMV_BF16_WG=1.
+#define DEFINE_QMV_BF16_WG(NAME, B) \
+extern "C" __global__ __launch_bounds__(256) \
+void NAME( \
+    const u16* __restrict__ w, \
+    const float* __restrict__ x, \
+    float* __restrict__ y, \
+    u32 k, u32 m \
+) { \
+    __shared__ float sm[4][8]; \
+    u32 tid = threadIdx.x; \
+    u32 row = blockIdx.x; \
+    u32 nv = k >> 3; \
+    u32 kv4 = k >> 2; \
+    const u32x4* w4 = (const u32x4*)w; \
+    const f32x4* x4 = (const f32x4*)x; \
+    float acc[(B)]; \
+    _Pragma("unroll") \
+    for (u32 t = 0u; t < (B); t++) acc[t] = 0.0f; \
+    if (row < m) { \
+        for (u32 i = tid; i < nv; i += 256u) { \
+            u32x4 wv = w4[(u64)row * nv + i]; \
+            float w0 = __uint_as_float(wv.x << 16); \
+            float w1 = __uint_as_float(wv.x & 0xffff0000u); \
+            float w2 = __uint_as_float(wv.y << 16); \
+            float w3 = __uint_as_float(wv.y & 0xffff0000u); \
+            float w4f = __uint_as_float(wv.z << 16); \
+            float w5 = __uint_as_float(wv.z & 0xffff0000u); \
+            float w6 = __uint_as_float(wv.w << 16); \
+            float w7 = __uint_as_float(wv.w & 0xffff0000u); \
+            _Pragma("unroll") \
+            for (u32 t = 0u; t < (B); t++) { \
+                u64 xb = (u64)t * kv4 + 2u * i; \
+                f32x4 xa = x4[xb]; \
+                f32x4 xc = x4[xb + 1u]; \
+                acc[t] = __fmaf_rn(w0, xa.x, acc[t]); \
+                acc[t] = __fmaf_rn(w1, xa.y, acc[t]); \
+                acc[t] = __fmaf_rn(w2, xa.z, acc[t]); \
+                acc[t] = __fmaf_rn(w3, xa.w, acc[t]); \
+                acc[t] = __fmaf_rn(w4f, xc.x, acc[t]); \
+                acc[t] = __fmaf_rn(w5, xc.y, acc[t]); \
+                acc[t] = __fmaf_rn(w6, xc.z, acc[t]); \
+                acc[t] = __fmaf_rn(w7, xc.w, acc[t]); \
+            } \
+        } \
+    } \
+    _Pragma("unroll") \
+    for (u32 t = 0u; t < (B); t++) { \
+        float v = wave32_sum_f32(acc[t]); \
+        if ((tid & 31u) == 0u) sm[t][tid >> 5] = v; \
+    } \
+    lds_barrier(); \
+    if (tid < (B) && row < m) { \
+        float tot = 0.0f; \
+        _Pragma("unroll") \
+        for (u32 j = 0u; j < 8u; j++) tot += sm[tid][j]; \
+        y[(u64)tid * m + row] = tot; \
+    } \
+}
+DEFINE_QMV_BF16_WG(qmv1_bf16_wg, 1u)
+DEFINE_QMV_BF16_WG(qmv2_bf16_wg, 2u)
+DEFINE_QMV_BF16_WG(qmv3_bf16_wg, 3u)
+DEFINE_QMV_BF16_WG(qmv4_bf16_wg, 4u)
 
 #define DEFINE_QMV_NOMIN(NAME, UNPACK) \
 extern "C" __global__ __launch_bounds__(128) \
@@ -2426,6 +2654,18 @@ DEFINE_QMVB_NOMIN(qmv3_q2_0, dqi32_q2_0, 3u)
 DEFINE_QMM_NOMIN(qmm_q2_0, dqi8_q2_0)
 "#;
 
+/// Whether the opt-in wide 256-thread/row BF16 matvec is enabled (`OCAK_HIP_QMV_BF16_WG=1`).
+/// Off by default because its reduction tree is not bitwise-identical to the exact 32-lane path.
+fn bf16_wg_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        matches!(
+            std::env::var("OCAK_HIP_QMV_BF16_WG").ok().as_deref(),
+            Some("1") | Some("true") | Some("TRUE")
+        )
+    })
+}
+
 /// Compiled matvec/matmul/quant/norm kernel bundle for `HipContext`.
 /// Largest batch (above the 8-row matvec limit) that `qmm_with_split` runs as groups of matvecs.
 /// `OCAK_HIP_SMALL_BATCH` overrides it (0 disables).
@@ -2443,6 +2683,13 @@ pub struct HipKernels {
     _module: Arc<HipModule>,
     rms_norm_f32: HipFunction,
     quant_q8: HipFunction,
+    hc_lo: HipFunction,
+    hc_lo_q8: HipFunction,
+    hc_reduce: HipFunction,
+    hc_combine: HipFunction,
+    hc_reduce_batch: HipFunction,
+    hc_combine_batch: HipFunction,
+    dot_sig: HipFunction,
     quant_q8_g256: HipFunction,
     qmv_f32: HipFunction,
     qmv_f16: HipFunction,
@@ -2458,6 +2705,8 @@ pub struct HipKernels {
     qmv3_bf16: HipFunction,
     /// `qmvB_{f32,f16,bf16}` for B = 4..=8, indexed `type * 5 + (B - 4)` (type 0 = f32, 1 = f16, 2 = bf16).
     qmv_float_wide: Vec<HipFunction>,
+    /// Wide 256-thread/row BF16 matvecs for batch 1..4 (`OCAK_HIP_QMV_BF16_WG=1`).
+    qmv_bf16_wg: Vec<HipFunction>,
     qmv_q4_0: HipFunction,
     qmv_q4_1: HipFunction,
     qmv_q5_0: HipFunction,
@@ -2543,6 +2792,13 @@ impl HipKernels {
         Ok(Self {
             rms_norm_f32: module.function("rms_norm_f32")?,
             quant_q8: module.function("quant_q8")?,
+            hc_lo: module.function("hc_lo_f32")?,
+            hc_lo_q8: module.function("hc_lo_q8_f32")?,
+            hc_reduce: module.function("hc_reduce_f32")?,
+            hc_combine: module.function("hc_combine_f32")?,
+            hc_reduce_batch: module.function("hc_reduce_batch_f32")?,
+            hc_combine_batch: module.function("hc_combine_batch_f32")?,
+            dot_sig: module.function("dot_sig_f32")?,
             quant_q8_g256: module.function("quant_q8_g256")?,
             qmv_f32: module.function("qmv_f32")?,
             qmv_f16: module.function("qmv_f16")?,
@@ -2562,6 +2818,13 @@ impl HipKernels {
                     for b in 4..=8 {
                         v.push(module.function(&format!("qmv{b}_{ty}"))?);
                     }
+                }
+                v
+            },
+            qmv_bf16_wg: {
+                let mut v = Vec::with_capacity(4);
+                for b in 1..=4 {
+                    v.push(module.function(&format!("qmv{b}_bf16_wg"))?);
                 }
                 v
             },
@@ -2684,6 +2947,208 @@ impl HipKernels {
         unsafe { self.rms_norm_f32.launch(stream, (rows, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
+    /// Hyper-connection low-rank epilogue: `inp = silu(li[..n] / hc)`; with `inject` the trailing `hc`
+    /// values of `li` are copied to `inj` scaled by 1/hc (the inject tail is not silu'd).
+    pub fn hc_lo(
+        &self,
+        stream: &HipStream,
+        li: &HipBuffer,
+        inp: &HipBuffer,
+        inj: &HipBuffer,
+        n: u32,
+        hc: u32,
+        inject: bool,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let mut lp = li.as_device_ptr();
+        let mut ip = inp.as_device_ptr();
+        let mut jp = inj.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut ij = inject as u32;
+        let mut b = batch;
+        let mut params: [*mut c_void; 7] = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut ij as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        let total = batch * n;
+        unsafe { self.hc_lo.launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// `hc_lo` for one batch row that also writes the Q8 form of the silu head (bit-identical to a
+    /// following `quant_q8`). Requires `(n - hc) % 32 == 0` when `inject`.
+    pub fn hc_lo_q8(
+        &self,
+        stream: &HipStream,
+        li: &HipBuffer,
+        inp: &HipBuffer,
+        inj: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n: u32,
+        hc: u32,
+        inject: bool,
+    ) -> Result<(), HipError> {
+        let mut lp = li.as_device_ptr();
+        let mut ip = inp.as_device_ptr();
+        let mut jp = inj.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut ij = inject as u32;
+        let mut params: [*mut c_void; 8] = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut ij as *mut _ as *mut c_void,
+        ];
+        unsafe { self.hc_lo_q8.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Hyper-connection reduce: `mixed[d] = mean_s(xn[s*n+d] * sigmoid(gate[s*n+d]))`.
+    pub fn hc_reduce(
+        &self,
+        stream: &HipStream,
+        xn: &HipBuffer,
+        gate: &HipBuffer,
+        mixed: &HipBuffer,
+        n: u32,
+        hc: u32,
+    ) -> Result<(), HipError> {
+        let mut xp = xn.as_device_ptr();
+        let mut gp = gate.as_device_ptr();
+        let mut mp = mixed.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut params: [*mut c_void; 5] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+        ];
+        unsafe { self.hc_reduce.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Hyper-connection combine: `res[s*n+d] += y[d] * 2*sigmoid(inject[s])` for every stream.
+    pub fn hc_combine(
+        &self,
+        stream: &HipStream,
+        res: &HipBuffer,
+        y: &HipBuffer,
+        inject: &HipBuffer,
+        n: u32,
+        hc: u32,
+    ) -> Result<(), HipError> {
+        let mut rp = res.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut jp = inject.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut params: [*mut c_void; 5] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+        ];
+        let total = n * hc;
+        unsafe {
+            self.hc_combine
+                .launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Batched hyper-connection reduce: `mixed[t][d] = mean_s(xn[t][s*n+d] * sigmoid(gate[t][s*n+d]))`.
+    pub fn hc_reduce_batch(
+        &self,
+        stream: &HipStream,
+        xn: &HipBuffer,
+        gate: &HipBuffer,
+        mixed: &HipBuffer,
+        n: u32,
+        hc: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let mut xp = xn.as_device_ptr();
+        let mut gp = gate.as_device_ptr();
+        let mut mp = mixed.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut b = batch;
+        let mut params: [*mut c_void; 6] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.hc_reduce_batch
+                .launch(stream, (n.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Batched hyper-connection combine: `res[t][s*n+d] += y[t][d] * 2*sigmoid(inject[t][s])`.
+    pub fn hc_combine_batch(
+        &self,
+        stream: &HipStream,
+        res: &HipBuffer,
+        y: &HipBuffer,
+        inject: &HipBuffer,
+        n: u32,
+        hc: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let mut rp = res.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut jp = inject.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut b = batch;
+        let mut params: [*mut c_void; 6] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        let total = n * hc;
+        unsafe {
+            self.hc_combine_batch
+                .launch(stream, (total.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Shared-expert scalar gate: `out[t] = sigmoid(dot(x[t*n..], w))` for `batch` rows, one block each.
+    pub fn dot_sig(&self, stream: &HipStream, x: &HipBuffer, w: &HipBuffer, out: &HipBuffer, n: u32, batch: u32) -> Result<(), HipError> {
+        let mut xp = x.as_device_ptr();
+        let mut wp = w.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut nn = n;
+        let mut b = batch;
+        let mut params: [*mut c_void; 5] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        unsafe { self.dot_sig.launch(stream, (batch, 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
     pub fn quant_q8(&self, stream: &HipStream, x: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, n_blocks: u32) -> Result<(), HipError> {
         let mut xp = x.as_device_ptr();
         let mut qp = xq.as_device_ptr();
@@ -2731,6 +3196,17 @@ impl HipKernels {
         ty.validate_k(k)?;
         if batch == 0 || batch > 8 {
             return Err(HipError::InvalidArg(format!("qmv batch={batch} out of 1..=8")));
+        }
+        if ty == HipWType::BF16
+            && batch <= 4
+            && bf16_wg_enabled()
+            && k >= 1024
+            && m <= 512
+            && k.is_multiple_of(8)
+            && (w.as_device_ptr() as usize).is_multiple_of(16)
+            && (x_f32.as_device_ptr() as usize).is_multiple_of(16)
+        {
+            return self.launch_qmv_bf16_wg(&self.qmv_bf16_wg[(batch - 1) as usize], stream, w, x_f32, y, k, m);
         }
         if batch == 1 || batch == 2 || batch == 3 {
             return match (batch, ty) {
@@ -2842,6 +3318,46 @@ impl HipKernels {
         m: u32,
         batch: u32,
     ) -> Result<(), HipError> {
+        self.qmm_with_split_impl(ty, stream, w, x_f32, xq, xsc, y, split_buf, k, m, batch, None)
+    }
+
+    /// Prefill matmul with an optional cap on the batch-derived Split-K grid Y (used by Qwen4 to
+    /// keep the 256-token arithmetic order across larger prefill chunks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qmm_with_split_capped(
+        &self,
+        ty: HipWType,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x_f32: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        split_buf: Option<&HipBuffer>,
+        k: u32,
+        m: u32,
+        batch: u32,
+        gy_cap: u32,
+    ) -> Result<(), HipError> {
+        self.qmm_with_split_impl(ty, stream, w, x_f32, xq, xsc, y, split_buf, k, m, batch, Some(gy_cap))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qmm_with_split_impl(
+        &self,
+        ty: HipWType,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x_f32: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        split_buf: Option<&HipBuffer>,
+        k: u32,
+        m: u32,
+        batch: u32,
+        gy_cap: Option<u32>,
+    ) -> Result<(), HipError> {
         ty.validate_k(k)?;
         if batch == 0 {
             return Err(HipError::InvalidArg("qmm batch must be > 0".into()));
@@ -2897,7 +3413,10 @@ impl HipKernels {
         let gy = batch.div_ceil(128);
         let kblocks = k / 32;
         let out_elems = (batch as usize) * (m as usize);
-        let n_splits = crate::prelude::compute_split_k(gx, gy, kblocks, out_elems, split_buf);
+        let n_splits = match gy_cap {
+            Some(cap) => crate::prelude::compute_split_k_capped(gx, gy, cap, kblocks, out_elems, split_buf),
+            None => crate::prelude::compute_split_k(gx, gy, kblocks, out_elems, split_buf),
+        };
         if let Some(sb) = split_buf.filter(|_| n_splits > 1) {
             self.launch_qmm_split(func, stream, w, xq, xsc, sb, k, m, ty.row_bytes(k), batch, n_splits)?;
             let mut pp = sb.as_device_ptr();
@@ -3012,6 +3531,72 @@ impl HipKernels {
             &mut m as *mut _ as *mut c_void,
         ];
         unsafe { func.launch(stream, (m.div_ceil(4), 1, 1), (32, 4, 1), 0, &mut params) }
+    }
+
+    fn launch_qmv_bf16_wg(
+        &self,
+        func: &HipFunction,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+    ) -> Result<(), HipError> {
+        let mut wp = w.as_device_ptr();
+        let mut xp = x.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut k = k;
+        let mut m = m;
+        let mut params: [*mut c_void; 5] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+        ];
+        unsafe { func.launch(stream, (m, 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Direct exact-path BF16 launch for tests/benchmarks (ignores `OCAK_HIP_QMV_BF16_WG`).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qmv_bf16_exact(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        match batch {
+            1 => self.launch_qmv_float_exact(&self.qmv1_bf16, stream, w, x, y, k, m),
+            2 => self.launch_qmv_float_exact(&self.qmv2_bf16, stream, w, x, y, k, m),
+            3 => self.launch_qmv_float_exact(&self.qmv3_bf16, stream, w, x, y, k, m),
+            4..=8 => self.launch_qmv_float_exact(&self.qmv_float_wide[10 + (batch - 4) as usize], stream, w, x, y, k, m),
+            _ => Err(HipError::InvalidArg(format!("qmv_bf16_exact invalid batch={batch}"))),
+        }
+    }
+
+    /// Direct wide-BF16 launch for tests/benchmarks (batch 1..4, k % 8 == 0).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qmv_bf16_wide(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        if !(1..=4).contains(&batch) || !k.is_multiple_of(8) {
+            return Err(HipError::InvalidArg(format!("qmv_bf16_wide invalid batch={batch} k={k}")));
+        }
+        self.launch_qmv_bf16_wg(&self.qmv_bf16_wg[(batch - 1) as usize], stream, w, x, y, k, m)
     }
 
     /// The generic float matvec (runtime batch loop): what `qmv` used for 4 to 8 rows before the unrolled kernels, kept
