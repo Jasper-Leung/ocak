@@ -5,6 +5,8 @@
 //! `copy` finds the file behind a source address and reads the missing parts itself. A file that would fill most of the
 //! free RAM is read past the page cache (`O_DIRECT`), so loading does not push out the memory of other programs or the
 //! weights that stay mapped. Linux only; elsewhere, or with `OCAK_COLD_READ=0`, `copy` does nothing.
+//!
+//! On Windows the list of mapped files serves `release_mapped`.
 
 /// Bytes per read.
 #[cfg(target_os = "linux")]
@@ -199,7 +201,78 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+mod imp {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct Maps {
+        /// (start, length) of every mapped model file.
+        ranges: Vec<(usize, usize)>,
+        /// End of the last `release_mapped`, and how long it took.
+        last: Option<(Instant, Duration)>,
+    }
+
+    static MAPS: Mutex<Maps> = Mutex::new(Maps {
+        ranges: Vec::new(),
+        last: None,
+    });
+
+    /// Keeps a mapping known to `release_mapped`; forgets it on drop.
+    pub struct Registration(usize);
+
+    impl Registration {
+        pub fn new(map: &[u8], _: std::fs::File) -> Option<Self> {
+            let start = map.as_ptr() as usize;
+            let mut m = MAPS.lock().unwrap_or_else(|e| e.into_inner());
+            m.ranges.push((start, map.len()));
+            Some(Self(start))
+        }
+        pub fn past_page_cache(&self) -> bool {
+            false
+        }
+    }
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            let mut m = MAPS.lock().unwrap_or_else(|e| e.into_inner());
+            m.ranges.retain(|r| r.0 != self.0);
+        }
+    }
+
+    pub unsafe fn copy(_: *const u8, _: *mut u8, _: usize) -> bool {
+        false
+    }
+
+    /// See `super::release_mapped`.
+    pub fn release_mapped() -> bool {
+        extern "system" {
+            fn VirtualUnlock(address: *const std::ffi::c_void, size: usize) -> i32;
+        }
+        /// A call may stop at a page that is not in memory, so a large range goes in pieces.
+        const PIECE: usize = 1 << 20;
+        // Held to the end: a file cannot be unmapped meanwhile.
+        let mut m = MAPS.lock().unwrap_or_else(|e| e.into_inner());
+        // Pages still in use have to be mapped again one by one, so not often; and at most 5 % of the time on a slow PC.
+        let pause = |took: Duration| (took * 20).max(Duration::from_secs(60));
+        if m.ranges.is_empty() || m.last.is_some_and(|(at, took)| at.elapsed() < pause(took)) {
+            return false;
+        }
+        let t0 = Instant::now();
+        for &(start, len) in &m.ranges {
+            for at in (0..len).step_by(PIECE) {
+                // SAFETY: a range inside a live read-only mapping. Nothing locks it, so the call fails with
+                // ERROR_NOT_LOCKED, and as documented takes the pages out of the working set.
+                unsafe { VirtualUnlock((start + at) as *const _, PIECE.min(len - at)) };
+            }
+        }
+        m.last = Some((Instant::now(), t0.elapsed()));
+        true
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 mod imp {
     pub struct Registration(());
     impl Registration {
@@ -226,6 +299,71 @@ pub(crate) use imp::Registration;
 /// As for `std::ptr::copy_nonoverlapping`.
 pub unsafe fn copy(src: *const u8, dst: *mut u8, n: usize) -> bool {
     imp::copy(src, dst, n)
+}
+
+/// Windows: takes the pages of all mapped model files out of this process's working set, where they do not count as
+/// available memory. They stay cached and come back on the next access without a read, unless something else needed the
+/// RAM. True when it did so; elsewhere, where cached file pages count as available anyway, it does nothing.
+pub fn release_mapped() -> bool {
+    #[cfg(windows)]
+    return imp::release_mapped();
+    #[cfg(not(windows))]
+    false
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn working_set() -> usize {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Counters {
+            size: u32,
+            page_faults: u32,
+            // Peak working set, working set, four pool figures, page file use and its peak.
+            v: [usize; 8],
+        }
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, out: *mut Counters, size: u32) -> i32;
+        }
+        let size = std::mem::size_of::<Counters>() as u32;
+        let mut c = Counters {
+            size,
+            ..Default::default()
+        };
+        // SAFETY: `c` is a PROCESS_MEMORY_COUNTERS of `size` bytes.
+        assert!(unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, size) } != 0);
+        c.v[1]
+    }
+
+    /// The pages leave the working set, also around parts of the file that were never read, and can be read again.
+    #[test]
+    fn mapped_pages_leave_the_working_set() {
+        const MB: usize = 1 << 20;
+        let path = std::env::temp_dir().join(format!("ocak-release-{}", std::process::id()));
+        std::fs::write(&path, vec![7u8; 256 * MB]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let map = unsafe { memmap2::Mmap::map(&file).unwrap() };
+        let reg = Registration::new(&map, file);
+        let read = || -> usize {
+            let parts = (0..256).filter(|mb| mb % 3 != 1);
+            parts
+                .flat_map(|mb| (0..MB).step_by(4096).map(move |i| mb * MB + i))
+                .map(|i| map[i] as usize)
+                .sum()
+        };
+        let sum = read();
+        let before = working_set();
+        assert!(release_mapped());
+        let after = working_set();
+        assert!(before > after + 150 * MB, "working set {} MiB -> {} MiB", before / MB, after / MB);
+        assert_eq!(read(), sum);
+        drop(reg);
+        drop(map);
+        std::fs::remove_file(&path).unwrap();
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

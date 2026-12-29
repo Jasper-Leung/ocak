@@ -106,7 +106,10 @@ pub fn clamp_to_host(bytes: u64) -> u64 {
 pub(crate) fn host_has_room(bytes: u64) -> bool {
     let mb = std::env::var("OCAK_PARK_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok());
     let want = bytes + (mb.unwrap_or(2048) << 20);
-    clamp_to_host(want) == want
+    let fits = || clamp_to_host(want) == want;
+    // Windows does not count the model file's cached pages as available while they are mapped here, so with a model
+    // about as large as the RAM nothing would ever be parked.
+    fits() || (ocak_gguf::coldread::release_mapped() && fits())
 }
 
 #[cfg(test)]
