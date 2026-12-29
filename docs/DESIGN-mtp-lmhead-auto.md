@@ -77,6 +77,21 @@ In `Qwen4`, only ASCII and Simplified Chinese form clean contiguous blocks; Japa
 2. **Interleaved tail fallback**: when recent tokens fall into `[148k..246k)`, switch to `[0..8192) + [148k..246k)` (~106k rows — still 57% smaller than full 248k while staying 100% sequential) or fall back to full vocab with a stricter `EMA_THRESH`.
 3. **Offline compact draft sub-table**: instead of scattered runtime gathers, materialize a contiguous 24k–32k `Q4_0`/`Q6_K` slice of frequent target-language rows solely for the MTP draft head (trading ~40–60 MiB VRAM for 100% sequential bandwidth).
 
+## The default
+
+Measured on 2026-12-30 with nothing else set (2 drafts, 400 tokens, greedy, RX 6700 XT), same text in every run. A window of
+32,768 tokens gains on stories but loses drafts to names and rare words, so the default reads everything before the
+Chinese block:
+
+| UD-IQ4_XS, tok/s (drafts accepted) | code | math | story | JSON |
+|---|---:|---:|---:|---:|
+| whole vocabulary | 98.7 (86%) | 100.9 (88%) | 83.1 (55%) | 123.9 (95%) |
+| first 32,768 | 98.5 (85%) | 104.1 (84%) | 86.9 (55%) | 111.8 (89%) |
+| **first 95,726** | **103.6 (86%)** | **106.2 (88%)** | **87.1 (55%)** | **130.2 (95%)** |
+
+The IQ3_XXS file gains 7 to 10 % on code, math and stories and 3 % on German. Chinese gains 6 to 10 % on both. Japanese,
+Korean and Russian accept as many drafts as with the whole vocabulary (within 2 points), because they fall back to it.
+
 ## Reproduction
 
 ```bash
