@@ -9,7 +9,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures::StreamExt;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -75,7 +76,7 @@ struct Messages {
 }
 
 impl Messages {
-    /// The assistant message being put together: the parts of one answer share it.
+    /// The assistant message being put together: the text and the calls of one answer share it.
     fn answer(&mut self) -> &mut Value {
         if self.list.last().is_none_or(|m| m["role"] != "assistant") {
             self.list.push(json!({ "role": "assistant", "content": "" }));
@@ -122,6 +123,27 @@ impl Messages {
                 let parts = if full.is_empty() { part_texts(it.get("summary")) } else { full };
                 self.thought.extend(parts.into_iter().map(str::to_string));
             }
+            "function_call" => {
+                let name = str_at(it, "name");
+                if name.is_empty() {
+                    return Err("a function_call has no name".into());
+                }
+                let args = match given(it, "arguments") {
+                    Some(Value::String(a)) => a.clone(),
+                    Some(a) => a.to_string(),
+                    None => "{}".into(),
+                };
+                let call = json!({ "id": str_at(it, "call_id"), "type": "function", "function": { "name": name, "arguments": args } });
+                let m = self.answer();
+                match m.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                    Some(calls) => calls.push(call),
+                    None => m["tool_calls"] = json!([call]),
+                }
+            }
+            "function_call_output" => {
+                let content = chat_content(it.get("output")).ok_or("a function_call_output's output must be text or a list of parts")?;
+                self.push(json!({ "role": "tool", "tool_call_id": str_at(it, "call_id"), "content": content }));
+            }
             "" | "message" => {
                 let content = chat_content(it.get("content")).ok_or("a message's content must be text or a list of parts")?;
                 match str_at(it, "role") {
@@ -142,6 +164,26 @@ impl Messages {
         }
         Ok(())
     }
+}
+
+/// The function tools in the chat API's form. Tools that OpenAI runs itself (web search, ...) are left out: agents send
+/// them with every request.
+fn chat_tools(tools: &Value) -> Result<Vec<Value>, String> {
+    let tools = tools.as_array().ok_or("'tools' must be a list")?;
+    tools
+        .iter()
+        .filter(|t| t["type"] == "function")
+        .map(|t| {
+            if str_at(t, "name").is_empty() {
+                return Err("a function tool has no name".to_string());
+            }
+            let f: Map<String, Value> = ["name", "description", "parameters", "strict"]
+                .iter()
+                .filter_map(|k| Some((k.to_string(), given(t, k)?.clone())))
+                .collect();
+            Ok(json!({ "type": "function", "function": f }))
+        })
+        .collect()
 }
 
 /// The chat request that asks the same as this Responses request.
@@ -179,6 +221,17 @@ fn to_chat(b: &Value) -> Result<Value, String> {
     }
     if let Some(e) = b.get("reasoning").and_then(|r| given(r, "effort")) {
         c["reasoning_effort"] = e.clone();
+    }
+    if let Some(tools) = given(b, "tools") {
+        c["tools"] = json!(chat_tools(tools)?);
+    }
+    if let Some(t) = given(b, "tool_choice") {
+        // Any other kind goes on as it is: the chat route refuses what it cannot do.
+        c["tool_choice"] = if t["type"] == "function" {
+            json!({ "type": "function", "function": { "name": t["name"] } })
+        } else {
+            t.clone()
+        };
     }
     Ok(c)
 }
@@ -218,6 +271,13 @@ impl Kind {
             Kind::Message => json!({ "type": "message", "id": id, "status": status, "role": "assistant", "content": parts }),
         }
     }
+}
+
+#[derive(Default)]
+struct Call {
+    id: String,
+    name: String,
+    args: String,
 }
 
 /// Turns the pieces of one answer into Responses items, and the events that announce them.
@@ -338,11 +398,37 @@ impl Writer {
         self.item_done(k.item(&id, status, vec![k.part(&full)]));
     }
 
+    fn call(&mut self, c: &Call, status: &str) {
+        self.close("completed");
+        let (id, n) = (self.item_id("fc"), self.done.len());
+        let call_id = if c.id.is_empty() {
+            format!("call_{}_{n}", self.key)
+        } else {
+            c.id.clone()
+        };
+        let item = |status: &str, args: &str| json!({ "type": "function_call", "id": id, "call_id": call_id, "name": c.name, "arguments": args, "status": status });
+        self.event("output_item.added", json!({ "output_index": n, "item": item("in_progress", "") }));
+        self.event(
+            "function_call_arguments.delta",
+            json!({ "item_id": id, "output_index": n, "delta": c.args }),
+        );
+        self.event(
+            "function_call_arguments.done",
+            json!({ "item_id": id, "output_index": n, "name": c.name, "arguments": c.args }),
+        );
+        self.item_done(item(status, &c.args));
+    }
+
     /// The answer is complete, or cut off by the token limit. Returns the whole response.
-    fn finish(&mut self, reason: &str, usage: &Value) -> Value {
+    fn finish(&mut self, reason: &str, calls: &BTreeMap<u64, Call>, usage: &Value) -> Value {
         let cut = reason == "length";
         let status = if cut { "incomplete" } else { "completed" };
-        self.close(status);
+        if calls.is_empty() {
+            self.close(status);
+        }
+        for c in calls.values() {
+            self.call(c, status);
+        }
         let mut r = self.response(status);
         if cut {
             r["incomplete_details"] = json!({ "reason": "max_output_tokens" });
@@ -374,12 +460,26 @@ impl Writer {
     }
 }
 
+/// Adds the calls of a chat message or of a stream chunk, where the arguments of one call can come in pieces.
+fn add_calls(calls: &mut BTreeMap<u64, Call>, message: &Value) {
+    for (i, tc) in message["tool_calls"].as_array().into_iter().flatten().enumerate() {
+        let c = calls.entry(tc["index"].as_u64().unwrap_or(i as u64)).or_default();
+        if c.id.is_empty() {
+            c.id = str_at(tc, "id").to_string();
+        }
+        c.name.push_str(str_at(&tc["function"], "name"));
+        c.args.push_str(str_at(&tc["function"], "arguments"));
+    }
+}
+
 /// A whole chat completion as a response object.
 fn whole_response(mut w: Writer, chat: &Value) -> Value {
     let choice = &chat["choices"][0];
+    let mut calls = BTreeMap::new();
     w.write(Kind::Reasoning, str_at(&choice["message"], "reasoning_content"));
     w.write(Kind::Message, str_at(&choice["message"], "content"));
-    w.finish(str_at(choice, "finish_reason"), &chat["usage"])
+    add_calls(&mut calls, &choice["message"]);
+    w.finish(str_at(choice, "finish_reason"), &calls, &chat["usage"])
 }
 
 /// Sends the events written so far; false when the client is gone.
@@ -402,6 +502,7 @@ where
         return;
     }
     let mut buf: Vec<u8> = Vec::new();
+    let mut calls = BTreeMap::new();
     let (mut finish, mut usage) = (None, Value::Null);
     'stream: loop {
         // Returning drops the chat stream, which cancels the request, also while it waits for its turn.
@@ -437,6 +538,7 @@ where
             }
             w.write(Kind::Reasoning, str_at(&choice["delta"], "reasoning_content"));
             w.write(Kind::Message, str_at(&choice["delta"], "content"));
+            add_calls(&mut calls, &choice["delta"]);
         }
         if !send(&mut w, &tx).await {
             return;
@@ -444,7 +546,7 @@ where
     }
     match finish {
         Some(f) => {
-            w.finish(&f, &usage);
+            w.finish(&f, &calls, &usage);
         }
         None => w.failed("the model's reply ended before it was finished"),
     }
@@ -506,15 +608,21 @@ mod tests {
     }
 
     #[test]
-    fn one_answer_with_reasoning_and_text_is_one_message() {
+    fn one_answer_with_reasoning_text_and_calls_is_one_message() {
         let m = messages(json!({ "input": [
             { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Weather?" }] },
             { "type": "reasoning", "id": "rs_1", "summary": [{ "type": "summary_text", "text": "Need a tool." }] },
-            { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Checking." }] }
+            { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Checking." }] },
+            { "type": "function_call", "call_id": "c1", "name": "weather", "arguments": "{\"city\":\"Oslo\"}" },
+            { "type": "function_call", "call_id": "c2", "name": "time", "arguments": null },
+            { "type": "function_call_output", "call_id": "c1", "output": "Rain" }
         ] }));
-        assert_eq!(m.len(), 2);
+        assert_eq!(m.len(), 3);
         assert_eq!(m[1]["content"], "Checking.");
         assert_eq!(m[1]["reasoning_content"], "Need a tool.");
+        assert_eq!(m[1]["tool_calls"][0]["function"]["name"], "weather");
+        assert_eq!(m[1]["tool_calls"][1]["function"]["arguments"], "{}");
+        assert_eq!(m[2], json!({ "role": "tool", "tool_call_id": "c1", "content": "Rain" }));
     }
 
     #[test]
@@ -539,14 +647,32 @@ mod tests {
     }
 
     #[test]
+    fn tools_take_the_chat_form() {
+        let c = to_chat(&json!({
+            "input": "a",
+            "tools": [{ "type": "function", "name": "f", "parameters": { "type": "object" }, "strict": true }, { "type": "web_search" }],
+            "tool_choice": { "type": "function", "name": "f" }
+        }))
+        .unwrap();
+        let f = json!({ "name": "f", "parameters": { "type": "object" }, "strict": true });
+        assert_eq!(c["tools"], json!([{ "type": "function", "function": f }]));
+        assert_eq!(c["tool_choice"]["function"]["name"], "f");
+        // Not read as "auto": the chat route answers 400.
+        let c = to_chat(&json!({ "input": "a", "tool_choice": { "type": "web_search" } })).unwrap();
+        assert_eq!(c["tool_choice"]["type"], "web_search");
+    }
+
+    #[test]
     fn what_cannot_be_done_is_refused() {
         for bad in [
             json!({}),
             json!({ "input": "a", "previous_response_id": "resp_1" }),
             json!({ "input": "a", "prompt": { "id": "pmpt_1" } }),
             json!({ "input": "a", "background": true }),
+            json!({ "input": "a", "tools": [{ "type": "function", "function": { "name": "f" } }] }),
             json!({ "input": [{ "type": "item_reference", "id": "x" }] }),
             json!({ "input": [{ "role": "tool", "content": "x" }] }),
+            json!({ "input": [{ "type": "function_call", "arguments": "{}" }] }),
         ] {
             assert!(to_chat(&bad).is_err(), "{bad}");
         }
@@ -580,7 +706,13 @@ mod tests {
         let mut stream = delta(json!({ "reasoning_content": "hm" }));
         stream.extend(delta(json!({ "content": "При" })));
         stream.extend(delta(json!({ "content": "віт" })));
-        stream.extend(sse(json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] })));
+        // A bridged server sends the arguments of a call in pieces.
+        let call = |id: Value, name: Value, args: &str| {
+            delta(json!({ "tool_calls": [{ "index": 0, "id": id, "function": { "name": name, "arguments": args } }] }))
+        };
+        stream.extend(call(json!("call_1"), json!("f"), "{\"a\""));
+        stream.extend(call(Value::Null, Value::Null, ":1}"));
+        stream.extend(sse(json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] })));
         stream.extend(sse(json!({ "choices": [], "usage": {
             "prompt_tokens": 10, "completion_tokens": 6, "prompt_tokens_details": { "cached_tokens": 4 } } })));
         stream.extend(b"data: [DONE]\n\n");
@@ -605,6 +737,10 @@ mod tests {
                 "output_text.done",
                 "content_part.done",
                 "output_item.done",
+                "output_item.added",
+                "function_call_arguments.delta",
+                "function_call_arguments.done",
+                "output_item.done",
                 "completed"
             ]
         );
@@ -614,6 +750,8 @@ mod tests {
         assert_eq!(r["tools"][0]["name"], "f");
         assert_eq!(r["output"][0]["summary"][0]["text"], "hm");
         assert_eq!(r["output"][1]["content"][0]["text"], "Привіт");
+        assert_eq!(r["output"][2]["call_id"], "call_1");
+        assert_eq!(r["output"][2]["arguments"], "{\"a\":1}");
         assert_eq!(r["usage"]["input_tokens_details"]["cached_tokens"], 4);
         assert_eq!(r["usage"]["total_tokens"], 16);
     }
