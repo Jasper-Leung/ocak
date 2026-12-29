@@ -147,8 +147,10 @@ decoding several chats in one step (they take turns). These models stay on the f
 looped models, diffusion models, and all with an executor of their own (Qwen4, Nemotron-H, NemoChonk, ZAYA1, Xing, GLM-4.7-Flash,
 Inkling, GigaChat 4, Ling, Dory). `ocak assess` and the Web UI's advice count one GPU only.
 
-It has been checked with several parts on one GPU, where the results are bit-identical to the whole model, but not yet on
-two real ones. Reports are welcome, with `ocak hw` and the lines printed at load.
+It has been checked with several parts on one GPU, where the results are bit-identical to the whole model, and it ran on a
+Windows laptop with an RTX 4060 and an AMD integrated GPU. There, on battery power, a 14B model was slower split (8 tok/s)
+than on the RTX 4060 with the CPU's help (12 tok/s), so compare with `--gpu` alone. Reports are welcome, with `ocak hw`,
+the lines printed at load, and `OCAK_SPLIT_TIMING=1`, which prints how long each GPU takes for a token.
 
 ## Environment variables
 
@@ -160,6 +162,7 @@ two real ones. Reports are welcome, with `ocak hw` and the lines printed at load
 | `OCAK_API_KEY` | API key (same as `--api-key`). |
 | `OCAK_GPU` | Which GPU to use (same as `--gpu`, for `ocak` and `ocakd`). |
 | `OCAK_GPUS`, `OCAK_GPU_SPLIT` | GPUs to split one model over, and the share of each (same as `--gpus` and `--gpu-split`). |
+| `OCAK_SPLIT_TIMING=1` | Print the time each GPU of `--gpus` takes per token, every 64 tokens. |
 | `OCAK_DRAFT_GPU` | GPU for the DFlash drafter (same as `--draft-gpu`). |
 | `OCAK_DRAFT_GPU_FORCE` | For tests on a machine with one GPU: `1` gives the drafter its own context and copies even when `OCAK_DRAFT_GPU` is the model's own GPU. |
 | `OCAK_ALLOW_REMOTE_HOST=1` | Accept non-loopback `Host` headers while bound to loopback (e.g. behind a reverse proxy). |

@@ -10,6 +10,7 @@ use ocak_gguf::GgufFile;
 use ocak_vk::{VkContext, VkDeviceInfo, WType};
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Weights a card reads from its VRAM per second, where only the relation to host memory matters.
 const VRAM_RATE: f64 = 300e9;
@@ -259,7 +260,7 @@ fn measure(ctx: &Arc<VkContext>) -> Option<f64> {
     let x = ctx.create_device_buffer(K as u64 * 4).ok()?;
     ctx.zero_buffer(&x).ok()?;
     let y = ctx.create_device_buffer(M as u64 * 4).ok()?;
-    let begin = std::time::Instant::now();
+    let begin = Instant::now();
     let mut secs = f64::MAX;
     for i in 0.. {
         let mut rec = ctx.try_begin().ok()?;
@@ -267,7 +268,7 @@ fn measure(ctx: &Arc<VkContext>) -> Option<f64> {
             rec.qmv(WType::Q4K, w, 0, &x, 0, &y, 0, K, M);
             rec.barrier();
         }
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         rec.finish_and_wait().ok()?;
         secs = secs.min(t0.elapsed().as_secs_f64());
         if i >= 8 && begin.elapsed().as_millis() > 60 {
@@ -374,13 +375,18 @@ pub(crate) fn plan(
         };
         let bytes: u64 = model.layers[span.clone()].iter().map(|l| l.dense + l.experts).sum();
         eprintln!(
-            "ocak:   [{}] {}: layers {}-{} ({:.1} GiB, {:.1} GiB free){}",
+            "ocak:   [{}] {}: layers {}-{} ({:.1} GiB, {:.1} GiB free{}){}",
             d.index,
             d.name,
             span.start,
             span.end - 1,
             bytes as f64 / (1u64 << 30) as f64,
             infos[i].free as f64 / (1u64 << 30) as f64,
+            if same {
+                String::new()
+            } else {
+                format!(", reads {:.0} GB/s", infos[i].rate / 1e9)
+            },
             if host_experts > 0 {
                 format!(", the experts of {host_experts} in system RAM")
             } else {
@@ -399,15 +405,42 @@ pub(crate) fn plan(
 /// One `VkExec` per card, run one after the other.
 pub struct SplitExec {
     parts: Vec<VkExec>,
+    times: Option<Times>,
+}
+
+/// `OCAK_SPLIT_TIMING=1`: how long each card takes for a token.
+struct Times {
+    secs: Vec<f64>,
+    tokens: u32,
+}
+
+impl Times {
+    const EVERY: u32 = 64;
+
+    fn token_done(&mut self) {
+        self.tokens += 1;
+        if self.tokens == Self::EVERY {
+            let ms: Vec<String> = self.secs.iter().map(|s| format!("{:.1}", s * 1e3 / Self::EVERY as f64)).collect();
+            eprintln!("ocak: ms per token on each card: {}", ms.join(" + "));
+            self.secs.fill(0.0);
+            self.tokens = 0;
+        }
+    }
 }
 
 impl SplitExec {
     pub(crate) fn new(g: &Arc<GgufFile>, cfg: &ModelConfig, plan: SplitPlan) -> Result<Self, EngineError> {
         let mem = plan.mem;
-        let parts = plan
+        let parts: Vec<VkExec> = plan
             .parts
             .into_iter()
-            .map(|p| {
+            .enumerate()
+            .map(|(i, p)| {
+                // On Windows the pages of the file that the cards before have read do not count as available, and an
+                // integrated GPU would find no room for its layers.
+                if i > 0 && p.ctx.is_integrated() {
+                    ocak_gguf::coldread::release_mapped();
+                }
                 VkExec::new_part(
                     Some(p.ctx),
                     Arc::clone(g),
@@ -418,12 +451,26 @@ impl SplitExec {
                     p.layers,
                 )
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { parts })
+            .collect::<Result<_, _>>()?;
+        let times = (std::env::var("OCAK_SPLIT_TIMING").as_deref() == Ok("1")).then(|| Times {
+            secs: vec![0.0; parts.len()],
+            tokens: 0,
+        });
+        Ok(Self { parts, times })
     }
 
     fn last(&self) -> &VkExec {
         self.parts.last().expect("a split has parts")
+    }
+
+    /// Notes what card `i` took since `t0` for a step of `n` tokens; prompts do not count.
+    fn note_time(&mut self, i: usize, n: usize, t0: Instant) {
+        if let Some(t) = self.times.as_mut().filter(|_| n == 1) {
+            t.secs[i] += t0.elapsed().as_secs_f64();
+            if i + 1 == t.secs.len() {
+                t.token_done();
+            }
+        }
     }
 
     /// One batch through every card but the last; returns the rows that one starts from.
@@ -435,7 +482,9 @@ impl SplitExec {
         let mut rows: Option<Vec<f32>> = None;
         let n = self.parts.len() - 1;
         for i in 0..n {
+            let t0 = Instant::now();
             self.parts[i].run_part(tokens, rows.as_deref(), pos, page_table, none, false, None)?;
+            self.note_time(i, tokens.len(), t0);
             // Each card keeps a buffer: the one it was given goes back to the card before.
             let next = std::mem::take(self.parts[i].hand_over());
             if let (Some(r), Some(before)) = (rows.replace(next), i.checked_sub(1)) {
@@ -456,7 +505,9 @@ impl SplitExec {
     ) -> Result<Option<u32>, EngineError> {
         let rows = self.up_to_last(tokens, pos, page_table)?;
         let n = self.parts.len();
+        let t0 = Instant::now();
         let r = self.parts[n - 1].run_part(tokens, Some(&rows), pos, page_table, out, argmax, collect);
+        self.note_time(n - 1, tokens.len(), t0);
         *self.parts[n - 2].hand_over() = rows;
         r
     }
@@ -781,7 +832,7 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn cards_can_be_measured() {
         let ctx = VkContext::new().unwrap();
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let r: Vec<f64> = (0..3).map(|_| measure(&ctx).unwrap() / 1e9).collect();
         eprintln!("{r:.0?} GB/s, {:?} each", t0.elapsed() / 3);
         assert!(
@@ -853,7 +904,7 @@ mod tests {
                     .unwrap()
                 })
                 .collect();
-            let split = run(&mut SplitExec { parts });
+            let split = run(&mut SplitExec { parts, times: None });
             assert_eq!(split.len(), whole.len());
             let bad = split.iter().zip(&whole).filter(|(a, b)| a != b).count();
             let far = split

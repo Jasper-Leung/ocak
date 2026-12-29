@@ -1,6 +1,6 @@
 # Design: one model on several GPUs
 
-Status: accepted 2026-12-29. Steps 0 to 2 are done (1 and 2 are untested on two real cards), the rest is not implemented.
+Status: accepted 2026-12-29. Steps 0 to 2 are done (1 is untested on two real cards; 2 ran on an RTX 4060 with an AMD integrated GPU under Windows), the rest is not implemented.
 
 ## Goal
 
