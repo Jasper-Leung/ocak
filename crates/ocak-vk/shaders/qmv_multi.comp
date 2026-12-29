@@ -69,9 +69,8 @@ void main() {
             for (uint t = 0u; t < MAXB; t++) {
                 if (t < pc.batch) {
                     uint xo = pc.x_off + t * pc.k + k0;
-                    float s = 0.0;
-                    for (uint i = 0u; i < 8u; i++) s += v[i] * x[xo + i];
-                    acc[t] += s;
+                    acc[t] += (v[0] * x[xo] + v[1] * x[xo + 1u]) + (v[2] * x[xo + 2u] + v[3] * x[xo + 3u])
+                            + (v[4] * x[xo + 4u] + v[5] * x[xo + 5u]) + (v[6] * x[xo + 6u] + v[7] * x[xo + 7u]);
                 }
             }
         }

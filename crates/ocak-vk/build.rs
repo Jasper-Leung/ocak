@@ -171,6 +171,7 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders/dequant_i8.glsl");
     println!("cargo:rerun-if-changed=shaders/qmv_q8.comp");
     println!("cargo:rerun-if-changed=shaders/qmv_q8r.comp");
+    println!("cargo:rerun-if-changed=shaders/qmv_q8_dedup.comp");
     let variants: &[(&str, &str, &[&str])] = &[
         ("attention_split_wide", "shaders/attention_split.comp", &["-DNJ=8"]),
         // Neutrino-2's packed matrices (`recorder/packed.rs`): input vectors of the experts and of the attention.
@@ -505,6 +506,10 @@ fn main() {
         ("qmvqr_q5_1", "shaders/qmv_q8r.comp", &["-DQ5_1"]),
         ("qmvqr_mxfp4", "shaders/qmv_q8r.comp", &["-DMXFP4"]),
         ("qmvqr_q2_0", "shaders/qmv_q8r.comp", &["-DQ2_0"]),
+        ("qmvqr5r2c_q4_k", "shaders/qmv_q8r.comp", &["-DQ4_K", "-DMAXB=5", "-DRT=2"]),
+        ("qmvqr5r2c_q5_k", "shaders/qmv_q8r.comp", &["-DQ5_K", "-DMAXB=5", "-DRT=2"]),
+        ("qmvqr5r2c_q6_k", "shaders/qmv_q8r.comp", &["-DQ6_K", "-DMAXB=5", "-DRT=2"]),
+        ("qmvqr5r2c_q8_0", "shaders/qmv_q8r.comp", &["-DQ8_0", "-DMAXB=5", "-DRT=2"]),
         ("qmvqr16_q4_k", "shaders/qmv_q8r.comp", &["-DQ4_K", "-DMAXB=16"]),
         ("qmvqr16_q5_k", "shaders/qmv_q8r.comp", &["-DQ5_K", "-DMAXB=16"]),
         ("qmvqr16_q6_k", "shaders/qmv_q8r.comp", &["-DQ6_K", "-DMAXB=16"]),
@@ -521,6 +526,10 @@ fn main() {
         ("qmvqi_q4_k", "shaders/qmv_q8.comp", &["-DQ4_K", "-DID"]),
         ("qmvqi_q6_k", "shaders/qmv_q8.comp", &["-DQ6_K", "-DID"]),
         ("qmvqi_iq4_xs", "shaders/qmv_q8.comp", &["-DIQ4_XS", "-DID"]),
+        ("qmvqid_q4_k", "shaders/qmv_q8_dedup.comp", &["-DQ4_K"]),
+        ("qmvqid_iq4_xs", "shaders/qmv_q8_dedup.comp", &["-DIQ4_XS"]),
+        ("qmvqid_q6_k", "shaders/qmv_q8_dedup.comp", &["-DQ6_K"]),
+        ("qmvqid_q8_0", "shaders/qmv_q8_dedup.comp", &["-DQ8_0"]),
         ("qmvqi_iq3_s", "shaders/qmv_q8.comp", &["-DIQ3_S", "-DID"]),
         ("qmvqi_iq3_xxs", "shaders/qmv_q8.comp", &["-DIQ3_XXS", "-DID"]),
         ("qmvqi_iq2_xs", "shaders/qmv_q8.comp", &["-DIQ2_XS", "-DID"]),

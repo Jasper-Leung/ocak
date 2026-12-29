@@ -170,6 +170,90 @@ impl<'a> Recorder<'a> {
         self.qmv_id_batch(ty, w, ids, slot, 1, x, x_off, 0, y, y_off, k, m, slice_bytes);
     }
 
+    /// Returns whether batched routed-expert deduplication (`OCAK_MOE_DEDUP=gu|1`) is enabled.
+    pub fn moe_dedup_enabled() -> bool {
+        static DEDUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *DEDUP.get_or_init(|| matches!(std::env::var("OCAK_MOE_DEDUP").as_deref(), Ok("gu") | Ok("1")))
+    }
+
+    /// Batched routed-expert integer-dot matvec with in-shader expert deduplication (`OCAK_MOE_DEDUP=gu|1`).
+    /// Only applies to shared-input `gate`/`up` (`!per_slot`); `down` keeps per-token `qmv_id_batch` because
+    /// quantizing unused `k_active` holes hurts occupancy. Assumes distinct expert ids per token so any expert
+    /// appears at most `bt <= 8` times. Returns false when unsupported so the caller falls back cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qmv_id_dedup_batch(
+        &mut self,
+        ty: WType,
+        w: &Buffer,
+        ids: &Buffer,
+        slot_base: u32,
+        bt: u32,
+        n_run: u32,
+        id_stride: u32,
+        x: &Buffer,
+        x_off: u64,
+        per_slot: bool,
+        y: &Buffer,
+        y_off: u64,
+        k: u32,
+        m: u32,
+        slice_bytes: u64,
+    ) -> bool {
+        if !Self::moe_dedup_enabled() || per_slot {
+            return false;
+        }
+        if !qmv_int8_enabled() || !(2..=8).contains(&bt) || n_run == 0 || n_run > id_stride || bt * n_run > 32 {
+            return false;
+        }
+        let (qi, gx_qi) = match ty {
+            WType::Q4K if k.is_multiple_of(256) => (0usize, m.div_ceil(4)),
+            WType::IQ4XS if k.is_multiple_of(256) => (1, m.div_ceil(16)),
+            WType::Q6K if k.is_multiple_of(256) => (2, m.div_ceil(4)),
+            WType::Q8_0 if k.is_multiple_of(32) => (3, m.div_ceil(4)),
+            _ => return false,
+        };
+        if !off_u32(slice_bytes).is_multiple_of(4) {
+            return false;
+        }
+        assert!(
+            ty.row_bytes(k) as u64 * m as u64 <= slice_bytes && slice_bytes <= w.size,
+            "an expert of {k} x {m} {ty:?} weights does not fit its {slice_bytes}-byte slice: the model file's shapes and metadata disagree"
+        );
+        let Some(q_off) = self.quantize_q8(x, x_off, k, bt) else {
+            return false;
+        };
+        let n = bt as u64 * k as u64;
+        let pc = [
+            0u32,
+            off_u32(q_off / 8),
+            off_u32((q_off + n) / 16),
+            off_u32(y_off),
+            k,
+            m,
+            ty.row_bytes(k),
+            bt,
+            slot_base,
+            off_u32(slice_bytes),
+            0u32,
+            n_run,
+            id_stride,
+        ];
+        let mut saved = std::mem::take(&mut self.q8_cache);
+        saved.retain(|e| e.0 != y.buf);
+        let q8 = self.ctx.q8_scratch;
+        self.dispatch_raw(
+            &self.ctx.pipelines.qmvqid[qi],
+            &[w.buf, q8, q8, y.buf, self.ctx.iq_buf, ids.buf],
+            bytemuck::cast_slice(&pc),
+            gx_qi,
+            bt * n_run,
+            1,
+        );
+        self.q8_cache = saved;
+        self.q8_cache_put((x.buf, x_off, k, bt, q_off));
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn qmv_id_batch(
         &mut self,
