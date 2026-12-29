@@ -55,6 +55,9 @@ fn part_texts(parts: Option<&Value>) -> Vec<&str> {
 fn chat_part(p: &Value) -> Value {
     match str_at(p, "type") {
         "input_text" | "output_text" => json!({ "type": "text", "text": str_at(p, "text") }),
+        "input_image" if p.get("image_url").is_some_and(Value::is_string) => {
+            json!({ "type": "image_url", "image_url": { "url": p["image_url"] } })
+        }
         _ => p.clone(),
     }
 }
@@ -654,6 +657,17 @@ mod tests {
         ] }));
         assert_eq!(m[0], json!({ "role": "system", "content": "Be brief.\n\nRules." }));
         assert_eq!(m[1]["role"], "user");
+    }
+
+    #[test]
+    fn parts_take_the_chat_form() {
+        let m = messages(json!({ "input": [{ "role": "user", "content": [
+            { "type": "input_text", "text": "What is it?" }, { "type": "input_image", "image_url": "data:x", "detail": "auto" }
+        ] }] }));
+        assert_eq!(
+            m[0]["content"],
+            json!([{ "type": "text", "text": "What is it?" }, { "type": "image_url", "image_url": { "url": "data:x" } }])
+        );
     }
 
     #[test]
