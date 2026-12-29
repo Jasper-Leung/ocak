@@ -347,12 +347,51 @@ struct ShardFile {
     direct: bool,
 }
 
-fn direct_io_enabled() -> bool {
-    std::env::var("OCAK_EXPERT_DIRECT_IO").as_deref() != Ok("0")
+/// Policy for direct I/O (`OCAK_EXPERT_DIRECT_IO` / `OCAK_EXPERT_PREFILL_DIRECT_IO`: `auto` | `1` | `0`, default `auto`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DirectIoMode {
+    /// Use buffered reads when host available RAM can comfortably hold the disk-cached expert weights plus the
+    /// OS reserve and baseline L2 allocation (letting the OS page cache serve warm experts); otherwise use
+    /// `O_DIRECT` / `FILE_FLAG_NO_BUFFERING` to avoid page-cache pressure on memory-constrained machines.
+    Auto,
+    /// Always use `O_DIRECT` / `FILE_FLAG_NO_BUFFERING`.
+    On,
+    /// Always use buffered reads.
+    Off,
 }
 
-fn prefill_direct_io_enabled() -> bool {
-    std::env::var("OCAK_EXPERT_PREFILL_DIRECT_IO").as_deref() != Ok("0")
+impl DirectIoMode {
+    fn from_env_var(var: &str) -> Self {
+        match std::env::var(var).as_deref() {
+            Ok("0") | Ok("off") | Ok("false") => Self::Off,
+            Ok("1") | Ok("on") | Ok("true") => Self::On,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Resolves whether L3 disk reads should bypass the OS page cache (`true` = direct I/O, `false` = buffered).
+fn resolve_direct_io(mode: DirectIoMode, avail_bytes: u64, total_expert_bytes: u64, policy: RamBudgetPolicy) -> bool {
+    match mode {
+        DirectIoMode::On => true,
+        DirectIoMode::Off => false,
+        DirectIoMode::Auto => {
+            if avail_bytes == 0 || total_expert_bytes == 0 {
+                return true;
+            }
+            // Fixed L2 policies (`OCAK_EXPERT_RAM_MB=0` or fixed N) leave `policy.reserve_bytes == 0`, so still
+            // enforce the default OS reserve when deciding whether buffered page-cache reads are safe.
+            let reserve = if policy.dynamic {
+                policy.reserve_bytes
+            } else {
+                DEFAULT_EXPERT_RAM_RESERVE_MB << 20
+            };
+            // Dynamic L2 starts at `min_bytes` and shrinks automatically under pressure; fixed L2 commits `max_bytes` up front.
+            let l2_floor = if policy.dynamic { policy.min_bytes } else { policy.max_bytes };
+            let need = total_expert_bytes.saturating_add(reserve).saturating_add(l2_floor);
+            avail_bytes < need
+        }
+    }
 }
 
 fn prefill_async_enabled() -> bool {
@@ -928,8 +967,24 @@ impl DiskExpertStore {
         layer_tensors: &[Option<[&TensorInfo; 3]>],
         policy: RamBudgetPolicy,
     ) -> Result<Self, EngineError> {
-        let want_direct = direct_io_enabled();
-        let want_prefill_direct = prefill_direct_io_enabled();
+        let total_expert_bytes: u64 = layer_tensors
+            .iter()
+            .flatten()
+            .map(|ts| ts[0].n_bytes + ts[1].n_bytes + ts[2].n_bytes)
+            .sum();
+        let avail_bytes = ocak_sysfs::amdgpu::host_memory().available_bytes;
+        let want_direct = resolve_direct_io(
+            DirectIoMode::from_env_var("OCAK_EXPERT_DIRECT_IO"),
+            avail_bytes,
+            total_expert_bytes,
+            policy,
+        );
+        let want_prefill_direct = resolve_direct_io(
+            DirectIoMode::from_env_var("OCAK_EXPERT_PREFILL_DIRECT_IO"),
+            avail_bytes,
+            total_expert_bytes,
+            policy,
+        );
         let mut path_to_idx: HashMap<PathBuf, usize> = HashMap::new();
         let mut shards: Vec<ShardFile> = Vec::new();
         let mut prefill_shards: Vec<ShardFile> = Vec::new();
@@ -1710,5 +1765,37 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn direct_io_auto_picks_buffered_only_when_host_ram_has_headroom() {
+        let gib = 1u64 << 30;
+        let policy = RamBudgetPolicy {
+            dynamic: true,
+            min_bytes: 256 << 20,
+            max_bytes: 3 * gib,
+            reserve_bytes: 3 * gib,
+            hysteresis_bytes: 512 << 20,
+        };
+        let experts_15g = 15 * gib;
+        let dynamic_need = experts_15g + 3 * gib + (256 << 20); // 18.25 GiB
+                                                                // Explicit overrides always win.
+        assert!(resolve_direct_io(DirectIoMode::On, 64 * gib, experts_15g, policy));
+        assert!(!resolve_direct_io(DirectIoMode::Off, 4 * gib, experts_15g, policy));
+        // Auto: unknown available RAM (0) or tight RAM (e.g. 16 GiB laptop / small PC) keeps direct I/O.
+        assert!(resolve_direct_io(DirectIoMode::Auto, 0, experts_15g, policy));
+        assert!(resolve_direct_io(DirectIoMode::Auto, 8 * gib, experts_15g, policy));
+        assert!(resolve_direct_io(DirectIoMode::Auto, dynamic_need - 1, experts_15g, policy));
+        // Auto: ample free RAM (>= experts + reserve + dynamic min = 18.25 GiB) uses buffered reads (OS page cache).
+        assert!(!resolve_direct_io(DirectIoMode::Auto, dynamic_need, experts_15g, policy));
+        assert!(!resolve_direct_io(DirectIoMode::Auto, 28 * gib, experts_15g, policy));
+        // Fixed L2 = 0 (`OCAK_EXPERT_RAM_MB=0`, where `policy.reserve_bytes == 0`) still keeps the default 3 GiB OS reserve.
+        let no_l2 = RamBudgetPolicy::fixed(0);
+        assert!(resolve_direct_io(DirectIoMode::Auto, 18 * gib - 1, experts_15g, no_l2));
+        assert!(!resolve_direct_io(DirectIoMode::Auto, 18 * gib, experts_15g, no_l2));
+        // Fixed L2 = 2 GiB accounts for both the upfront L2 cap and the default 3 GiB OS reserve (15 + 3 + 2 = 20 GiB).
+        let fixed_2g = RamBudgetPolicy::fixed(2 * gib);
+        assert!(resolve_direct_io(DirectIoMode::Auto, 20 * gib - 1, experts_15g, fixed_2g));
+        assert!(!resolve_direct_io(DirectIoMode::Auto, 20 * gib, experts_15g, fixed_2g));
     }
 }
