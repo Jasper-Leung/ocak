@@ -138,7 +138,8 @@ ocakd --gpus 0,1 --gpu-split 3,1
 ```
 
 Each GPU computes a part of the layers, one after the other, and hands its result over through system RAM. This makes room,
-not speed: weights that would otherwise be read from system RAM are in VRAM. While one GPU works the others wait, so a
+not speed: weights that would otherwise be read from system RAM are in VRAM. While a reply is written, one GPU works and
+the others wait; on prompts longer than a batch (256 to 2048 tokens) all of them work at once. A
 model that fits on one GPU stays there, and a listed GPU that is not needed is left out. The division is printed when a
 model is loaded. `--gpu-split` sets it by hand and uses every GPU with a share above 0.
 
@@ -168,7 +169,8 @@ the lines printed at load, and `OCAK_SPLIT_TIMING=1`, which prints how long each
 | `OCAK_API_KEY` | API key (same as `--api-key`). |
 | `OCAK_GPU` | Which GPU to use (same as `--gpu`, for `ocak` and `ocakd`). |
 | `OCAK_GPUS`, `OCAK_GPU_SPLIT` | GPUs to split one model over, and the share of each (same as `--gpus` and `--gpu-split`). |
-| `OCAK_SPLIT_TIMING=1` | Print the time each GPU of `--gpus` takes per step (a token, or a token with drafts), every 64 steps. |
+| `OCAK_SPLIT_TIMING=1` | Print the time each GPU of `--gpus` takes per step (a token, or a token with drafts), every 64 steps, and for each longer prompt. |
+| `OCAK_SPLIT_OVERLAP=0` | The GPUs of `--gpus` take turns on prompts too, instead of one starting the next batch while the other finishes the last. Same results; for comparing. |
 | `OCAK_DRAFT_GPU` | GPU for the DFlash drafter (same as `--draft-gpu`). |
 | `OCAK_DRAFT_GPU_FORCE` | For tests on a machine with one GPU: `1` gives the drafter its own context and copies even when `OCAK_DRAFT_GPU` is the model's own GPU. |
 | `OCAK_ALLOW_REMOTE_HOST=1` | Accept non-loopback `Host` headers while bound to loopback (e.g. behind a reverse proxy). |

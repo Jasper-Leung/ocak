@@ -9,7 +9,8 @@ use crate::vk_exec::{ImageRows, Verified, VkExec};
 use ocak_gguf::GgufFile;
 use ocak_vk::{Buffer, VkContext, VkDeviceInfo, WType};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 /// Weights a card reads from its VRAM per second, where only the relation to host memory matters.
@@ -24,6 +25,11 @@ const NOTHING: Out = Out {
     logits: false,
     hidden: false,
 };
+
+/// `OCAK_SPLIT_OVERLAP=0`: the cards take turns on prompts too.
+fn overlap_on() -> bool {
+    std::env::var("OCAK_SPLIT_OVERLAP").as_deref() != Ok("0")
+}
 
 /// The cards of `--gpus`, in this order. `None`: one card, as without the option.
 fn listed_cards() -> Result<Option<Vec<VkDeviceInfo>>, EngineError> {
@@ -445,6 +451,12 @@ struct Times {
     steps: u32,
 }
 
+/// A batch of a prompt on its way to the next card: its tokens and the rows the card before made of them.
+struct Batch {
+    range: Range<usize>,
+    rows: Vec<f32>,
+}
+
 impl Times {
     const EVERY: u32 = 64;
 
@@ -592,6 +604,130 @@ impl SplitExec {
         r
     }
 
+    /// A prompt: while a card works on a batch, the one before it does the next batch. Every card sees the same batches in
+    /// the same order as one after the other. `collect`: the hidden rows from token `.1` on, empty ones before.
+    fn prompt(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+        out: Out,
+        mut collect: Option<(&mut Vec<Vec<f32>>, usize)>,
+    ) -> Result<(), EngineError> {
+        let n = self.parts.len();
+        let timing = self.times.is_some();
+        // Rows each card can take in its next batch.
+        let limits: Vec<AtomicUsize> = self.parts.iter().map(|p| AtomicUsize::new(p.batch_rows(pos0))).collect();
+        let next = |at: usize| {
+            let rows = limits.iter().map(|l| l.load(Ordering::Relaxed)).min().unwrap_or(1).max(1);
+            at..(at + rows).min(tokens.len())
+        };
+        let start = Instant::now();
+        let mut last_card = |p: &mut VkExec, b: &Batch| {
+            let is_last = b.range.end == tokens.len();
+            let out = Out {
+                logits: is_last && out.logits,
+                hidden: is_last && out.hidden,
+            };
+            let (all, from) = match &mut collect {
+                Some((all, from)) if b.range.end > *from => (Some(&mut **all), *from),
+                Some((all, _)) => {
+                    all.resize_with(all.len() + b.range.len(), Vec::new);
+                    (None, 0)
+                }
+                None => (None, 0),
+            };
+            let tail = b.range.end - from.max(b.range.start);
+            p.run_last(&tokens[b.range.clone()], &b.rows, pos0 + b.range.start, page_table, out, all, tail)
+        };
+        if next(0).end == tokens.len() || !overlap_on() {
+            let mut at = 0;
+            while at < tokens.len() {
+                // The limits of the cards change as they measure themselves.
+                for (l, p) in limits.iter().zip(&self.parts) {
+                    l.store(p.batch_rows(pos0 + at), Ordering::Relaxed);
+                }
+                let range = next(at);
+                at = range.end;
+                let rows = self.up_to_last(&tokens[range.clone()], pos0 + range.start, page_table, false)?;
+                let b = Batch { range, rows };
+                let r = last_card(&mut self.parts[n - 1], &b);
+                *self.parts[n - 2].hand_over() = b.rows;
+                r?;
+            }
+            return Ok(());
+        }
+        let (last, others) = self.parts.split_last_mut().expect("a split has parts");
+        let mut busy = vec![0.0; n];
+        let result = std::thread::scope(|s| {
+            let mut from_before: Option<(mpsc::Receiver<Batch>, mpsc::Sender<Vec<f32>>)> = None;
+            let mut cards = Vec::new();
+            for (i, part) in others.iter_mut().enumerate() {
+                let (send, recv) = mpsc::sync_channel::<Batch>(1);
+                // The buffers of the rows go back and forth.
+                let (give_back, used) = mpsc::channel::<Vec<f32>>();
+                let input = from_before.replace((recv, give_back));
+                let (limits, next) = (&limits, &next);
+                cards.push(s.spawn(move || -> Result<f64, EngineError> {
+                    let (mut at, mut secs) = (0, 0.0);
+                    while at < tokens.len() {
+                        let (range, rows) = match &input {
+                            None => (next(at), None),
+                            // The card before has failed and says why.
+                            Some((recv, _)) => match recv.recv() {
+                                Ok(b) => (b.range, Some(b.rows)),
+                                Err(_) => break,
+                            },
+                        };
+                        at = range.end;
+                        let t0 = Instant::now();
+                        let pos = pos0 + range.start;
+                        part.run_part(&tokens[range.clone()], rows.as_deref(), pos, page_table, NOTHING, false, None)?;
+                        secs += t0.elapsed().as_secs_f64();
+                        limits[i].store(part.batch_rows(pos0 + at), Ordering::Relaxed);
+                        if let (Some(rows), Some((_, give_back))) = (rows, &input) {
+                            let _ = give_back.send(rows);
+                        }
+                        let rows = std::mem::replace(part.hand_over(), used.try_recv().unwrap_or_default());
+                        if send.send(Batch { range, rows }).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(secs)
+                }));
+            }
+            let (recv, give_back) = from_before.expect("a split has two parts");
+            let mut own = Ok(0.0);
+            while let Ok(b) = recv.recv() {
+                let t0 = Instant::now();
+                if let Err(e) = last_card(last, &b) {
+                    own = Err(e);
+                    break;
+                }
+                own = own.map(|s| s + t0.elapsed().as_secs_f64());
+                limits[n - 1].store(last.batch_rows(pos0 + b.range.end), Ordering::Relaxed);
+                let _ = give_back.send(b.rows);
+            }
+            // Lets a card that waits to hand over its rows go on, after a failure here.
+            drop((recv, give_back));
+            for (i, c) in cards.into_iter().enumerate() {
+                busy[i] = c.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
+            }
+            busy[n - 1] = own?;
+            Ok(())
+        });
+        if timing && result.is_ok() {
+            let ms: Vec<String> = busy.iter().map(|s| format!("{:.0}", s * 1e3)).collect();
+            eprintln!(
+                "ocak: prompt of {} tokens in {:.0} ms; ms at work on each card: {}",
+                tokens.len(),
+                start.elapsed().as_secs_f64() * 1e3,
+                ms.join(" + ")
+            );
+        }
+        result
+    }
+
     /// The prompt in batches that every card can take: `f(self, batch, position, is_last)`.
     fn batches(
         &mut self,
@@ -644,13 +780,7 @@ impl Executor for SplitExec {
     }
 
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
-        self.batches(tokens, pos0, |s, batch, pos, last| {
-            let out = Out {
-                logits: last && out.logits,
-                hidden: last && out.hidden,
-            };
-            s.step(batch, pos, page_table, out, false, None).map(|_| ())
-        })
+        self.prompt(tokens, pos0, page_table, out, None)
     }
 
     fn forward_batch_logits(
@@ -681,18 +811,31 @@ impl Executor for SplitExec {
         out: Out,
     ) -> Result<Vec<Vec<f32>>, EngineError> {
         let mut all = Vec::with_capacity(tokens.len());
-        self.batches(tokens, pos0, |s, batch, pos, last| {
-            let out = Out {
-                logits: last && out.logits,
-                hidden: last && out.hidden,
-            };
-            s.step(batch, pos, page_table, out, false, Some(&mut all)).map(|_| ())
-        })?;
+        self.prompt(tokens, pos0, page_table, out, Some((&mut all, 0)))?;
+        Ok(all)
+    }
+
+    fn forward_batch_collect_hiddens_tail(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+        tail: usize,
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        let both = Out {
+            logits: true,
+            hidden: true,
+        };
+        let mut all = Vec::with_capacity(tokens.len());
+        let from = tokens.len().saturating_sub(tail.max(1));
+        self.prompt(tokens, pos0, page_table, both, Some((&mut all, from)))?;
         Ok(all)
     }
 
     fn prefill_chunk_tokens(&self) -> usize {
-        self.parts.iter().map(|p| p.prefill_chunk_tokens()).min().unwrap_or(1)
+        // A batch for every card, so that prompts in pieces keep all of them busy too.
+        let batch = self.parts.iter().map(|p| p.prefill_chunk_tokens()).min().unwrap_or(1);
+        batch * if overlap_on() { self.parts.len() } else { 1 }
     }
 
     fn snapshot_recurrent(&mut self) -> Result<(), EngineError> {
@@ -1189,6 +1332,8 @@ mod tests {
             }
             e.set_layer_taps(&[], 0);
             e.set_tap_steps(false);
+            // A card that fails ends the prompt for all of them.
+            assert!(e.forward_batch(&toks[..2100], 0, &vec![0; 1 << 20], both).is_err());
             // Several chats, each with its own pages, ring and recurrent state: three at a time, then two.
             let hybrid = e.supports_hybrid_slots();
             let lens = [90, 41, 17];

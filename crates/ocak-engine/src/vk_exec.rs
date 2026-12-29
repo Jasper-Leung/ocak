@@ -1886,6 +1886,24 @@ impl VkExec {
         Ok(if argmax { self.logits_argmax() } else { None })
     }
 
+    /// `run_part` for a prompt's batch on the last card; `collect` gets the last `tail` hidden rows and empty ones before.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_last(
+        &mut self,
+        tokens: &[u32],
+        rows: &[f32],
+        pos: usize,
+        page_table: &[u32],
+        out: Out,
+        collect: Option<&mut Vec<Vec<f32>>>,
+        tail: usize,
+    ) -> Result<(), EngineError> {
+        self.hidden_tail = (collect.is_some() && tail < tokens.len()).then_some(tail);
+        let r = self.run_part(tokens, Some(rows), pos, page_table, out, false, collect);
+        self.hidden_tail = None;
+        r.map(|_| ())
+    }
+
     /// `forward_batch_logits` for one batch, on the last card.
     pub(crate) fn part_logits(
         &mut self,

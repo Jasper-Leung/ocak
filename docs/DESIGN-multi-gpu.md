@@ -1,6 +1,6 @@
 # Design: one model on several GPUs
 
-Status: accepted 2026-12-29. Steps 0 to 3 are done (1 is untested on two real cards; 2 ran on an RTX 4060 with an AMD integrated GPU under Windows), the rest is not implemented.
+Status: accepted 2026-12-29. Steps 0 to 4 are done (1 is untested on two real cards; 2 ran on an RTX 4060 with an AMD integrated GPU under Windows), the rest is not implemented.
 
 ## Goal
 
@@ -152,6 +152,11 @@ last card has the drafter or MTP head, and its share of the layers leaves room f
 texts and accepted drafts are those of the unsplit model. Several chats: one step carries a row per chat through all
 cards, each of which has the chats' recurrent states and KV rings for its own layers. Pictures and audio: the rows of the
 encoder go in where the tokens would, and every card gets their positions and the DeepStack features of its layers.
+
+Step 4 is done: each card has a thread, the rows of a batch go from one to the next through a queue of one batch, and every
+card sees the same batches in the same order, so the results are the same bits. With the card used twice both parts were
+at work over 96 % of the time (16K tokens, Gemma 3 4B); what two real cards gain has to be measured. Models with a recurrent
+state read prompts in pieces of 2048 tokens to keep snapshots, so with batches of 1024 at most a quarter is saved there.
 
 Not planned: HIP, more than one computer, and the other executors with their own code (Nemotron-H, NemoChonk, ZAYA, Xing,
 Inkling, GigaChat 4, Ling) until someone asks.
