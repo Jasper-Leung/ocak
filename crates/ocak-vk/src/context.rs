@@ -69,6 +69,8 @@ pub struct VkContext {
     pub(crate) has_fp16: bool,
     /// `shaderInt16`: the trellis decoder does its hash on two states at a time.
     pub(crate) has_int16: bool,
+    /// Whether `VK_EXT_memory_budget` is supported on this physical device (cached once to avoid re-enumerating extensions).
+    pub(crate) has_memory_budget: bool,
     pub(crate) pipelines: Pipelines,
     /// Built when a model with packed weights is loaded.
     pub(crate) packed: std::sync::OnceLock<crate::recorder::packed::PackedPipelines>,
@@ -481,16 +483,23 @@ unsafe fn pci_address(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Optio
     ))
 }
 
-/// Free bytes of the largest device-local heap per `VK_EXT_memory_budget` (a physical-device query: the extension
-/// only has to be supported, not enabled). `None` without the extension or a budget.
-unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<u64> {
-    if !has_extension(instance, pd, ash::ext::memory_budget::NAME) {
-        return None;
-    }
+unsafe fn query_memory_budget(
+    instance: &ash::Instance,
+    pd: vk::PhysicalDevice,
+) -> (
+    vk::PhysicalDeviceMemoryProperties,
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'static>,
+) {
     let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
     let mut mp2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
     instance.get_physical_device_memory_properties2(pd, &mut mp2);
-    let mp = mp2.memory_properties;
+    (mp2.memory_properties, budget)
+}
+
+/// Free bytes of the largest device-local heap per `VK_EXT_memory_budget`, assuming the caller already checked that
+/// the extension is supported on `pd`.
+unsafe fn device_local_free_unchecked(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<u64> {
+    let (mp, budget) = query_memory_budget(instance, pd);
     let (i, _) = mp.memory_heaps[..mp.memory_heap_count as usize]
         .iter()
         .enumerate()
@@ -499,20 +508,33 @@ unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) ->
     (budget.heap_budget[i] > 0).then(|| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
 }
 
-/// Free bytes of the largest host (non-device-local) heap per `VK_EXT_memory_budget` (shared GPU memory / GTT on
-/// discrete cards). `None` without the extension, a host heap, or a positive budget.
-unsafe fn host_heap_free(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<u64> {
+/// Free bytes of the largest device-local heap per `VK_EXT_memory_budget` (a physical-device query: the extension
+/// only has to be supported, not enabled). `None` without the extension or a budget.
+unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<u64> {
     if !has_extension(instance, pd, ash::ext::memory_budget::NAME) {
         return None;
     }
-    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-    let mut mp2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-    instance.get_physical_device_memory_properties2(pd, &mut mp2);
-    let mp = mp2.memory_properties;
+    device_local_free_unchecked(instance, pd)
+}
+
+/// Free bytes of the largest host-visible (`HOST_VISIBLE | HOST_COHERENT`, non-`DEVICE_LOCAL`) heap per
+/// `VK_EXT_memory_budget` (shared GPU memory / GTT on discrete cards), assuming the caller already checked that
+/// the extension is supported on `pd`.
+unsafe fn host_heap_free_unchecked(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<u64> {
+    let (mp, budget) = query_memory_budget(instance, pd);
+    let gtt_flags = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let types = &mp.memory_types[..mp.memory_type_count as usize];
     let (i, _) = mp.memory_heaps[..mp.memory_heap_count as usize]
         .iter()
         .enumerate()
-        .filter(|(_, h)| !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .filter(|(idx, h)| {
+            !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                && types.iter().any(|mt| {
+                    mt.heap_index as usize == *idx
+                        && mt.property_flags.contains(gtt_flags)
+                        && !mt.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                })
+        })
         .max_by_key(|(_, h)| h.size)?;
     (budget.heap_budget[i] > 0).then(|| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
 }
@@ -1039,6 +1061,7 @@ impl VkContext {
             } else {
                 vk::QueryPool::null()
             };
+            let has_memory_budget = has_extension(&instance, phys, ash::ext::memory_budget::NAME);
             Ok(Arc::new(Self {
                 _entry: entry,
                 instance,
@@ -1060,6 +1083,7 @@ impl VkContext {
                 rdna3_plus,
                 has_fp16,
                 has_int16,
+                has_memory_budget,
                 pipelines,
                 packed: std::sync::OnceLock::new(),
                 iq_buf,
@@ -1164,13 +1188,17 @@ impl VkContext {
     /// Device-local memory still free right now per `VK_EXT_memory_budget` (heap budget minus heap usage of the
     /// largest device-local heap), when the driver reports it.
     pub fn vram_free(&self) -> Option<u64> {
-        unsafe { device_local_free(&self.instance, self._phys) }
+        self.has_memory_budget
+            .then(|| unsafe { device_local_free_unchecked(&self.instance, self._phys) })
+            .flatten()
     }
 
-    /// Host-visible (non-device-local) memory still free right now per `VK_EXT_memory_budget` (heap budget minus heap
-    /// usage of the largest non-device-local heap), when the driver reports it.
+    /// Host-visible (`HOST_VISIBLE | HOST_COHERENT`, non-`DEVICE_LOCAL`) memory still free right now per
+    /// `VK_EXT_memory_budget`, when the driver reports it.
     pub fn host_free(&self) -> Option<u64> {
-        unsafe { host_heap_free(&self.instance, self._phys) }
+        self.has_memory_budget
+            .then(|| unsafe { host_heap_free_unchecked(&self.instance, self._phys) })
+            .flatten()
     }
 
     pub fn create_device_buffer(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {
