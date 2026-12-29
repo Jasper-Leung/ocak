@@ -190,6 +190,11 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
     } else {
         None
     };
+    let forced_call = if call_prefix.is_empty() {
+        tool_choice.forced_call(dialect, &tool_defs)
+    } else {
+        None
+    };
     prompt.push_str(&call_prefix);
     let internal_stop = tools::forced_call_stop(dialect, &call_prefix, &req.stop_sequences);
     // From here on the prefill is reply text: it is prepended to the generated text before parsing.
@@ -235,7 +240,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
             .collect(),
         json_mode: strict_schema.is_some(),
         json_schema: strict_schema,
-        forced_call: None,
+        forced_call,
         logprobs: None,
         thinking: think_budget
             .filter(|_| tools::reasoning_limit_applies(dialect, has_tools))

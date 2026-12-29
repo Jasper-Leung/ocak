@@ -499,6 +499,11 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         Some(s) => (true, Some(s)),
         None => (json_mode, json_schema),
     };
+    let forced_call = if call_prefix.is_empty() {
+        tool_choice.forced_call(dialect, &tool_defs)
+    } else {
+        None
+    };
     prompt.push_str(&call_prefix);
     let internal_stop = tools::forced_call_stop(dialect, &call_prefix, &req.stop);
     // From here on the prefill is reply text: it is prepended to the generated text before parsing.
@@ -524,7 +529,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         },
         json_mode,
         json_schema,
-        forced_call: None,
+        forced_call,
         logprobs,
         thinking: req
             .reasoning_max_tokens
