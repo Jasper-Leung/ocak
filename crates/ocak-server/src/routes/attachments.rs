@@ -72,7 +72,7 @@ pub(crate) async fn attachment_put(State(st): State<Arc<AppState>>, body: Bytes)
         return err(StatusCode::BAD_REQUEST, "empty attachment");
     }
     let r = tokio::task::spawn_blocking(move || -> std::io::Result<(String, usize)> {
-        let id = format!("{:x}", Sha256::digest(&body));
+        let id: String = Sha256::digest(&body).iter().map(|b| format!("{b:02x}")).collect();
         let _store = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(&id);

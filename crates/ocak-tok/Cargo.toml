@@ -10,8 +10,8 @@ rustc-hash.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 serde.workspace = true
-unicode-general-category = "1.1"
-unicode-normalization = "0.1"
-minijinja = { version = "2", features = ["json", "preserve_order", "loop_controls", "builtins", "multi_template", "serde", "fuel"] }
-minijinja-contrib = { version = "2", features = ["pycompat"] }
+unicode-general-category = "1.1.0"
+unicode-normalization = "0.1.26"
+minijinja = { version = "3.1.0", features = ["json", "preserve_order", "loop_controls", "builtins", "multi_template", "serde", "fuel"] }
+minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 serde_json = { workspace = true, features = ["preserve_order"] }

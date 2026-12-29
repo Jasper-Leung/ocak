@@ -74,7 +74,7 @@ fn load_nvml() -> Option<NvmlLib> {
     let mut lib = None;
     for path in library_candidates() {
         // SAFETY: loading the system-installed NVIDIA management library by canonical name/path.
-        if let Ok(loaded) = unsafe { libloading::Library::new(path) } {
+        if let Ok(loaded) = unsafe { libloading::Library::new(*path) } {
             lib = Some(loaded);
             break;
         }

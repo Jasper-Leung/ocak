@@ -103,7 +103,7 @@ fn image_key(model: &str, max_tokens: usize, bytes: &[u8]) -> String {
     h.update(model.as_bytes());
     h.update(max_tokens.to_le_bytes());
     h.update(bytes);
-    format!("{:x}", h.finalize())
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
 }
 
 /// The per-model draft-model choice from the preset keys `draft-model` / `draft-tokens`.
