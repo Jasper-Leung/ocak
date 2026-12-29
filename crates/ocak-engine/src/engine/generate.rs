@@ -912,7 +912,10 @@ impl NativeEngine {
             // while later drafts are being accepted often enough (EMA of P(draft k+1 | draft k)),
             // with a periodic probe to notice when acceptance recovers.
             mtp_step += 1;
-            let ema_thresh = if self.native_mtp { 0.65 } else { 0.5 };
+            let ema_thresh = std::env::var("OCAK_MTP_EMA_THRESH")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(if self.native_mtp { 0.65 } else { 0.5 });
             let want = if chain_ema >= ema_thresh || mtp_step % 16 == 0 {
                 n_drafts
             } else {
