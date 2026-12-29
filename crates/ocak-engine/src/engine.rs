@@ -4,7 +4,7 @@ use crate::decision::Decision;
 use crate::exec::{EngineError, Executor, Out, SlotStep, NO_TOKEN};
 #[cfg(feature = "hip")]
 use crate::hip_exec::HipExec;
-use crate::lookup::{lookup_draft, LookupGate};
+use crate::lookup::{Lookup, LookupGate};
 use crate::sampler::{argmax_f32, Sampler, SamplerParams};
 use crate::stop::StopFilter;
 #[cfg(feature = "vulkan")]
@@ -340,6 +340,8 @@ pub struct NativeEngine {
     /// Rollbacks done by `rollback_verify` (a generation that stopped right after a verify); read by tests.
     verify_stop_rollbacks: usize,
     prompt_lookup: bool,
+    /// Incremental prompt-lookup index over the conversation and prepared prompt sources.
+    lookup: Lookup,
     /// Which prompt-lookup drafts are worth a verify on this model.
     lookup_gates: [LookupGate; 2],
     /// Times the drafts of a model that drafts for itself (`Executor::self_draft`).
@@ -808,6 +810,7 @@ impl NativeEngine {
             verify_stop_rollbacks: 0,
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
+            lookup: Lookup::default(),
             lookup_gates: Default::default(),
             self_gate: Default::default(),
             #[cfg(feature = "vulkan")]
