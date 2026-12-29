@@ -509,10 +509,15 @@ impl VkExec {
         if let Some(io) = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             io.due = None;
         }
+        let mut last_split = None;
         let taps = self.tap_buf.as_ref().filter(|_| self.tap_steps && !self.tap_layers.is_empty());
         for (li, l) in self.layers.iter().enumerate() {
-            if split_at == Some(li) && li > 0 {
+            // Later on, submit again whenever the GPU has run out of work before the recording is done: many small layers
+            // (Bienenelfe's 50: 200 -> 230 tok/s). Where the GPU is still busy, another submit only costs time (about 1%).
+            let dry = |rec: &Recorder<'_>, at: usize| li >= at + 4 && rec.can_split() && !rec.split_running().unwrap_or(true);
+            if li > 0 && (split_at == Some(li) || last_split.is_some_and(|at| dry(&rec, at))) {
                 rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
+                last_split = Some(li);
             }
             if let (Some(tbuf), Some(ti)) = (taps, self.tap_layers.iter().position(|&x| x == li)) {
                 rec.copy(&self.x, 0, tbuf, (ti * self.prefill_max * c.n_embd) as u64, ne);

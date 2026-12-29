@@ -21,7 +21,7 @@ differences under ~5% as run-to-run clock/thermal noise.
 | :--- | :--- | ---: | ---: | ---: | :---: |
 | Neutrino-2 (packed) | `inkling2_loop` (MoE) | 4.87 GiB | 1386 | 67 | |
 | **Qwen4-35B-A3B UD-IQ4_XS** (experts in VRAM + host) | `qwen4exp` (MoE) | 29.84 GiB | **949** | **108** | 100% |
-| Bienenelfe Mini 12B Q4_K_M | `bienenelfe1` (MoE) | 7.45 GiB | 6374 | 192 | |
+| Bienenelfe Mini 12B Q4_K_M | `bienenelfe1` (MoE) | 7.45 GiB | 6388 | 222 | |
 | ZAYA1.5-8B-Diffusion Q4_K_M | `zaya1` (MoE) | 5.23 GiB | 5570 | 183 | |
 | Gemma 3 1B Q4_K_M (2026-12-14) | `gemma3` | 0.75 GiB | 5374 | 261 | |
 | Qwen3-ASR-1.7B Q8_0 | `qwen3vl` | 2.02 GiB | 5058 | 166 | |
