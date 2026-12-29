@@ -1,11 +1,13 @@
 //! GGUF tokenizer (SentencePiece, byte-level BPE, WordPiece), chat templates, thinking budget, and JSON grammar.
 mod encoder_vocab;
+mod forced_call;
 pub mod grammar;
 pub mod schema;
 pub mod template;
 pub mod tokenizer;
 pub mod tts;
 
+pub use forced_call::{CallGrammar, ForcedCall};
 pub use grammar::{JsonGrammar, ThinkingGovernor};
 pub use schema::SchemaGrammar;
 pub use template::{ChatMessage, TemplateFamily, ToolCallMsg};

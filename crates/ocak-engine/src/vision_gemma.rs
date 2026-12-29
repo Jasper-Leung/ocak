@@ -1192,6 +1192,7 @@ mod tests {
                 stop: Vec::new(),
                 json_mode: false,
                 json_schema: None,
+                forced_call: None,
                 logprobs: None,
                 thinking: None,
                 images: vec![img.clone()],

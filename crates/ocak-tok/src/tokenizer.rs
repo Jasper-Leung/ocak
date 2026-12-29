@@ -514,6 +514,10 @@ impl Tokenizer {
     pub fn token_text(&self, id: u32) -> Option<&str> {
         self.tokens.get(id as usize).map(|s| s.as_str())
     }
+    /// Whether `encode` recognises the token's text as a whole (control and user-defined tokens).
+    pub fn is_special(&self, id: u32) -> bool {
+        matches!(self.token_types.get(id as usize), Some(3 | 4))
+    }
     pub fn token_id(&self, text: &str) -> Option<u32> {
         self.tok_to_id.get(text).copied()
     }

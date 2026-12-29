@@ -308,6 +308,7 @@ fn run(bytes: &[u8], prompt: &str, backend: BackendKind) -> Result<usize, String
             stop: Vec::new(),
             json_mode: false,
             json_schema: None,
+            forced_call: None,
             logprobs: None,
             thinking: None,
             images: Vec::new(),
@@ -492,6 +493,7 @@ fn channel_reply(open: usize, close: usize, json_mode: bool) -> ocak_engine::eng
         stop: Vec::new(),
         json_mode,
         json_schema: None,
+        forced_call: None,
         logprobs: Some(2),
         thinking: None,
         images: Vec::new(),
@@ -515,6 +517,81 @@ fn json_starts_after_the_models_own_channel() {
     assert!(json[3..].iter().all(|&t| t == SPACE), "not JSON: {json:?}");
     let json = channel_reply(runner_up as usize, close as usize, true).tokens;
     assert!(json.iter().all(|&t| t == SPACE), "not JSON: {json:?}");
+}
+
+/// A reply held to a tool call starts with one of the openings, after the reasoning that the prompt or the model opens.
+#[test]
+fn a_forced_call_comes_after_the_reasoning() {
+    const NAMES: [&str; 6] = ["<|call|>", "<|args|>", "<|head|>", "</think>", "<think>", "<|say|>"];
+    let model = |ids: &[(usize, &str)]| {
+        let mut toks = Model::tiny().tokens();
+        let mut types = vec![1; toks.len()];
+        for &(id, name) in ids {
+            (toks[id], types[id]) = (name.into(), 4);
+        }
+        let m = Model::tiny()
+            .set("tokenizer.ggml.tokens", Kv::Strs(toks))
+            .set("tokenizer.ggml.token_type", Kv::Ints(types));
+        lone_request(m, BackendKind::CpuAvx2)
+    };
+    let both = |e: &mut NativeEngine, req: &GenRequest| {
+        let solo = e.generate(req, |_, _| true).unwrap().tokens;
+        let mut slots = vec![e.open_slot(req.clone()).unwrap()];
+        while !e.step_slots(&mut slots, |_, _, _| true).unwrap()[0] {}
+        assert_eq!(solo, e.close_slot(slots.remove(0)).tokens);
+        solo
+    };
+    let (mut e, req) = model(&[]);
+    let req = GenRequest { max_tokens: 16, ..req };
+    let free = both(&mut e, &req);
+    // The model's own first and third token open and close its reasoning.
+    let (open, close) = (free[0] as usize, free[2] as usize);
+    let spare: Vec<usize> = (40..60).filter(|i| ![open, close].contains(i)).collect();
+    let call = |reasoning| {
+        let calls = ["get", "gettime"].map(|n| format!("<|call|>{n}<|args|>")).to_vec();
+        Some(std::sync::Arc::new(ocak_tok::ForcedCall { calls, reasoning }))
+    };
+    let fits = |e: &NativeEngine, reply: &[u32], before: &str| {
+        let text: String = reply.iter().map(|&t| e.tokenizer.token_text(t).unwrap()).collect();
+        let ok = ["get", "gettime"]
+            .iter()
+            .any(|n| text.starts_with(&format!("{before}<|call|>{n}<|args|>")));
+        assert!(ok, "{text}");
+    };
+    let tags: Vec<(usize, &str)> = spare.iter().copied().zip(NAMES).collect();
+
+    // No reasoning.
+    let (mut e, _) = model(&tags);
+    let forced = GenRequest {
+        forced_call: call(None),
+        ..req.clone()
+    };
+    let r = both(&mut e, &forced);
+    fits(&e, &r, "");
+    // The prompt opens it, and the limit ends it.
+    let limited = GenRequest {
+        prompt: "<think>abc".into(),
+        thinking: Some(ocak_engine::ThinkingCfg { max_tokens: 3 }),
+        ..forced.clone()
+    };
+    let r = both(&mut e, &limited);
+    let end = r.iter().position(|&t| e.tokenizer.token_text(t) == Some("</think>")).unwrap();
+    let begin = r.iter().position(|&t| e.tokenizer.token_text(t) == Some("<|call|>")).unwrap();
+    assert!(end < begin);
+    fits(&e, &r[begin..], "");
+
+    // The model opens it: as a block, and as a message.
+    for reasoning in [None, Some(["<think>", "</think>", "<|head|>"])] {
+        let ids = [&tags[..3], &[(open, "<think>"), (close, "</think>")]].concat();
+        let (mut e, _) = model(&ids);
+        let req = GenRequest {
+            forced_call: call(reasoning),
+            ..req.clone()
+        };
+        let r = both(&mut e, &req);
+        assert_eq!(r[..3], free[..3]);
+        fits(&e, &r[3..], reasoning.map_or("", |r| r[2]));
+    }
 }
 
 #[test]
@@ -559,6 +636,7 @@ fn lone_request(mut m: Model, backend: BackendKind) -> (NativeEngine, GenRequest
         stop: Vec::new(),
         json_mode: false,
         json_schema: None,
+        forced_call: None,
         logprobs: None,
         thinking: None,
         images: Vec::new(),
@@ -779,6 +857,7 @@ fn mtp_models_leave_the_slots_to_draft() {
             stop: Vec::new(),
             json_mode: false,
             json_schema: None,
+            forced_call: None,
             logprobs: None,
             thinking: None,
             images: Vec::new(),
@@ -905,6 +984,7 @@ fn drafts_keep_the_grammar_and_the_reasoning_limit() {
                 stop: Vec::new(),
                 json_mode,
                 json_schema: json_schema.clone(),
+                forced_call: None,
                 logprobs: None,
                 thinking: limit.map(|max_tokens| ocak_engine::ThinkingCfg { max_tokens }),
                 images: Vec::new(),
@@ -1011,6 +1091,7 @@ fn qwen35_reads_images() {
                 stop: Vec::new(),
                 json_mode: false,
                 json_schema: None,
+                forced_call: None,
                 logprobs,
                 thinking: None,
                 images: vec![picture(seed)],

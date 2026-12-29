@@ -40,7 +40,7 @@ use drafts::{draft_tokens_per_step, load_draft_model, load_foreign_mtp};
 use generate::{token_logprob, SoloState, LOOKUP_MAX_DRAFTS, LOOKUP_MAX_DRAFTS_ADAPTIVE, MAX_VERIFY_SPAN, SHORT_DFLASH_DRAFTS};
 use images::ImageSpan;
 pub use images::{audio_pad_token, image_pad_token};
-use json::JsonGate;
+use json::Gate;
 #[cfg(test)]
 pub(crate) use memory::kv_budget_margin;
 use memory::placement_free_vram;
@@ -216,6 +216,8 @@ pub struct GenRequest {
     pub json_mode: bool,
     /// With `json_mode`: constrain the output to this JSON Schema (see `ocak_tok::SchemaGrammar`).
     pub json_schema: Option<std::sync::Arc<serde_json::Value>>,
+    /// The reply must be a tool call, after any reasoning. Goes before `json_mode`; models that write a canvas ignore it.
+    pub forced_call: Option<std::sync::Arc<ocak_tok::ForcedCall>>,
     /// `Some(k)`: record the log-probability of every generated token and its `k` most likely
     /// alternatives (OpenAI `logprobs` / `top_logprobs`).
     pub logprobs: Option<usize>,
@@ -1224,6 +1226,7 @@ impl NativeEngine {
             stop: Vec::new(),
             json_mode: false,
             json_schema: None,
+            forced_call: None,
             logprobs: None,
             thinking: None,
             images: Vec::new(),

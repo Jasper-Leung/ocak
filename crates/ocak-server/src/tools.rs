@@ -305,8 +305,45 @@ impl ToolChoice {
         }
     }
 
-    /// Appends the "must call" instruction to the tools system message (models without
-    /// constrained decoding follow it reliably enough; nothing is forced). When the model's own template
+    /// Holds the reply to a call of one of `tools` where `prefill_for` cannot: the format has no pre-fill, or the prompt
+    /// ends inside a reasoning block.
+    pub fn forced_call(&self, dialect: ToolDialect, tools: &[ToolDef]) -> Option<std::sync::Arc<ocak_tok::ForcedCall>> {
+        if !matches!(self, Self::Required | Self::Named(_)) {
+            return None;
+        }
+        let openings = |t: &ToolDef| {
+            let n = fenced_name(&t.name);
+            match dialect {
+                ToolDialect::Hermes | ToolDialect::Granite => {
+                    let n = fenced_name(&json!(t.name).to_string());
+                    vec![format!("<tool_call>\n{{\"name\": {n}, \"arguments\":")]
+                }
+                ToolDialect::QwenXml | ToolDialect::Qwen4 => vec![format!("<tool_call>\n<function={n}>\n")],
+                ToolDialect::Zyphra => vec![format!("{ZYPHRA_CALL_OPEN}\n<function={n}>\n")],
+                ToolDialect::MiniCpm5 => vec![format!("<function name=\"{n}\">")],
+                // The tag after the name ends it: one name can be the start of another.
+                ToolDialect::Xing => vec![format!("<tool_call>{n}<param_key>"), format!("<tool_call>{n}</tool_call>")],
+                ToolDialect::ArgKey => vec![format!("<tool_call>{n}<arg_key>"), format!("<tool_call>{n}</tool_call>")],
+                ToolDialect::Gemma4 => vec![format!("<|tool_call>call:{n}{{")],
+                ToolDialect::Lfm => vec![format!("{LFM_CALL_OPEN}[{n}(")],
+                ToolDialect::Inkling => vec![format!("<|message_model|>{n}<|content_invoke_tool_json|>")],
+                ToolDialect::Harmony => vec![format!(" to=functions.{n}<|channel|>commentary")],
+                ToolDialect::Atem => vec![format!(" to={n}<|message|>{}\n{} name=\"{n}\">", ATEM.open, ATEM.invoke)],
+                ToolDialect::Gcml => vec![format!("{}\n{} name=\"{n}\">", GCML.open, GCML.invoke)],
+            }
+        };
+        let reasoning = match dialect {
+            ToolDialect::Inkling => Some(["<|message_model|><|content_thinking|>", "<|end_message|>", ""]),
+            ToolDialect::Harmony => Some(["<|channel|>analysis<|message|>", "<|end|>", "<|start|>assistant"]),
+            ToolDialect::Atem => Some([" to=self<|message|>", "<|eom|>", "<|start|>assistant"]),
+            _ => None,
+        };
+        let calls = tools.iter().flat_map(openings).collect();
+        Some(std::sync::Arc::new(ocak_tok::ForcedCall { calls, reasoning }))
+    }
+
+    /// Appends the "must call" instruction to the tools system message. The reply is held to a call
+    /// anyway (`prefill_for`, `forced_call`), but a model that expects it reasons about the call. When the model's own template
     /// declares the tools, it goes to the client's system prompt right after them, or to a new one.
     pub fn instruct(&self, msgs: &mut Vec<ChatMessage>, tools: &[ToolDef]) {
         let text = match self {
@@ -2255,6 +2292,51 @@ mod tests {
         let mut msgs = openai_to_chat(&[], &tools, ToolDialect::Gemma4);
         ToolChoice::Required.instruct(&mut msgs, &tools);
         assert!(msgs[1].content.contains("these functions: `f`, `g`."), "{msgs:?}");
+    }
+
+    #[test]
+    fn forced_openings_parse_as_calls() {
+        let tools = extract_openai_tools(&[json!({"name": "f"}), json!({"name": "g"})]);
+        for (dialect, rest) in [
+            (ToolDialect::Hermes, " {}}\n</tool_call>"),
+            (ToolDialect::Granite, " {}}\n</tool_call>"),
+            (ToolDialect::QwenXml, "</function>\n</tool_call>"),
+            (ToolDialect::Qwen4, "</function>\n</tool_call>"),
+            (ToolDialect::Zyphra, "</function>\n</zyphra_tool_call>"),
+            (ToolDialect::MiniCpm5, "</function>"),
+            (ToolDialect::Xing, "k</param_key><param_value>1</param_value></tool_call>"),
+            (ToolDialect::ArgKey, "k</arg_key><arg_value>1</arg_value></tool_call>"),
+            (ToolDialect::Gemma4, "}<tool_call|>"),
+            (ToolDialect::Lfm, ")]<|tool_call_end|>"),
+            (ToolDialect::Inkling, "{\"name\":\"g\",\"args\":{}}<|end_message|>"),
+            (ToolDialect::Harmony, " <|constrain|>json<|message|>{}<|call|>"),
+            (ToolDialect::Atem, "\n</atem:invoke>\n</atem:function_calls>"),
+            (ToolDialect::Gcml, "\n</｜GCML｜invoke>\n</｜GCML｜tool_calls>"),
+        ] {
+            assert_eq!(ToolChoice::Auto.forced_call(dialect, &tools), None);
+            let forced = ToolChoice::Required.forced_call(dialect, &tools).unwrap();
+            // An opening that ends with the call's closing tag is a whole call.
+            for opening in &forced.calls {
+                let name = if opening.contains(&fenced_name("f")) || opening.contains(&fenced_name("\"f\"")) {
+                    "f"
+                } else {
+                    "g"
+                };
+                let opening = prefill_text(opening);
+                let rest = if opening.ends_with("</tool_call>") { "" } else { rest }.replace("\"g\"", &format!("\"{name}\""));
+                let mut replies = vec![format!("{opening}{rest}")];
+                if let Some([open, close, before]) = forced.reasoning {
+                    replies.push(format!("{open}Hm.{close}{before}{opening}{rest}"));
+                }
+                for reply in replies {
+                    let (thought, answer) = crate::reasoning::split_reasoning(&reply, false);
+                    assert_eq!(thought.is_some(), reply.contains("Hm."), "{dialect:?}: {reply}");
+                    let (clean, calls) = parse_tool_calls(&answer, "call_", dialect, &tools);
+                    assert_eq!((clean.as_str(), calls.len()), ("", 1), "{dialect:?}: {reply}");
+                    assert_eq!(calls[0].name, name, "{dialect:?}: {reply}");
+                }
+            }
+        }
     }
 
     #[test]

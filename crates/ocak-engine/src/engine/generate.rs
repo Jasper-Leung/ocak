@@ -16,7 +16,7 @@ pub(super) struct SoloState {
     pub(super) t_dec: Instant,
     pub(super) sampler: Sampler,
     pub(super) detok: IncrementalDetokenizer,
-    json_g: Option<JsonGate>,
+    json_g: Option<Gate>,
     think_gov: Option<ThinkingGovernor>,
     pub(super) stopf: StopFilter,
     pub(super) gen_tokens: Vec<u32>,
@@ -73,7 +73,7 @@ pub(super) fn token_logprob(tokenizer: &Tokenizer, raw: &[f32], tok: u32, k: usi
 pub(super) fn constrain(
     tok: &Tokenizer,
     gov: &mut Option<ThinkingGovernor>,
-    json: &mut Option<JsonGate>,
+    json: &mut Option<Gate>,
     logits: Option<&mut Vec<f32>>,
 ) -> Option<u32> {
     let forced = gov.as_mut().and_then(|g| g.forced_next());
@@ -592,15 +592,7 @@ impl NativeEngine {
             sampler.accept(t);
         }
         let in_think = self.prompt_in_think(&tokens);
-        let json_g = req.json_mode.then(|| {
-            JsonGate::new(
-                &self.tokenizer,
-                &tokens,
-                in_think,
-                self.think_tokens().and_then(|(_, close)| close.last().copied()),
-                req.json_schema.as_deref(),
-            )
-        });
+        let json_g = self.reply_gate(req, &tokens, in_think);
         let think_gov = req.thinking.as_ref().and_then(|tc| self.think_governor(tc, in_think));
 
         let hidden = if use_mtp { self.exec.hidden().to_vec() } else { Vec::new() };
