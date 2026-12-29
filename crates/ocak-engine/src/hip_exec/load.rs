@@ -267,7 +267,7 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
                 }
             }
             if m.sigmoid {
-                total += f32_sz(&p("exp_probs_b.bias"));
+                total += f32_sz(&p("exp_probs_b.bias")).max(f32_sz(&p("exp_probs_b")));
             }
             if m.n_ff_shexp > 0 {
                 for s in [
@@ -715,8 +715,8 @@ impl HipExec {
                     } else {
                         None
                     };
-                    let exp_probs_b = if m.sigmoid && g.tensor(&p("exp_probs_b.bias")).is_some() {
-                        Some(upload_f32(&mut slab, &g, &p("exp_probs_b.bias"))?)
+                    let exp_probs_b = if let Some(name) = crate::config::router_bias_name(&g, i).filter(|_| m.sigmoid) {
+                        Some(upload_f32(&mut slab, &g, &name)?)
                     } else {
                         None
                     };

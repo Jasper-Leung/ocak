@@ -37,7 +37,7 @@ flowchart TD
 
 | Executor | Models | Backend |
 | :--- | :--- | :--- |
-| `VkExec` | `llama`, `phi3`, `granite`, `granitemoe`, `olmo2`, `gemma2`, `gemma3`, `gemma4`, `diffusion-gemma`, `lfm2moe`, `spark2_5`, `qwen2`, `qwen3`, `qwen3moe`, `mellum`, `smollm3`, `qwen3vl`, `qwen35`, `qwen35moe`, `glm4`, `glm4moe`, `mistral3`, `dream`, `minicpm5_moe`, `bienenelfe1`, `muse-glimmer`, `nanbeige`, `gpt-oss`, `lfm2`, `lfm3`, `flint`, `aion`, `sensenova_loop` | Vulkan |
+| `VkExec` | `llama`, `phi3`, `granite`, `granitemoe`, `olmo2`, `gemma2`, `gemma3`, `gemma4`, `diffusion-gemma`, `lfm2moe`, `spark2_5`, `qwen2`, `qwen3`, `qwen3moe`, `mellum`, `hunyuan-dense`, `hy_v3`, `smollm3`, `qwen3vl`, `qwen35`, `qwen35moe`, `glm4`, `glm4moe`, `mistral3`, `dream`, `minicpm5_moe`, `bienenelfe1`, `muse-glimmer`, `nanbeige`, `gpt-oss`, `lfm2`, `lfm3`, `flint`, `aion`, `sensenova_loop` | Vulkan |
 | `Qwen4VkExec` | `qwen4exp` | Vulkan (dense layers and routed experts on the GPU; experts split between VRAM and host-visible memory) |
 | `Qwen4HipExec` | `qwen4exp` | HIP (initial native ROCm executor) |
 | `Qwen4Exec` | `qwen4exp` | CPU (reference, also the fallback for layers whose experts fit nowhere) |

@@ -331,6 +331,10 @@ Decided against, or not possible here, with the reason:
   Flint Q4_K_M: 0.01-0.025 at 300 to 700 tokens, but 0.1-0.7 on windows that hold a few unstable tokens (KL above 1 on
   each of them). Our exact CPU, integer CPU and Vulkan runs disagree with each other by as much on the same tokens, so
   this looks like its router reacting to rounding; it was not confirmed with a higher-precision file (43 GB in Q8_0).
+- **Hy-MT2 (`hunyuan-dense`, `hy_v3`)**: `ArchSpec` entries. The dense models normalize queries and keys after RoPE
+  (`qk_norm_after_rope`); the MoE one has no `leading_dense_block_count` in its file (taken from the first layer with a
+  router) and calls the router bias `exp_probs_b` without `.bias` (`router_bias_name`). Same token ids and the same greedy
+  text as llama.cpp 5b90097 in 10 of 12 test chats; the other two choose a different wording later on.
 - **Granite (`granite`, `granitemoe`)**: `ArchSpec` entries. `GraniteScales` (`config.rs`) turns the four constants into
   what the executors have: the residual scale goes away with the embedding scale and the norms' epsilon divided by it,
   the attention scale rides on the RoPE table's magnitude, the logit scale is folded into the final norm. KL against

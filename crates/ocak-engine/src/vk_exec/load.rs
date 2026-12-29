@@ -846,8 +846,8 @@ impl VkExec {
                 let (up, u_slice, u_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_up_exps.weight"))?, gtt)?;
                 let (down, d_slice, d_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_down_exps.weight"))?, gtt)?;
                 let router = upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?;
-                let exp_probs_b = if m.sigmoid && g.tensor(&p("exp_probs_b.bias")).is_some() {
-                    Some(upload_f32(&ctx, &g, &p("exp_probs_b.bias"))?)
+                let exp_probs_b = if let Some(name) = crate::config::router_bias_name(&g, i).filter(|_| m.sigmoid) {
+                    Some(upload_f32(&ctx, &g, &name)?)
                 } else {
                     None
                 };

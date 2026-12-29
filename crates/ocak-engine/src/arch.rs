@@ -83,6 +83,8 @@ pub struct ArchSpec {
     pub max_head_dim: usize,
     /// QK-norm normalizes across the full Q/K projection (`n_heads * head_dim`) rather than per-head.
     pub qk_norm_full_proj: bool,
+    /// The Q/K norms come after RoPE, not before it (`hunyuan-dense`).
+    pub qk_norm_after_rope: bool,
     /// V tensor is RMS-normalized per head with unit weights before attention.
     pub v_norm_unweighted: bool,
     /// Run single-token and multi-slot decode through the batched layer loop rather than the 1-token decode path.
@@ -147,6 +149,7 @@ impl ArchSpec {
             custom_exec: false,
             max_head_dim: 256,
             qk_norm_full_proj: false,
+            qk_norm_after_rope: false,
             v_norm_unweighted: false,
             batched_decode: false,
             supports_mtp_drafter: false,
@@ -209,6 +212,12 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
     },
     ArchSpec::base("qwen2"),
     ArchSpec::base("qwen3"),
+    ArchSpec {
+        // Tencent Hunyuan (0.5B to 7B) and the Hy-MT translation models.
+        qk_norm_after_rope: true,
+        hip_supported: false,
+        ..ArchSpec::base("hunyuan-dense")
+    },
     ArchSpec {
         moe: MoeStyle::Softmax,
         hip_spills_experts: true,
@@ -387,6 +396,13 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         hip_spills_experts: true,
         moe_vram_reserve_mb: 1024,
         ..ArchSpec::base("minicpm5_moe")
+    },
+    ArchSpec {
+        // Tencent Hunyuan V3, among them Hy-MT2 30B-A3B.
+        moe: MoeStyle::SigmoidShared,
+        hip_spills_experts: true,
+        moe_vram_reserve_mb: 1024,
+        ..ArchSpec::base("hy_v3")
     },
     ArchSpec {
         rope_mode: 0,

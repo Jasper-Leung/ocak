@@ -37,7 +37,8 @@ pub enum ToolDialect {
     /// string="true">VALUE</｜GCML｜parameter>`, tools declared and results returned through the model's own Jinja template.
     Gcml,
     /// Spark X2.5: `<tool_call>NAME<arg_key>k</arg_key><arg_value>v</arg_value>..</tool_call>`, tools declared and
-    /// results returned through the model's own Jinja template.
+    /// results returned through the model's own Jinja template. Hy-MT2 30B puts `<tool_sep>` after the name and
+    /// `<tool_calls>` around all calls.
     ArgKey,
     /// Liquid LFM2 / LFM2.5: `<|tool_call_start|>[NAME(key='text', n=1), ..]<|tool_call_end|>`, tools declared in the system
     /// message as `List of tools: [..]`, results as `tool` turns.
@@ -115,7 +116,7 @@ impl ToolDialect {
             Self::Zyphra
         } else if arch == "gpt-oss" {
             Self::Harmony
-        } else if matches!(arch, "spark2_5" | "flint") {
+        } else if matches!(arch, "spark2_5" | "flint" | "hy_v3") {
             Self::ArgKey
         } else if arch == "lfm2moe" {
             Self::Lfm
@@ -133,6 +134,8 @@ impl ToolDialect {
             Self::Gcml => GCML.open,
             Self::Lfm => LFM_CALL_OPEN,
             Self::Zyphra => ZYPHRA_CALL_OPEN,
+            // Also the start of `<tool_calls>`.
+            Self::ArgKey => "<tool_call",
             _ => "<tool_call>",
         }
     }
@@ -1099,7 +1102,7 @@ fn parse_keyed_call(body: &str, tag: &str, tools: &[ToolDef], id_prefix: &str) -
             arguments: Value::Object(args),
         });
     }
-    let name = body[..first].trim();
+    let name = body[..first].trim().trim_end_matches("<tool_sep>").trim_end();
     if name.is_empty() || name.contains(char::is_whitespace) || name.contains('<') {
         return None;
     }
@@ -2022,9 +2025,17 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools
         ToolDialect::Xing => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| {
             parse_keyed_call(b, "param", tools, id_prefix)
         }),
-        ToolDialect::ArgKey => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| {
-            parse_keyed_call(b, "arg", tools, id_prefix)
-        }),
+        ToolDialect::ArgKey => {
+            let (text, calls) = parse_tagged(text, "<tool_call>", "</tool_call>", &|b| {
+                parse_keyed_call(b, "arg", tools, id_prefix)
+            });
+            if calls.is_empty() {
+                (text, calls)
+            } else {
+                let text = text.replace("<tool_calls>", "").replace("</tool_calls>", "");
+                (text.trim().to_string(), calls)
+            }
+        }
         ToolDialect::Lfm => parse_lfm_text(text, id_prefix),
         ToolDialect::Inkling => parse_inkling_calls(text, id_prefix),
         ToolDialect::QwenXml | ToolDialect::Qwen4 => parse_qwen_xml_text(text, tools, id_prefix),
@@ -2122,6 +2133,16 @@ mod tests {
         );
         assert_eq!(text, "");
         assert_eq!(calls[0].arguments, json!({"q": "12", "n": 5}));
+        // Hy-MT2 30B
+        let (text, calls) = parse_tool_calls(
+            "Sure.<tool_calls>\n<tool_call>find<tool_sep>\n<arg_key>q</arg_key>\n<arg_value>a</arg_value>\n</tool_call>\n\
+             <tool_call>find<tool_sep>\n<arg_key>n</arg_key>\n<arg_value>2</arg_value>\n</tool_call>\n</tool_calls>",
+            "call_",
+            ToolDialect::ArgKey,
+            &tools,
+        );
+        assert_eq!((text.as_str(), calls.len(), calls[1].name.as_str()), ("Sure.", 2, "find"));
+        assert_eq!(calls[1].arguments, json!({"n": 2}));
     }
 
     #[test]

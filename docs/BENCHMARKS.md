@@ -29,6 +29,7 @@ differences under ~5% as run-to-run clock/thermal noise.
 | Qwen3-1.7B Q4_K_M | `qwen3` | 1.03 GiB | 4720 | 237 | |
 | Qwen3-VL-2B Q4_K_M | `qwen3vl` | 1.03 GiB | 4768 | 233 | |
 | LFM2.5-8B-A1B Q4_K_M | `lfm2moe` (MoE) | 4.80 GiB | 4198 | 266 | |
+| Hy-MT2 1.8B Q4_K_M | `hunyuan-dense` | 1.06 GiB | 4173 | 238 | |
 | Mellum 2.1 12B-A2.5B Thinking Q4_K_M | `mellum` (MoE) | 7.52 GiB | 3255 | 171 | |
 | MiniCPM5-2B Q4_K_M | `llama` | 1.45 GiB | 3381 | 185 | |
 | LFM2.5-2.6B Q4_K_M | `lfm2` | 1.56 GiB | 3290 | 184 | |
@@ -56,7 +57,9 @@ differences under ~5% as run-to-run clock/thermal noise.
 | Qwen3-30B-A3B Q4_K_M (experts in VRAM + host) | `qwen3moe` (MoE) | 17.28 GiB | 1022 | 94 | |
 | Ornith-1.5-35B Q4_K_M (experts in VRAM + host) | `qwen35moe` (MoE) | 20.22 GiB | 880 | 101 | 93% |
 | Dory 2.0 4B Q4_K_M (4 loops) | `dory2` (looped) | 2.57 GiB | 855 | 50 | |
+| Hy-MT2 7B Q4_K_M | `hunyuan-dense` | 4.31 GiB | 1171 | 71 | |
 | GLM-4.7-Flash IQ4_XS (experts in VRAM + host) | `deepseek2` (MoE) | 15.15 GiB | 881 | 65 | |
+| Hy-MT2 30B-A3B Q4_K_M (experts in VRAM + host) | `hy_v3` (MoE) | 16.98 GiB | 843 | 89 | |
 | GigaChat4-37B-A4B Q4_K_M (experts in VRAM + host) | `gigachat4` (MoE) | 21.66 GiB | 796 | 49 | |
 | Gemma 4 12B Q4_K_M | `gemma4` | 6.63 GiB | 763 | 46 | |
 | Raon-1 mini Q4_K_M (experts in VRAM + host) | `raon1` (MoE) | 18.33 GiB | 746 | 70 | |

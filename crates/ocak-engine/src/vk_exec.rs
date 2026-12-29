@@ -1508,7 +1508,10 @@ impl Executor for VkExec {
                     }
                     rec.barrier();
                 }
-                if q_norm.is_some() || k_norm.is_some() {
+                let norm_qk = |rec: &mut Recorder<'_>, after_rope: bool| {
+                    if after_rope != c.spec().qk_norm_after_rope || (q_norm.is_none() && k_norm.is_none()) {
+                        return;
+                    }
                     for b in 0..slots.len() {
                         if let Some(qn) = q_norm {
                             let (nh, hd) = qk_norm_dims(c, c.n_head as u32, c.head_dim as u32);
@@ -1520,7 +1523,8 @@ impl Executor for VkExec {
                         }
                     }
                     rec.barrier();
-                }
+                };
+                norm_qk(&mut rec, false);
                 for (b, s) in slots.iter().enumerate() {
                     rec.rope_ext(
                         &self.q,
@@ -1539,6 +1543,7 @@ impl Executor for VkExec {
                     );
                 }
                 rec.barrier();
+                norm_qk(&mut rec, true);
                 self.grow_queries(&mut rec, qd, slots.iter().map(|s| (s.pos as i64 + s.rope_delta) as usize));
                 let kv_buf = &self.kv[*kv_layer_idx];
                 for (b, s) in slots.iter().enumerate() {

@@ -406,6 +406,7 @@ impl Tokenizer {
             marks_are_letters,
             own_pre: match pre {
                 "spark2_5" => Some(pre_tokenize_spark),
+                "deepseek-v3" | "hunyuan-dense" => Some(pre_tokenize_deepseek3),
                 "flint" => Some(pre_tokenize_flint),
                 "gpt-2" | "gpt2" | "mellum" | "roberta-bpe" | "granite-docling" => Some(pre_tokenize_gpt2),
                 "refact" | "smollm" | "mellum2" => Some(pre_tokenize_refact),
@@ -1281,6 +1282,16 @@ fn pre_tokenize_cased(text: &str, cfg: Cased) -> Vec<(usize, usize)> {
 /// `[ascii punctuation][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ | ' '?[\p{P}\p{S}]+ | [\r\n] | \s+(?!\S) | \s+`.
 /// Text that nothing matches (control characters) stays together as one piece.
 fn pre_tokenize_spark(text: &str) -> Vec<(usize, usize)> {
+    pre_tokenize_cjk_apart(text, false)
+}
+
+/// DeepSeek V3's pre-tokenizer, also Hunyuan's: as `pre_tokenize_spark`, but numbers in groups of up to three digits,
+/// `' '?[\p{P}\p{S}]+[\r\n]*` and `\s*[\r\n]+`.
+fn pre_tokenize_deepseek3(text: &str) -> Vec<(usize, usize)> {
+    pre_tokenize_cjk_apart(text, true)
+}
+
+fn pre_tokenize_cjk_apart(text: &str, deepseek: bool) -> Vec<(usize, usize)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let n = chars.len();
     let at = |i: usize| if i < n { chars[i].0 } else { text.len() };
@@ -1292,8 +1303,10 @@ fn pre_tokenize_spark(text: &str) -> Vec<(usize, usize)> {
     let mut i = 0;
     while i < n {
         if chars[i].1.is_numeric() {
-            out.push((at(i), at(i + 1)));
-            i += 1;
+            let most = if deepseek { n.min(i + 3) } else { i + 1 };
+            let e = (i..most).find(|&j| !chars[j].1.is_numeric()).unwrap_or(most);
+            out.push((at(i), at(e)));
+            i = e;
             continue;
         }
         let cjk = is_cjk(chars[i].1);
@@ -1317,13 +1330,20 @@ fn pre_tokenize_spark(text: &str) -> Vec<(usize, usize)> {
             } else if !is_nl(c) && !is_punct(c) && next(&word) {
                 run(i + 1, &word)
             } else if is_punct(c) || (c == ' ' && next(&is_punct)) {
-                run(i + 1, &is_punct)
-            } else if is_nl(c) {
+                let e = run(i + 1, &is_punct);
+                if deepseek {
+                    run(e, &is_nl)
+                } else {
+                    e
+                }
+            } else if is_nl(c) && !deepseek {
                 i + 1
             } else if c.is_whitespace() {
                 // The last space of a run stays with the text after it.
                 let e = run(i, &|c| c.is_whitespace());
-                if e < end && e - i > 1 {
+                if let Some(nl) = (i..e).rev().find(|&j| deepseek && is_nl(chars[j].1)) {
+                    nl + 1
+                } else if e < end && e - i > 1 {
                     e - 1
                 } else {
                     e
@@ -1793,6 +1813,18 @@ mod tekken_tests {
         assert_eq!(split("你好 world。ok"), ["你好", " world", "。", "ok"]);
         assert_eq!(split("foo.bar == -x"), ["foo", ".bar", " ==", " -", "x"]);
         assert_eq!(split("a \u{1}\u{2}1"), ["a", " ", "\u{1}\u{2}", "1"]);
+    }
+
+    #[test]
+    fn deepseek3_splits_like_llama_cpp() {
+        let split = |t: &'static str| -> Vec<&str> { super::pre_tokenize_deepseek3(t).into_iter().map(|(s, e)| &t[s..e]).collect() };
+        assert_eq!(
+            split("It's 12345 (ok);\n\n  b"),
+            ["It", "'s", " ", "123", "45", " (", "ok", ");\n\n", " ", " b"]
+        );
+        assert_eq!(split("a \n \n  b"), ["a", " \n \n", " ", " b"]);
+        assert_eq!(split("你好 world。ok"), ["你好", " world", "。", "ok"]);
+        assert_eq!(split("x_y .foo"), ["x", "_y", " .", "foo"]);
     }
 
     #[test]

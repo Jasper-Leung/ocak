@@ -739,7 +739,10 @@ impl VkExec {
                         }
                         rec.barrier();
                     }
-                    if q_norm.is_some() || k_norm.is_some() {
+                    let norm_qk = |rec: &mut Recorder<'_>, after_rope: bool| {
+                        if after_rope != c.spec().qk_norm_after_rope || (q_norm.is_none() && k_norm.is_none()) {
+                            return;
+                        }
                         if let Some(qn) = q_norm {
                             let (nh, hd) = qk_norm_dims(c, c.n_head as u32, c.head_dim as u32);
                             rec.rms_norm_heads(&self.q, 0, qn, nh, hd, c.eps);
@@ -749,7 +752,8 @@ impl VkExec {
                             rec.rms_norm_heads(&self.k, 0, kn, nh, hd, c.eps);
                         }
                         rec.barrier();
-                    }
+                    };
+                    norm_qk(rec, false);
                     if let (Some((rp, _)), Some(sec)) = (image, c.rope_sections) {
                         rec.rope_imrope(
                             &self.q,
@@ -782,6 +786,7 @@ impl VkExec {
                         );
                     }
                     rec.barrier();
+                    norm_qk(rec, true);
                     self.grow_queries(rec, wq.m, [rope_pos as usize].into_iter());
                     let kv_buf = &self.kv[*kv_layer_idx];
                     rec.kv_write(
@@ -1048,7 +1053,10 @@ impl VkExec {
                         }
                         rec.barrier();
                     }
-                    if q_norm.is_some() || k_norm.is_some() {
+                    let norm_qk = |rec: &mut Recorder<'_>, after_rope: bool| {
+                        if after_rope != c.spec().qk_norm_after_rope || (q_norm.is_none() && k_norm.is_none()) {
+                            return;
+                        }
                         if let Some(qn) = q_norm {
                             let (qh, qd) = qk_norm_dims(c, nh, hd);
                             rec.rms_norm_heads_batch(&self.q, 0, qn, qh, qd, c.eps, batch);
@@ -1064,7 +1072,8 @@ impl VkExec {
                             }
                         }
                         rec.barrier();
-                    }
+                    };
+                    norm_qk(rec, false);
                     if !slot_rows.is_empty() {
                         // One decode step per sequence: each row has its own position and page table.
                         let nkv = if *writes_kv { *n_head_kv } else { 0 };
@@ -1087,6 +1096,7 @@ impl VkExec {
                             );
                         }
                         rec.barrier();
+                        norm_qk(rec, true);
                         self.grow_queries(rec, qd, slot_rows.iter().map(|r| r.rope_pos as usize));
                         let kv_buf = &self.kv[*kv_layer_idx];
                         let pt = self.pt_for(*sliding_window);
@@ -1164,6 +1174,7 @@ impl VkExec {
                             );
                         }
                         rec.barrier();
+                        norm_qk(rec, true);
                         let first = (pos0 as i64 + self.rope_delta) as usize;
                         self.grow_queries(rec, qd, first..first + chunk.len());
                         let kv_buf = &self.kv[*kv_layer_idx];
