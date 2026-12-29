@@ -169,9 +169,13 @@ mod tests {
         v
     }
 
-    fn try_ctx() -> Option<((), std::sync::Arc<HipContext>)> {
+    /// The context, and a lock for the length of the test: with 12 tests on the GPU at once and no kernels in ROCm's
+    /// cache yet, the runtime hung in about every second run.
+    fn try_ctx() -> Option<(std::sync::MutexGuard<'static, ()>, std::sync::Arc<HipContext>)> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         match HipContext::new(0) {
-            Ok(c) => Some(((), c)),
+            Ok(c) => Some((one, c)),
             Err(HipError::Unavailable) => None,
             Err(e) => panic!("HIP init failed: {e}"),
         }
