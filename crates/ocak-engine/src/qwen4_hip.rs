@@ -22,6 +22,83 @@ const BATCH_MAX: usize = 512;
 /// Keep Split-K selection at the historical 256-token chunk's geometry so larger prefill chunks
 /// preserve the exact per-token arithmetic of the 256-token goldens.
 const PREFILL_SPLIT_GY_CAP: u32 = 2;
+const FP16_WINS: &[(u8, u32, u32, u32)] = &[
+    (0, 2048, 512, 64),
+    (0, 2048, 512, 256),
+    (0, 2048, 512, 2048),
+    (2, 2048, 512, 64),
+    (2, 2048, 512, 128),
+    (2, 2048, 512, 256),
+    (2, 2048, 512, 512),
+    (2, 2048, 512, 2048),
+    (1, 2048, 512, 64),
+    (0, 8192, 256, 64),
+    (0, 8192, 256, 128),
+    (0, 8192, 256, 1024),
+    (2, 8192, 256, 64),
+    (2, 8192, 256, 128),
+    (2, 8192, 256, 256),
+    (2, 8192, 256, 1024),
+    (2, 8192, 256, 2048),
+    (1, 8192, 256, 64),
+    (1, 8192, 256, 128),
+    (1, 8192, 256, 1024),
+    (0, 512, 2048, 128),
+    (0, 512, 2048, 1024),
+    (0, 512, 2048, 2048),
+    (2, 512, 2048, 64),
+    (2, 512, 2048, 128),
+    (2, 512, 2048, 256),
+    (2, 512, 2048, 512),
+    (2, 512, 2048, 1024),
+    (2, 512, 2048, 2048),
+    (1, 512, 2048, 128),
+    (1, 512, 2048, 1024),
+    (1, 512, 2048, 2048),
+    (0, 256, 8192, 128),
+    (0, 256, 8192, 256),
+    (0, 256, 8192, 512),
+    (0, 256, 8192, 1024),
+    (0, 256, 8192, 2048),
+    (2, 256, 8192, 64),
+    (2, 256, 8192, 128),
+    (2, 256, 8192, 256),
+    (2, 256, 8192, 512),
+    (2, 256, 8192, 1024),
+    (2, 256, 8192, 2048),
+    (1, 256, 8192, 128),
+    (1, 256, 8192, 256),
+    (1, 256, 8192, 512),
+    (1, 256, 8192, 1024),
+    (1, 256, 8192, 2048),
+    (0, 2048, 4096, 512),
+    (0, 2048, 4096, 1024),
+    (0, 2048, 4096, 2048),
+    (2, 2048, 4096, 64),
+    (2, 2048, 4096, 512),
+    (2, 2048, 4096, 1024),
+    (2, 2048, 4096, 2048),
+    (1, 2048, 4096, 512),
+    (1, 2048, 4096, 1024),
+    (1, 2048, 4096, 2048),
+    (0, 4096, 2048, 256),
+    (0, 4096, 2048, 512),
+    (0, 4096, 2048, 1024),
+    (0, 4096, 2048, 2048),
+    (2, 4096, 2048, 64),
+    (2, 4096, 2048, 128),
+    (2, 4096, 2048, 256),
+    (2, 4096, 2048, 512),
+    (2, 4096, 2048, 1024),
+    (2, 4096, 2048, 2048),
+    (1, 4096, 2048, 256),
+    (1, 4096, 2048, 512),
+    (1, 4096, 2048, 1024),
+    (1, 4096, 2048, 2048),
+];
+fn fp16_win(ty: u8, k: u32, m: u32, n: u32) -> bool {
+    FP16_WINS.iter().any(|&(t, kk, mm, nn)| t == ty && kk == k && mm == m && nn == n)
+}
 /// Base device KV capacity (default initial allocation and shrink target). Grows on demand up to max_ctx.
 const DEV_KV_BASE: usize = 5120;
 /// Q8 device KV block: 32 values -> 8 int8 data words + one f32 scale word.
@@ -714,6 +791,8 @@ pub struct Qwen4HipExec {
     blas_act_f16: std::cell::RefCell<Option<HipBuffer>>,
     /// Reusable F16 output scratch for the opt-in FP16 BLAS prefill path.
     blas_out_f16: std::cell::RefCell<Option<HipBuffer>>,
+    /// Reusable F16 weight scratch for the opt-in FP16 BLAS prefill path.
+    blas_w_f16: std::cell::RefCell<Option<HipBuffer>>,
     layers: Vec<HipLayer>,
     tok_embd: Mat,
     output: Mat,
@@ -2275,6 +2354,7 @@ impl Qwen4HipExec {
             blas_scratch: std::cell::RefCell::new(None),
             blas_act_f16: std::cell::RefCell::new(None),
             blas_out_f16: std::cell::RefCell::new(None),
+            blas_w_f16: std::cell::RefCell::new(None),
             layers,
             tok_embd,
             output,
@@ -3676,11 +3756,18 @@ impl Qwen4HipExec {
         if k == 0 || m == 0 {
             return Ok(false);
         }
-        // FP16-native path for native F16 weights where measurement showed a win
-        // (batch <= 128, or m >= 1024). Non-bitwise; falls through to the F32 path otherwise.
-        if w.ty == HipWType::F16 && (n <= 128 || m >= 1024) {
+        // FP16-native path for F32/BF16/F16 dense weights where measurement showed a win
+        // (FP16 total beats FP32 total). Non-bitwise; falls through to the F32 BLAS path otherwise.
+        let type_code: u8 = match w.ty {
+            HipWType::F32 => 0,
+            HipWType::BF16 => 1,
+            HipWType::F16 => 2,
+            _ => 255,
+        };
+        if type_code != 255 && fp16_win(type_code, k as u32, m as u32, n as u32) {
             let act_bytes = n * k * 2;
             let out_bytes = n * m * 2;
+            let w_bytes = k * m * 2;
             let mut act_scratch = self.blas_act_f16.borrow_mut();
             if act_scratch.as_ref().is_none_or(|b| b.size() < act_bytes) {
                 if let Ok(b) = self.ctx.alloc_buffer(act_bytes) {
@@ -3693,7 +3780,44 @@ impl Qwen4HipExec {
                     *out_scratch = Some(b);
                 }
             }
-            if let (Some(abuf), Some(obuf)) = (act_scratch.as_ref(), out_scratch.as_ref()) {
+            // weight -> f16 scratch
+            let mut w_scratch_opt = if w.ty == HipWType::F16 {
+                None
+            } else {
+                Some(self.blas_w_f16.borrow_mut())
+            };
+            if w.ty != HipWType::F16 {
+                let ws = w_scratch_opt.as_mut().unwrap();
+                if ws.as_ref().is_none_or(|b| b.size() < w_bytes) {
+                    if let Ok(b) = self.ctx.alloc_buffer(w_bytes) {
+                        **ws = Some(b);
+                    }
+                }
+            }
+            let wptr: Option<*const std::ffi::c_void> = if w.ty == HipWType::F16 {
+                Some(w.buf.as_device_ptr())
+            } else {
+                let ws = w_scratch_opt.as_ref().unwrap();
+                if let Some(wbuf) = ws.as_ref() {
+                    let ok = if w.ty == HipWType::F32 {
+                        bops.f32_to_f16_rows(&self.stream, &w.buf, wbuf, (k * m) as u32).is_ok()
+                    } else {
+                        // BF16 -> F16 via dequant_rows_f16 (dequant_elem supports BF16)
+                        bops.dequant_rows_f16(&self.stream, &w.buf, &self.iq_tbl, wbuf, w.m, w.k, w.ty.row_bytes(w.k), w.ty.code())
+                            .is_ok()
+                    };
+                    if ok {
+                        Some(wbuf.as_device_ptr())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            // release borrow of w_scratch before using act/out
+            drop(w_scratch_opt);
+            if let (Some(abuf), Some(obuf), Some(wp)) = (act_scratch.as_ref(), out_scratch.as_ref(), wptr) {
                 if bops.f32_to_f16_rows(&self.stream, x_dev, abuf, (n * k) as u32).is_ok() {
                     let ok = unsafe {
                         bgemm.gemm_f16(
@@ -3702,7 +3826,7 @@ impl Qwen4HipExec {
                             m as i32,
                             n as i32,
                             k as i32,
-                            w.buf.as_device_ptr(),
+                            wp,
                             k as i32,
                             abuf.as_device_ptr(),
                             k as i32,

@@ -2207,8 +2207,10 @@ mod tests {
             (8192usize, 256usize),
             (512usize, 2048usize),
             (256usize, 8192usize),
+            (2048usize, 4096usize),
+            (4096usize, 2048usize),
         ];
-        let batches = [64usize, 128, 256, 512];
+        let batches = [64usize, 128, 256, 512, 1024, 2048];
         // Weight types to test (all Qwen4 dense types).
         let types: [(GgmlType, HipWType); 8] = [
             (GgmlType::F32, HipWType::F32),
@@ -2320,6 +2322,39 @@ mod tests {
 
                 // Time weight dequant to f32 (for quantized) and to f16.
                 // (single measurement, 20 iters)
+                let time_dequant_f32 = if hty == HipWType::F32 {
+                    0.0f64
+                } else if hty == HipWType::F16 {
+                    let e0 = ctx.create_event(true).unwrap();
+                    let e1 = ctx.create_event(true).unwrap();
+                    e0.record(&stream).unwrap();
+                    for _ in 0..20 {
+                        bops.f16_to_f32_rows(&stream, &w_f16_buf, &w_f32_buf, (k * m) as u32).unwrap();
+                    }
+                    e1.record(&stream).unwrap();
+                    e1.synchronize().unwrap();
+                    e1.elapsed_ms(&e0).unwrap() as f64 * 1000.0 / 20.0
+                } else {
+                    let e0 = ctx.create_event(true).unwrap();
+                    let e1 = ctx.create_event(true).unwrap();
+                    e0.record(&stream).unwrap();
+                    for _ in 0..20 {
+                        bops.dequant_rows_f32(
+                            &stream,
+                            &bw,
+                            &iq_tbl,
+                            &w_f32_buf,
+                            m as u32,
+                            k as u32,
+                            hty.row_bytes(k as u32),
+                            hty.code(),
+                        )
+                        .unwrap();
+                    }
+                    e1.record(&stream).unwrap();
+                    e1.synchronize().unwrap();
+                    e1.elapsed_ms(&e0).unwrap() as f64 * 1000.0 / 20.0
+                };
                 let time_dequant_f16 = if hty == HipWType::F16 {
                     0.0f64
                 } else if hty == HipWType::F32 {
@@ -2385,8 +2420,46 @@ mod tests {
                     kernels.quant_q8(&stream, &bx_buf, &bxq, &bxsc, (batch * k / 32) as u32).unwrap();
                     stream.synchronize().unwrap();
 
+                    // Ocak qmm (non-split path).
+                    let run_ocak_nonsplit = || {
+                        if hty.is_iq() {
+                            iq_kernels
+                                .qmm_with_split_capped(
+                                    hty,
+                                    &stream,
+                                    &bw,
+                                    &bxq,
+                                    &bxsc,
+                                    &by,
+                                    &iq_tbl,
+                                    None,
+                                    k as u32,
+                                    m as u32,
+                                    batch as u32,
+                                    2,
+                                )
+                                .unwrap();
+                        } else {
+                            kernels
+                                .qmm_with_split_capped(
+                                    hty,
+                                    &stream,
+                                    &bw,
+                                    &bx_buf,
+                                    &bxq,
+                                    &bxsc,
+                                    &by,
+                                    None,
+                                    k as u32,
+                                    m as u32,
+                                    batch as u32,
+                                    2,
+                                )
+                                .unwrap();
+                        }
+                    };
                     // Ocak qmm (split path).
-                    let run_ocak = || {
+                    let run_ocak_split = || {
                         if hty.is_iq() {
                             iq_kernels
                                 .qmm_with_split_capped(
@@ -2423,18 +2496,31 @@ mod tests {
                                 .unwrap();
                         }
                     };
-                    run_ocak();
+                    // non-split timing
+                    run_ocak_nonsplit();
                     stream.synchronize().unwrap();
                     let e0 = ctx.create_event(true).unwrap();
                     let e1 = ctx.create_event(true).unwrap();
                     e0.record(&stream).unwrap();
                     let n = 10usize;
                     for _ in 0..n {
-                        run_ocak();
+                        run_ocak_nonsplit();
                     }
                     e1.record(&stream).unwrap();
                     e1.synchronize().unwrap();
-                    let ocak_us = e1.elapsed_ms(&e0).unwrap() * 1000.0 / n as f32;
+                    let ocak_nonsplit_us = e1.elapsed_ms(&e0).unwrap() * 1000.0 / n as f32;
+                    // split timing
+                    run_ocak_split();
+                    stream.synchronize().unwrap();
+                    let e0 = ctx.create_event(true).unwrap();
+                    let e1 = ctx.create_event(true).unwrap();
+                    e0.record(&stream).unwrap();
+                    for _ in 0..n {
+                        run_ocak_split();
+                    }
+                    e1.record(&stream).unwrap();
+                    e1.synchronize().unwrap();
+                    let ocak_split_us = e1.elapsed_ms(&e0).unwrap() * 1000.0 / n as f32;
 
                     // RocBLAS FP32 path: gemm_f32 (weight already f32 scratch).
                     let by_blas32 = ctx.alloc_buffer(batch * m * 4).unwrap();
@@ -2468,6 +2554,7 @@ mod tests {
                     e1.record(&stream).unwrap();
                     e1.synchronize().unwrap();
                     let blas32_us = e1.elapsed_ms(&e0).unwrap() * 1000.0 / n as f32;
+                    let blas32_total_us = time_dequant_f32 as f32 + blas32_us;
 
                     // RocBLAS FP16 path: convert act F32->F16, gemm_f16, convert out F16->F32.
                     let bx_f16 = ctx.alloc_buffer(batch * k * 2).unwrap();
@@ -2573,9 +2660,9 @@ mod tests {
                     let scale = a.iter().fold(0f32, |acc, v| acc.max(v.abs())).max(1e-3);
                     let maxdiff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
                     eprintln!(
-                        "FP16CHECK {hty:?} k={k} m={m} batch={batch}: ocak={ocak_us:.1} blas32={blas32_us:.1} blas16_total={total16_us:.1} (dq16={time_dequant_f16:.1} act={act_conv_us:.1} gemm16={gemm16_us:.1} out={out_conv_us:.1}) maxdiff={maxdiff:.4} scale={scale:.3} fp16_beats_fp32={} total_beats_ocak={}",
-                        total16_us < blas32_us as f64,
-                        total16_us < ocak_us as f64,
+                        "FP16CHECK {hty:?} k={k} m={m} batch={batch}: ocak_nonsplit={ocak_nonsplit_us:.1} ocak_split={ocak_split_us:.1} blas32_total={blas32_total_us:.1} blas16_total={total16_us:.1} (dq32={time_dequant_f32:.1} dq16={time_dequant_f16:.1} act={act_conv_us:.1} gemm16={gemm16_us:.1} out={out_conv_us:.1}) maxdiff={maxdiff:.4} scale={scale:.3} fp16_beats_fp32={} total_beats_ocak={}",
+                        total16_us < blas32_total_us as f64,
+                        total16_us < ocak_split_us as f64,
                     );
                 }
             }
