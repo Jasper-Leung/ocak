@@ -78,7 +78,8 @@ impl Default for Lookup {
             said: Runs::default(),
             ready: Runs::default(),
             sources: Sources::default(),
-            rate: [0.35, 0.5, 0.7, 0.85, 0.35, 0.5, 0.7, 0.85],
+            // Long matches are nearly always right: the first answer should not have to find that out in small steps.
+            rate: [0.35, 0.5, 0.9, 0.95, 0.35, 0.5, 0.9, 0.95],
             class: 0,
         }
     }
