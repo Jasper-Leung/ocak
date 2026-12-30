@@ -111,7 +111,7 @@ Smaller Qwen4 quantizations are faster on a 12 GB card (Unsloth's UD-IQ4_XS deco
 
 ### Prebuilt binaries
 
-One-line install of the latest release (checks `SHA256SUMS.txt`; set `OCAK_VERSION=v0.21.0` to
+One-line install of the latest release (checks `SHA256SUMS.txt`; set `OCAK_VERSION=v0.22.0` to
 pin a version or `OCAK_INSTALL_DIR` to choose the folder):
 
 ```bash

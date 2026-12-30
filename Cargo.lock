@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "ocak-cli"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "ocak-cpu"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "half",
  "ocak-gguf",
@@ -1295,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "ocak-engine"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "bytemuck",
  "chelys-mp3",
@@ -1318,7 +1318,7 @@ dependencies = [
 
 [[package]]
 name = "ocak-federation"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "libloading 0.9.1",
  "ocak-gguf",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "ocak-gguf"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "half",
  "libc",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "ocak-hip"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "bytemuck",
  "half",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "ocak-kv"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "rustc-hash",
  "serde",
@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "ocak-server"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "axum",
  "base64",
@@ -1398,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "ocak-sysfs"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "libloading 0.9.1",
  "serde",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "ocak-tok"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "minijinja",
  "minijinja-contrib",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "ocak-vk"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "ash",
  "bytemuck",
