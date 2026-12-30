@@ -692,3 +692,38 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
 - **Gates**: fmt / CI clippy / no-default check clean; `ocak-engine` qwen4 12 passed/9 ignored;
   `ocak-hip` 54 passed/6 ignored; parity OK on IQ3 and IQ4; IQ4 `qwen4_hip_stage_ab` n=64
   `STAGE_AB_MATCH`; MTP check variants OK (default / `OVERLAP=0` / `VERIFY_BATCH=0` / `MTP_CACHE=0`).
+
+
+## Dense decode qmv tuning (2026-12-30, master `7be3e93`)
+
+- **Q8_0 block decoder**: replaced the per-block alignment branch (`34`-byte blocks alternate
+  `0/2 mod 4`, so every warp diverged) with a branchless `__funnelshift_r` over the two aligned
+  words. Bit-identical (cross-checked against the old decoder in the Q8 subwarp bitwise test).
+- **Exact float matvecs**: `DEFINE_QMV_FLOAT_EXACT` now loads 16 independent values per lane
+  before the 8-way tail, preserving the original per-lane FMA order exactly. Added
+  `hip_qmv_float_batch1_matches_reference_bitwise` for F32/F16/BF16 across dense Qwen4 shapes.
+- **Reductions and loop ILP**: `qmv1_*` (NOMIN/MIN) and `qmv1_q6_k` use the existing DPP
+  `wave32_sum_f32_shfl_order` (same 16..1 tree); `qmv1_q6_k` unrolls 4 block iterations.
+- **Q6_K small-K subwarp**: added `qmv1_q6_k_sw8/sw16` (K=256/512, 8/16-lane row packing) in
+  `ocak-hip/src/moe_ops.rs`; `mv_from_dev_q8` selects it alongside the Q8_0 subwarp kernels
+  (`OCAK_QWEN4_QMV_SW=0` still disables both). Verified bitwise against generic `qmv1_q6_k` in
+  `hip_qmv1_q6_k_subwarp_matches_generic`.
+- **Microbench** (`hip_dense_qmv_bench`, ignored; rotates a >L3 weight pool, median of 3):
+  - Q6_K `k=256,m=8192`: 11.3 -> **8.3 us/call** with `sw8`.
+  - BF16 `k=2048,m=512`: 17.5 -> **14.2 us**; `k=2048,m=8192`: 131.6 -> **110.9 us**;
+    `k=8192,m=256`: 26.2 -> **24.3 us**; `k=2048,m=64`: 6.6 -> **5.5 us**.
+  - Q8_0 `k=8192,m=260`: 11.0 -> **9.9 us**; `k=2048,m=512`: 6.8 -> **6.4 us**.
+  - Output head Q6_K `k=2048,m=248320` remains ~1122 us / **372 GB/s** (near card peak);
+    large IQ4_XS/Q5_K/Q4_K shapes are ~230-308 GB/s and were not visibly improved.
+- **Kernel profile** (16/64 eager, `OCAK_HIP_PROFILE=1 OCAK_HIP_PROFILE_KERNELS=1`):
+  IQ4 total **2164.5 -> 2147.4 ms** (`qmv1_q6_k` 212.7 ms / 5135 calls -> 108.0 ms / 95 calls
+  for the head plus 89.8 ms / 5040 `qmv1_q6_k_sw8`; `qmv1_q8_0` 299.6 -> 294.3 ms). IQ3 total
+  **2015.3 -> 2002.2 ms** (`qmv1_bf16` 91.2 -> 82.7 ms; `qmv1_q8_0` 102.6 -> 98.1 ms).
+- **End-to-end 512/128** (6 runs each): IQ3 prefill 845.6-966.5 (median 923.5), decode
+  78.9-91.9 (median 87.6); IQ4 prefill 609.1-611.5 excluding one cold outlier (median 610.3),
+  decode 63.3-72.1 (median 66.6). These are within run-to-run noise (prior step medians
+  976/89.6 and 613.3/66.4); the profile shows the ~1% total kernel saving, bench variance is
+  larger than that.
+- **Gates**: fmt / clippy / no-default clean; engine qwen4 12 passed / 10 ignored; `ocak-hip`
+  56 passed / 7 ignored (2 new tests); IQ3+IQ4 parity `PARITY OK`; IQ3 `qwen4_hip_mtp_check`
+  rows/rollback `maxdiff 0.0000`, 40/60, `HIP MTP CHECK OK`.

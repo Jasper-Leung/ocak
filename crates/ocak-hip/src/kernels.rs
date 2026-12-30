@@ -446,17 +446,11 @@ __device__ __forceinline__ void dqi32_q8_0(
     d = f16at(w32, b);
     u32 o = b + 2u;
     u32 a = o >> 2;
-    if ((o & 2u) == 0u) {
-        #pragma unroll
-        for (int i = 0; i < 8; i++) q[i] = w32[a + i];
-    } else {
-        u32 prev = w32[a];
-        #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            u32 cur = w32[a + 1 + i];
-            q[i] = (prev >> 16) | (cur << 16);
-            prev = cur;
-        }
+    u32 sh = (o & 2u) << 3;
+    // Branchless: 34-byte blocks alternate 0/2 mod 4, so a warp always mixes both alignments.
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        q[i] = __funnelshift_r(w32[a + i], w32[a + i + 1], sh);
     }
 }
 
@@ -819,7 +813,20 @@ void NAME( \
     if (row < m) { \
         const T* wr = w + (u64)row * k; \
         u32 i = tid; \
-        /* 8 independent loads in flight per lane, then the FMAs in the original per-lane order (bit-exact). */ \
+        /* 16 then 8 independent loads in flight per lane, then the FMAs in the original per-lane order (bit-exact). */ \
+        for (; i + 480u < k; i += 512u) { \
+            float wv[16]; \
+            _Pragma("unroll") \
+            for (u32 j = 0u; j < 16u; j++) wv[j] = CVT(wr[i + 32u * j]); \
+            _Pragma("unroll") \
+            for (u32 t = 0u; t < (B); t++) { \
+                float xv[16]; \
+                _Pragma("unroll") \
+                for (u32 j = 0u; j < 16u; j++) xv[j] = x[(u64)t * k + i + 32u * j]; \
+                _Pragma("unroll") \
+                for (u32 j = 0u; j < 16u; j++) acc[t] = __fmaf_rn(wv[j], xv[j], acc[t]); \
+            } \
+        } \
         for (; i + 224u < k; i += 256u) { \
             float wv[8]; \
             _Pragma("unroll") \
@@ -1115,7 +1122,7 @@ void NAME( \
             acc = __fmaf_rn(d * xsc[blk].x, (float)s, acc); \
         } \
     } \
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32); \
+    acc = wave32_sum_f32_shfl_order(acc); \
     if (tid == 0u && row < m) y[row] = acc; \
 }
 
@@ -1147,7 +1154,7 @@ void NAME( \
             acc = __fmaf_rn(-mn, xs.y + xs.z, acc); \
         } \
     } \
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32); \
+    acc = wave32_sum_f32_shfl_order(acc); \
     if (tid == 0u && row < m) y[row] = acc; \
 }
 
@@ -1175,6 +1182,7 @@ void qmv1_q6_k(
     if (row < m) {
         u32 rb = row * row_bytes;
         u32 kblocks = k >> 5;
+        #pragma unroll 4
         for (u32 blk = tid; blk < kblocks; blk += 32u) {
             u32 q[8]; float d0, d1;
             dqi32_q6_k(w32, rb, blk, q, d0, d1);
@@ -1188,8 +1196,7 @@ void qmv1_q6_k(
             acc = __fmaf_rn(dx, __fmaf_rn(d0, (float)i0, d1 * (float)i1), acc);
         }
     }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    acc = wave32_sum_f32_shfl_order(acc);
     if (tid == 0u && row < m) y[row] = acc;
 }
 

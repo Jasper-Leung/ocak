@@ -2592,6 +2592,44 @@ __device__ __forceinline__ void dqi32_moe_q6_k(
     }
 }
 
+
+// Q6_K counterpart for small K (256/512): packs 4/2 rows per warp with 8/16 active lanes per row,
+// keeping the exact per-lane block order and shuffle tree of qmv1_q6_k.
+#define DEFINE_QMV1_Q6_K_SUBWARP(NAME, GROUP) \
+extern "C" __global__ __launch_bounds__(128) \
+void NAME( \
+    const u32* __restrict__ w32, \
+    const u32x4* __restrict__ xq4, \
+    const f32x4* __restrict__ xsc, \
+    float* __restrict__ y, \
+    u32 k, u32 m, u32 row_bytes \
+) { \
+    u32 tid = threadIdx.x; \
+    u32 sub = tid / (GROUP); \
+    u32 slane = tid % (GROUP); \
+    u32 row = (blockIdx.x * 4u + threadIdx.y) * (32u / (GROUP)) + sub; \
+    float acc = 0.0f; \
+    if (row < m) { \
+        u32 rb = row * row_bytes; \
+        u32 kblocks = k >> 5; \
+        for (u32 blk = slane; blk < kblocks; blk += (GROUP)) { \
+            u32 q[8]; float d0, d1; \
+            dqi32_moe_q6_k(w32, rb, blk, q, d0, d1); \
+            u32x4 xa = xq4[blk * 2u]; \
+            u32x4 xc = xq4[blk * 2u + 1u]; \
+            i32 i0 = sdot4_zero(q[0], xa.x); \
+            i0 = sdot4(q[1], xa.y, i0); i0 = sdot4(q[2], xa.z, i0); i0 = sdot4(q[3], xa.w, i0); \
+            i32 i1 = sdot4_zero(q[4], xc.x); \
+            i1 = sdot4(q[5], xc.y, i1); i1 = sdot4(q[6], xc.z, i1); i1 = sdot4(q[7], xc.w, i1); \
+            acc = __fmaf_rn(xsc[blk].x, __fmaf_rn(d0, (float)i0, d1 * (float)i1), acc); \
+        } \
+    } \
+    for (int off = (GROUP) / 2; off > 0; off >>= 1) acc += __shfl_xor(acc, off, GROUP); \
+    if (slane == 0u && row < m) y[row] = acc; \
+}
+DEFINE_QMV1_Q6_K_SUBWARP(qmv1_q6_k_sw8, 8u)
+DEFINE_QMV1_Q6_K_SUBWARP(qmv1_q6_k_sw16, 16u)
+
 extern "C" __global__ __launch_bounds__(128)
 void qmvid_q8_q4_k_b32(
     const u8* __restrict__ w, const u32x4* __restrict__ xq4, const f32x4* __restrict__ xsc,
@@ -4920,6 +4958,8 @@ pub struct HipMoeOps {
     hc_lo_batch_q8_f32: HipFunction,
     qmv1_q8_0_sw8: HipFunction,
     qmv1_q8_0_sw16: HipFunction,
+    qmv1_q6_k_sw8: HipFunction,
+    qmv1_q6_k_sw16: HipFunction,
     qwen4_ffn_prep_f32: HipFunction,
     qwen4_sh_down_dotsig_f32: HipFunction,
     idx_store_raw_f32: HipFunction,
@@ -5026,6 +5066,8 @@ impl HipMoeOps {
             hc_lo_batch_q8_f32: module.function("hc_lo_batch_q8_f32")?,
             qmv1_q8_0_sw8: module.function("qmv1_q8_0_sw8")?,
             qmv1_q8_0_sw16: module.function("qmv1_q8_0_sw16")?,
+            qmv1_q6_k_sw8: module.function("qmv1_q6_k_sw8")?,
+            qmv1_q6_k_sw16: module.function("qmv1_q6_k_sw16")?,
             qwen4_ffn_prep_f32: module.function("qwen4_ffn_prep_f32")?,
             qwen4_sh_down_dotsig_f32: module.function("qwen4_sh_down_dotsig_f32")?,
             idx_store_raw_f32: module.function("idx_store_raw_f32")?,
@@ -6293,6 +6335,45 @@ impl HipMoeOps {
         let (func, group) = match k / 32 {
             8 => (&self.qmv1_q8_0_sw8, 8u32),
             16 => (&self.qmv1_q8_0_sw16, 16u32),
+            _ => return Ok(false),
+        };
+        let rows_per_block = 128 / group;
+        let mut wp = w.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut kk = k;
+        let mut mm = m;
+        let mut rb = row_bytes;
+        let mut params: [*mut c_void; 7] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut kk as *mut _ as *mut c_void,
+            &mut mm as *mut _ as *mut c_void,
+            &mut rb as *mut _ as *mut c_void,
+        ];
+        unsafe { func.launch(stream, (m.div_ceil(rows_per_block), 1, 1), (32, 4, 1), 0, &mut params) }?;
+        Ok(true)
+    }
+
+    /// Q6_K decode matvec for K = 256 or 512, packed into 8/16-lane subwarps. Bit-identical to
+    /// `HipKernels::qmv(Q6K, batch=1)`; returns Ok(false) for other K.
+    pub fn qmv1_q6_k_subwarp(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        row_bytes: u32,
+    ) -> Result<bool, HipError> {
+        let (func, group) = match k / 32 {
+            8 => (&self.qmv1_q6_k_sw8, 8u32),
+            16 => (&self.qmv1_q6_k_sw16, 16u32),
             _ => return Ok(false),
         };
         let rows_per_block = 128 / group;

@@ -580,7 +580,7 @@ fn hip_profile_kernels_only() -> bool {
     std::env::var_os("OCAK_HIP_PROFILE").is_some() && std::env::var_os("OCAK_HIP_PROFILE_KERNELS").is_some()
 }
 
-/// True when small-K Q8_0 decode matvecs use the subwarp-specialized kernels (`OCAK_QWEN4_QMV_SW=0`
+/// True when small-K Q8_0/Q6_K decode matvecs use the subwarp-specialized kernels (`OCAK_QWEN4_QMV_SW=0`
 /// falls back to the generic `qmv1_q8_0`).
 fn qmv_subwarp_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4513,12 +4513,17 @@ impl Qwen4HipExec {
     /// Matvec of `w` against an activation held in explicit `x_dev` (f32) and `xq`/`xsc` (Q8).
     #[allow(clippy::too_many_arguments)]
     fn mv_from_dev_q8(&self, w: &HipMat, x_dev: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, y: &HipBuffer) -> Result<(), EngineError> {
-        if w.ty == HipWType::Q8_0 && qmv_subwarp_enabled() {
+        if matches!(w.ty, HipWType::Q8_0 | HipWType::Q6K) && qmv_subwarp_enabled() {
             if let Some(moe) = self.moe_ops.as_ref() {
-                if moe
-                    .qmv1_q8_0_subwarp(&self.stream, &w.buf, xq, xsc, y, w.k, w.m, w.ty.row_bytes(w.k))
-                    .map_err(be)?
-                {
+                let handled = match w.ty {
+                    HipWType::Q8_0 => moe
+                        .qmv1_q8_0_subwarp(&self.stream, &w.buf, xq, xsc, y, w.k, w.m, w.ty.row_bytes(w.k))
+                        .map_err(be)?,
+                    _ => moe
+                        .qmv1_q6_k_subwarp(&self.stream, &w.buf, xq, xsc, y, w.k, w.m, w.ty.row_bytes(w.k))
+                        .map_err(be)?,
+                };
+                if handled {
                     return Ok(());
                 }
             }
