@@ -27,9 +27,9 @@ No extra VRAM, no new shaders, and no per-language builds are required:
 1. **Load-time auto-detection (`detect_cjk_draft_window`)**: scans `tokenizer.ggml.tokens` in 1,024-token buckets to locate a dense contiguous CJK block (`density >= 50%`, `>= 16k` tokens), refines `zh_lo`/`zh_hi`, and picks `p1` in `[4096, 8192]` to cover frequent CJK punctuation before `zh_lo`. English-only or interleaved vocabularies return `None`, safely disabling dual-window switching.
 2. **Runtime switching with hysteresis**:
    - **ASCII/code mode**: contiguous `[0 .. zh_lo)`, 95,726 tokens in Qwen4 (or `OCAK_MTP_LMHEAD_K`; the benchmarks below used `32768`). See "The default".
-   - **CJK mode**: when an accepted token falls inside `[zh_lo .. zh_hi)`, `mtp_zh_hold` is set to `hold` (default `8`) and only decrements on confirmed non-CJK tokens (`h.is_some()`), avoiding oscillation on punctuation or short inline English terms. Two **contiguous** `qmv` calls write `[0 .. p1)` and `[zh_lo .. zh_hi)` back-to-back into `b.logits` (reusing the same `q8_cache` quantization), followed by one `argmax` and index restoration (`map_draft_lmhead_idx`).
-   - **Other scripts**: a moving average counts how many of the reply's tokens lie outside the window. Above 12 % the draft head reads the whole vocabulary until the average falls again (`WindowMisses`).
-   - `mtp_zh_hold` and that average are cleared on `reset_recurrent()` to prevent cross-request leakage.
+   - **CJK mode**: when an accepted token falls inside `[zh_lo .. zh_hi)`, `DraftWindow::hold` is set to `hold` (default `8`) and only decrements on confirmed non-CJK tokens (`h.is_some()`), avoiding oscillation on punctuation or short inline English terms. Two **contiguous** `qmv` calls write `[0 .. p1)` and `[zh_lo .. zh_hi)` back-to-back into `b.logits` (reusing the same `q8_cache` quantization), followed by one `argmax` and index restoration (`Look::token`).
+   - **Other scripts**: a moving average counts how many of the reply's tokens lie outside the window that is in use. Above 12 % the draft head reads the whole vocabulary until the average is below 4 % (`WindowMisses`). A reply starts with the whole vocabulary, for about 14 tokens: until then its script is not known.
+   - All of this starts again with each reply, to prevent cross-request leakage.
 3. **Why not per-language builds?** Even Chinese users mix English and code within a single response (`<think>` blocks and code snippets are predominantly ASCII). Runtime switching handles both seamlessly without maintaining separate binaries.
 
 ### Environment Variables
@@ -114,3 +114,22 @@ Expected unit tests (no model file required):
 - `cargo test -p ocak-vk --lib vk_qmv_q8_dedup_64bit_mask_matches_naive`
 - `cargo test -p ocak-vk --lib vk_qmv_bf16_v2_matches_qmvm`
 - `cargo test -p ocak-vk --lib vk_qmv_id_down_sum_q4k_matches_separate`
+
+### Other models
+
+The code is in `draft_window.rs`. The MTP head of the other models uses it too on Vulkan (`mtp.rs`), if their vocabulary has
+such a block of Chinese tokens. Same text in every run, tok/s without and with the window:
+
+| | code | math | story | JSON | Chinese | German | Japanese | Korean | Russian |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RVN IQ2_S | 62.0 / 65.9 | 61.8 / 65.9 | 47.3 / 49.2 | 64.5 / 68.4 | 46.0 / 48.6 | 48.2 / 48.3 | 45.7 / 45.7 | 59.3 / 59.3 | 45.8 / 45.8 |
+| Ternary Bonsai 27B | 48.9 / 50.8 | 52.6 / 54.6 | 36.2 / 37.0 | 53.5 / 55.6 | 33.3 / 34.3 | 35.9 / 35.9 | 34.5 / 34.6 | 41.7 / 41.6 | 35.3 / 35.3 |
+
+Ornith 35B gains 4-8%, measured before the last two changes for other scripts. Without them (a reply that starts with the
+window, one limit instead of two) Japanese, Korean and Russian lost 2-5% on RVN.
+
+### 2 or 3 drafts
+
+With the cheaper draft head, 3 drafts and `OCAK_MTP_EMA_THRESH=0.45` were measured again against 2 and 0.65 (400 tokens,
+2 runs): on Swift IQ3_XXS code +3%, math +8%, JSON +6%, the rest equal; on UD-IQ4_XS math +4%, JSON +4%, but stories -6 to
+-24% and German -6%. The defaults stay.

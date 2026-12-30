@@ -4,6 +4,7 @@
 //! the GPU reads over PCIe; layers that fit in neither fall back to the CPU (`Qwen4Exec`, which is also the
 //! numerical reference and does the PLE n-gram gather).
 use crate::disk_expert_store::DiskExpertStore;
+use crate::draft_window::DraftWindow;
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::qwen4_exec::{Hc, Mat, Mixer, Qwen4Exec};
 use crate::split::Part;
@@ -47,168 +48,6 @@ fn mtp_routing() -> (u32, f32) {
             .unwrap_or(0.0);
         (k, b)
     })
-}
-
-/// Detected contiguous CJK draft-head window from the model's tokenizer vocabulary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CjkDraftWindow {
-    /// Prefix rows kept in CJK mode for ASCII, digits, whitespace, and frequent CJK punctuation.
-    p1: u32,
-    /// Start of the dense CJK block (inclusive).
-    zh_lo: u32,
-    /// End of the dense CJK block (exclusive).
-    zh_hi: u32,
-}
-
-/// Decodes one GPT-2 byte-level BPE token character to its original byte, if mapped.
-fn gpt2_char_to_byte(c: char) -> Option<u8> {
-    let cp = c as u32;
-    if (33..=126).contains(&cp) || (161..=172).contains(&cp) || (174..=255).contains(&cp) {
-        return Some(cp as u8);
-    }
-    if !(256..=323).contains(&cp) {
-        return None;
-    }
-    // Walk the unmapped byte values in order (matching GPT-2 `bytes_to_unicode`).
-    let mut target = (cp - 256) as usize;
-    for b in 0u16..=255 {
-        let mapped = (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
-        if !mapped {
-            if target == 0 {
-                return Some(b as u8);
-            }
-            target -= 1;
-        }
-    }
-    None
-}
-
-fn decode_gpt2_token(s: &str) -> String {
-    let mut bytes = Vec::with_capacity(s.len());
-    for c in s.chars() {
-        match gpt2_char_to_byte(c) {
-            Some(b) => bytes.push(b),
-            None => return s.to_string(),
-        }
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
-fn is_cjk_char(c: char) -> bool {
-    ('\u{4E00}'..='\u{9FFF}').contains(&c)
-}
-
-fn is_common_cjk_punct(s: &str) -> bool {
-    matches!(s, "，" | "。" | "、" | "：" | "！" | "？" | "（" | "）" | "“" | "”" | "—" | "…")
-}
-
-/// Scans a tokenizer vocabulary for a single dense contiguous CJK block (`U+4E00..=U+9FFF`).
-/// Returns `None` for English-only or interleaved multilingual vocabularies without a large CJK block.
-fn detect_cjk_draft_window(tokens: &[String]) -> Option<CjkDraftWindow> {
-    const BUCKET: usize = 1024;
-    const MIN_RUN_BUCKETS: usize = 16; // >= 16,384 tokens
-    let n_buckets = tokens.len().div_ceil(BUCKET);
-    if n_buckets < MIN_RUN_BUCKETS {
-        return None;
-    }
-    let is_cjk_tok: Vec<bool> = tokens.iter().map(|t| decode_gpt2_token(t).chars().any(is_cjk_char)).collect();
-    let mut best: Option<(usize, usize)> = None;
-    let mut run_start: Option<usize> = None;
-    for b in 0..=n_buckets {
-        let dense = if b < n_buckets {
-            let lo = b * BUCKET;
-            let hi = (lo + BUCKET).min(tokens.len());
-            let cnt = is_cjk_tok[lo..hi].iter().filter(|&&x| x).count();
-            cnt * 2 >= (hi - lo)
-        } else {
-            false
-        };
-        match (run_start, dense) {
-            (None, true) => run_start = Some(b),
-            (Some(st), false) => {
-                if b - st >= MIN_RUN_BUCKETS && best.is_none_or(|(bs, be)| b - st > be - bs) {
-                    best = Some((st, b));
-                }
-                run_start = None;
-            }
-            _ => {}
-        }
-    }
-    let (bs, be) = best?;
-    // Refine left boundary up to one bucket earlier so leading high-frequency CJK tokens (e.g. '的') are included.
-    let refine_lo = bs.saturating_sub(1) * BUCKET;
-    let run_end = (be * BUCKET).min(tokens.len());
-    let zh_lo = (refine_lo..run_end).find(|&i| is_cjk_tok[i])?;
-    // Extend past the last dense bucket while tokens remain CJK (stop after 32 consecutive non-CJK tokens).
-    let refine_hi = ((be + 1) * BUCKET).min(tokens.len());
-    let mut last_cjk = (zh_lo..run_end).rev().find(|&i| is_cjk_tok[i])?;
-    let mut miss_run = 0usize;
-    for (i, &is_zh) in is_cjk_tok.iter().enumerate().take(refine_hi).skip(run_end) {
-        if is_zh {
-            last_cjk = i;
-            miss_run = 0;
-        } else {
-            miss_run += 1;
-            if miss_run >= 32 {
-                break;
-            }
-        }
-    }
-    let zh_hi = (last_cjk + 1).min(tokens.len());
-    if zh_hi <= zh_lo + 4096 {
-        return None;
-    }
-    // Keep prefix rows [0..p1) covering ASCII/digits/newlines plus common CJK punctuation found before `zh_lo`.
-    let max_p1 = 8192usize.min(zh_lo);
-    let mut p1 = 4096usize.min(zh_lo);
-    for (i, t) in tokens.iter().enumerate().take(max_p1) {
-        if is_common_cjk_punct(&decode_gpt2_token(t)) {
-            p1 = p1.max(i + 1);
-        }
-    }
-    Some(CjkDraftWindow {
-        p1: p1.min(max_p1) as u32,
-        zh_lo: zh_lo as u32,
-        zh_hi: zh_hi as u32,
-    })
-}
-
-/// `OCAK_MTP_LMHEAD_AUTO`: the draft head looks at the part of the vocabulary. On by default, unless `OCAK_MTP_LMHEAD_K`
-/// sets a fixed part.
-fn draft_window_on() -> bool {
-    match std::env::var("OCAK_MTP_LMHEAD_AUTO") {
-        Ok(v) => v == "1",
-        Err(_) => std::env::var_os("OCAK_MTP_LMHEAD_K").is_none(),
-    }
-}
-
-/// How often the reply's tokens lie outside the draft window. A text in another script or with many rare words is
-/// drafted from the whole vocabulary: a token that is not looked at costs a draft, which is more than the longer look.
-#[derive(Debug, Default)]
-struct WindowMisses {
-    rate: f32,
-}
-
-impl WindowMisses {
-    const KEEP: f32 = 0.95;
-    const TOO_MANY: f32 = 0.12;
-
-    fn note(&mut self, outside: bool) {
-        self.rate = Self::KEEP * self.rate + if outside { 1.0 - Self::KEEP } else { 0.0 };
-    }
-
-    fn too_many(&self) -> bool {
-        self.rate > Self::TOO_MANY
-    }
-}
-
-/// Maps a local argmax index from `[0..p1) + [zh_lo..zh_hi)` back to the global vocabulary token ID.
-fn map_draft_lmhead_idx(local: u32, p1: u32, zh_lo: u32) -> u32 {
-    if zh_lo > 0 && local >= p1 {
-        zh_lo + (local - p1)
-    } else {
-        local
-    }
 }
 
 /// Records with deferred barriers (OCAK_QWEN4_DEFER=0 turns them off): a dispatch is followed by a barrier only where
@@ -766,11 +605,8 @@ pub struct Qwen4VkExec {
     collected: Vec<f32>,
     /// Single-row MTP KV gap-fills deferred from `mtp_warm` and folded into the next `mtp_draft_step` submit.
     pending_mtp_warm: Vec<(Vec<f32>, u32, usize)>,
-    /// Hysteresis counter for runtime MTP lm_head window switching (`OCAK_MTP_LMHEAD_AUTO=1`).
-    mtp_zh_hold: u32,
-    mtp_misses: WindowMisses,
-    /// Automatically detected contiguous CJK window from the model's tokenizer vocabulary, if any.
-    mtp_cjk_win: Option<CjkDraftWindow>,
+    /// The part of the vocabulary the MTP head looks at.
+    mtp_window: DraftWindow,
     /// PLE conv kernel and dilation (1, 1 without PLE).
     ple_conv: (u32, u32),
     n_vocab: usize,
@@ -1844,11 +1680,10 @@ impl Qwen4VkExec {
             collect_from: None,
             collected: Vec::new(),
             pending_mtp_warm: Vec::new(),
-            mtp_zh_hold: 0,
-            mtp_misses: WindowMisses::default(),
-            mtp_cjk_win: (mtp_file.is_some() && draft_window_on())
-                .then(|| g.strings("tokenizer.ggml.tokens").and_then(|t| detect_cjk_draft_window(t)))
-                .flatten(),
+            mtp_window: match &mtp_file {
+                Some(_) => DraftWindow::new(g.strings("tokenizer.ggml.tokens")),
+                None => DraftWindow::default(),
+            },
             ple_conv: (ple_kern as u32, ple_dil as u32),
             n_vocab,
             slots: Vec::new(),
@@ -3120,91 +2955,27 @@ impl Qwen4VkExec {
         self.rec_mtp_block(&mut rec, m, (&m.emb, 0), pos);
         self.rec_hc_mix(&mut rec, &m.head, &self.b.inj_a, 1);
         let o = &self.output;
-        static MTP_HEAD_K: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        static MTP_AUTO_ENV: std::sync::OnceLock<Option<(bool, Option<u32>, Option<u32>, Option<u32>, u32)>> = std::sync::OnceLock::new();
-        let base_k =
-            (*MTP_HEAD_K.get_or_init(|| std::env::var("OCAK_MTP_LMHEAD_K").ok().and_then(|v| v.parse().ok()).unwrap_or(0))).min(o.m);
-        let auto_env = *MTP_AUTO_ENV.get_or_init(|| {
-            if !draft_window_on() {
-                return None;
-            }
-            let dual = std::env::var("OCAK_MTP_LMHEAD_AUTO_MODE").as_deref() != Ok("single");
-            let opt_u32 = |name| std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok());
-            Some((
-                dual,
-                opt_u32("OCAK_MTP_LMHEAD_P1"),
-                opt_u32("OCAK_MTP_LMHEAD_ZH_LO"),
-                opt_u32("OCAK_MTP_LMHEAD_ZH_HI"),
-                opt_u32("OCAK_MTP_LMHEAD_HOLD").unwrap_or(8),
-            ))
-        });
-        let (p1, p2, zh_lo_eff) = if let Some((dual, env_p1, env_lo, env_hi, hold)) = auto_env {
-            let win = match (env_lo, env_hi) {
-                (Some(lo), Some(hi)) => Some(CjkDraftWindow {
-                    p1: env_p1.unwrap_or(7500),
-                    zh_lo: lo,
-                    zh_hi: hi,
-                }),
-                _ => self.mtp_cjk_win.map(|w| CjkDraftWindow {
-                    p1: env_p1.unwrap_or(w.p1),
-                    zh_lo: env_lo.unwrap_or(w.zh_lo),
-                    zh_hi: env_hi.unwrap_or(w.zh_hi),
-                }),
-            };
-            if let Some(w) = win {
-                let zh_lo = w.zh_lo.min(o.m);
-                let zh_hi = w.zh_hi.min(o.m);
-                let in_zh = token >= zh_lo && token < zh_hi;
-                if in_zh {
-                    self.mtp_zh_hold = hold;
-                } else if h.is_some() {
-                    self.mtp_zh_hold = self.mtp_zh_hold.saturating_sub(1);
-                }
-                // Everything before the Chinese block: 32768 tokens lose drafts to names and rare words (JSON -11 %).
-                let en_m = if base_k > 0 { base_k } else { zh_lo };
-                if h.is_some() {
-                    self.mtp_misses.note(!in_zh && token >= en_m);
-                }
-                if self.mtp_misses.too_many() {
-                    (o.m, 0, 0)
-                } else if self.mtp_zh_hold > 0 && zh_hi > zh_lo {
-                    let p1 = if dual { w.p1.min(zh_lo) } else { 0 };
-                    (p1, zh_hi - zh_lo, zh_lo)
-                } else {
-                    (en_m, 0, 0)
-                }
-            } else {
-                let head_m = if base_k > 0 { base_k } else { o.m };
-                (head_m, 0, 0)
-            }
-        } else {
-            let head_m = if base_k > 0 { base_k } else { o.m };
-            (head_m, 0, 0)
-        };
-        if p1 > 0 {
-            rec.qmv(o.ty, &o.buf, 0, &self.b.mixed, 0, &self.b.logits, 0, o.k, p1);
-        }
-        if p2 > 0 {
+        let look = self.mtp_window.pick(token, h.is_some(), o.m);
+        for (at, rows, out) in look.pieces() {
             rec.qmv(
                 o.ty,
                 &o.buf,
-                zh_lo_eff as u64 * o.row_bytes,
+                at as u64 * o.row_bytes,
                 &self.b.mixed,
                 0,
                 &self.b.logits,
-                p1 as u64,
+                out as u64,
                 o.k,
-                p2,
+                rows,
             );
         }
-        let total_m = p1 + p2;
         rec.barrier();
-        rec.argmax(&self.b.logits, 0, &m.amax, total_m);
+        rec.argmax(&self.b.logits, 0, &m.amax, look.rows());
         rec.barrier();
         let mut out = [0u32; 1];
         rec.finish_and_read(&mut [(&m.amax, 0, bytemuck::cast_slice_mut(&mut out))])
             .map_err(be)?;
-        Ok(map_draft_lmhead_idx(out[0], p1, zh_lo_eff))
+        Ok(look.token(out[0]))
     }
 
     /// Feeds pairs (`hs[i]`, `tokens[i]`) to the drafter at slots `pos0 + i` (KV only, no prediction), one submit.
@@ -5308,8 +5079,7 @@ impl Executor for Qwen4VkExec {
 
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
         self.pending_mtp_warm.clear();
-        self.mtp_zh_hold = 0;
-        self.mtp_misses = WindowMisses::default();
+        self.mtp_window.reset();
         self.cpu.reset_state();
         self.ctx
             .upload(&self.b.ple_hist, 0, &vec![0u8; self.b.ple_hist.size() as usize])
@@ -6233,65 +6003,5 @@ mod tests {
         // Below `min_slots = 12` (~585 MiB), planner exits DiskCached cleanly without panicking.
         let (_p_tiny, s_tiny) = pi.plan(400 * mib);
         assert!(s_tiny.is_none());
-    }
-
-    #[test]
-    fn detect_cjk_draft_window_handles_segmented_english_and_interleaved_vocabs() {
-        // 1) English-only vocabulary -> None
-        let en: Vec<String> = (0..32_768).map(|i| format!("tok{i}")).collect();
-        assert_eq!(detect_cjk_draft_window(&en), None);
-
-        // 2) Interleaved multilingual vocabulary (density < 50%) -> None
-        let mixed: Vec<String> = (0..65_536)
-            .map(|i| if i % 4 == 0 { "中".into() } else { format!("w{i}") })
-            .collect();
-        assert_eq!(detect_cjk_draft_window(&mixed), None);
-
-        // 3) Segmented English + punctuation + dense CJK block + trailing non-CJK
-        let mut toks: Vec<String> = (0..30_000).map(|i| format!("e{i}")).collect();
-        toks[1710] = "。".into();
-        toks[3709] = "，".into();
-        toks[6115] = "！".into();
-        toks[9800] = "？".into(); // beyond 8192 cap, should not push p1 past 8192
-        toks[9990] = "的".into(); // leading CJK token in bucket 9 (just before bucket 10)
-        toks.truncate(10_000);
-        toks.extend((0..20_000).map(|_| "字".into()));
-        toks.extend((0..5_000).map(|i| format!("tail{i}")));
-        let win = detect_cjk_draft_window(&toks).expect("expected dense CJK block");
-        assert_eq!(win.zh_lo, 9990);
-        assert_eq!(win.zh_hi, 30_000);
-        assert_eq!(win.p1, 6116);
-    }
-
-    #[test]
-    fn draft_window_gives_way_to_other_scripts() {
-        let misses = |every: usize, n: usize| {
-            let mut m = WindowMisses::default();
-            (0..n).for_each(|i| m.note(i % every == 0));
-            m.too_many()
-        };
-        // A rare word now and then keeps the window; a text with every third token outside does not, after a few of them.
-        assert!(!misses(20, 400) && !misses(12, 400));
-        assert!(misses(3, 12) && misses(3, 400));
-        // Back to English.
-        let mut m = WindowMisses::default();
-        (0..100).for_each(|_| m.note(true));
-        (0..60).for_each(|_| m.note(false));
-        assert!(!m.too_many());
-    }
-
-    #[test]
-    fn map_draft_lmhead_idx_restores_global_token_ids() {
-        // Single prefix window
-        assert_eq!(map_draft_lmhead_idx(0, 32_768, 0), 0);
-        assert_eq!(map_draft_lmhead_idx(1234, 32_768, 0), 1234);
-        // Dual window [0..7500) + [95726..145000)
-        assert_eq!(map_draft_lmhead_idx(0, 7500, 95_726), 0);
-        assert_eq!(map_draft_lmhead_idx(7499, 7500, 95_726), 7499);
-        assert_eq!(map_draft_lmhead_idx(7500, 7500, 95_726), 95_726);
-        assert_eq!(map_draft_lmhead_idx(7505, 7500, 95_726), 95_731);
-        // Single CJK-only window (p1 == 0)
-        assert_eq!(map_draft_lmhead_idx(0, 0, 95_726), 95_726);
-        assert_eq!(map_draft_lmhead_idx(42, 0, 95_726), 95_768);
     }
 }

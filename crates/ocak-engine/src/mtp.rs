@@ -325,6 +325,9 @@ pub struct MtpDrafter {
     max_ctx: usize,
     #[cfg(feature = "vulkan")]
     gpu: Option<MtpGpu>,
+    /// The part of the vocabulary the drafts on Vulkan look at.
+    #[cfg(feature = "vulkan")]
+    window: crate::draft_window::DraftWindow,
     #[cfg(feature = "hip")]
     hip: Option<MtpHip>,
 }
@@ -417,6 +420,8 @@ impl MtpDrafter {
             g,
             #[cfg(feature = "vulkan")]
             gpu: None,
+            #[cfg(feature = "vulkan")]
+            window: Default::default(),
             #[cfg(feature = "hip")]
             hip: None,
         }))
@@ -645,6 +650,10 @@ impl MtpDrafter {
             head_k,
             head_m,
         });
+        // The second part of the window starts inside the matrix: the fast kernels want a multiple of 4 bytes.
+        if head_ty.row_bytes(head_k).is_multiple_of(4) {
+            self.window = crate::draft_window::DraftWindow::new(self.g.strings("tokenizer.ggml.tokens"));
+        }
         // The drafter now runs on the GPU with its own KV cache: drop the host one (2 * max_ctx
         // rows, ~512 MB at long context) so it is neither kept nor zeroed on every reset().
         self.kv = Vec::new();
@@ -797,6 +806,8 @@ impl MtpDrafter {
 
     pub fn reset(&mut self) {
         self.kv.fill(0.0);
+        #[cfg(feature = "vulkan")]
+        self.window.reset();
         #[cfg(feature = "vulkan")]
         if let Some(gp) = &self.gpu {
             let _ = gp.ctx.zero_buffer(&gp.kv);
@@ -1335,13 +1346,18 @@ impl MtpDrafter {
             } else {
                 &gp.h_out
             };
-            rec.qmv(gp.head_ty, &gp.head_buf, 0, head_in, 0, &gp.logits, 0, gp.head_k, gp.head_m);
+            let look = self.window.pick(token, h_main.is_some(), gp.head_m);
+            for (at, rows, out) in look.pieces() {
+                let at = at as u64 * gp.head_ty.row_bytes(gp.head_k) as u64;
+                rec.qmv(gp.head_ty, &gp.head_buf, at, head_in, 0, &gp.logits, out as u64, gp.head_k, rows);
+            }
             rec.barrier();
-            rec.argmax(&gp.logits, 0, &gp.argmax_out, c.n_vocab as u32);
+            rec.argmax(&gp.logits, 0, &gp.argmax_out, look.rows());
             rec.barrier();
             let mut best = [0u32, 1f32.to_bits()];
             let n = if self.min_prob > 0.0 {
-                rec.token_prob(&gp.logits, &gp.argmax_out, 0, 1, c.n_vocab as u32, 0.0);
+                // Without the words outside the window it comes out a little higher.
+                rec.token_prob(&gp.logits, &gp.argmax_out, 0, 1, look.rows(), 0.0);
                 rec.barrier();
                 2
             } else {
@@ -1350,7 +1366,7 @@ impl MtpDrafter {
             rec.finish_and_read(&mut [(&gp.argmax_out, 0, bytemuck::cast_slice_mut(&mut best[..n]))])
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
             self.prob = f32::from_bits(best[1]);
-            return Ok(best[0]);
+            return Ok(look.token(best[0]));
         }
         #[cfg(feature = "hip")]
         if self.hip.is_some() {

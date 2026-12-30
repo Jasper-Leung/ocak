@@ -16,6 +16,8 @@ pub mod dory2_exec;
 #[cfg(feature = "vulkan")]
 pub mod dory2_vk;
 mod draft_gate;
+#[cfg(feature = "vulkan")]
+mod draft_window;
 pub mod drafter;
 pub mod engine;
 pub mod exec;
