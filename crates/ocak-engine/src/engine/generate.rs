@@ -1272,6 +1272,7 @@ impl NativeEngine {
                                 // Sampled, all drafts accepted: sample the last row next iteration.
                                 logits_buf.copy_from_slice(&ls[nd]);
                             }
+                            self.exec.recycle_logits(ls);
                             hidden_buf = hs[acc].clone();
                             if lookup_now && !drafter_now && !use_draft {
                                 self.lookup_gates[lg].drafted_step(t_step.elapsed().as_secs_f64(), acc + 1);
@@ -1474,7 +1475,7 @@ impl NativeEngine {
                                     finish = FinishReason::Cancelled;
                                     break;
                                 }
-                                logits_buf = l1;
+                                self.exec.recycle_logits(vec![l0, std::mem::replace(&mut logits_buf, l1)]);
                                 if mtp_fill_gaps && self.dr_warm(&h0, dt, mtp_pos) {
                                     mtp_pos += 1;
                                 }
@@ -1491,6 +1492,7 @@ impl NativeEngine {
                                 ms_rej += t3.elapsed().as_secs_f64() * 1000.0;
                                 forced_tok = Some(v1);
                                 hidden_buf = h0;
+                                self.exec.recycle_logits(vec![l0, l1]);
                                 continue;
                             }
                         }
