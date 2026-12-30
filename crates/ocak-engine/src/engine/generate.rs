@@ -544,8 +544,8 @@ impl NativeEngine {
             let taps = self.exec.take_layer_taps();
             let feat_dim = df.target_layers().len() * self.cfg.n_embd;
             let n_tapped = taps.len().checked_div(feat_dim).unwrap_or(0);
-            let prefix_ok = df.try_reuse_prefix(&tokens[..cache_n]);
-            if !has_images && self.verify_cap > 0 && prefix_ok && n_tapped > 0 {
+            df.resume(&tokens[..cache_n]);
+            if !has_images && self.verify_cap > 0 && n_tapped > 0 {
                 let pos0 = prompt_len.saturating_sub(n_tapped);
                 match df.inject(&taps, &tokens[..pos0], &tokens[pos0..pos0 + n_tapped]) {
                     Ok(()) => true,

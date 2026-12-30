@@ -504,10 +504,11 @@ impl DFlashDrafter {
         self.ring = RingState::default();
     }
 
-    /// Rewinds the ring KV cache to a prefix-cached turn `prefix` (`0..cache_n`). True if the ring still holds at least half
-    /// a window of it (or all of a shorter prefix): the drafter then starts with the positions that are left.
-    pub fn try_reuse_prefix(&mut self, prefix: &[u32]) -> bool {
-        self.ring.rewind(prefix, self.ring_cap, self.sliding_window)
+    /// Rewinds the ring KV cache to a prefix-cached turn `prefix` (`0..cache_n`), whose rows the target does not compute
+    /// again. The drafter goes on with those the ring still holds, or with none: a new chat behind a known system prompt,
+    /// or one that comes back after another.
+    pub fn resume(&mut self, prefix: &[u32]) {
+        self.ring.resume(prefix, self.ring_cap);
     }
 
     /// Project and inject the target layer features of `toks` (`[toks.len(), n_taps * n_embd]`) into the DFlash KV ring
@@ -1079,19 +1080,17 @@ impl RingState {
         self.rows().min(pos).min(window)
     }
 
-    /// See `DFlashDrafter::try_reuse_prefix`. Unchanged when false.
-    fn rewind(&mut self, prefix: &[u32], cap: usize, window: usize) -> bool {
+    /// See `DFlashDrafter::resume`.
+    fn resume(&mut self, prefix: &[u32], cap: usize) {
         let n = prefix.len();
-        if !self.tokens.starts_with(prefix) {
-            return false;
+        if self.tokens.starts_with(prefix) {
+            self.first = self.first.max(self.tokens.len().saturating_sub(cap)).min(n);
+            self.tokens.truncate(n);
+        } else {
+            // Another text: none of its rows are here.
+            self.tokens = prefix.to_vec();
+            self.first = n;
         }
-        let first = self.first.max(self.tokens.len().saturating_sub(cap)).min(n);
-        if n - first < n.min(window / 2) {
-            return false;
-        }
-        self.tokens.truncate(n);
-        self.first = first;
-        true
     }
 
     /// The rows of `toks`, which follow `before`, were written, except the first `skip`.
@@ -1122,7 +1121,7 @@ mod ring_tests {
     /// A ring after `t[..from]` was skipped (the target keeps only its last rows) and the rest written.
     fn ring(t: &[u32], from: usize) -> RingState {
         let mut r = RingState::default();
-        assert!(r.rewind(&[], CAP, WINDOW));
+        r.resume(&[], CAP);
         r.wrote(&t[..from], &t[from..], 0);
         r
     }
@@ -1133,8 +1132,7 @@ mod ring_tests {
         for (n, end, left) in [(300, 400, 300), (5000, 5000, 2048), (4500, 5000, 1580), (1000, 5000, 0)] {
             let t = seq(end);
             let mut r = ring(&t, 0);
-            // A window of 0: no least number of rows, so the last case shows its count too.
-            assert!(r.rewind(&t[..n], CAP, 0));
+            r.resume(&t[..n], CAP);
             assert_eq!(r.readable(n, WINDOW), left, "{end} back to {n}");
         }
     }
@@ -1164,9 +1162,9 @@ mod ring_tests {
             talk.push(90_000 + i);
         }
         for turn in 0..5 {
-            assert!(r.rewind(&t[..6576], CAP, WINDOW), "turn {turn}");
+            r.resume(&t[..6576], CAP);
             // The rows before the first one written never count, nor those the reply overwrote.
-            assert_eq!(r.rows(), 6576 - (6777 - CAP));
+            assert_eq!(r.rows(), 6576 - (6777 - CAP), "turn {turn}");
             r.wrote(&t[..6576], &[1; 201], 0);
         }
     }
@@ -1175,43 +1173,47 @@ mod ring_tests {
     fn rows_that_were_never_written_do_not_count() {
         let t = seq(6577);
         let mut r = ring(&t, 6577 - WINDOW);
-        assert!(r.rewind(&t[..6560], CAP, WINDOW));
+        r.resume(&t[..6560], CAP);
         assert_eq!(r.rows(), WINDOW - 17);
     }
 
     #[test]
-    fn another_start_is_refused() {
+    fn another_start_leaves_no_rows() {
         let t = seq(6577);
         for at in [0, 10, 6577 - WINDOW - 1, 6577 - WINDOW, 6575] {
             let mut r = ring(&t, 6577 - WINDOW);
             let mut other = t[..6576].to_vec();
             other[at] += 1;
-            assert!(!r.rewind(&other, CAP, WINDOW), "token {at} differs");
-            assert!(r.rewind(&t[..6576], CAP, WINDOW), "a refusal changes nothing");
+            r.resume(&other, CAP);
+            assert_eq!(r.rows(), 0, "token {at} differs");
+            // The drafter goes on with the rows of the new text only.
+            r.wrote(&other, &[1; 20], 0);
+            assert_eq!(r.readable(6596, WINDOW), 20);
         }
         // Longer than what the ring was written for.
-        assert!(!ring(&t, 0).rewind(&seq(6578), CAP, WINDOW));
-    }
-
-    #[test]
-    fn going_back_more_than_half_a_window_is_refused() {
-        let t = seq(9000);
-        assert!(ring(&t, 9000 - WINDOW).rewind(&t[..9000 - 1024], CAP, WINDOW));
-        assert!(!ring(&t, 9000 - WINDOW).rewind(&t[..9000 - 1025], CAP, WINDOW));
-        // Everything of a short text is there.
-        let mut r = ring(&t[..400], 0);
-        assert!(r.rewind(&t[..300], CAP, WINDOW));
-        assert_eq!(r.rows(), 300);
-    }
-
-    #[test]
-    fn going_back_past_all_rows_leaves_none() {
-        let t = seq(5000);
-        // The ring still has 2920..5000: nothing before position 1000, and the count must not go below zero.
-        assert!(!ring(&t, 0).rewind(&t[..1000], CAP, WINDOW));
-        // Without a least number of rows (half a window of 0) the rewind goes through and shows the count itself.
         let mut r = ring(&t, 0);
-        assert!(r.rewind(&t[..1000], CAP, 0));
+        r.resume(&seq(6578), CAP);
+        assert_eq!(r.rows(), 0);
+    }
+
+    #[test]
+    fn a_new_chat_behind_the_same_system_prompt_starts_with_its_own_rows() {
+        let (system, mut a) = (seq(3000), seq(3000));
+        a.extend([5; 4000]);
+        // The first chat overwrote the rows of the system prompt.
+        let mut r = ring(&a, 0);
+        r.resume(&system[..2992], CAP);
+        assert_eq!(r.rows(), 0);
+        let b = [&system[..], &[6; 30]].concat();
+        r.wrote(&b[..2992], &b[2992..], 0);
+        assert_eq!(r.rows(), 38);
+        // A shorter one left some of them.
+        let mut r = ring(&a[..3100], 0);
+        r.resume(&system[..2992], CAP);
+        assert_eq!(r.rows(), 2992 - (3100 - CAP));
+        // Back to the first chat: its rows are gone.
+        r.wrote(&b[..2992], &b[2992..], 0);
+        r.resume(&a[..3088], CAP);
         assert_eq!(r.rows(), 0);
     }
 
@@ -1219,10 +1221,10 @@ mod ring_tests {
     fn rows_overwritten_before_a_rewind_stay_lost() {
         let t = seq(5000);
         let mut r = ring(&t, 0);
-        assert!(r.rewind(&t[..4500], CAP, WINDOW));
+        r.resume(&t[..4500], CAP);
         assert_eq!(r.rows(), 1580);
         r.wrote(&t[..4500], &t[4500..4510], 0);
-        assert!(r.rewind(&t[..4505], CAP, WINDOW));
+        r.resume(&t[..4505], CAP);
         assert_eq!(r.rows(), 1585);
     }
 
@@ -1243,7 +1245,9 @@ mod ring_tests {
                     r.wrote(&t[..new.start], &t[new], 0);
                     assert_eq!(r.tokens.len(), kept);
                     // The next turn resumes at the last full page.
-                    assert!(r.rewind(&t[..kept / 16 * 16], CAP, WINDOW), "pos {pos}, draft {acc} of {nd}");
+                    let (first, page) = (r.first.max(kept - CAP), kept / 16 * 16);
+                    r.resume(&t[..page], CAP);
+                    assert_eq!(r.rows(), page - first, "pos {pos}, draft {acc} of {nd}");
                 }
             }
         }
@@ -1260,13 +1264,16 @@ mod ring_tests {
         let mut r = ring(&t[..3000], 0);
         r.wrote(&t[..9000 - WINDOW], &t[9000 - WINDOW..], 0);
         assert_eq!(r.rows(), WINDOW);
-        assert!(r.rewind(&t[..8990], CAP, WINDOW));
+        r.resume(&t[..8990], CAP);
+        assert_eq!(r.rows(), WINDOW - 10);
         // A context shift: another, shorter sequence.
         let short = [&t[..100], &t[4000..8000]].concat();
         r.wrote(&short[..4100 - WINDOW], &short[4100 - WINDOW..], 0);
         assert_eq!(r.rows(), WINDOW);
-        assert!(!r.rewind(&t[..4096], CAP, WINDOW));
-        assert!(r.rewind(&short[..4096], CAP, WINDOW));
+        r.resume(&short[..4096], CAP);
+        assert_eq!(r.rows(), WINDOW - 4);
+        r.resume(&t[..4096], CAP);
+        assert_eq!(r.rows(), 0);
     }
 }
 
