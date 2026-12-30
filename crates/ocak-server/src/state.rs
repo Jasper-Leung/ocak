@@ -778,6 +778,11 @@ impl AppState {
         {
             let mut nat = self.native.lock().await;
             if nat.as_ref().map(|a| a.id.as_str()) == Some(id) {
+                // Before the first await: when the client leaves, this future is dropped there, and a model that is gone
+                // must not look loaded to `ensure_native`.
+                *self.active_meta.write().unwrap() = None;
+                self.active_max_ctx.store(0, Ordering::Relaxed);
+                *self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 // Persisting the prefix cache (GPU reads, compression, disk) and tearing the device
                 // down take seconds: do it on a blocking thread so the async runtime keeps serving
                 // other requests. The lock stays held so no model loads while this one is still
@@ -790,9 +795,6 @@ impl AppState {
                     .await;
                     unloaded = true;
                 }
-                *self.active_meta.write().unwrap() = None;
-                self.active_max_ctx.store(0, Ordering::Relaxed);
-                *self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
         {
@@ -1077,7 +1079,7 @@ impl AppState {
         out
     }
 
-    pub async fn ensure_native(&self, entry: &CatalogEntry) -> Result<(ocak_tok::TemplateFamily, bool), String> {
+    pub async fn ensure_native(self: &Arc<Self>, entry: &CatalogEntry) -> Result<(ocak_tok::TemplateFamily, bool), String> {
         if entry.is_speech() {
             return Err(speech_cannot_chat(entry));
         }
@@ -1091,6 +1093,14 @@ impl AppState {
                 return Ok((fam, multi));
             }
         }
+        // In a task of its own: a client that leaves must not stop a switch halfway, with the next load starting beside it.
+        let (st, entry) = (self.clone(), entry.clone());
+        tokio::spawn(async move { st.load_native(&entry).await })
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    async fn load_native(&self, entry: &CatalogEntry) -> Result<(ocak_tok::TemplateFamily, bool), String> {
         // Serialize model loads so two cold requests never double-load and OOM VRAM
         let _load_guard = self.load_lock.lock().await;
         let cached = self.active_meta.read().unwrap().clone();

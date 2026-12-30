@@ -394,6 +394,28 @@ async fn end_to_end_openai_anthropic_embeddings_radix_kv_and_warm_sleep() {
     println!("Auto-wake completed in {:.0} ms", t_w.elapsed().as_secs_f64() * 1000.0);
 }
 
+/// A client that leaves while its request unloads the previous model drops that future in the middle of the unload. The
+/// model must then load again, not count as loaded forever ("native engine not loaded").
+#[tokio::test]
+async fn a_dropped_unload_leaves_no_ghost_model() {
+    let _gpu = GPU_TEST_LOCK.lock().await;
+    let state = AppState::new(ServerConfig::default());
+    let names = ["tinyllama-1.1b-chat-v1.0.Q4_K_M", "Qwen3-1.7B-Q4_K_M"];
+    let Some(entry) = names.iter().find_map(|n| state.find_model(n)) else {
+        return;
+    };
+    state.ensure_native(&entry).await.unwrap();
+    // Polled once, then dropped.
+    let cut = tokio::time::timeout(Duration::ZERO, state.sleep_model(&entry.id)).await;
+    assert!(cut.is_err(), "the unload was to be cut short");
+    state.ensure_native(&entry).await.unwrap();
+    assert!(
+        state.native.lock().await.is_some(),
+        "ensure_native answered for a model that is gone"
+    );
+    state.sleep_model(&entry.id).await;
+}
+
 #[tokio::test]
 async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
     let _gpu = GPU_TEST_LOCK.lock().await;
