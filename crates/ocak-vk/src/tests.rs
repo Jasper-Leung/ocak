@@ -112,6 +112,29 @@ fn rand_weights(ty: WType, k: usize, m: usize, rng: &mut Lcg) -> Vec<u8> {
     v
 }
 
+/// Reads the source: `Pipelines::destroy` lists its fields by hand, and one left out is never freed.
+#[test]
+fn every_pipeline_field_is_destroyed() {
+    let src = include_str!("pipelines.rs");
+    let (_, src) = src.split_once("pub(crate) struct Pipelines {").unwrap();
+    let (fields, src) = src.split_once("impl Pipelines {").unwrap();
+    let (_, src) = src.split_once("fn destroy").unwrap();
+    let (list, _) = src.split_once("dev.destroy_pipeline(").unwrap();
+    let listed: Vec<&str> = list
+        .split("self.")
+        .skip(1)
+        .map(|s| s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap())
+        .collect();
+    let fields: Vec<&str> = fields
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub(crate) ")?.split_once(':'))
+        .filter_map(|(name, ty)| ty.contains("PipelineBundle").then_some(name))
+        .collect();
+    assert!(fields.len() > 100, "found only {} fields", fields.len());
+    let missing: Vec<&&str> = fields.iter().filter(|f| !listed.contains(f)).collect();
+    assert!(missing.is_empty(), "never destroyed: {missing:?}");
+}
+
 #[test]
 fn vk_qmv_all_types_match_cpu() {
     let c = ctx();
@@ -3059,6 +3082,231 @@ fn vk_qmm_int8_matches_qmv() {
             eprintln!("{wt:?}: int8 max-scale {scale} mean err {mean:.3e}");
             assert!(mean <= 3e-3 * scale as f64, "{wt:?}: mean error {mean} too high (scale {scale})");
         }
+    }
+}
+
+/// Whether a SPIR-V module contains the instruction `op`.
+fn has_spirv_op(spv: &[u8], op: u32) -> bool {
+    let w: Vec<u32> = spv.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+    let mut i = 5;
+    while i < w.len() {
+        if w[i] & 0xffff == op {
+            return true;
+        }
+        i += ((w[i] >> 16) as usize).max(1);
+    }
+    false
+}
+
+/// The builds of the dense int8 prefill matmuls behind `OCAK_QMM_ACC` give the bits of the plain ones.
+///
+/// The setting is read when the context is created, so each value takes a run of its own, of the same test program:
+/// first without it, which writes the reference outputs to a folder in the temporary directory, then with auto.
+/// `OCAK_QMM_ACC_TEST` says which run is meant, and `OCAK_GPU_PROFILE=1` records which build each matmul used:
+///   OCAK_GPU_PROFILE=1 OCAK_QMM_ACC_TEST=ref                    (test program) --exact --ignored ...
+///   OCAK_GPU_PROFILE=1 OCAK_QMM_ACC_TEST=auto OCAK_QMM_ACC=auto (test program) --exact --ignored ...
+/// A run fails without them, without the reference, or where auto has nothing to choose (unknown compute units).
+#[test]
+#[ignore = "two runs: without OCAK_QMM_ACC, which writes the reference, then with auto"]
+fn vk_qmm_acc_builds_match_plain_bitwise() {
+    use crate::select::QmmBuild;
+    use std::hash::Hasher;
+    const OP_SDOT_ACC_SAT: u32 = 4453;
+    macro_rules! formats {
+        ($($ty:ident $fmt:literal)*) => {
+            [$((WType::$ty, $fmt, [
+                &include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_", $fmt, ".spv"))[..],
+                &include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_acc_", $fmt, ".spv"))[..],
+            ])),*]
+        };
+    }
+    let formats = formats!(Q6K "q6_k" Q8_0 "q8_0" IQ4XS "iq4_xs" IQ3S "iq3_s" IQ3XXS "iq3_xxs" IQ2XS "iq2_xs" IQ2S "iq2_s"
+        IQ2XXS "iq2_xxs");
+    for (_, fmt, [plain, acc]) in &formats {
+        assert!(!has_spirv_op(plain, OP_SDOT_ACC_SAT), "{fmt}: the plain build accumulates");
+        assert!(has_spirv_op(acc, OP_SDOT_ACC_SAT), "{fmt}: no accumulation");
+    }
+    let one_group = &include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_acc1_q8_0.spv"))[..];
+    assert!(has_spirv_op(one_group, OP_SDOT_ACC_SAT), "q8_0, one workgroup: no accumulation");
+
+    let run = std::env::var("OCAK_QMM_ACC_TEST").expect("OCAK_QMM_ACC_TEST=ref or auto must say which run this is");
+    let auto = match run.as_str() {
+        "ref" => false,
+        "auto" => true,
+        _ => panic!("OCAK_QMM_ACC_TEST={run}: ref or auto"),
+    };
+    assert_eq!(
+        std::env::var("OCAK_QMM_ACC").ok().as_deref(),
+        auto.then_some("auto"),
+        "OCAK_QMM_ACC is not the one of run {run}"
+    );
+    assert!(crate::profile::gpu_profile(), "needs OCAK_GPU_PROFILE=1");
+    assert!(std::env::var_os("OCAK_QMM_SPLITK").is_none() && !crate::select::prefill_q256());
+    let c = VkContext::new().expect("vulkan init");
+    assert!(!c.use_tn16 && !c.coopmat, "these matmuls run other shaders here");
+    assert_eq!(c.pipelines.qmmq_acc.is_empty(), !auto, "auto is the plain build on this GPU");
+
+    // The reference is good for this very program on this GPU only. Its `id` file is written last.
+    let mut hash = std::hash::DefaultHasher::new();
+    hash.write(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+    let id = format!("{:016x} {}", hash.finish(), c.device_name());
+    let dir = std::env::temp_dir().join("ocak-qmm-acc-ref");
+    if !auto {
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join("id"));
+    } else {
+        let found = std::fs::read_to_string(dir.join("id")).unwrap_or_else(|e| panic!("no reference in {dir:?} ({e}): run ref first"));
+        assert_eq!(found, id, "the reference is another program's or another GPU's: run ref again");
+    }
+
+    // The shapes of `vk_qmm_int8_matches_qmv` in the formats auto may change, then the ones of the models: (k, m, rows,
+    // formats, what auto takes on 80 compute units).
+    let all: Vec<WType> = formats.iter().map(|f| f.0).collect();
+    let q8 = || vec![WType::Q8_0];
+    let mut shapes: Vec<(usize, usize, usize, Vec<WType>, Option<QmmBuild>)> = [
+        (512usize, 70usize, 150usize),
+        (4608, 48, 200),
+        (512, 70, 75),
+        (4608, 48, 128),
+        (512, 64, 512),
+        (2560, 129, 257),
+    ]
+    .map(|(k, m, batch)| (k, m, batch, all.clone(), None))
+    .into();
+    shapes.extend([
+        // Qwen4: hc_down (K cut in 3), then the shared expert's up, ssm_out and the shared expert's down.
+        (8192, 260, 3072, q8(), Some(QmmBuild::Plain)),
+        (2048, 512, 3072, q8(), Some(QmmBuild::AccOneGroup)),
+        (4096, 2048, 3072, q8(), Some(QmmBuild::AccOneGroup)),
+        (512, 2048, 3072, q8(), Some(QmmBuild::Acc)),
+        // Muse: attn_q (K cut in 3), then ffn_down.
+        (6656, 4096, 256, vec![WType::IQ3XXS, WType::IQ3S], Some(QmmBuild::Acc)),
+        (19968, 6656, 256, vec![WType::IQ3S], Some(QmmBuild::Plain)),
+    ]);
+    // Marks what is not written: a NaN no matmul gives.
+    const UNWRITTEN: u32 = 0x7fc0_dead;
+    const MARGIN: usize = 1024;
+    let (mut used, mut failed, mut witness) = ([0u32; 3], Vec::new(), false);
+    for (k, m, batch, types, on_80) in shapes {
+        for extreme in [false, true] {
+            let types: Vec<WType> = types.iter().copied().filter(|&t| !extreme || t == WType::Q8_0).collect();
+            if types.is_empty() {
+                continue;
+            }
+            let x: Vec<f32> = (0..batch * k)
+                .map(|i| match (extreme, i / k % 5) {
+                    (false, _) if (i / 32) % 17 == 5 => 0.0,
+                    (false, _) => ((i * 7 % 31) as f32 - 15.0) * 0.05 * (1.0 + (i / 32 % 5) as f32),
+                    // Rows of one sign give the largest sums with weights of one sign; alternating ones cancel out.
+                    (_, 0) => 1000.0,
+                    (_, 1) => -1000.0,
+                    (_, 2) => [1000.0, -1000.0][i % 2],
+                    (_, 3) => [1000.0, -1000.0][i / 4 % 2],
+                    _ => 0.0,
+                })
+                .collect();
+            let bx = c.create_device_buffer_from_slice(bytemuck::cast_slice(&x)).unwrap();
+            // The outputs of one matmul as bits, and the build it used.
+            let matmul = |wt: WType, fmt: &str, raw: &[u8]| {
+                let what = format!("{fmt} k={k} m={m} batch={batch}");
+                let bw = c.create_device_buffer_from_slice(raw).unwrap();
+                let by = c
+                    .create_device_buffer_from_slice(bytemuck::cast_slice(&vec![UNWRITTEN; batch * m + MARGIN]))
+                    .unwrap();
+                let mut rec = c.begin();
+                rec.set_defer_barriers(true);
+                assert!(rec.qmm_int8(wt, &bw, 0, &bx, 0, &by, 0, k as u32, m as u32, batch as u32));
+                rec.barrier();
+                let names: Vec<&str> = rec.exec.q_names.iter().copied().filter(|n| n.starts_with("qmmq_")).collect();
+                assert_eq!(names.len(), 1, "{what}: {names:?}");
+                let name = names[0].split(' ').next().unwrap();
+                let build = [QmmBuild::Plain, QmmBuild::Acc, QmmBuild::AccOneGroup]
+                    .into_iter()
+                    .zip(["qmmq_", "qmmq_acc_", "qmmq_acc1_"])
+                    .find(|(_, p)| name.strip_prefix(p) == Some(fmt));
+                let build = build.unwrap_or_else(|| panic!("{what}: ran {name}")).0;
+                rec.finish_and_wait().unwrap();
+                let mut y = vec![0u32; batch * m + MARGIN];
+                c.download(&by, 0, bytemuck::cast_slice_mut(&mut y)).unwrap();
+                let past = y.split_off(batch * m);
+                assert!(past.iter().all(|&v| v == UNWRITTEN), "{what}: wrote past the output");
+                assert!(
+                    y.iter().all(|&v| f32::from_bits(v).is_finite()),
+                    "{what}: values never written, or not finite"
+                );
+                (y, build)
+            };
+            let mut rng = Lcg(0x0BAD_F00D);
+            for wt in types {
+                let fmt = formats.iter().find(|f| f.0 == wt).unwrap().1;
+                let mut raw: Vec<u8> = (0..m * wt.row_bytes(k as u32) as usize).map(|_| rng.next() as u8).collect();
+                if extreme {
+                    // Q8_0 blocks: an fp16 scale, then 32 weights from -128 to 127. Row 0 is all -128, row 1 all 127.
+                    for (i, blk) in raw.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+                        blk[0..2].copy_from_slice(&f16::from_f32(0.03 + rng.f() * 0.02).to_le_bytes());
+                        match i / (k / 32) {
+                            0 => blk[2..].fill(0x80),
+                            1 => blk[2..].fill(0x7f),
+                            _ => {}
+                        }
+                    }
+                } else {
+                    raw.iter_mut().for_each(|b| *b &= 0x3f);
+                    fix_mxfp4_exponents(wt, &mut raw);
+                }
+                let what = format!("{fmt}-{k}x{m}x{batch}{}", if extreme { "-extreme" } else { "" });
+                let (y, build) = matmul(wt, fmt, &raw);
+                used[build as usize] += 1;
+                assert!(auto || build == QmmBuild::Plain, "{what}: ran {build:?}");
+                if let (Some(want), 80) = (on_80, c.qmm_cus) {
+                    assert_eq!(build, want, "{what}");
+                }
+                let nonzero = y.iter().filter(|&&v| f32::from_bits(v) != 0.0).count();
+                assert!(nonzero > y.len() / 2, "{what}: only {nonzero} of {} values are not zero", y.len());
+                let file = dir.join(format!("{what}.bin"));
+                let reference: Vec<u32> = if !auto {
+                    std::fs::write(&file, bytemuck::cast_slice(&y)).unwrap();
+                    y
+                } else {
+                    let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("no reference for {what}: {e}"));
+                    let reference: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+                    assert_eq!(reference.len(), y.len(), "{what}: reference of another size");
+                    let differ: Vec<usize> = (0..y.len()).filter(|&i| y[i] != reference[i]).collect();
+                    if let Some(&i) = differ.first() {
+                        let (a, b) = (f32::from_bits(reference[i]), f32::from_bits(y[i]));
+                        let (n, t, row) = (differ.len(), i / m, i % m);
+                        failed.push(format!(
+                            "{what} ({build:?}): {n} values differ, first at token {t} row {row}: {a:e} plain, {b:e}"
+                        ));
+                    }
+                    reference
+                };
+                // The comparison sees one weight that is off by one, in the row where it is and nowhere else.
+                if extreme && !witness {
+                    let last = 2 * wt.row_bytes(k as u32) as usize - 1;
+                    assert_eq!(raw[last], 0x7f);
+                    raw[last] = 0x7e;
+                    let (z, _) = matmul(wt, fmt, &raw);
+                    let differ: Vec<usize> = (0..z.len()).filter(|&i| z[i] != reference[i]).collect();
+                    assert!(differ.iter().any(|i| i % m == 1), "{what}: a changed weight went unseen");
+                    if failed.is_empty() {
+                        assert!(differ.iter().all(|i| i % m == 1), "{what}: a changed weight changed other rows");
+                    }
+                    witness = true;
+                }
+            }
+        }
+    }
+    let [plain, acc, one] = used;
+    println!(
+        "run {run}, {id}: {plain} plain, {acc} Acc, {one} AccOneGroup matmuls (by pipeline name), {} differ",
+        failed.len()
+    );
+    assert!(witness, "the witness did not run");
+    assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+    assert!(c.qmm_cus != 80 || used.iter().all(|&n| n > 0), "auto left a build out: {used:?}");
+    if !auto {
+        std::fs::write(dir.join("id"), id).unwrap();
     }
 }
 

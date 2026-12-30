@@ -55,6 +55,9 @@ pub struct VkContext {
     pub(crate) vram_bytes: u64,
     pub(crate) discrete: bool,
     pub(crate) use_tn16: bool,
+    /// Compute units, for `select::qmm_build`. 0, and no pipelines for it, unless `OCAK_QMM_ACC=auto` and the GPU is like the
+    /// one its choices were measured on: RDNA before RDNA3, not with RADV (not measured), with an int8 dot product.
+    pub(crate) qmm_cus: u32,
     /// Prefill matmuls on the matrix units (`coopmat::pick`): `false` unless asked for on RDNA4.
     pub(crate) coopmat: bool,
     /// Whether batched prefill matmuls use the int8 dot-product kernel (`select::use_mmq_prefill`).
@@ -716,13 +719,14 @@ impl VkContext {
                 instance.get_physical_device_properties2(phys, &mut props2);
                 p12.driver_id == vk::DriverId::MESA_RADV
             };
-            let (int8_dot, mixed_sign_dot) = {
+            let (int8_dot, mixed_sign_dot, lanes32) = {
                 let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
                 let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
                 instance.get_physical_device_properties2(phys, &mut props2);
                 (
                     p13.integer_dot_product4x8_bit_packed_signed_accelerated != 0,
                     p13.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated != 0,
+                    p13.min_subgroup_size <= 32,
                 )
             };
             let rdna3_plus = crate::select::is_rdna3_plus(vendor_id, mixed_sign_dot);
@@ -738,6 +742,19 @@ impl VkContext {
             let mem_props = instance.get_physical_device_memory_properties(phys);
 
             let exts = instance.enumerate_device_extension_properties(phys)?;
+            // GCN, the AMD GPUs without 32-lane subgroups, has the extension too.
+            let has_core_props = exts
+                .iter()
+                .any(|e| e.extension_name_as_c_str() == Ok(ash::amd::shader_core_properties2::NAME));
+            let qmm_acc = crate::select::qmm_acc() && use_mmq_prefill && !use_tn16;
+            let qmm_cus = if qmm_acc && has_core_props && int8_dot && lanes32 && !radv && !rdna3_plus {
+                let mut core = vk::PhysicalDeviceShaderCoreProperties2AMD::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut core);
+                instance.get_physical_device_properties2(phys, &mut props2);
+                core.active_compute_unit_count
+            } else {
+                0
+            };
             let has_push_desc_ext = exts
                 .iter()
                 .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::push_descriptor::NAME);
@@ -943,6 +960,7 @@ impl VkContext {
                 crate::pipelines::AttnQreg::pick(radv),
                 sg_policy,
                 use_tn16,
+                qmm_cus > 0,
                 vendor_id == 0x1002 && has_fp16,
                 dn16,
                 dn16_pin,
@@ -1097,6 +1115,7 @@ impl VkContext {
                 vram_bytes,
                 discrete,
                 use_tn16,
+                qmm_cus,
                 coopmat,
                 use_mmq_prefill,
                 row_tiles,
