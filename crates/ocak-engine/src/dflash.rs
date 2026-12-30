@@ -108,16 +108,12 @@ pub struct DFlashDrafter {
     topk_ids_buf: Buffer,
     topk_vals_buf: Buffer,
 
-    /// Next KV position expected by the ring cache (0 after reset).
-    ctx_pos: usize,
+    /// What the KV ring cache holds.
+    ring: RingState,
     /// Drafts end before a token that the drafter gives less than this chance of being reached and kept (0 = never).
     min_likely: f32,
     /// Most tokens per draft.
     draft_cap: usize,
-    /// Number of valid cached context positions (capped at `sliding_window`).
-    ctx_len: usize,
-    /// Exact token sequence whose features are stored in the ring cache (for multi-turn prefix reuse).
-    cached_tokens: Vec<u32>,
     /// RNG state for probabilistic DFlash-2 drafting (`temp > 0`).
     rng_state: u64,
 }
@@ -480,10 +476,8 @@ impl DFlashDrafter {
             logits_buf,
             topk_ids_buf,
             topk_vals_buf,
-            ctx_pos: 0,
-            ctx_len: 0,
+            ring: RingState::default(),
             gate: Default::default(),
-            cached_tokens: Vec::new(),
             rng_state: 0x9E37_79B9_7F4A_7C15,
         })
     }
@@ -507,35 +501,19 @@ impl DFlashDrafter {
     }
 
     pub fn reset(&mut self) {
-        self.ctx_pos = 0;
-        self.ctx_len = 0;
-        self.cached_tokens.clear();
+        self.ring = RingState::default();
     }
 
     /// Rewinds the ring KV cache to a prefix-cached turn `prefix` (`0..cache_n`). True if the ring still holds at least half
     /// a window of it (or all of a shorter prefix): the drafter then starts with the positions that are left.
     pub fn try_reuse_prefix(&mut self, prefix: &[u32]) -> bool {
-        if prefix.is_empty() {
-            self.reset();
-            return true;
-        }
-        let n = prefix.len();
-        if n > self.ctx_pos || n > self.cached_tokens.len() || self.cached_tokens[..n] != *prefix {
-            return false;
-        }
-        let left = window_left(n, self.ctx_pos, self.ring_cap, self.sliding_window);
-        if left < n.min(self.sliding_window / 2) {
-            return false;
-        }
-        self.ctx_pos = n;
-        self.ctx_len = left;
-        self.cached_tokens.truncate(n);
-        true
+        self.ring.rewind(prefix, self.ring_cap, self.sliding_window)
     }
 
-    /// Project and inject `n_tokens` of target layer features (`[n_tokens, n_taps * n_embd]`) into the
-    /// DFlash KV ring cache starting at sequence position `pos0`.
-    pub fn inject(&mut self, features: &[f32], toks: &[u32], pos0: usize, n_tokens: usize) -> Result<(), EngineError> {
+    /// Project and inject the target layer features of `toks` (`[toks.len(), n_taps * n_embd]`) into the DFlash KV ring
+    /// cache. `before`: all tokens of the sequence before them, of which the ring may lack some.
+    pub fn inject(&mut self, features: &[f32], before: &[u32], toks: &[u32]) -> Result<(), EngineError> {
+        let (pos0, n_tokens) = (before.len(), toks.len());
         if n_tokens == 0 {
             return Ok(());
         }
@@ -617,22 +595,7 @@ impl DFlashDrafter {
             off += chunk;
         }
 
-        let new_end = pos0 + n_tokens;
-        if pos0 == 0 || new_end < self.ctx_pos {
-            self.ctx_len = n_tokens.min(self.sliding_window);
-            self.cached_tokens.clear();
-        } else {
-            self.ctx_len = (self.ctx_len + (new_end - self.ctx_pos)).min(self.sliding_window);
-        }
-        if self.cached_tokens.len() > pos0 {
-            self.cached_tokens.truncate(pos0);
-        }
-        if self.cached_tokens.len() == pos0 && toks.len() == n_tokens {
-            self.cached_tokens.extend_from_slice(toks);
-        } else {
-            self.cached_tokens.clear();
-        }
-        self.ctx_pos = new_end;
+        self.ring.wrote(before, toks, skip);
         Ok(())
     }
 
@@ -664,7 +627,7 @@ impl DFlashDrafter {
         let nkv = self.n_kv as u32;
         let hd = self.head_dim as u32;
         let scale = 1.0f32 / (self.head_dim as f32).sqrt();
-        let ctx_len = self.ctx_len.min(pos0).min(self.sliding_window);
+        let ctx_len = self.ring.readable(pos0, self.sliding_window);
         let ctx_start = (pos0 - ctx_len) % self.ring_cap;
 
         let mut rec = self.ctx.try_begin().map_err(be)?;
@@ -1091,22 +1054,219 @@ pub fn has_dflash_for(model_path: &Path) -> bool {
     crate::drafter::find(model_path).is_some()
 }
 
-/// How many positions right before `n` a ring of `cap` that was written up to `end` still holds, at most `window`.
-fn window_left(n: usize, end: usize, cap: usize, window: usize) -> usize {
-    n.saturating_sub(end.saturating_sub(cap)).min(window)
+/// The positions that the drafter gets at the end of a reply of `kept` tokens in all: those of the last `rows` layer rows,
+/// which end `unkept` positions after the kept tokens.
+pub(crate) fn kept_rows(rows: usize, kept: usize, unkept: usize) -> std::ops::Range<usize> {
+    (kept + unkept).saturating_sub(rows).min(kept)..kept
+}
+
+/// Which positions of which sequence the drafter's KV ring holds.
+#[derive(Default)]
+struct RingState {
+    /// The sequence up to the last position written, also the tokens from before the rows the ring got.
+    tokens: Vec<u32>,
+    /// The ring got every row from here on (it may have overwritten the oldest since).
+    first: usize,
+}
+
+impl RingState {
+    fn rows(&self) -> usize {
+        self.tokens.len() - self.first
+    }
+
+    /// How many positions right before `pos` a draft reads: at most a window, although the ring may have got more rows.
+    fn readable(&self, pos: usize, window: usize) -> usize {
+        self.rows().min(pos).min(window)
+    }
+
+    /// See `DFlashDrafter::try_reuse_prefix`. Unchanged when false.
+    fn rewind(&mut self, prefix: &[u32], cap: usize, window: usize) -> bool {
+        let n = prefix.len();
+        if !self.tokens.starts_with(prefix) {
+            return false;
+        }
+        let first = self.first.max(self.tokens.len().saturating_sub(cap)).min(n);
+        if n - first < n.min(window / 2) {
+            return false;
+        }
+        self.tokens.truncate(n);
+        self.first = first;
+        true
+    }
+
+    /// The rows of `toks`, which follow `before`, were written, except the first `skip`.
+    fn wrote(&mut self, before: &[u32], toks: &[u32], skip: usize) {
+        let (pos0, end) = (before.len(), self.tokens.len());
+        // Not a continuation of the rows there are: a gap, or a sequence that was cut (context shift).
+        if skip > 0 || pos0 < self.first || pos0 > end || pos0 + toks.len() < end {
+            self.tokens.clear();
+            self.first = pos0 + skip;
+        }
+        self.tokens.truncate(pos0);
+        self.tokens.extend_from_slice(&before[self.tokens.len()..]);
+        self.tokens.extend_from_slice(toks);
+    }
 }
 
 #[cfg(test)]
-mod window_tests {
-    use super::window_left;
+mod ring_tests {
+    use super::{kept_rows, RingState};
+
+    const CAP: usize = 2080;
+    const WINDOW: usize = 2048;
+
+    fn seq(n: u32) -> Vec<u32> {
+        (0..n).map(|i| i * 7 + 3).collect()
+    }
+
+    /// A ring after `t[..from]` was skipped (the target keeps only its last rows) and the rest written.
+    fn ring(t: &[u32], from: usize) -> RingState {
+        let mut r = RingState::default();
+        assert!(r.rewind(&[], CAP, WINDOW));
+        r.wrote(&t[..from], &t[from..], 0);
+        r
+    }
 
     #[test]
     fn rewound_ring_keeps_what_was_not_overwritten() {
         // Short text: everything is there. Long text rewound by 500: the ring lost the oldest 468 of the window.
-        assert_eq!(window_left(300, 400, 2080, 2048), 300);
-        assert_eq!(window_left(5000, 5000, 2080, 2048), 2048);
-        assert_eq!(window_left(4500, 5000, 2080, 2048), 1580);
-        assert_eq!(window_left(1000, 5000, 2080, 2048), 0);
+        for (n, end, left) in [(300, 400, 300), (5000, 5000, 2048), (4500, 5000, 1580), (1000, 5000, 0)] {
+            let t = seq(end);
+            let mut r = ring(&t, 0);
+            // A window of 0: no least number of rows, so the last case shows its count too.
+            assert!(r.rewind(&t[..n], CAP, 0));
+            assert_eq!(r.readable(n, WINDOW), left, "{end} back to {n}");
+        }
+    }
+
+    #[test]
+    fn a_draft_reads_at_most_a_window() {
+        // The last 2048 rows of a prompt, then a reply: the ring got 2248 rows, the oldest are overwritten by now.
+        let t = seq(6777);
+        let mut r = ring(&t[..6577], 6577 - WINDOW);
+        assert_eq!(r.readable(6577, WINDOW), WINDOW);
+        r.wrote(&t[..6577], &t[6577..], 0);
+        assert_eq!(r.rows(), WINDOW + 200);
+        assert_eq!(r.readable(6777, WINDOW), WINDOW);
+        // Fewer rows than a window: only those.
+        assert_eq!(ring(&t[..300], 0).readable(300, WINDOW), 300);
+    }
+
+    #[test]
+    fn a_prompt_longer_than_the_window_is_resumed() {
+        let t = seq(6577);
+        let mut r = ring(&t, 6577 - WINDOW);
+        assert_eq!(r.rows(), WINDOW);
+        // A reply of 200 tokens, in steps; then the next prompt goes back to the page before the end of the first one.
+        let mut talk = t.clone();
+        for i in 0..200 {
+            r.wrote(&talk, &[90_000 + i], 0);
+            talk.push(90_000 + i);
+        }
+        for turn in 0..5 {
+            assert!(r.rewind(&t[..6576], CAP, WINDOW), "turn {turn}");
+            // The rows before the first one written never count, nor those the reply overwrote.
+            assert_eq!(r.rows(), 6576 - (6777 - CAP));
+            r.wrote(&t[..6576], &[1; 201], 0);
+        }
+    }
+
+    #[test]
+    fn rows_that_were_never_written_do_not_count() {
+        let t = seq(6577);
+        let mut r = ring(&t, 6577 - WINDOW);
+        assert!(r.rewind(&t[..6560], CAP, WINDOW));
+        assert_eq!(r.rows(), WINDOW - 17);
+    }
+
+    #[test]
+    fn another_start_is_refused() {
+        let t = seq(6577);
+        for at in [0, 10, 6577 - WINDOW - 1, 6577 - WINDOW, 6575] {
+            let mut r = ring(&t, 6577 - WINDOW);
+            let mut other = t[..6576].to_vec();
+            other[at] += 1;
+            assert!(!r.rewind(&other, CAP, WINDOW), "token {at} differs");
+            assert!(r.rewind(&t[..6576], CAP, WINDOW), "a refusal changes nothing");
+        }
+        // Longer than what the ring was written for.
+        assert!(!ring(&t, 0).rewind(&seq(6578), CAP, WINDOW));
+    }
+
+    #[test]
+    fn going_back_more_than_half_a_window_is_refused() {
+        let t = seq(9000);
+        assert!(ring(&t, 9000 - WINDOW).rewind(&t[..9000 - 1024], CAP, WINDOW));
+        assert!(!ring(&t, 9000 - WINDOW).rewind(&t[..9000 - 1025], CAP, WINDOW));
+        // Everything of a short text is there.
+        let mut r = ring(&t[..400], 0);
+        assert!(r.rewind(&t[..300], CAP, WINDOW));
+        assert_eq!(r.rows(), 300);
+    }
+
+    #[test]
+    fn going_back_past_all_rows_leaves_none() {
+        let t = seq(5000);
+        // The ring still has 2920..5000: nothing before position 1000, and the count must not go below zero.
+        assert!(!ring(&t, 0).rewind(&t[..1000], CAP, WINDOW));
+        // Without a least number of rows (half a window of 0) the rewind goes through and shows the count itself.
+        let mut r = ring(&t, 0);
+        assert!(r.rewind(&t[..1000], CAP, 0));
+        assert_eq!(r.rows(), 0);
+    }
+
+    #[test]
+    fn rows_overwritten_before_a_rewind_stay_lost() {
+        let t = seq(5000);
+        let mut r = ring(&t, 0);
+        assert!(r.rewind(&t[..4500], CAP, WINDOW));
+        assert_eq!(r.rows(), 1580);
+        r.wrote(&t[..4500], &t[4500..4510], 0);
+        assert!(r.rewind(&t[..4505], CAP, WINDOW));
+        assert_eq!(r.rows(), 1585);
+    }
+
+    #[test]
+    fn a_reply_that_ends_at_a_draft_is_resumed() {
+        let t = seq(6800);
+        // Steps without drafts since the last inject, then a verify at `pos`: its token and `nd` drafts. The reply ends at
+        // draft `acc`: the end-of-turn token (not kept), or one that completes a stop text (kept).
+        for pos in 6700..6716 {
+            for (plain, nd, stop) in [(0, 7, 0), (0, 7, 1), (5, 7, 0), (5, 7, 1), (0, 1, 0), (0, 1, 1)] {
+                for acc in 0..nd {
+                    let mut r = ring(&t[..pos - plain], 6577 - WINDOW);
+                    let taps: Vec<usize> = (pos - plain..pos + nd + 1).collect();
+                    let kept = pos + 1 + acc + stop;
+                    let new = kept_rows(taps.len(), kept, nd - acc - stop);
+                    // Every row goes to its own position, those of dropped drafts to none.
+                    assert!(new.clone().eq(taps[..new.len()].iter().copied()));
+                    r.wrote(&t[..new.start], &t[new], 0);
+                    assert_eq!(r.tokens.len(), kept);
+                    // The next turn resumes at the last full page.
+                    assert!(r.rewind(&t[..kept / 16 * 16], CAP, WINDOW), "pos {pos}, draft {acc} of {nd}");
+                }
+            }
+        }
+        // Only steps without drafts, or no rows at all.
+        assert_eq!(kept_rows(3, 100, 0), 97..100);
+        assert_eq!(kept_rows(0, 100, 0), 100..100);
+        assert_eq!(kept_rows(0, 100, 4), 100..100);
+    }
+
+    #[test]
+    fn a_gap_or_a_cut_sequence_starts_the_rows_anew() {
+        let t = seq(9000);
+        // A long tail after a resumed prefix, of which the target kept the last rows.
+        let mut r = ring(&t[..3000], 0);
+        r.wrote(&t[..9000 - WINDOW], &t[9000 - WINDOW..], 0);
+        assert_eq!(r.rows(), WINDOW);
+        assert!(r.rewind(&t[..8990], CAP, WINDOW));
+        // A context shift: another, shorter sequence.
+        let short = [&t[..100], &t[4000..8000]].concat();
+        r.wrote(&short[..4100 - WINDOW], &short[4100 - WINDOW..], 0);
+        assert_eq!(r.rows(), WINDOW);
+        assert!(!r.rewind(&t[..4096], CAP, WINDOW));
+        assert!(r.rewind(&short[..4096], CAP, WINDOW));
     }
 }
 
@@ -1148,7 +1308,7 @@ mod own_gpu_tests {
                 .map(|_| DFlashDrafter::splitmix_f32(&mut seed) * 2.0 - 1.0)
                 .collect();
             let toks: Vec<u32> = (0..n as u32).collect();
-            d.inject(&feats, &toks, 0, n).unwrap();
+            d.inject(&feats, &[], &toks).unwrap();
             let full = d.max_drafts();
             let sampled = d.draft_sampled(1234, n, full, 0.8).unwrap();
             for want in [full, 7] {
