@@ -3,6 +3,7 @@
 //! is reached). The routed experts live in VRAM for as many layers as fit, the rest in host-visible GTT memory that
 //! the GPU reads over PCIe; layers that fit in neither fall back to the CPU (`Qwen4Exec`, which is also the
 //! numerical reference and does the PLE n-gram gather).
+use crate::alloc_ahead::AllocAhead;
 use crate::disk_expert_store::DiskExpertStore;
 use crate::draft_window::DraftWindow;
 use crate::exec::{EngineError, Executor, Out, SlotStep};
@@ -662,11 +663,34 @@ fn upload_mat(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat) -> Result<GMat, Engin
     })
 }
 
-/// Uploads a stacked expert tensor to VRAM (`gtt == false`) or into host-visible GTT memory.
-fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat, gtt: bool) -> Result<GMat, EngineError> {
+/// Bytes of host memory that `experts_ahead` allocates before they are needed.
+const EXPERTS_AHEAD: u64 = 256 << 20;
+
+/// Allocates the host memory of the experts of all `Place::Host` layers on another thread, in the order `build_exp` takes
+/// it. Windows with a discrete card only: not measured elsewhere, and with shared memory it would compete with the
+/// buffers in "VRAM". Where the layers go is decided before and does not depend on it.
+fn experts_ahead(ctx: &Arc<VkContext>, g: &GgufFile, layers: &[[&Mat; 3]], place: &[Place]) -> Option<AllocAhead<Buffer>> {
+    if !cfg!(windows) || ctx.is_integrated() {
+        return None;
+    }
+    let host = layers.iter().zip(place).filter(|(_, p)| matches!(p, Place::Host(_)));
+    let sizes: Vec<u64> = host.flat_map(|(w, _)| w.map(|m| g.tensor_data(&m.info).len() as u64)).collect();
+    if sizes.is_empty() {
+        return None;
+    }
+    let ctx = Arc::clone(ctx);
+    AllocAhead::start(sizes, EXPERTS_AHEAD, move |bytes| ctx.create_gtt_weights(bytes).ok())
+}
+
+/// Uploads a stacked expert tensor to VRAM (`gtt == false`) or into host-visible GTT memory, allocated by `ahead` if given.
+fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat, gtt: bool, ahead: Option<&AllocAhead<Buffer>>) -> Result<GMat, EngineError> {
     let ty = WType::from_ggml(m.info.ty).map_err(be)?;
     let raw = g.tensor_data(&m.info);
-    let buf = if gtt {
+    let ready = if gtt { ahead.and_then(|a| a.take(raw.len() as u64)) } else { None };
+    let buf = if let Some(b) = ready {
+        ctx.fill_gtt_weights(&b, raw).map_err(be)?;
+        b
+    } else if gtt {
         ctx.create_gtt_buffer_from_slice(raw).map_err(be)?
     } else {
         let b = ctx.create_device_buffer(raw.len() as u64).map_err(be)?;
@@ -922,7 +946,14 @@ enum Place {
 
 /// Uploads one layer's routed experts for `pl` (`None` for the CPU): VRAM when resident, host-visible memory with an
 /// optional VRAM cache otherwise, or L1 VRAM cache alone when `DiskCached`.
-fn build_exp(ctx: &Arc<VkContext>, g: &GgufFile, w: [&Mat; 3], pl: Place, n_exp_total: usize) -> Result<Option<GExp>, EngineError> {
+fn build_exp(
+    ctx: &Arc<VkContext>,
+    g: &GgufFile,
+    w: [&Mat; 3],
+    pl: Place,
+    n_exp_total: usize,
+    ahead: Option<&AllocAhead<Buffer>>,
+) -> Result<Option<GExp>, EngineError> {
     if pl == Place::Cpu {
         return Ok(None);
     }
@@ -955,9 +986,9 @@ fn build_exp(ctx: &Arc<VkContext>, g: &GgufFile, w: [&Mat; 3], pl: Place, n_exp_
         }));
     }
     let gtt = pl != Place::Resident;
-    let gate_m = upload_experts(ctx, g, w[0], gtt)?;
-    let up_m = upload_experts(ctx, g, w[1], gtt)?;
-    let down_m = upload_experts(ctx, g, w[2], gtt)?;
+    let gate_m = upload_experts(ctx, g, w[0], gtt, ahead)?;
+    let up_m = upload_experts(ctx, g, w[1], gtt, ahead)?;
+    let down_m = upload_experts(ctx, g, w[2], gtt, ahead)?;
     let (g_slice, u_slice, d_slice) = (
         gate_m.m as u64 * gate_m.row_bytes,
         up_m.m as u64 * up_m.row_bytes,
@@ -1389,6 +1420,11 @@ impl Qwen4VkExec {
         let (mut n_vram, mut n_gtt, mut n_disk, mut n_cpu, mut n_cached) = (0usize, 0usize, 0usize, 0usize, 0usize);
         // Staging must fit the largest host-resident layer (mixed-quant GGUFs differ per layer).
         let mut stage_max = [0u64; 3];
+        let experts: Vec<[&Mat; 3]> = layers_w
+            .iter()
+            .map(|l| [&l.ffn.gate_exps, &l.ffn.up_exps, &l.ffn.down_exps])
+            .collect();
+        let ahead = experts_ahead(&ctx, &g, &experts, &place);
         for (il, l) in layers_w.iter().enumerate() {
             if l.ple.is_some() {
                 ple_layer = Some(il);
@@ -1457,7 +1493,8 @@ impl Qwen4VkExec {
                 }
             };
             let bytes = f.gate_exps.info.n_bytes + f.up_exps.info.n_bytes + f.down_exps.info.n_bytes;
-            let exp = build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], place[il], n_exp_total)?;
+            let w = [&f.gate_exps, &f.up_exps, &f.down_exps];
+            let exp = build_exp(&ctx, &g, w, place[il], n_exp_total, ahead.as_ref())?;
             match &exp {
                 None => n_cpu += 1,
                 Some(e) if e.is_disk() => {
@@ -1505,6 +1542,7 @@ impl Qwen4VkExec {
                 sg,
             });
         }
+        drop(ahead);
         let (disk_store, miss_stage, miss_stage_cap, miss_stage_stride) = if n_disk > 0 {
             let layer_ts: Vec<Option<[&ocak_gguf::TensorInfo; 3]>> = layers_w
                 .iter()
@@ -2578,6 +2616,7 @@ impl Qwen4VkExec {
     /// would choose. Experts are not state (their weights are the mmap'd GGUF), so layers may move in either direction;
     /// everything that changes is released before anything is allocated.
     fn replan(&mut self, budget: u64) -> Result<(), EngineError> {
+        let _readers = ocak_gguf::coldread::keep_readers();
         let (target, _) = self.gs.pi.plan(budget);
         let ctx = Arc::clone(&self.ctx);
         let g = Arc::clone(&self.gguf);
@@ -2623,7 +2662,8 @@ impl Qwen4VkExec {
                     }
                 }
             } else if eff != Place::Cpu {
-                self.layers[il].exp = build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], eff, n_exp_total)?;
+                let w = [&f.gate_exps, &f.up_exps, &f.down_exps];
+                self.layers[il].exp = build_exp(&ctx, &g, w, eff, n_exp_total, None)?;
             }
             self.gs.place[il] = eff;
         }
@@ -2714,9 +2754,9 @@ impl Qwen4VkExec {
         // The MTP block runs one token at a time, so its experts never take the grouped path that copies a layer
         // into the staging buffers: their size does not matter here.
         let f = &l.ffn;
-        let gate = upload_experts(&ctx, mg, &f.gate_exps, true)?;
-        let up = upload_experts(&ctx, mg, &f.up_exps, true)?;
-        let down = upload_experts(&ctx, mg, &f.down_exps, true)?;
+        let gate = upload_experts(&ctx, mg, &f.gate_exps, true, None)?;
+        let up = upload_experts(&ctx, mg, &f.up_exps, true, None)?;
+        let down = upload_experts(&ctx, mg, &f.down_exps, true, None)?;
         let (g_slice, u_slice, d_slice) = (
             gate.m as u64 * gate.row_bytes,
             up.m as u64 * up.row_bytes,

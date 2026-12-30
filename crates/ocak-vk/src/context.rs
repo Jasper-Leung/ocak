@@ -1303,28 +1303,42 @@ impl VkContext {
     /// Allocates a GPU-readable GTT (`HOST_VISIBLE | HOST_COHERENT`) storage buffer and copies `data` directly
     /// from host memory (no staging copy). Ideal for sparse MoE weights that spill beyond 12 GiB VRAM.
     pub fn create_gtt_buffer_from_slice(self: &Arc<Self>, data: &[u8]) -> Result<Buffer, VkError> {
-        let size = (data.len() as u64).max(16);
-        unsafe {
-            let (buf, mem) = alloc_raw_buffer(
+        let buffer = self.create_gtt_weights(data.len() as u64)?;
+        self.fill_gtt_weights(&buffer, data)?;
+        Ok(buffer)
+    }
+
+    /// The allocation of `create_gtt_buffer_from_slice` alone, for `fill_gtt_weights`. May run on another thread than the
+    /// rest of the load: Vulkan lets threads create, allocate, bind and map different objects at the same time.
+    pub fn create_gtt_weights(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {
+        let size = bytes.max(16);
+        let (buf, mem) = unsafe {
+            alloc_raw_buffer(
                 &self.device,
                 &self.mem_props,
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
                 &self.share_families,
-            )?;
-            // Own the allocation first so a failing map frees it (Buffer's Drop) instead of leaking.
-            let buffer = Buffer {
-                ctx: Arc::clone(self),
-                buf,
-                mem,
-                size,
-            };
-            let ptr = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
+            )?
+        };
+        Ok(Buffer {
+            ctx: Arc::clone(self),
+            buf,
+            mem,
+            size,
+        })
+    }
+
+    /// Copies `data` to the start of a new buffer from `create_gtt_weights`, which the GPU does not use yet.
+    pub fn fill_gtt_weights(&self, buffer: &Buffer, data: &[u8]) -> Result<(), VkError> {
+        assert!(data.len() as u64 <= buffer.size, "vk upload out of bounds");
+        unsafe {
+            let ptr = self.device.map_memory(buffer.mem, 0, buffer.size, vk::MemoryMapFlags::empty())? as *mut u8;
             par_copy(data.as_ptr(), ptr, data.len());
-            self.device.unmap_memory(mem);
-            Ok(buffer)
+            self.device.unmap_memory(buffer.mem);
         }
+        Ok(())
     }
 
     /// A host-memory buffer the CPU reads and writes at full speed (cached) while the GPU uses it too, mapped for its
