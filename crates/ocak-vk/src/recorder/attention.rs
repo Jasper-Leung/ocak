@@ -1898,11 +1898,13 @@ impl<'a> Recorder<'a> {
             };
             (from / chunk, ((p + n).div_ceil(chunk) - from / chunk).next_multiple_of(4))
         };
+        // Part size for the token at position p, by the keys it sees.
+        let part_keys = |p: u32| part_keys(if sliding_window > 0 { (p + 1).min(sliding_window) } else { p + 1 });
         let row_floats = |parts: u32| n_heads as u64 * parts as u64 * (head_dim as u64 + 2);
         let limit = self.ctx.attn_scratch_bytes / 4;
         let last = pos + batch - 1;
         let fits = |p: u32| {
-            let n = parts(p, 1, part_keys(p + 1)).1;
+            let n = parts(p, 1, part_keys(p)).1;
             n <= 1024 && row_floats(n) <= limit
         };
         if build(group).is_none()
@@ -1930,10 +1932,10 @@ impl<'a> Recorder<'a> {
         let mut t = 0;
         while t < batch {
             let at = pos + t;
-            let chunk = part_keys(at + 1);
+            let chunk = part_keys(at);
             let mut n = 1;
             while t + n < batch
-                && part_keys(at + n + 1) == chunk
+                && part_keys(at + n) == chunk
                 && parts(at + n, 1, chunk).0 == parts(at, 1, chunk).0
                 && (n + 1) as u64 * row_floats(parts(at, n + 1, chunk).1) <= limit
                 && parts(at, n + 1, chunk).1 <= 1024

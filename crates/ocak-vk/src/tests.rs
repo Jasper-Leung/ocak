@@ -2202,6 +2202,7 @@ fn vk_draft_attention_bench() {
     let c = VkContext::new().expect("vulkan init");
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
     for &(nh, nkv, hd) in &[
+        (20, 2, 128),
         (24u32, 8u32, 128u32),
         (32, 8, 128),
         (32, 2, 128),
@@ -3395,6 +3396,7 @@ fn vk_attention_tokens_match_single_bitwise() {
     for (nh, nkv, hd, window, sinks) in [
         (24usize, 8usize, 128usize, 0u32, false),
         (32, 2, 128, 0, false),
+        (20, 2, 128, 513, false),
         (16, 16, 128, 700, false),
         (64, 8, 64, 0, true),
         (32, 32, 64, 1000, true),
@@ -3459,7 +3461,7 @@ fn vk_attention_tokens_match_single_bitwise() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 72);
+    assert_eq!(checked, 80);
 }
 
 /// Two tokens per split pass against one at a time: head sizes of both builds, groups of 2, 4, 6 (idle rows) and 8, and

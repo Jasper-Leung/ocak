@@ -366,6 +366,11 @@ fn main() {
             &["-DHD=128u", "-DDL=8u", "-DBK=32u", "-DR=8u", "-DRPL=4u", "-DFDOT2"],
         ),
         (
+            "attention_prefill_128s16_f2",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=128u", "-DDL=8u", "-DBK=32u", "-DR=16u", "-DRPL=4u", "-DFDOT2"],
+        ),
+        (
             "attention_prefill_256s_f2",
             "shaders/attention_prefill_rows.comp",
             &["-DHD=256u", "-DDL=8u", "-DBK=16u", "-DR=8u", "-DRPL=4u", "-DFDOT2"],
@@ -410,6 +415,11 @@ fn main() {
             "attention_prefill_128s_p16",
             "shaders/attention_prefill_rows.comp",
             &["-DHD=128u", "-DDL=8u", "-DBK=16u", "-DR=8u", "-DRPL=4u"],
+        ),
+        (
+            "attention_prefill_128s16_p16",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=128u", "-DDL=8u", "-DBK=16u", "-DR=16u", "-DRPL=4u"],
         ),
         (
             "attention_prefill_256s_p16",
@@ -745,11 +755,13 @@ fn main() {
         "attention_prefill_64s_f2",
         "attention_prefill_128r_f2",
         "attention_prefill_128s_f2",
+        "attention_prefill_128s16_f2",
         "attention_prefill_128r48_f2",
         "attention_prefill_64r_p16",
         "attention_prefill_64s_p16",
         "attention_prefill_128r_p16",
         "attention_prefill_128s_p16",
+        "attention_prefill_128s16_p16",
         "attention_prefill_128r48_p16",
         "attention_prefill_256r_f2",
         "attention_prefill_256s_f2",
@@ -903,7 +915,7 @@ enum Compiler {
 fn compile(c: &Compiler, name: &str, src: &str, defs: &[String], dst: &Path) {
     let status = match c {
         Compiler::Glslc(bin) => {
-            // spirv-opt would unroll this one's loops: five times the size (there are 72 builds), and no faster.
+            // spirv-opt would unroll this one's loops: five times the size (there are 80 builds), and no faster.
             let opt = if src.ends_with("attention_prefill_rows.comp") {
                 "-O0"
             } else {

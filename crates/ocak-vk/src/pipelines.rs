@@ -1590,6 +1590,7 @@ impl Pipelines {
                     vec![
                         bp_rows(64, kv_spv!("attention_prefill_64s_f2"), "attention_prefill_64s_f2", 8)?,
                         bp_rows(128, kv_spv!("attention_prefill_128s_f2"), "attention_prefill_128s_f2", 8)?,
+                        bp_rows(128, kv_spv!("attention_prefill_128s16_f2"), "attention_prefill_128s16_f2", 16)?,
                         bp_rows(256, kv_spv!("attention_prefill_256s_f2"), "attention_prefill_256s_f2", 8)?,
                         bp_rows(512, kv_spv!("attention_prefill_512s_f2"), "attention_prefill_512s_f2", 8)?,
                     ]
@@ -1597,6 +1598,7 @@ impl Pipelines {
                     vec![
                         bp_rows(64, kv_spv!("attention_prefill_64s_p16"), "attention_prefill_64s_p16", 8)?,
                         bp_rows(128, kv_spv!("attention_prefill_128s_p16"), "attention_prefill_128s_p16", 8)?,
+                        bp_rows(128, kv_spv!("attention_prefill_128s16_p16"), "attention_prefill_128s16_p16", 16)?,
                         bp_rows(256, kv_spv!("attention_prefill_256s_p16"), "attention_prefill_256s_p16", 8)?,
                         bp_rows(512, kv_spv!("attention_prefill_512s_p16"), "attention_prefill_512s_p16", 8)?,
                     ]
