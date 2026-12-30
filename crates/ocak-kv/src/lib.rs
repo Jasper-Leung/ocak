@@ -575,6 +575,19 @@ pub struct KvFileCache {
 
 const KV_FILE_MAGIC: &[u8; 8] = b"OCAKKV02";
 
+/// Reads the file at `path` if it starts like a cache file: another one can be larger than the memory.
+fn read_if_kv_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut bytes = vec![0; KV_FILE_MAGIC.len()];
+    f.read_exact(&mut bytes)?;
+    if bytes != KV_FILE_MAGIC {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    f.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Parses a cache file into `store` (entries in file order = least recent first).
 fn read_kv_file(bytes: &[u8], id: &str, store: &mut CompressedKvStore) -> Option<()> {
     struct Rd<'a>(&'a [u8]);
@@ -619,7 +632,7 @@ impl KvFileCache {
     pub fn open(path: impl Into<std::path::PathBuf>, max_bytes: usize, id: &str) -> Self {
         let path = path.into();
         let mut store = CompressedKvStore::new(max_bytes);
-        if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(bytes) = read_if_kv_file(&path) {
             if read_kv_file(&bytes, id, &mut store).is_none() {
                 store = CompressedKvStore::new(max_bytes);
             }
@@ -1023,6 +1036,24 @@ mod tests {
         let m7 = p.match_prefix(&prefixes[7]);
         assert_eq!(m7.matched_tokens, PAGE_TOKENS);
         p.release(&m7.pages);
+    }
+
+    #[test]
+    fn kv_file_of_another_format_is_not_read() {
+        let path = std::env::temp_dir().join(format!("ocak-kv-other-{}.bin", std::process::id()));
+        std::fs::write(&path, b"OCAKSEQ\0 a conversation").unwrap();
+        assert!(read_if_kv_file(&path).is_err());
+        let mut cache = KvFileCache::open(&path, 1 << 20, "m");
+        assert!(cache.is_empty());
+        cache.flush().unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"OCAKSEQ\0 a conversation",
+            "no page was added: the file stays"
+        );
+        std::fs::write(&path, b"OCAKKV02 rest").unwrap();
+        assert_eq!(read_if_kv_file(&path).unwrap(), b"OCAKKV02 rest");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
