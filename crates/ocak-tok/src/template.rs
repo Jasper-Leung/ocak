@@ -1012,7 +1012,8 @@ pub fn resolve_template(
     // instructions, called in XML.
     // SmolLM3 (`xml_tools`): the system turn names the reasoning mode and explains how to think.
     // Qwen2, Qwen2.5 and Qwen2.5-VL: a system turn of their own when the chat has none.
-    const OWN: [&str; 10] = [
+    // MiniCPM5 (`<param name=`): tools in an XML layout of its own, and an empty think block in every reply without one.
+    const OWN: [&str; 11] = [
         "Reasoning effort is set to",
         "truncate_history_thinking",
         "macro xml_enc(",
@@ -1023,6 +1024,7 @@ pub fn resolve_template(
         "set reasoning_mode",
         "if loop.first and message",
         "You are Qwen, created by Alibaba Cloud",
+        "<param name=",
     ];
     let own_template = chat_template.is_some_and(|t| OWN.iter().any(|m| t.contains(m)));
     if !own_template && !matches!(fam, TemplateFamily::Zephyr | TemplateFamily::Llama2 | TemplateFamily::Raw) {
@@ -1375,6 +1377,14 @@ mod jinja_tests {
             assert!(out.starts_with('T') && out.ends_with("[minimal]"), "{out}");
         }
         assert!(t.render_with(&chat, true, true, Some("high")).unwrap().ends_with("[high]"));
+    }
+
+    #[test]
+    fn minicpm5_declares_tools_in_its_own_template() {
+        let src = "{% if tools %}<|im_start|>system\n{{ tools | tojson }} <function name=\"f\"><param name=\"p\">v</param></function><|im_end|>\n{% endif %}\
+                   {% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n";
+        let (_, tpl) = super::resolve_template(Some(src), "", "", false);
+        assert!(tpl.is_some(), "the built-in ChatML layout drops the instructions for calls");
     }
 
     #[test]

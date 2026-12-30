@@ -36,7 +36,7 @@ pub enum ToolDialect {
     /// GigaChat 4: `<｜GCML｜tool_calls>` with `<｜GCML｜invoke name="NAME">` and `<｜GCML｜parameter name="KEY"
     /// string="true">VALUE</｜GCML｜parameter>`, tools declared and results returned through the model's own Jinja template.
     Gcml,
-    /// Spark X2.5: `<tool_call>NAME<arg_key>k</arg_key><arg_value>v</arg_value>..</tool_call>`, tools declared and
+    /// GLM-4.5 and later, Spark X2.5: `<tool_call>NAME<arg_key>k</arg_key><arg_value>v</arg_value>..</tool_call>`, tools declared and
     /// results returned through the model's own Jinja template. Hy-MT2 30B puts `<tool_sep>` after the name and
     /// `<tool_calls>` around all calls.
     ArgKey,
@@ -83,6 +83,9 @@ impl ToolDialect {
             Some(Self::Zyphra)
         } else if t.contains("<param_key>") {
             Some(Self::Xing)
+        } else if t.contains("<tool_call>") && t.contains("<arg_key>") {
+            // GLM-4.5 and later, and the models listed at `ArgKey`.
+            Some(Self::ArgKey)
         } else if t.contains("<function name=") && t.contains("<param name=") {
             Some(Self::MiniCpm5)
         } else if (t.contains("truncate_history_thinking") && t.contains("<function=example_function_name>"))
@@ -104,7 +107,7 @@ impl ToolDialect {
         } else if arch == "qwen4exp" || arch.starts_with("nemotron_h") || matches!(arch, "dory2" | "aion" | "raon1") {
             // Nemotron 3 uses the same XML calls and declares tools in its own template.
             Self::Qwen4
-        } else if matches!(arch, "qwen35" | "sensenova_loop") {
+        } else if matches!(arch, "qwen35" | "qwen35moe" | "sensenova_loop" | "nanbeige") {
             Self::QwenXml
         } else if arch == "minicpm5_moe" {
             Self::MiniCpm5
@@ -930,6 +933,9 @@ impl ToolCallGate {
                 let mut tags = vec![dialect.open_tag().to_string()];
                 if matches!(dialect, ToolDialect::QwenXml | ToolDialect::Qwen4 | ToolDialect::Zyphra) {
                     tags.push("<function=".to_string());
+                }
+                if dialect == ToolDialect::MiniCpm5 {
+                    tags.push("{\"name\":".to_string());
                 }
                 // A code fence around a call goes with it (Phi-4-mini).
                 for lang in FENCE_LANGS {
@@ -2082,7 +2088,15 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools
                 .replace(ZYPHRA_CALL_CLOSE, "</tool_call>");
             parse_qwen_xml_text(&text, tools, id_prefix)
         }
-        ToolDialect::MiniCpm5 => parse_minicpm5_xml_text(text, tools, id_prefix),
+        ToolDialect::MiniCpm5 => {
+            let (text, calls) = parse_minicpm5_xml_text(text, tools, id_prefix);
+            // Now and then the whole reply is a call in Hermes' JSON, without a tag.
+            let bare = calls.is_empty() && text.starts_with('{') && text.ends_with('}');
+            match bare.then(|| parse_call_json(&text, id_prefix)).flatten() {
+                Some(c) if c.arguments.is_object() && tools.iter().any(|t| t.name == c.name) => (String::new(), vec![c]),
+                _ => (text, calls),
+            }
+        }
         ToolDialect::Atem => parse_invoke_text(text, &ATEM, tools, id_prefix),
         ToolDialect::Gcml => parse_invoke_text(text, &GCML, tools, id_prefix),
         ToolDialect::Harmony => parse_harmony_text(text, id_prefix),
@@ -2223,6 +2237,41 @@ mod tests {
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(calls[0].arguments["city"], "Istanbul");
         assert_eq!(calls[0].arguments["note"], "line1\n<tag>&2");
+    }
+
+    #[test]
+    fn minicpm5_bare_json_is_a_call_only_for_a_known_tool() {
+        let tools = [ToolDef {
+            name: "get_weather".into(),
+            description: String::new(),
+            parameters: json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+            strict: false,
+        }];
+        let raw = r#"{"name":"get_weather","arguments":{"city":"Paris"}}"#;
+        let (clean, calls) = parse_tool_calls(raw, "call_", ToolDialect::MiniCpm5, &tools);
+        assert_eq!((clean.as_str(), calls.len()), ("", 1));
+        assert_eq!(calls[0].arguments, json!({"city": "Paris"}));
+        let other = r#"{"name":"Ada","arguments":{"born":1815}}"#;
+        for t in [other.to_string(), format!("For example: {raw}")] {
+            let (clean, calls) = parse_tool_calls(&t, "call_", ToolDialect::MiniCpm5, &tools);
+            assert_eq!((clean, calls.len()), (t, 0));
+        }
+        let mut g = ToolCallGate::new(true, ToolDialect::MiniCpm5);
+        assert_eq!(g.push(r#"{"na"#) + &g.push(&raw[4..]) + &g.flush(), "");
+    }
+
+    #[test]
+    fn glm_templates_declare_arg_key_calls() {
+        let t = "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value></tool_call>";
+        assert_eq!(ToolDialect::from_template(Some(t)), Some(ToolDialect::ArgKey));
+    }
+
+    #[test]
+    fn qwen_xml_models_by_architecture() {
+        // Ornith (qwen35moe) and Nanbeige got Hermes' JSON instructions once and wrote calls that nobody could parse.
+        for arch in ["qwen35", "qwen35moe", "sensenova_loop", "nanbeige"] {
+            assert_eq!(ToolDialect::for_model(TemplateFamily::ChatMl, arch), ToolDialect::QwenXml, "{arch}");
+        }
     }
 
     #[test]

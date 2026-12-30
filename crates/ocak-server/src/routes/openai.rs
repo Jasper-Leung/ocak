@@ -453,8 +453,9 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let forced_call = has_tools && tool_choice.prefill_for(dialect).is_some();
     // Structured output answers directly too. Left at the start of a reply that thinks first, with `<think>` ruled out by
     // the grammar, models wrote blank lines or an empty object.
-    let direct = (forced_call && think_on_request)
-        || (json_mode && fam == ocak_tok::TemplateFamily::ChatMl && st.template_can_skip_think(&entry.id));
+    // MiniCPM5 renders with its own template, but is a ChatML model all the same: MiniCPM5 2B never stopped thinking here.
+    let chat_ml = fam == ocak_tok::TemplateFamily::ChatMl || dialect == tools::ToolDialect::MiniCpm5;
+    let direct = (forced_call && think_on_request) || (json_mode && chat_ml && st.template_can_skip_think(&entry.id));
     let enable_thinking = enable_thinking && !direct || (tools::always_thinks(&entry.arch) && !json_mode);
     let mut prompt = st.render_prompt_effort(&entry.id, fam, &chat_msgs, enable_thinking, effort.as_deref());
     prompt = crate::vision::splice_tool_tags(&prompt);
