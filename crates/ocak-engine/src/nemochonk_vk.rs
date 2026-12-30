@@ -822,6 +822,8 @@ impl NemoChonkVkExec {
 
         let count = |t: u8| tier.iter().filter(|&&x| x == t).count();
         let (gtt_moe, cpu_moe, disk_moe) = (count(1), count(2), count(3));
+        // CPU layers stream a chunk in one go, through buffers that hold `MAX_MOE_BT` tokens.
+        let pb = if cpu_moe > 0 { pb.min(MAX_MOE_BT) } else { pb };
         if disk_moe == 0 {
             // Leftover VRAM goes first to the prefill stream buffer when some layers run on the CPU: up to the largest
             // CPU-tier expert tensor, in whole experts of the largest slice, and only if it holds a useful range (32).
@@ -1181,6 +1183,24 @@ impl NemoChonkVkExec {
     }
 
     fn run_chunk(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        want_logits: bool,
+        want_hidden: bool,
+        argmax: bool,
+    ) -> Result<Option<u32>, EngineError> {
+        let r = self.run_chunk_inner(tokens, pos0, want_logits, want_hidden, argmax);
+        if r.is_err() {
+            // An expert gets its slot before it is read: after a failed read the slots may not hold what the tables say.
+            for l1 in self.cpu_l1.iter_mut().flatten() {
+                *l1 = CpuL1Cache::new(l1.n_expert, l1.slots);
+            }
+        }
+        r
+    }
+
+    fn run_chunk_inner(
         &mut self,
         tokens: &[u32],
         pos0: usize,
