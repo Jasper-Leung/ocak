@@ -2578,6 +2578,7 @@ impl Qwen4VkExec {
     /// would choose. Experts are not state (their weights are the mmap'd GGUF), so layers may move in either direction;
     /// everything that changes is released before anything is allocated.
     fn replan(&mut self, budget: u64) -> Result<(), EngineError> {
+        let _readers = ocak_gguf::coldread::keep_readers();
         let (target, _) = self.gs.pi.plan(budget);
         let ctx = Arc::clone(&self.ctx);
         let g = Arc::clone(&self.gguf);

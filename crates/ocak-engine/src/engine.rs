@@ -388,6 +388,7 @@ impl NativeEngine {
         let cfg = ModelConfig::from_gguf(&g)?;
         let mut opts = opts;
         opts.backend = effective_backend(&g, &cfg, opts.backend, true);
+        let _readers = (opts.backend == BackendKind::Vulkan).then(ocak_gguf::coldread::keep_readers);
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
         // Draft model for speculative decoding: loaded first so it gets its VRAM before the target
         // sizes its own placement (a target that has to spill anyway loses at most a layer).
