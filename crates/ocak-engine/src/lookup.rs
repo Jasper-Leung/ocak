@@ -110,9 +110,11 @@ impl Lookup {
 
     /// Brings `said` in line with a whole token sequence (keeps the common prefix across turns).
     fn resync_said(&mut self, tokens: &[u32]) {
-        let same = self.said.text.iter().zip(tokens).take_while(|(a, b)| a == b).count();
+        let mut same = self.said.text.iter().zip(tokens).take_while(|(a, b)| a == b).count();
         if same < self.said.text.len() {
+            // The index cannot drop its end alone: it starts anew, with the common prefix too.
             self.said = Runs::default();
+            same = 0;
         }
         for &t in &tokens[same..] {
             self.said.push(t);
@@ -336,6 +338,36 @@ mod tests {
         let before = l.rate[0];
         l.learn(&[2], &[9]);
         assert!(l.rate[0] < before);
+    }
+
+    #[test]
+    fn a_changed_end_keeps_the_start() {
+        // Every turn has the same start and another end, as when a reply comes back without its reasoning.
+        let start: Vec<u32> = (100..160).collect();
+        let turn = |end: &[u32]| [&start[..], end].concat();
+        let mut l = Lookup::default();
+        l.resync_said(&turn(&[1, 2, 3]));
+        l.push(4);
+        l.push(5);
+        // The new end repeats a passage of the start.
+        l.resync_said(&turn(&[6, 7, 120, 121, 122]));
+        assert_eq!(l.guess(2), (vec![123, 124], 3));
+        // After any change the index is the one built from the whole text.
+        for end in [
+            &[8, 9, 130, 131, 132][..],
+            &[8, 9, 130],
+            &[],
+            &[1, 140, 141, 142],
+            &[1, 140, 141, 142, 143],
+        ] {
+            l.resync_said(&turn(end));
+            let mut fresh = Lookup::default();
+            fresh.resync_said(&turn(end));
+            assert_eq!(l.said.text, fresh.said.text);
+            assert_eq!(l.said.prev, fresh.said.prev);
+            assert_eq!(l.said.head, fresh.said.head);
+            assert_eq!(l.guess(2), fresh.guess(2));
+        }
     }
 
     /// Plain steps' worth of time for `n` tokens whose match length and accepted drafts are `text(token index)`, with a
