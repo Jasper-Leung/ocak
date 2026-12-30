@@ -1054,6 +1054,12 @@ pub fn has_dflash_for(model_path: &Path) -> bool {
     crate::drafter::find(model_path).is_some()
 }
 
+/// The positions that the drafter gets at the end of a reply of `kept` tokens in all: those of the last `rows` layer rows,
+/// which end `unkept` positions after the kept tokens.
+pub(crate) fn kept_rows(rows: usize, kept: usize, unkept: usize) -> std::ops::Range<usize> {
+    (kept + unkept).saturating_sub(rows).min(kept)..kept
+}
+
 /// Which positions of which sequence the drafter's KV ring holds.
 #[derive(Default)]
 struct RingState {
@@ -1104,7 +1110,7 @@ impl RingState {
 
 #[cfg(test)]
 mod ring_tests {
-    use super::RingState;
+    use super::{kept_rows, RingState};
 
     const CAP: usize = 2080;
     const WINDOW: usize = 2048;
@@ -1218,6 +1224,33 @@ mod ring_tests {
         r.wrote(&t[..4500], &t[4500..4510], 0);
         assert!(r.rewind(&t[..4505], CAP, WINDOW));
         assert_eq!(r.rows(), 1585);
+    }
+
+    #[test]
+    fn a_reply_that_ends_at_a_draft_is_resumed() {
+        let t = seq(6800);
+        // Steps without drafts since the last inject, then a verify at `pos`: its token and `nd` drafts. The reply ends at
+        // draft `acc`: the end-of-turn token (not kept), or one that completes a stop text (kept).
+        for pos in 6700..6716 {
+            for (plain, nd, stop) in [(0, 7, 0), (0, 7, 1), (5, 7, 0), (5, 7, 1), (0, 1, 0), (0, 1, 1)] {
+                for acc in 0..nd {
+                    let mut r = ring(&t[..pos - plain], 6577 - WINDOW);
+                    let taps: Vec<usize> = (pos - plain..pos + nd + 1).collect();
+                    let kept = pos + 1 + acc + stop;
+                    let new = kept_rows(taps.len(), kept, nd - acc - stop);
+                    // Every row goes to its own position, those of dropped drafts to none.
+                    assert!(new.clone().eq(taps[..new.len()].iter().copied()));
+                    r.wrote(&t[..new.start], &t[new], 0);
+                    assert_eq!(r.tokens.len(), kept);
+                    // The next turn resumes at the last full page.
+                    assert!(r.rewind(&t[..kept / 16 * 16], CAP, WINDOW), "pos {pos}, draft {acc} of {nd}");
+                }
+            }
+        }
+        // Only steps without drafts, or no rows at all.
+        assert_eq!(kept_rows(3, 100, 0), 97..100);
+        assert_eq!(kept_rows(0, 100, 0), 100..100);
+        assert_eq!(kept_rows(0, 100, 4), 100..100);
     }
 
     #[test]

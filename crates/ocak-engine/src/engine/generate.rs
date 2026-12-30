@@ -691,6 +691,9 @@ impl NativeEngine {
         // Set when the recurrent state ran past the kept tokens and could not be rolled back (an early exit right
         // after a verify): the end state then must not be offered for in-place reuse.
         let mut linear_dirty = false;
+        // Layer rows that a verify left past the kept tokens when the reply ended at one of its drafts.
+        #[cfg(feature = "vulkan")]
+        let mut unkept_rows = 0usize;
         let pure_greedy = req.sampler.temperature <= 0.0
             && (req.sampler.repeat_penalty - 1.0).abs() < 1e-6
             && req.sampler.presence_penalty == 0.0
@@ -1114,6 +1117,10 @@ impl NativeEngine {
                                 }
                                 if self.tokenizer.is_eog(dt) {
                                     // The verify ran the EOG (row acc + 1) but it is not kept: back to row acc.
+                                    #[cfg(feature = "vulkan")]
+                                    {
+                                        unkept_rows = nd - acc;
+                                    }
                                     linear_dirty |= !self.rollback_verify(acc);
                                     finish = FinishReason::Stop;
                                     break 'gen;
@@ -1170,6 +1177,10 @@ impl NativeEngine {
                                 };
                                 if let Some(f) = early {
                                     // Rows after this draft (acc + 1) were verified but are not kept.
+                                    #[cfg(feature = "vulkan")]
+                                    {
+                                        unkept_rows = nd - acc - 1;
+                                    }
                                     if acc + 1 < nd {
                                         linear_dirty |= !self.rollback_verify(acc + 1);
                                     }
@@ -1558,16 +1569,16 @@ impl NativeEngine {
             }
         }
 
-        // The last steps went without drafts: the drafter gets them now, or it could not reuse this prefix next turn.
+        // The last steps went without drafts, or the reply ended at a draft: the drafter gets their rows now, or it could
+        // not reuse this prefix next turn.
         #[cfg(feature = "vulkan")]
         if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
             let taps = self.exec.take_layer_taps();
-            let n = (taps.len() / (df.target_layers().len() * self.cfg.n_embd)).min(eval_len);
-            // `tokens` lacks an accepted end-of-turn token that `eval_len` counts; no rows are left then.
-            if let Some(toks) = tokens.get(eval_len - n..eval_len) {
-                if let Err(e) = df.inject(&taps, &tokens[..eval_len - n], toks) {
-                    eprintln!("ocak: dflash inject failed ({e})");
-                }
+            let rows = taps.len() / (df.target_layers().len() * self.cfg.n_embd);
+            // `tokens` lacks an accepted end-of-turn token that `eval_len` counts.
+            let new = crate::dflash::kept_rows(rows, eval_len.min(tokens.len()), unkept_rows);
+            if let Err(e) = df.inject(&taps, &tokens[..new.start], &tokens[new]) {
+                eprintln!("ocak: dflash inject failed ({e})");
             }
         }
         self.exec.set_tap_steps(false);
