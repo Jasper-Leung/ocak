@@ -15,6 +15,25 @@ use std::sync::Arc;
 /// GELU (erf form) in `bias_act_mode`.
 const ACT_GELU_ERF: u32 = 2;
 
+/// Whether an encoder's weights go to host memory. The encoder usually loads after its decoder, which may have taken
+/// nearly all VRAM: oversubscribing it makes a submit fail (device lost) instead of an allocation.
+/// `OCAK_MUSE_VISION_HOST=0|1` forces it.
+pub(crate) fn weights_in_host<'a>(ctx: &VkContext, lins: impl Iterator<Item = &'a Lin>) -> bool {
+    let bytes: u64 = lins
+        .map(|l| match &l.w {
+            // Q4_1 is uploaded as Q5_1 (24-byte blocks for 20).
+            LinW::Gguf(t) if t.ty == ocak_gguf::GgmlType::Q4_1 => (t.n_rows() * t.row_bytes()) as u64 / 20 * 24,
+            LinW::Gguf(t) => (t.n_rows() * t.row_bytes()) as u64,
+            LinW::Dense { w, .. } => (w.len() * 4) as u64,
+        })
+        .sum();
+    match std::env::var("OCAK_MUSE_VISION_HOST").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => ctx.vram_free().is_some_and(|free| free < bytes + (1 << 30)),
+    }
+}
+
 struct VBlock {
     ln1: (Buffer, Buffer),
     ln2: (Buffer, Buffer),
@@ -50,26 +69,13 @@ impl MuseVkEncoder {
         }
         let ctx = VkContext::new_light().map_err(be)?;
         let g = Arc::clone(&cpu.g);
-        // The encoder usually loads after its decoder, which may have taken nearly all VRAM: oversubscribing it makes
-        // a submit fail (device lost) instead of an allocation. Keep the weights in host memory then.
-        let lin_bytes = |l: &Lin| match &l.w {
-            // Q4_1 is uploaded as Q5_1 (24-byte blocks for 20).
-            LinW::Gguf(t) if t.ty == ocak_gguf::GgmlType::Q4_1 => (t.n_rows() * t.row_bytes()) as u64 / 20 * 24,
-            LinW::Gguf(t) => (t.n_rows() * t.row_bytes()) as u64,
-            LinW::Dense { w, .. } => (w.len() * 4) as u64,
-        };
-        let weight_bytes: u64 = cpu
-            .blocks
-            .iter()
-            .flat_map(|b| [&b.q, &b.k, &b.v, &b.o, &b.up, &b.down])
-            .chain(cpu.mm.iter())
-            .map(lin_bytes)
-            .sum();
-        let host = match std::env::var("OCAK_MUSE_VISION_HOST").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => ctx.vram_free().is_some_and(|free| free < weight_bytes + (1 << 30)),
-        };
+        let host = weights_in_host(
+            &ctx,
+            cpu.blocks
+                .iter()
+                .flat_map(|b| [&b.q, &b.k, &b.v, &b.o, &b.up, &b.down])
+                .chain(cpu.mm.iter()),
+        );
         let up_lin =
             |ctx: &Arc<VkContext>, g: &ocak_gguf::GgufFile, parts: &[&Lin], pr: bool, pc: bool| up_lin_in(ctx, g, parts, pr, pc, host);
         let ln = |(w, b): &(Vec<f32>, Vec<f32>)| -> Result<(Buffer, Buffer), EngineError> { Ok((up_vec(&ctx, w)?, up_vec(&ctx, b)?)) };

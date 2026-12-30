@@ -1926,6 +1926,10 @@ async fn hf_resume_unknown_download_is_not_found() {
 }
 
 fn tiny_gguf_kv_str(path: &std::path::Path, key: &str, value: &str) {
+    tiny_gguf_arch_kv_str(path, "llama", key, value);
+}
+
+fn tiny_gguf_arch_kv_str(path: &std::path::Path, arch: &str, key: &str, value: &str) {
     let mut b = b"GGUF".to_vec();
     b.extend_from_slice(&3u32.to_le_bytes());
     b.extend_from_slice(&0u64.to_le_bytes()); // tensors
@@ -1937,7 +1941,7 @@ fn tiny_gguf_kv_str(path: &std::path::Path, key: &str, value: &str) {
         b.extend_from_slice(&(v.len() as u64).to_le_bytes());
         b.extend_from_slice(v.as_bytes());
     };
-    kv(&mut b, "general.architecture", "llama");
+    kv(&mut b, "general.architecture", arch);
     kv(&mut b, key, value);
     std::fs::write(path, b).unwrap();
 }
@@ -2168,6 +2172,37 @@ async fn media_is_rejected_before_model_loading() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("takes no image or audio input"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A projector that no encoder reads is named in the error, one of a known type for another model is not.
+#[tokio::test]
+async fn unsupported_projector_is_named() {
+    let dir = std::env::temp_dir().join(format!("ocak-projector-note-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (model, ty) in [("Newvision-9B", "newvision"), ("Othersize-9B", "gemma3")] {
+        tiny_gguf_arch(&dir.join(format!("{model}-Q4_K_M.gguf")), "qwen35");
+        let mmproj = dir.join(format!("{model}.mmproj-f16.gguf"));
+        tiny_gguf_arch_kv_str(&mmproj, "clip", "clip.projector_type", ty);
+    }
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    for (model, want) in [
+        (
+            "Newvision-9B-Q4_K_M",
+            "projector type \\\"newvision\\\" of Newvision-9B.mmproj-f16.gguf",
+        ),
+        ("Othersize-9B-Q4_K_M", "takes no image or audio input"),
+    ] {
+        let content = json!([{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]);
+        let req = json!({"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": content}]});
+        let (st, body) = call(&app, "POST", "/v1/chat/completions", Some(req)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains(want), "{body}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -129,7 +129,7 @@ padded to multiples of 40) to at most `--vision-max-tokens` decoder tokens (defa
 heads draft for image requests too. Output matches `llama-mtmd-cli` for greedy decoding on the same image.
 
 The projector has to belong to the model's family (`qwen2.5vl_merger` for Qwen2.5-VL, `qwen3vl_merger` for Qwen3-VL / Qwen3.5 / Qwen4, `gemma4v` / `gemma4uv`
-for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer` / `muse-glimmer-1.5` for Muse Glimmer, `inkling2v` for Inkling-2-Mini / Neutrino-2) and end in its embedding width, so several projectors can share a folder. One in
+for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer` / `muse-glimmer-1.5` for Muse Glimmer, `inkling2v` for Inkling-2-Mini / Neutrino-2, `minicpmo5_5` for MiniCPM-o 5.5) and end in its embedding width, so several projectors can share a folder. One in
 the model's own folder wins; otherwise a matching projector anywhere in the models folders is used (e.g. a shared
 `gemma-mmproj/`), the one with the closest file name first. `mtp-<model>.gguf` heads are companion files too: they
 are not listed as models.

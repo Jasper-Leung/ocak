@@ -33,9 +33,39 @@ pub(crate) fn splice_markers(prompt: &str, arch: &str) -> String {
     if arch == "inkling2_loop" {
         return splice_inkling_images(prompt);
     }
+    if arch == MINICPM {
+        return splice_minicpm_images(prompt);
+    }
     prompt
         .replace(IMAGE_PLACEHOLDER, &format!("{LITERAL_CLOSE}{}{LITERAL_OPEN}", image_marker(arch)))
         .replace(AUDIO_PLACEHOLDER, &format!("{LITERAL_CLOSE}{}{LITERAL_OPEN}", audio_marker()))
+}
+
+/// Marker family of MiniCPM-o 5.5 / MiniCPM-V 4.7, whose decoders have a Qwen3.5 architecture.
+pub(crate) const MINICPM: &str = "minicpm";
+
+/// MiniCPM: `<image_id>N</image_id><image>`, pictures counted from 0 over the whole prompt. The engine expands `<image>`
+/// to the whole group (`ocak_engine::vision_minicpm`). The model's template puts every content part on its own line.
+fn splice_minicpm_images(prompt: &str) -> String {
+    use ocak_tok::tokenizer::{LITERAL_CLOSE, LITERAL_OPEN};
+    let mut out = String::with_capacity(prompt.len() + 64);
+    let mut n = 0;
+    let mut chars = prompt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != IMAGE_PLACEHOLDER {
+            out.push(c);
+            continue;
+        }
+        if !out.ends_with(['\n', LITERAL_OPEN]) {
+            out.push('\n');
+        }
+        out.push_str(&format!("{LITERAL_CLOSE}<image_id>{n}</image_id><image>{LITERAL_OPEN}"));
+        n += 1;
+        if chars.peek().is_some_and(|&c| c != '\n' && c != LITERAL_CLOSE) {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Inkling-2 / Neutrino-2: a picture is a message of its own, `HEADER<|content_image|><|unused_200054|><|end_message|>`,
@@ -514,6 +544,20 @@ mod tests {
         // Text without pictures stays as it is.
         let plain = render(ocak_tok::TemplateFamily::Inkling, &[msg("user", "hi".into(), None)], true, false);
         assert_eq!(splice_markers(&plain, "inkling2_loop"), plain);
+    }
+
+    #[test]
+    fn minicpm_pictures_are_numbered_lines() {
+        use ocak_tok::tokenizer::{LITERAL_CLOSE as C, LITERAL_OPEN as O};
+        const P: char = IMAGE_PLACEHOLDER;
+        let img = |n: usize| format!("{C}<image_id>{n}</image_id><image>{O}");
+        let s = |t: String| splice_markers(&t, MINICPM);
+        assert_eq!(s(format!("{O}{P}what?{C}")), format!("{O}{}\nwhat?{C}", img(0)));
+        assert_eq!(
+            s(format!("{O}a{P}{P}\nb{C} {O}c\n{P}{C}")),
+            format!("{O}a\n{}\n{}\nb{C} {O}c\n{}{C}", img(0), img(1), img(2))
+        );
+        assert_eq!(s(format!("{O}<image>{C}")), format!("{O}<image>{C}"));
     }
 
     #[test]

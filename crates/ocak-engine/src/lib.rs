@@ -63,6 +63,9 @@ pub mod vision;
 pub mod vision_gemma;
 #[cfg(feature = "vulkan")]
 pub mod vision_gemma_vk;
+pub mod vision_minicpm;
+#[cfg(feature = "vulkan")]
+pub mod vision_minicpm_vk;
 pub mod vision_muse;
 #[cfg(feature = "vulkan")]
 pub mod vision_muse_vk;

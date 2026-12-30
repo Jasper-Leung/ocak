@@ -174,7 +174,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
         .filter(|&c| c == crate::vision::IMAGE_PLACEHOLDER || c == crate::vision::AUDIO_PLACEHOLDER)
         .count();
     if vision_model {
-        prompt = crate::vision::splice_markers(&prompt, &entry.arch);
+        prompt = crate::vision::splice_markers(&prompt, st.marker_arch(&entry));
     }
     if think_opened {
         prompt.push_str("<think>\n");

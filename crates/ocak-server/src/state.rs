@@ -64,7 +64,7 @@ pub struct AppState {
     pub prompt_tokens_total: AtomicU64,
     pub requests_total: AtomicU64,
     /// Memoized `vision_mmproj` results per model id (probing opens GGUFs; cleared by `rescan`).
-    vision_mmproj_cache: std::sync::Mutex<std::collections::HashMap<String, Option<std::path::PathBuf>>>,
+    vision_mmproj_cache: std::sync::Mutex<std::collections::HashMap<String, Projector>>,
     /// Memoized "the projector has an audio encoder" per model id (see `modalities`).
     audio_cache: std::sync::Mutex<std::collections::HashMap<String, bool>>,
     telemetry_cache: std::sync::Mutex<Option<(Instant, Option<GpuTelemetry>, HostMemory, CpuInfo)>>,
@@ -223,6 +223,16 @@ pub(crate) fn not_an_embedding_model(entry: &CatalogEntry) -> Option<String> {
     None
 }
 
+/// What `probe_vision_mmproj` found for a decoder.
+#[derive(Clone, Default)]
+struct Projector {
+    path: Option<std::path::PathBuf>,
+    /// A MiniCPM projector: other picture markers than the decoder's architecture has.
+    minicpm: bool,
+    /// Why the projector next to the model is not used.
+    skipped: Option<String>,
+}
+
 /// `--sleep-idle-seconds` unless set, and what replaces it on an APU running on battery.
 const DEFAULT_SLEEP_SECS: u64 = 120;
 const BATTERY_SLEEP_SECS: u64 = 30;
@@ -231,8 +241,27 @@ impl AppState {
     /// The vision projector of a decoder that the native engine serves with image input (`native_vision` on, a
     /// projector of the model's family, see `probe_vision_mmproj`: `qwen2.5vl_merger` for Qwen2.5-VL, `qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` /
     /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer[-1.5]` for Muse Glimmer, `inkling2v` for
-    /// Inkling-2 / Neutrino-2; not the ASR model).
+    /// Inkling-2 / Neutrino-2, `minicpmo5_5` / `minicpmo5` / `minicpmv4_7` for MiniCPM; not the ASR model).
     pub(crate) fn vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
+        self.projector(e).path
+    }
+
+    /// The architecture whose picture markers go into `e`'s prompts.
+    pub(crate) fn marker_arch<'a>(&self, e: &'a CatalogEntry) -> &'a str {
+        match self.projector(e).minicpm {
+            true => crate::vision::MINICPM,
+            false => &e.arch,
+        }
+    }
+
+    /// The error for pictures sent to a model without image input.
+    fn image_unsupported(&self, e: &CatalogEntry) -> String {
+        self.projector(e)
+            .skipped
+            .unwrap_or_else(|| crate::routes::IMAGE_UNSUPPORTED.to_string())
+    }
+
+    fn projector(&self, e: &CatalogEntry) -> Projector {
         if !self.cfg.native_vision
             || !matches!(e.arch.as_str(), "qwen2vl" | "qwen3vl" | "qwen4exp" | "qwen35" | "qwen35moe" | "gemma3" | "gemma4" | "muse-glimmer" | "inkling2_loop")
             || e.is_mmproj
@@ -240,12 +269,15 @@ impl AppState {
             // The HIP executors of these have no image path.
             || (self.cfg.backend == BackendKind::Hip && (e.arch.starts_with("qwen35") || matches!(e.arch.as_str(), "qwen2vl" | "inkling2_loop")))
         {
-            return None;
+            return Projector::default();
         }
         if let Some(hit) = self.vision_mmproj_cache.lock().unwrap_or_else(|p| p.into_inner()).get(&e.id) {
             return hit.clone();
         }
         let found = self.probe_vision_mmproj(e);
+        if let Some(why) = &found.skipped {
+            tracing::warn!(model = %e.id, "{why}");
+        }
         self.vision_mmproj_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -255,10 +287,17 @@ impl AppState {
 
     /// The projector for `e`: one of its family that ends in its embedding width, from the model's own folder, else from
     /// any models folder (e.g. a shared `gemma-mmproj/`), the closest file name first.
-    fn probe_vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
-        let dir = e.path.parent()?;
+    fn probe_vision_mmproj(&self, e: &CatalogEntry) -> Projector {
+        use ocak_engine::vision_minicpm::MiniCpmVisionEncoder as MiniCpm;
+        let Some(dir) = e.path.parent() else {
+            return Projector::default();
+        };
         // The projector must end in this model's embedding width (several Qwen-VL projectors can share a folder).
-        let width = ocak_gguf::GgufFile::open(&e.path).ok().and_then(|g| g.arch_u64("embedding_length"));
+        let model = ocak_gguf::GgufFile::open(&e.path).ok();
+        let width = model.as_ref().and_then(|g| g.arch_u64("embedding_length"));
+        // MiniCPM-o / MiniCPM-V are Qwen3.5 decoders with a projector of their own: neither takes the other's.
+        let minicpm = e.arch.starts_with("qwen35") && model.as_ref().is_some_and(MiniCpm::is_decoder);
+        drop(model);
         let catalog = self.catalog();
         let mut cands: Vec<&CatalogEntry> = catalog
             .iter()
@@ -266,6 +305,9 @@ impl AppState {
             .filter(|m| {
                 ocak_gguf::GgufFile::open(&m.path).ok().is_some_and(|g| {
                     let ty = g.get_str("clip.vision.projector_type").or_else(|| g.get_str("clip.projector_type"));
+                    if minicpm {
+                        return MiniCpm::is_type(ty) && width.is_none_or(|w| MiniCpm::out_width(&g) == Some(w as usize));
+                    }
                     let family = match e.arch.as_str() {
                         "gemma4" => matches!(ty, Some("gemma4v" | "gemma4uv")),
                         "gemma3" => ty == Some("gemma3"),
@@ -298,7 +340,35 @@ impl AppState {
                 !m.id.to_lowercase().contains("f16"),
             )
         });
-        cands.first().map(|m| m.path.clone())
+        let path = cands.first().map(|m| m.path.clone());
+        // Sizes and formats ("9b", "bf16") say nothing about which model a projector is for.
+        let same_name = |m: &CatalogEntry| {
+            words(&m.id)
+                .iter()
+                .any(|w| w.len() >= 4 && w != "bf16" && w.contains(|c: char| c.is_ascii_alphabetic()) && model_words.contains(w))
+        };
+        // A projector of an unknown type next to the model would otherwise look like one that was not found.
+        let skipped = catalog
+            .iter()
+            .filter(|m| path.is_none() && m.is_mmproj && m.arch == "clip" && m.path.parent() == Some(dir) && same_name(m))
+            .find_map(|m| {
+                let g = ocak_gguf::GgufFile::open(&m.path).ok()?;
+                let ty = g
+                    .get_str("clip.vision.projector_type")
+                    .or_else(|| g.get_str("clip.projector_type"))?;
+                (!ocak_engine::vision::VisionEncoder::knows_type(ty)).then(|| {
+                    format!(
+                        "{} takes no image input: Ocak does not support the projector type {ty:?} of {} yet",
+                        e.id,
+                        m.path.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                })
+            });
+        Projector {
+            minicpm: minicpm && path.is_some(),
+            path,
+            skipped,
+        }
     }
 
     /// What a chat model accepts: text, plus images when it has a vision projector and audio when that projector
@@ -373,10 +443,10 @@ impl AppState {
             // Dropping a GPU encoder tears down a device: keep that off the async workers.
             let _ = tokio::task::spawn_blocking(move || drop(old)).await;
         }
-        let path = mmproj.to_path_buf();
+        let (path, decoder) = (mmproj.to_path_buf(), entry.path.clone());
         // OCAK_VISION_CPU=1 forces the CPU reference encoder (diagnostic: compare against the Vulkan one).
         let gpu = self.cfg.backend != BackendKind::CpuAvx2 && std::env::var_os("OCAK_VISION_CPU").is_none();
-        let enc = tokio::task::spawn_blocking(move || ocak_engine::vision::VisionEncoder::load(&path, gpu))
+        let enc = tokio::task::spawn_blocking(move || ocak_engine::vision::VisionEncoder::load_for(&path, &decoder, gpu))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("vision encoder load failed: {e}"))?;
@@ -432,7 +502,7 @@ impl AppState {
             return Ok(());
         }
         if self.vision_mmproj(entry).is_none() {
-            return Err((StatusCode::BAD_REQUEST, crate::routes::IMAGE_UNSUPPORTED.to_string()));
+            return Err((StatusCode::BAD_REQUEST, self.image_unsupported(entry)));
         }
         let sources = crate::vision::extract_media(messages, false).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         if sources.iter().any(|m| matches!(m, crate::vision::Media::Audio(_))) && !self.modalities(entry).contains(&"audio") {
@@ -451,7 +521,7 @@ impl AppState {
     ) -> Result<Vec<Arc<ocak_engine::vision::VisionEmbeds>>, (axum::http::StatusCode, String)> {
         use axum::http::StatusCode;
         let Some(mmproj) = self.vision_mmproj(entry) else {
-            return Err((StatusCode::BAD_REQUEST, crate::routes::IMAGE_UNSUPPORTED.to_string()));
+            return Err((StatusCode::BAD_REQUEST, self.image_unsupported(entry)));
         };
         let sources = crate::vision::extract_media(messages, tool_results_first).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         use crate::vision::Media;
@@ -502,10 +572,10 @@ impl AppState {
                             };
                             let enc = enc.as_ref().expect("vision encoder");
                             let (rgb, w, h) = crate::vision::decode_rgb(bytes).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-                            let (chw, ph, pw) = enc
-                                .preprocess(&rgb, w, h, max_tokens)
+                            let picture = enc
+                                .prepare(&rgb, w, h, max_tokens)
                                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-                            enc.encode(&chw, ph, pw).map(|e| (*i, Arc::new(e))).map_err(|e| {
+                            enc.encode_picture(&picture).map(|e| (*i, Arc::new(e))).map_err(|e| {
                                 if e.is_device_lost() {
                                     lost_in.store(true, Ordering::Relaxed);
                                 }

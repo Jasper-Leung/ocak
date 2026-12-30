@@ -72,7 +72,7 @@ pub(crate) fn has_image_parts(messages: &[Value]) -> bool {
 }
 
 pub(crate) const IMAGE_UNSUPPORTED: &str =
-    "this model takes no image or audio input: images need Qwen3-VL, Qwen3.5, Qwen4, Gemma 3, Gemma 4, Muse Glimmer, Inkling-2-Mini or Neutrino-2 with its mmproj in the same folder (audio: Gemma 4 E2B, E4B or 12B); remove those parts or use a bridged model";
+    "this model takes no image or audio input: images need Qwen3-VL, Qwen3.5, Qwen4, Gemma 3, Gemma 4, Muse Glimmer, Inkling-2-Mini, Neutrino-2 or MiniCPM-o 5.5 with its mmproj in the same folder (audio: Gemma 4 E2B, E4B or 12B); remove those parts or use a bridged model";
 
 pub(crate) fn def_max_tok() -> usize {
     256
@@ -467,7 +467,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         .filter(|&c| c == crate::vision::IMAGE_PLACEHOLDER || c == crate::vision::AUDIO_PLACEHOLDER)
         .count();
     if vision_model {
-        prompt = crate::vision::splice_markers(&prompt, &entry.arch);
+        prompt = crate::vision::splice_markers(&prompt, st.marker_arch(&entry));
     }
     // A template that only thinks when asked (Qwen3.5) gets its reasoning block opened whenever thinking is on,
     // which is the default, as the model's own template would. Structured output (json_mode) answers directly.

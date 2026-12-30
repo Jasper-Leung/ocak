@@ -216,7 +216,7 @@ impl NativeEngine {
                 .iter()
                 .map(|sp| {
                     let img = &req.images[sp.image];
-                    img.grid.0.max(img.grid.1) as i64 - img.main.len() as i64
+                    img.advance() - img.main.len() as i64
                 })
                 .sum()
         };

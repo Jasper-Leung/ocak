@@ -29,14 +29,15 @@ fn read_ppm(path: &str) -> (usize, usize, Vec<u8>) {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (w, h, rgb) = read_ppm(&a[3]);
-    let enc = VisionEncoder::load(&a[2], std::env::var("OCAK_BACKEND").is_ok()).expect("mmproj");
+    let enc = VisionEncoder::load_for(&a[2], &a[1], std::env::var("OCAK_BACKEND").is_ok()).expect("mmproj");
     let max_tokens = std::env::var("OCAK_VISION_MAX_TOKENS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1024);
-    let (chw, h, w) = enc.preprocess(&rgb, w, h, max_tokens).expect("preprocess");
+    let picture = enc.prepare(&rgb, w, h, max_tokens).expect("preprocess");
     let t0 = std::time::Instant::now();
-    let emb = enc.encode(&chw, h, w).expect("encode");
+    let emb = enc.encode_picture(&picture).expect("encode");
+    let minicpm = emb.canvas.is_some();
     eprintln!("vision: {w}x{h}, {} tokens in {:.1}s", emb.main.len(), t0.elapsed().as_secs_f32());
     let mut eng = NativeEngine::load(
         &a[1],
@@ -64,10 +65,15 @@ fn main() {
                     "gemma3" => "<start_of_image><image_soft_token><end_of_image>",
                     "muse-glimmer" => "<|image_start|><|patch|><|image_end|>",
                     "inkling2_loop" => "<|unused_200054|>",
+                    _ if minicpm => "<image_id>0</image_id><image>",
                     _ => "<|vision_start|><|image_pad|><|vision_end|>",
                 };
                 raw.replace("<__media__>", marker)
             }
+            Err(_) if minicpm => format!(
+                "<|im_start|>user\n<image_id>0</image_id><image>\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                a[4]
+            ),
             Err(_) => format!(
                 "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>{}<|im_end|>\n<|im_start|>assistant\n",
                 a[4]

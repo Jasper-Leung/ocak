@@ -69,6 +69,15 @@ pub(crate) struct Patches {
     pub order: Vec<(usize, usize)>,
 }
 
+/// RoPE positions of a picture whose rows are not one grid (MiniCPM: overview, slices and separators).
+#[derive(Debug)]
+pub struct Canvas {
+    /// (h, w) of every row, from the picture's start position; t stays at the start.
+    pub at: Vec<[i32; 2]>,
+    /// How far the picture moves the position of the text after it.
+    pub advance: i64,
+}
+
 #[derive(Debug)]
 pub struct VisionEmbeds {
     /// Patch grid after merging (rows, columns).
@@ -79,6 +88,7 @@ pub struct VisionEmbeds {
     pub key: u64,
     /// Audio clip (Gemma 4): stands for the model's audio placeholder token, attends causally.
     pub audio: bool,
+    pub canvas: Option<Canvas>,
 }
 
 impl VisionEmbeds {
@@ -100,7 +110,33 @@ impl VisionEmbeds {
             deepstack,
             key: h,
             audio: false,
+            canvas: None,
         }
+    }
+
+    /// Embeddings of a picture with its own positions (`grid`: rows and columns of the canvas).
+    pub fn new_canvas(grid: (usize, usize), main: Vec<Vec<f32>>, canvas: Canvas) -> Self {
+        let mut e = Self::new(grid, main, Vec::new());
+        for v in canvas.at.iter().flatten() {
+            e.key = (e.key ^ *v as u32 as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+        e.canvas = Some(canvas);
+        e
+    }
+
+    /// How far the picture moves the RoPE position (M-RoPE models): its longer side.
+    pub fn advance(&self) -> i64 {
+        self.canvas.as_ref().map_or(self.grid.0.max(self.grid.1) as i64, |c| c.advance)
+    }
+
+    /// (t, h, w) of row `i` in a picture that starts at position `start`.
+    pub fn rope_at(&self, start: i64, i: usize) -> [i32; 3] {
+        let [h, w] = match &self.canvas {
+            Some(c) => c.at[i],
+            None => [(i / self.grid.1) as i32, (i % self.grid.1) as i32],
+        };
+        let s = start as i32;
+        [s, (s + h).max(0), (s + w).max(0)]
     }
 
     /// Embeddings of an audio clip: one row per 40 ms, no grid.
@@ -516,12 +552,66 @@ pub enum VisionEncoder {
     MuseCpu(Box<crate::vision_muse::MuseVisionEncoder>),
     #[cfg(feature = "vulkan")]
     MuseVk(Box<crate::vision_muse_vk::MuseVkEncoder>),
+    MiniCpmCpu(Box<crate::vision_minicpm::MiniCpmVisionEncoder>),
+    #[cfg(feature = "vulkan")]
+    MiniCpmVk(Box<crate::vision_minicpm_vk::MiniCpmVkEncoder>),
     Qwen25Cpu(Box<crate::vision_qwen25::Qwen25VisionEncoder>),
     #[cfg(feature = "vulkan")]
     Qwen25Vk(Box<crate::vision_qwen25_vk::Qwen25VkEncoder>),
 }
 
+/// A picture ready for `VisionEncoder::encode_picture`.
+pub enum Picture {
+    /// Planar floats, height, width.
+    One(Vec<f32>, usize, usize),
+    Tiles(crate::vision_minicpm::Tiles),
+}
+
 impl VisionEncoder {
+    /// Whether some encoder here reads this `clip` projector type.
+    pub fn knows_type(ty: &str) -> bool {
+        matches!(
+            ty,
+            "qwen3vl_merger" | "qwen2.5vl_merger" | "gemma3" | "gemma4v" | "gemma4uv" | "muse-glimmer" | "muse-glimmer-1.5" | "inkling2v"
+        ) || crate::vision_minicpm::MiniCpmVisionEncoder::is_type(Some(ty))
+    }
+
+    /// `load` for pictures of the model in `decoder` (MiniCPM: the separators between slices are its tokens).
+    pub fn load_for(mmproj_path: impl AsRef<Path>, decoder: impl AsRef<Path>, gpu: bool) -> Result<Self, EngineError> {
+        let mut enc = Self::load(mmproj_path, gpu)?;
+        let set = |e: &mut crate::vision_minicpm::MiniCpmVisionEncoder| {
+            e.set_decoder(&GgufFile::open(decoder).map_err(|e| EngineError::Gguf(e.to_string()))?)
+        };
+        match &mut enc {
+            Self::MiniCpmCpu(e) => set(e)?,
+            #[cfg(feature = "vulkan")]
+            Self::MiniCpmVk(e) => set(e.cpu_mut())?,
+            _ => {}
+        }
+        Ok(enc)
+    }
+
+    /// Resizes (and slices, for MiniCPM) interleaved RGB bytes; at most `max_tokens` embeddings.
+    pub fn prepare(&self, rgb: &[u8], w: usize, h: usize, max_tokens: usize) -> Result<Picture, EngineError> {
+        let tiles = |e: &crate::vision_minicpm::MiniCpmVisionEncoder| e.tiles(rgb, w, h, max_tokens).map(Picture::Tiles);
+        match self {
+            Self::MiniCpmCpu(e) => tiles(e),
+            #[cfg(feature = "vulkan")]
+            Self::MiniCpmVk(e) => tiles(e.cpu()),
+            _ => self.preprocess(rgb, w, h, max_tokens).map(|(chw, h, w)| Picture::One(chw, h, w)),
+        }
+    }
+
+    pub fn encode_picture(&self, p: &Picture) -> Result<VisionEmbeds, EngineError> {
+        match (self, p) {
+            (Self::MiniCpmCpu(e), Picture::Tiles(t)) => e.encode(t),
+            #[cfg(feature = "vulkan")]
+            (Self::MiniCpmVk(e), Picture::Tiles(t)) => e.encode(t),
+            (_, Picture::One(chw, h, w)) => self.encode(chw, *h, *w),
+            _ => Err(EngineError::Unsupported("picture prepared for another encoder".into())),
+        }
+    }
+
     /// `gpu`: try the Vulkan encoder first (any failure to set it up falls back to the CPU one).
     pub fn load(mmproj_path: impl AsRef<Path>, gpu: bool) -> Result<Self, EngineError> {
         let probe = GgufFile::open(mmproj_path.as_ref()).ok();
@@ -535,6 +625,18 @@ impl VisionEncoder {
                 }
             }
             return Ok(Self::MuseCpu(Box::new(crate::vision_muse::MuseVisionEncoder::load(mmproj_path)?)));
+        }
+        if probe.as_ref().is_some_and(crate::vision_minicpm::MiniCpmVisionEncoder::is_minicpm) {
+            drop(probe);
+            #[cfg(feature = "vulkan")]
+            if gpu {
+                match crate::vision_minicpm_vk::MiniCpmVkEncoder::load(mmproj_path.as_ref()) {
+                    Ok(e) => return Ok(Self::MiniCpmVk(Box::new(e))),
+                    Err(e) => eprintln!("ocak: Vulkan vision encoder unavailable ({e}); using the CPU encoder"),
+                }
+            }
+            let e = crate::vision_minicpm::MiniCpmVisionEncoder::load(mmproj_path)?;
+            return Ok(Self::MiniCpmCpu(Box::new(e)));
         }
         if probe.as_ref().is_some_and(crate::vision_qwen25::Qwen25VisionEncoder::is_qwen25) {
             drop(probe);
@@ -586,6 +688,9 @@ impl VisionEncoder {
             Self::MuseCpu(e) => e.encode(chw, h, w),
             #[cfg(feature = "vulkan")]
             Self::MuseVk(e) => e.encode(chw, h, w),
+            Self::MiniCpmCpu(_) => Err(EngineError::Unsupported("MiniCPM pictures go through `prepare`".into())),
+            #[cfg(feature = "vulkan")]
+            Self::MiniCpmVk(_) => Err(EngineError::Unsupported("MiniCPM pictures go through `prepare`".into())),
             Self::Qwen25Cpu(e) => e.encode(chw, h, w),
             #[cfg(feature = "vulkan")]
             Self::Qwen25Vk(e) => e.encode(chw, h, w),
@@ -602,6 +707,9 @@ impl VisionEncoder {
             Self::MuseCpu(e) => crate::vision_muse::preprocess_muse(e, rgb, w, h, max_tokens),
             #[cfg(feature = "vulkan")]
             Self::MuseVk(e) => crate::vision_muse::preprocess_muse(e.cpu(), rgb, w, h, max_tokens),
+            Self::MiniCpmCpu(_) => Err(EngineError::Unsupported("MiniCPM pictures go through `prepare`".into())),
+            #[cfg(feature = "vulkan")]
+            Self::MiniCpmVk(_) => Err(EngineError::Unsupported("MiniCPM pictures go through `prepare`".into())),
             Self::Qwen25Cpu(e) => e.preprocess(rgb, w, h, max_tokens),
             #[cfg(feature = "vulkan")]
             Self::Qwen25Vk(e) => e.cpu().preprocess(rgb, w, h, max_tokens),
@@ -611,9 +719,9 @@ impl VisionEncoder {
 
     pub fn backend_name(&self) -> &'static str {
         match self {
-            Self::Cpu(_) | Self::GemmaCpu(_) | Self::MuseCpu(_) | Self::Qwen25Cpu(_) => "cpu",
+            Self::Cpu(_) | Self::GemmaCpu(_) | Self::MuseCpu(_) | Self::MiniCpmCpu(_) | Self::Qwen25Cpu(_) => "cpu",
             #[cfg(feature = "vulkan")]
-            Self::Vk(_) | Self::GemmaVk(_) | Self::MuseVk(_) | Self::Qwen25Vk(_) => "vulkan",
+            Self::Vk(_) | Self::GemmaVk(_) | Self::MuseVk(_) | Self::MiniCpmVk(_) | Self::Qwen25Vk(_) => "vulkan",
         }
     }
 }

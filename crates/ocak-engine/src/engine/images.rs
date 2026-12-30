@@ -141,12 +141,11 @@ impl NativeEngine {
             pos += 1;
         }
         if let Some(img) = image {
-            let start = pos as i32;
-            let cols = img.grid.1;
+            let start = pos as i64;
             for (i, emb) in img.main.iter().enumerate() {
                 ensure_page(&mut self.pager, pages, pos)?;
                 let ds: Vec<&[f32]> = img.deepstack.iter().map(|t| t[i].as_slice()).collect();
-                let rope = [start, start + (i / cols) as i32, start + (i % cols) as i32];
+                let rope = img.rope_at(start, i);
                 self.exec.forward_image_embd(
                     emb,
                     &ds,
@@ -160,8 +159,7 @@ impl NativeEngine {
                 )?;
                 pos += 1;
             }
-            let span = img.grid.0.max(img.grid.1) as i64;
-            self.exec.set_rope_delta(span - img.main.len() as i64)?;
+            self.exec.set_rope_delta(img.advance() - img.main.len() as i64)?;
         }
         for (i, &tok) in suffix_tokens.iter().enumerate() {
             ensure_page(&mut self.pager, pages, pos)?;
@@ -226,7 +224,11 @@ impl NativeEngine {
         {
             return Err(EngineError::Unsupported("this model does not take image input".into()));
         }
-        let pad_name = image_pad_token(&self.cfg.arch);
+        // MiniCPM's pictures (same architectures as Qwen3.5) stand for their own first token.
+        let pad_name = match images.iter().any(|i| i.canvas.is_some()) {
+            true => crate::vision_minicpm::IMAGE_TOKEN,
+            false => image_pad_token(&self.cfg.arch),
+        };
         let pad = self
             .tokenizer
             .token_id(pad_name)
@@ -329,7 +331,7 @@ impl NativeEngine {
             spans
                 .iter()
                 .filter(|sp| sp.start + len_of(sp) <= p)
-                .map(|sp| images[sp.image].grid.0.max(images[sp.image].grid.1) as i64 - len_of(sp) as i64)
+                .map(|sp| images[sp.image].advance() - len_of(sp) as i64)
                 .sum()
         };
         let mut pos = from;
@@ -337,7 +339,6 @@ impl NativeEngine {
             if let Some(sp) = spans.iter().find(|sp| sp.start <= pos && pos < sp.start + len_of(sp)) {
                 let img = &images[sp.image];
                 let start = sp.start as i64 + delta_at(sp.start);
-                let cols = img.grid.1;
                 let range = (pos - sp.start)..img.main.len();
                 // Muse Glimmer RMS-normalises every input row, image embeddings included (the executors apply the
                 // norm only after a token lookup).
@@ -370,7 +371,7 @@ impl NativeEngine {
                             let p = (sp.start + i) as i32;
                             [p, p, p]
                         } else {
-                            [start as i32, (start + (i / cols) as i64) as i32, (start + (i % cols) as i64) as i32]
+                            img.rope_at(start, i)
                         }
                     })
                     .collect();
