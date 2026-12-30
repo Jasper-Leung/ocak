@@ -3047,10 +3047,6 @@ impl Qwen4VkExec {
     }
 
     fn swap_dn_states(&mut self) {
-        let (_, _, sd, _) = self.cpu.ssm_dims();
-        if !sd.is_multiple_of(32) {
-            return;
-        }
         if let Some(v) = self.ver.as_mut().filter(|v| v.dblbuf) {
             let mut li = 0;
             for l in &mut self.layers {
@@ -3070,8 +3066,9 @@ impl Qwen4VkExec {
         self.ver = None;
         let ctx = &self.ctx;
         let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
-        let dblbuf = dn_dblbuf_enabled();
         let (kh, vh, sd, _) = self.cpu.ssm_dims();
+        // Other widths keep one snapshot per token (`merge_ba` in `rec_linear`).
+        let dblbuf = dn_dblbuf_enabled() && sd.is_multiple_of(32);
         let conv_ch = (2 * kh * sd + vh * sd) as u64;
         let max_bt = cap as u64 + 1;
         let mut snaps = Vec::new();
