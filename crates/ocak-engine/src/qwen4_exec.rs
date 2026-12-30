@@ -1424,6 +1424,13 @@ impl Qwen4Mem {
     }
 }
 
+/// Position triples after going back to the first `n` tokens of the sequence: those it had, which are not plain ones from an
+/// image on. Plain ones where there are none.
+fn keep_positions(rope: &mut Vec<[i32; 3]>, n: usize) {
+    rope.truncate(n);
+    rope.extend((rope.len()..n).map(|p| [p as i32; 3]));
+}
+
 // Accessors used by the Vulkan executor (`qwen4_vk`), which keeps this one as its CPU half.
 impl Qwen4Exec {
     pub(crate) fn dims(&self) -> (usize, usize, usize, usize, usize, usize) {
@@ -1565,7 +1572,7 @@ impl Qwen4Exec {
     }
 
     pub(crate) fn cpu_restore(&mut self, toks: Vec<u32>, hist: &[f32]) {
-        self.st.rope_pos = (0..toks.len() as i32).map(|p| [p; 3]).collect();
+        keep_positions(&mut self.st.rope_pos, toks.len());
         self.st.toks = toks;
         self.st.ple_hist.clear();
         let row = self.hc * self.n_embd;
@@ -1723,6 +1730,18 @@ mod tests {
             a.iter().zip(&b).any(|(x, y)| (x - y).abs() > 1e-3),
             "a non-uniform triple must rotate differently"
         );
+    }
+
+    #[test]
+    fn going_back_keeps_the_positions_of_an_image() {
+        // Two text tokens, a 2 x 2 picture, then text two positions behind its slot.
+        let mut rope = vec![[0; 3], [1; 3], [2, 2, 2], [2, 2, 3], [2, 3, 2], [2, 3, 3], [4; 3], [5; 3]];
+        let full = rope.clone();
+        super::keep_positions(&mut rope, 7);
+        assert_eq!(rope, full[..7]);
+        super::keep_positions(&mut rope, 2);
+        super::keep_positions(&mut rope, 4);
+        assert_eq!(rope, [[0; 3], [1; 3], [2; 3], [3; 3]]);
     }
 
     #[test]

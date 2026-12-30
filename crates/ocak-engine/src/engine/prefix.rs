@@ -353,6 +353,33 @@ impl NativeEngine {
         self.cfg.arch == "inkling2_loop"
     }
 
+    /// Qwen4 continues a chat about pictures too, but only from a point outside of them (`resumes_with_images`), and only
+    /// on the single-request path.
+    pub(super) fn image_tail_reuse(&self) -> bool {
+        self.cfg.arch == "qwen4exp" && !self.rec_ok
+    }
+
+    /// Whether the live sequence or a parked one resumes the prompt with these cache keys, at a point that is not inside
+    /// one of its images. Images after that point are evaluated, those before it only count for the RoPE offset.
+    pub(super) fn resumes_with_images(
+        &self,
+        keys: &[u32],
+        spans: &[ImageSpan],
+        images: &[std::sync::Arc<crate::vision::VisionEmbeds>],
+    ) -> bool {
+        if !self.image_tail_reuse() {
+            return false;
+        }
+        let limit = keys.len().saturating_sub(1);
+        // `match_prefix_for_prompt` takes the longest one too.
+        let at = std::iter::once((&self.linear_cached, &self.linear_snap))
+            .chain(self.parked.iter().filter(|p| !p.slot).map(|p| (&p.tokens, &p.snap)))
+            .map(|(live, snap)| resume_len(live, snap.as_ref(), keys, limit))
+            .max()
+            .unwrap_or(0);
+        at > 0 && !inside_image(spans, images, at)
+    }
+
     /// Position at which a Qwen4 / Nemotron-H request snapshots its linear state: the start of the last
     /// `<|im_start|>` turn (the generation prompt), if it lies inside the part still to be evaluated.
     pub(super) fn linear_snap_point(&self, tokens: &[u32], cache_n: usize, has_images: bool) -> Option<usize> {
