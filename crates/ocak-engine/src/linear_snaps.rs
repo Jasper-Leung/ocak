@@ -322,6 +322,7 @@ mod tests {
     #[test]
     fn linear_snaps_instructions_of_a_qwen4_chat_include_its_system_message() {
         use ocak_tok::{template::JinjaTemplate, ChatMessage};
+        // From the GGUF of huggingface.co/unsloth/Qwen4-35B-A3B-GGUF, revision e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda.
         let template = include_str!("../../ocak-tok/tests/templates/Qwen4-35B-A3B.jinja");
         let tools = r#"[{"type": "function", "function": {"name": "read_file", "description": "Reads a file."}}]"#;
         let rules = "Answer briefly. ".repeat(40);
