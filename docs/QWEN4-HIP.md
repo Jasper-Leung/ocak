@@ -727,3 +727,34 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
 - **Gates**: fmt / clippy / no-default clean; engine qwen4 12 passed / 10 ignored; `ocak-hip`
   56 passed / 7 ignored (2 new tests); IQ3+IQ4 parity `PARITY OK`; IQ3 `qwen4_hip_mtp_check`
   rows/rollback `maxdiff 0.0000`, 40/60, `HIP MTP CHECK OK`.
+
+
+## Tiled sparse prefill attention (2026-12-30, master `a8d3d1c` + step 5)
+
+- **Sparse block-split attention for prefill**: `qwen4_attn_sparse_split_f32` gained a `token_off`
+  parameter (`tg = blockIdx.y + token_off`) and all call sites pass it; `qwen4_attn_sparse_dev`
+  now uses the 8-split kernel for every sparse prefill, tiling tokens in blocks of
+  `SPARSE_ATTN_SPLIT_TILE = 64` (bounded by the scratch capacity; `attn_split` grows from 64 to
+  512 slots × `n_head * (hd + 2)` floats, +7.4 MiB) and merging each tile into its `attn_o`
+  sub-buffer with the same `qwen4_attn_merge` 0..7 order. Each token keeps the exact single-block
+  online-softmax arithmetic and per-split reduction order, so results are bit-identical to the
+  single-block kernel.
+- **Tests/microbench** (`ocak-hip/src/lib.rs`): `hip_qwen4_sparse_attn_tiled_split_bitwise`
+  compares single vs split8+tile4 over 11 tokens (with `pos_buf`, Q8 KV) bit for bit;
+  `hip_qwen4_sparse_attn_bench` measures single vs split8: nt=1 617→152 us (extra split work at
+  1 token, but decode uses the same split as before), nt=16 652→437 us, nt=64 2590→1466 us
+  (1.8x), nt=128 4644→2775 us, nt=512 17292→10641 us (1.6x).
+- **End-to-end long context** (IQ3, `qwen4_long_ab`, `n=5200`, `max_ctx=6000`): prefill logits
+  `first64sum=99.833727` (unchanged from baseline); split vs `OCAK_QWEN4_ATTN_SPLIT=0` dumps
+  byte-identical (`cmp` OK), prefill 9.49 s → **8.68 s** (-8.6%); `AB_DECODE=1` dump also
+  byte-identical to the pre-step-5 baseline (`first64sum=105.211251`). Placement counts unchanged
+  (24/40 VRAM layers, 34 expert-cache slots, 48 MTP slots); `BATCH_MAX` and reserve floors untouched.
+- **DeltaNet / norm kernels investigated**: a 512-thread `DN_RPW=64` DeltaNet chunk variant was
+  measured slower (2318.8 → 2658.7 us in the temporary bench) and not bit-identical, so it was
+  reverted; existing fused norm/Q8 kernels (`rms_norm_strided_q8`, `hc_combine_norm_q8`,
+  `hc_reduce_q8`) were left unchanged because vectorizing them alters the per-lane reduction order.
+- **Gates**: fmt / CI clippy / no-default check clean; `ocak-hip` 57 passed / 8 ignored (2 new
+  tests: tiled bitwise + bench); engine qwen4 12 passed / 10 ignored; IQ3+IQ4 parity `PARITY OK`;
+  IQ3+IQ4 `qwen4_hip_mtp_check` `HIP MTP CHECK OK` with rows/rollback `maxdiff 0.0000` (40/60).
+  512/128 bench remains within noise (IQ4 603.3/63.3, 640.3/71.3, 609.5/68.7; IQ3 782-966 /
+  66-89).

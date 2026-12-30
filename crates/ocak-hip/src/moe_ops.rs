@@ -4820,18 +4820,20 @@ void qwen4_attn_sparse_split_f32(
     u32 kpool,
     u32 top,
     float scale,
-    u32 kv_q8
+    u32 kv_q8,
+    u32 token_off
 ) {
     __shared__ float sk[2][256];
     __shared__ float sv[2][256];
     u32 kvh = blockIdx.x;
     u32 t = blockIdx.y;
+    u32 tg = t + token_off;
     u32 split = blockIdx.z & 7u;
     u32 gbase = (blockIdx.z >> 3u) * Q4_SPARSE_GQA_G;
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
-    u32 base = (pos_buf ? pos_buf[1] : pos0) + t;
-    u32 nb = cnt[t];
+    u32 base = (pos_buf ? pos_buf[1] : pos0) + tg;
+    u32 nb = cnt[tg];
     u32 nsel = nb * kpool;
     u32 n_tail = (base + 1u) % kpool;
     u32 n_pos = nsel + n_tail;
@@ -4845,7 +4847,7 @@ void qwen4_attn_sparse_split_f32(
     bool live = h < head_hi;
     float qv[8];
     if (live) {
-        const float* qp = q + ((u64)t * n_heads + h) * hd;
+        const float* qp = q + ((u64)tg * n_heads + h) * hd;
         #pragma unroll
         for (u32 j = 0u; j < 8u; j++) {
             u32 d = lane + 32u * j;
@@ -4868,7 +4870,7 @@ void qwen4_attn_sparse_split_f32(
     u32 buf = 0u;
     for (u32 i = lo; i < hi; i++) {
         u32 p = (i < nsel)
-            ? (ids[(u64)t * top + i / kpool] * kpool + (i % kpool))
+            ? (ids[(u64)tg * top + i / kpool] * kpool + (i % kpool))
             : (base + 1u - n_tail + (i - nsel));
         u64 qbase = (u64)p * row_words * 9u;
         const float* kp = kvk + ((u64)p * n_kv + kvh) * hd;
@@ -6244,6 +6246,7 @@ impl HipMoeOps {
         kv_q8: bool,
         scratch: &HipBuffer,
         n_splits: u32,
+        token_off: u32,
     ) -> Result<(), HipError> {
         if n_splits <= 1 {
             return self.qwen4_attn_sparse(
@@ -6290,7 +6293,8 @@ impl HipMoeOps {
         let mut tp = top;
         let mut sc = scale;
         let mut q8 = u32::from(kv_q8);
-        let mut params: [*mut c_void; 16] = [
+        let mut toff = token_off;
+        let mut params: [*mut c_void; 17] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kp as *mut _ as *mut c_void,
             &mut vp as *mut _ as *mut c_void,
@@ -6307,6 +6311,7 @@ impl HipMoeOps {
             &mut tp as *mut _ as *mut c_void,
             &mut sc as *mut _ as *mut c_void,
             &mut q8 as *mut _ as *mut c_void,
+            &mut toff as *mut _ as *mut c_void,
         ];
         let groups_per_kv = (n_heads / n_kv).div_ceil(8);
         unsafe {
