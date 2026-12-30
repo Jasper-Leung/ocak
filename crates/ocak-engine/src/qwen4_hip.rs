@@ -1177,7 +1177,7 @@ pub struct Qwen4HipExec {
     cache_misses: HipBuffer,
     /// Double-buffered GTT->VRAM staging for batched prefill (Stage 2B); None when staging is off.
     stage: Option<HipPrefillStage>,
-    /// Minimum batch size that takes the opt-in staging path (OCAK_QWEN4_STAGE_MIN; staging off when unset).
+    /// Minimum batch size that takes the staging path (OCAK_QWEN4_STAGE_MIN, default 64; see `stage_wanted`).
     stage_min: usize,
     /// Stage 3E device sparse-indexer scratch (only allocated when `max_ctx > indexer.top_k`).
     idx_scratch: Option<HipBuffer>,
@@ -2053,9 +2053,11 @@ impl Qwen4HipExec {
         let x = mk_f32(ch)?; // must hold ch elements when quantizing hc-row inputs (up gemv)
         let xq = ctx.alloc_buffer(ch.max(256)).map_err(map_e)?;
         let xsc = ctx.alloc_buffer((ch / 32 + 1) * 16).map_err(map_e)?;
-        let sh_x = mk_f32(ch)?;
-        let sh_xq = ctx.alloc_buffer(ch.max(256)).map_err(map_e)?;
-        let sh_xsc = ctx.alloc_buffer((ch / 32 + 1) * 16).map_err(map_e)?;
+        // Room for the shared expert's rows of a short verify batch (`shared_ffn_batch_dev`, up to 8 tokens).
+        let sh = ch.max(8 * n_ff_sh);
+        let sh_x = mk_f32(sh)?;
+        let sh_xq = ctx.alloc_buffer(sh.max(256)).map_err(map_e)?;
+        let sh_xsc = ctx.alloc_buffer((sh / 32 + 1) * 16).map_err(map_e)?;
         let ple_emb = mk_f32(n_embd)?;
         let ple_key_buf = mk_f32(ch)?;
         let ple_keyn_buf = mk_f32(ch)?;
@@ -2339,13 +2341,17 @@ impl Qwen4HipExec {
         let mut arena_budget = cache_budget;
         let mut set_bytes = 0usize;
         let (mut gm, mut um, mut dm) = (0usize, 0usize, 0usize);
-        // Direct GTT reads beat the copy pipeline on the current grouped Q8 kernels (IQ4 and IQ3 models,
-        // 745/2048-token prompts), so staging is opt-in through `OCAK_QWEN4_STAGE_MIN`.
+        // IQ4_XS experts are read directly from GTT about as fast as through the staging copies, which are off for them
+        // unless `OCAK_QWEN4_STAGE_MIN` is set. With smaller experts (IQ3_XXS) staging makes prompts 10-70% faster.
+        let stage_wanted = std::env::var("OCAK_QWEN4_STAGE_MIN").is_ok()
+            || gtt_pick
+                .first()
+                .is_some_and(|&il| hip_wtype(layers[il].ffn.gate_exps.info.ty).is_ok_and(|ty| ty != HipWType::IQ4XS));
         let mut stage_on = exps_on
             && cache_budget > 0
             && !gtt_pick.is_empty()
             && vram_override.is_none()
-            && std::env::var("OCAK_QWEN4_STAGE_MIN").is_ok()
+            && stage_wanted
             && !std::env::var("OCAK_QWEN4_NO_STAGE").is_ok_and(|v| v == "1" || v == "true");
         if stage_on {
             for &il in &gtt_pick {
