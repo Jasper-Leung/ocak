@@ -344,6 +344,9 @@ pub struct NativeEngine {
     lookup_gates: [LookupGate; 2],
     /// Times the drafts of a model that drafts for itself (`Executor::self_draft`).
     self_gate: crate::draft_gate::DraftGate,
+    /// Whether drafts pay off with that many slots in a step.
+    #[cfg(feature = "vulkan")]
+    slot_gate: slots::SlotGate,
     /// Drafted tokens per verify whose state is reserved (speculative decoding limit).
     verify_cap: usize,
     max_ctx: usize,
@@ -806,6 +809,8 @@ impl NativeEngine {
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
             lookup_gates: Default::default(),
             self_gate: Default::default(),
+            #[cfg(feature = "vulkan")]
+            slot_gate: Default::default(),
             draft,
             #[cfg(feature = "vulkan")]
             dflash,

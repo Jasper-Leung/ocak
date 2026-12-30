@@ -55,6 +55,16 @@ pub(crate) fn slot_mtp_enabled() -> bool {
     std::env::var_os("OCAK_DISABLE_MTP").is_none() && std::env::var("OCAK_SLOTS_MTP").map_or(true, |v| v != "0")
 }
 
+/// Drafting with several slots in one step.
+#[derive(Default)]
+pub(super) struct SlotGate {
+    /// Slots of the last step; with another number of them drafting is timed anew.
+    n: usize,
+    gate: crate::draft_gate::DraftGate,
+    /// Drafted steps. With more slots than drafts fit in a step, the slots take turns.
+    steps: usize,
+}
+
 pub struct ActiveSlot {
     pub(super) max_tokens: usize,
     pub(super) stopf: StopFilter,
@@ -106,13 +116,18 @@ pub struct ActiveSlot {
     pub(super) forced_tok: Option<u32>,
     pub(super) mtp_drafted: usize,
     pub(super) mtp_accepted: usize,
+    /// Whether the slot got a drafter cache of its own (`step_slots_drafted`), once it asked for one.
+    pub(super) mtp_seq: Option<bool>,
 }
 
 impl ActiveSlot {
     /// Stops drafting while the slot is stepped together with others. Its drafter caches stay: once it runs alone again,
     /// drafts go on from them, with the tokens in between missing from the drafter's context (they are only drafts).
     fn pause_drafter(&mut self) {
-        self.mtp_paused |= self.mtp_ok;
+        if !self.mtp_ok {
+            return;
+        }
+        self.mtp_paused = true;
         self.mtp_ok = false;
         self.mtp_h = Vec::new();
     }
@@ -617,6 +632,7 @@ impl NativeEngine {
             forced_tok: None,
             mtp_drafted: 0,
             mtp_accepted: 0,
+            mtp_seq: None,
         })
     }
 
@@ -730,7 +746,21 @@ impl NativeEngine {
         }
 
         invalidate_interleaved(slots, &need_fwd, self.hybrid_pending);
+        #[cfg(feature = "vulkan")]
+        let drafts = need_fwd.len() >= 2 && self.slots_draft();
+        #[cfg(feature = "vulkan")]
+        if drafts && self.step_slots_drafted(slots, &need_fwd, &mut on_token)? {
+            return Ok(slots.iter().map(|s| s.done).collect());
+        }
+        // The hidden state of an earlier token is no use for the next draft.
+        for &idx in &need_fwd {
+            if !slots[idx].mtp_ok {
+                slots[idx].mtp_h.clear();
+            }
+        }
         if need_fwd.len() >= 2 {
+            #[cfg(feature = "vulkan")]
+            let t0 = Instant::now();
             let steps: Vec<SlotStep<'_>> = need_fwd
                 .iter()
                 .map(|&idx| {
@@ -749,6 +779,10 @@ impl NativeEngine {
                 for (&idx, l) in need_fwd.iter().zip(all_logits) {
                     slots[idx].logits = l;
                     slots[idx].eval_len = slots[idx].tokens.len();
+                }
+                #[cfg(feature = "vulkan")]
+                if drafts {
+                    self.slot_gate.gate.plain_step(t0.elapsed().as_secs_f64(), need_fwd.len());
                 }
             } else {
                 for &idx in &need_fwd {
@@ -879,6 +913,10 @@ impl NativeEngine {
     }
 
     pub(super) fn release_rec_slot(&mut self, id: usize) {
+        #[cfg(feature = "vulkan")]
+        if let Some(m) = self.mtp.as_mut() {
+            m.close_seq(id, None);
+        }
         self.exec.slot_state_free(id);
         self.rec_slot_free.push(id);
     }
@@ -973,114 +1011,8 @@ impl NativeEngine {
                 }
                 if ok {
                     verified = true;
-                    let nd = drafts.len();
-                    s.mtp_drafted += nd;
-                    // The token after row `k`: forced by the reasoning limit, or chosen from the (JSON-masked) row.
-                    let mut choose = |tok: &Tokenizer, s: &mut ActiveSlot, k: usize| {
-                        let mut row = lsrows.as_mut().map(|l| &mut l[k]);
-                        if let (Some(_), Some(l)) = (s.lp_k, &row) {
-                            // Raw logits of the token that comes next, kept for the next step if it is not a draft.
-                            s.logits.copy_from_slice(l);
-                        }
-                        let forced = constrain(tok, &mut s.think_gov, &mut s.json_g, row.as_deref_mut());
-                        forced.unwrap_or_else(|| match (&vrows, row) {
-                            (Some(v), _) => v[k],
-                            (None, Some(l)) => s.sampler.sample(l),
-                            (None, None) => NO_TOKEN,
-                        })
-                    };
-                    let mut chosen = choose(&self.tokenizer, s, 0);
-                    let mut acc = 0usize;
-                    let mut next_pos = p0 + 1;
-                    let mut early = false;
-                    while acc < nd && chosen == drafts[acc] {
-                        let dt = drafts[acc];
-                        if let Some(k) = s.lp_k {
-                            s.logprobs.push(token_logprob(&self.tokenizer, &s.logits, dt, k));
-                        }
-                        if self.tokenizer.is_eog(dt) {
-                            self.exec.restore_recurrent_to(acc)?;
-                            s.finish_eog(i, on_token);
-                            s.eval_len = s.tokens.len();
-                            early = true;
-                            break;
-                        }
-                        s.mtp_accepted += 1;
-                        s.sampler.accept(dt);
-                        let b2 = self.tokenizer.token_bytes_ref(dt);
-                        if let Some(tg) = &mut s.think_gov {
-                            tg.observe(dt);
-                        }
-                        if let Some(jg) = &mut s.json_g {
-                            jg.observe(dt, b2);
-                        }
-                        let p2 = s.detok.push(b2);
-                        s.gen_tokens.push(dt);
-                        s.tokens.push(dt);
-                        let (emit, stopped) = s.stopf.push(&p2);
-                        s.full_text.push_str(&emit);
-                        if stopped {
-                            let _ = on_token(i, dt, &emit);
-                            s.finish = FinishReason::Stop;
-                            s.done = true;
-                            if acc + 1 < nd {
-                                self.exec.restore_recurrent_to(acc + 1)?;
-                            }
-                            s.eval_len = s.tokens.len();
-                            early = true;
-                            break;
-                        }
-                        if !on_token(i, dt, &emit) {
-                            s.finish = FinishReason::Cancelled;
-                            s.done = true;
-                            if acc + 1 < nd {
-                                self.exec.restore_recurrent_to(acc + 1)?;
-                            }
-                            s.eval_len = s.tokens.len();
-                            early = true;
-                            break;
-                        }
-                        if s.gen_tokens.len() >= s.max_tokens || s.tokens.len() >= self.max_ctx {
-                            s.done = true;
-                            if acc + 1 < nd {
-                                self.exec.restore_recurrent_to(acc + 1)?;
-                            }
-                            s.eval_len = s.tokens.len();
-                            let tail = s.drain_tail();
-                            if !tail.is_empty() {
-                                let _ = on_token(i, 0, &tail);
-                            }
-                            early = true;
-                            break;
-                        }
-                        if self.dr_warm(&hs[acc], dt, next_pos) {
-                            next_pos += 1;
-                        }
-                        acc += 1;
-                        if acc < nd {
-                            chosen = choose(&self.tokenizer, s, acc);
-                        }
-                    }
-                    if !early {
-                        s.mtp_ema = 0.8 * s.mtp_ema + 0.2 * (acc as f32 / nd as f32);
-                        if acc < nd {
-                            self.exec.restore_recurrent_to(acc)?;
-                            s.forced_tok = Some(chosen);
-                            s.eval_len = s.tokens.len();
-                            s.mtp_h = hs[acc].clone();
-                            s.mtp_pos = next_pos;
-                        } else {
-                            if greedy {
-                                s.forced_tok = Some(vrows.as_ref().unwrap()[nd]);
-                                s.mtp_h = hs[nd].clone();
-                            } else {
-                                s.logits.copy_from_slice(&lsrows.as_ref().unwrap()[nd]);
-                                s.mtp_h = hs[nd].clone();
-                                s.forced_tok = None;
-                            }
-                            s.eval_len = s.tokens.len();
-                            s.mtp_pos = next_pos;
-                        }
+                    if let Some(k) = self.take_drafts(s, i, &drafts, vrows, lsrows, &hs, on_token) {
+                        self.exec.restore_recurrent_to(k)?;
                     }
                 }
             }
@@ -1094,6 +1026,240 @@ impl NativeEngine {
         })();
         let save = self.exec.slot_state_save(id);
         outcome.and(save)
+    }
+
+    /// Emits the drafts of a slot that its verified rows confirm and leaves the slot ready for its next token. `hs`: the
+    /// hidden state of each row, and `vrows` (greedy) or `lsrows` what follows it. Returns `k` if the recurrent state has to
+    /// go back to where it was after row `k`.
+    #[allow(clippy::too_many_arguments)]
+    fn take_drafts<F>(
+        &mut self,
+        s: &mut ActiveSlot,
+        i: usize,
+        drafts: &[u32],
+        vrows: Option<Vec<u32>>,
+        mut lsrows: Option<Vec<Vec<f32>>>,
+        hs: &[Vec<f32>],
+        on_token: &mut F,
+    ) -> Option<usize>
+    where
+        F: FnMut(usize, u32, &str) -> bool,
+    {
+        let nd = drafts.len();
+        s.mtp_drafted += nd;
+        // The token after row `k`: forced by the reasoning limit, or chosen from the (JSON-masked) row.
+        let mut choose = |tok: &Tokenizer, s: &mut ActiveSlot, k: usize| {
+            let mut row = lsrows.as_mut().map(|l| &mut l[k]);
+            if let (Some(_), Some(l)) = (s.lp_k, &row) {
+                // Raw logits of the token that comes next, kept for the next step if it is not a draft.
+                s.logits.copy_from_slice(l);
+            }
+            let forced = constrain(tok, &mut s.think_gov, &mut s.json_g, row.as_deref_mut());
+            forced.unwrap_or_else(|| match (&vrows, row) {
+                (Some(v), _) => v[k],
+                (None, Some(l)) => s.sampler.sample(l),
+                (None, None) => NO_TOKEN,
+            })
+        };
+        let mut chosen = choose(&self.tokenizer, s, 0);
+        let mut acc = 0usize;
+        let mut next_pos = s.mtp_pos + 1;
+        while acc < nd && chosen == drafts[acc] {
+            let dt = drafts[acc];
+            if let Some(k) = s.lp_k {
+                s.logprobs.push(token_logprob(&self.tokenizer, &s.logits, dt, k));
+            }
+            if self.tokenizer.is_eog(dt) {
+                s.finish_eog(i, on_token);
+                s.eval_len = s.tokens.len();
+                return Some(acc);
+            }
+            s.mtp_accepted += 1;
+            s.sampler.accept(dt);
+            let b2 = self.tokenizer.token_bytes_ref(dt);
+            if let Some(tg) = &mut s.think_gov {
+                tg.observe(dt);
+            }
+            if let Some(jg) = &mut s.json_g {
+                jg.observe(dt, b2);
+            }
+            let p2 = s.detok.push(b2);
+            s.gen_tokens.push(dt);
+            s.tokens.push(dt);
+            let (emit, stopped) = s.stopf.push(&p2);
+            s.full_text.push_str(&emit);
+            let go_on = on_token(i, dt, &emit);
+            let full = s.gen_tokens.len() >= s.max_tokens || s.tokens.len() >= self.max_ctx;
+            if stopped || !go_on || full {
+                s.done = true;
+                s.eval_len = s.tokens.len();
+                if stopped {
+                    s.finish = FinishReason::Stop;
+                } else if !go_on {
+                    s.finish = FinishReason::Cancelled;
+                } else {
+                    let tail = s.drain_tail();
+                    if !tail.is_empty() {
+                        let _ = on_token(i, 0, &tail);
+                    }
+                }
+                return (acc + 1 < nd).then_some(acc + 1);
+            }
+            if self.dr_warm(&hs[acc], dt, next_pos) {
+                next_pos += 1;
+            }
+            acc += 1;
+            if acc < nd {
+                chosen = choose(&self.tokenizer, s, acc);
+            }
+        }
+        s.mtp_ema = 0.8 * s.mtp_ema + 0.2 * (acc as f32 / nd as f32);
+        s.eval_len = s.tokens.len();
+        s.mtp_h.clone_from(&hs[acc]);
+        s.mtp_pos = next_pos;
+        s.forced_tok = if acc < nd {
+            Some(chosen)
+        } else if let Some(v) = &vrows {
+            Some(v[nd])
+        } else {
+            if let Some(l) = &lsrows {
+                s.logits.copy_from_slice(&l[nd]);
+            }
+            None
+        };
+        (acc < nd).then_some(acc)
+    }
+
+    /// Whether slots draft with the model's own MTP head while several run in one step. Not with experts in its layers:
+    /// a drafted row reads experts of its own, as slow as another chat.
+    fn slots_draft(&self) -> bool {
+        self.cfg.is_hybrid
+            && self.cfg.moe.is_none()
+            && self.verify_cap >= 1
+            && slot_mtp_enabled()
+            && self.mtp.as_ref().is_some_and(|m| m.has_seqs())
+    }
+
+    /// A step of the slots `need` together in which each may bring a draft of its own along. False when nothing was done.
+    #[cfg(feature = "vulkan")]
+    fn step_slots_drafted<F>(&mut self, slots: &mut [ActiveSlot], need: &[usize], on_token: &mut F) -> Result<bool, EngineError>
+    where
+        F: FnMut(usize, u32, &str) -> bool,
+    {
+        if self.slot_gate.n != need.len() {
+            self.slot_gate = SlotGate::default();
+            self.slot_gate.n = need.len();
+            self.slot_gate.gate.new_turn();
+        }
+        let t0 = Instant::now();
+        if !self.slot_gate.gate.draft_now() {
+            return Ok(false);
+        }
+        let Some(cap) = self.mtp.as_ref().map(|m| m.seq_len()) else {
+            return Ok(false);
+        };
+        // From the 9th row on the matmuls use other kernels, slower for few rows and with other rounding.
+        let mut left = self.exec.max_verify_drafts().min(8usize.saturating_sub(need.len()));
+        if left == 0 {
+            return Ok(false);
+        }
+        let mut drafts: Vec<Option<u32>> = vec![None; need.len()];
+        let first = if need.len() > left { self.slot_gate.steps / 32 } else { 0 };
+        for turn in 0..need.len() {
+            let at = (first + turn) % need.len();
+            let (d, s) = (&mut drafts[at], &mut slots[need[at]]);
+            let (Some(id), true) = (s.rec_slot, s.cache_keys.is_empty()) else {
+                continue;
+            };
+            if left == 0 {
+                break;
+            }
+            if s.mtp_seq.is_none() {
+                // A slot from the single-request path brings its drafter's rows along.
+                let n = s.solo_mtp_pos.take().filter(|&n| n + 1 < cap).unwrap_or(0);
+                let open = self.mtp.as_mut().is_some_and(|m| m.open_seq(id, n));
+                s.mtp_seq = Some(open);
+                s.mtp_pos = n;
+            }
+            let pos = s.tokens.len() - 1;
+            let room = s.gen_tokens.len() + 1 < s.max_tokens && s.tokens.len() + 1 < self.max_ctx;
+            if s.mtp_seq != Some(true) || s.mtp_h.is_empty() || !room {
+                continue;
+            }
+            if s.pages.len() <= (pos + 1) / PAGE_TOKENS {
+                match self.pager.alloc_page() {
+                    Some(p) => s.pages.push(p),
+                    None => continue,
+                }
+            }
+            if s.mtp_pos + 2 >= cap {
+                s.mtp_pos = 0;
+            }
+            let (h, tok) = (std::mem::take(&mut s.mtp_h), s.tokens[pos]);
+            self.swap_drafter(id);
+            *d = self.dr_draft(&h, tok, s.mtp_pos);
+            self.swap_drafter(id);
+            left -= d.is_some() as usize;
+        }
+        let mut rows = Vec::with_capacity(2 * need.len());
+        for (d, &idx) in drafts.iter().zip(need) {
+            let s = &slots[idx];
+            let row = SlotStep {
+                token: s.tokens[s.tokens.len() - 1],
+                pos: s.tokens.len() - 1,
+                page_table: &s.pages,
+                rec_slot: s.rec_slot.unwrap_or(usize::MAX),
+                rope_delta: s.rope_delta,
+                swa_lease: s.swa_lease.unwrap_or(0),
+            };
+            rows.push(row);
+            rows.extend(d.map(|token| SlotStep {
+                token,
+                pos: row.pos + 1,
+                ..row
+            }));
+        }
+        let Some(out) = self.exec.forward_multi_verify(&rows)? else {
+            return Ok(false);
+        };
+        let (mut logits, mut hiddens) = (out.logits.into_iter(), out.hiddens.into_iter());
+        let (mut back, mut drafted, mut n_tok) = (Vec::new(), 0, 0);
+        for (d, &idx) in drafts.iter().zip(need) {
+            let n = 1 + d.is_some() as usize;
+            let ls: Vec<_> = logits.by_ref().take(n).collect();
+            let hs: Vec<_> = hiddens.by_ref().take(n).collect();
+            let s = &mut slots[idx];
+            let before = s.tokens.len();
+            match (d, s.rec_slot) {
+                (Some(d), Some(id)) => {
+                    self.swap_drafter(id);
+                    let to = self.take_drafts(s, idx, &[*d], None, Some(ls), &hs, on_token);
+                    self.swap_drafter(id);
+                    back.extend(to.map(|k| (id, drafted + k)));
+                    drafted += 1;
+                }
+                _ => {
+                    for (l, h) in ls.into_iter().zip(hs) {
+                        (s.logits, s.mtp_h) = (l, h);
+                    }
+                    s.eval_len = before;
+                }
+            }
+            n_tok += 1 + s.tokens.len() - before;
+        }
+        self.exec.restore_slot_rows(&back)?;
+        if drafted > 0 {
+            self.slot_gate.steps += 1;
+            self.slot_gate.gate.drafted_step(t0.elapsed().as_secs_f64(), n_tok);
+        }
+        Ok(true)
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn swap_drafter(&mut self, id: usize) {
+        if let Some(m) = self.mtp.as_mut() {
+            m.swap_seq(id);
+        }
     }
 
     /// One decode step for a single slot through the working state (hybrid: slot state in/out).

@@ -1,6 +1,6 @@
 use crate::canvas::{CanvasGuess, CanvasStep};
 use crate::config::{BothWays, LayerKind, ModelConfig, PrismHadamardConfig};
-use crate::exec::{EngineError, Executor, Out, SlotStep};
+use crate::exec::{EngineError, Executor, Out, SlotRows, SlotStep};
 use crate::expert_cache::copy_experts_first;
 use crate::fit::{CpuSplit, Rates};
 use crate::split::{Part, Table};
@@ -467,6 +467,8 @@ pub struct VkExec {
     /// Set while several sequences' decode steps are recorded as one batch: row `b` takes the
     /// position and page table of `slot_rows[b]` (empty: rows are consecutive tokens of one sequence).
     slot_rows: Vec<SlotRow>,
+    /// Where the running step of several slots leaves the hidden states of its rows (`forward_multi_verify`).
+    slot_hiddens: Option<Vec<f32>>,
     /// KV slot -> RoPE position offset (see `Executor::set_rope_delta`).
     rope_delta: i64,
     pending_image: Option<([i32; 3], Vec<f32>)>,
@@ -1178,6 +1180,41 @@ impl Executor for VkExec {
         self.run_slots(slots, None)
     }
 
+    fn forward_multi_verify(&mut self, rows: &[SlotStep<'_>]) -> Result<Option<SlotRows>, EngineError> {
+        let drafted = rows.windows(2).filter(|w| w[1].follows(&w[0])).count();
+        let whole = self.span == (0..self.layers.len());
+        if !self.cfg.is_hybrid || self.cfg.spec().batched_decode || !whole || drafted > self.max_verify_drafts() {
+            return Ok(None);
+        }
+        if drafted > 0 {
+            self.ensure_rec_snaps()?;
+        }
+        self.slot_hiddens = Some(vec![0.0; rows.len() * self.cfg.n_embd]);
+        let logits = self.run_slots(rows, None);
+        let h = self.slot_hiddens.take().unwrap_or_default();
+        let hiddens = h.chunks_exact(self.cfg.n_embd).map(|h| h.to_vec()).collect();
+        Ok(logits?.map(|logits| SlotRows { logits, hiddens }))
+    }
+
+    fn restore_slot_rows(&mut self, back: &[(usize, usize)]) -> Result<(), EngineError> {
+        let Some(snaps) = self.rec_snaps.as_ref().filter(|s| !back.is_empty() && !s.is_empty()) else {
+            return Ok(());
+        };
+        let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+        for &(id, k) in back {
+            let Some(Some(slot)) = self.slot_states.get(id) else {
+                return Err(EngineError::Backend(format!("recurrent slot {id} not allocated")));
+            };
+            for (st, snap) in slot.iter().zip(snaps) {
+                rec.copy_buf_region(&snap.0, k as u64 * st.0.size(), &st.0, 0, st.0.size());
+                if let (Some(s), Some(from)) = (&st.1, &snap.1) {
+                    rec.copy_buf_region(from, k as u64 * s.size(), s, 0, s.size());
+                }
+            }
+        }
+        rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))
+    }
+
     fn forward_embd(&mut self, embd: &[f32], pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
         self.forward_inner(None, Some(embd), pos, page_table, out, false).map(|_| ())
     }
@@ -1492,7 +1529,13 @@ impl Part for VkExec {
         // Pack all slots' page tables contiguously into self.pt_buf
         let mut pt_packed = Vec::new();
         let mut pt_offs = Vec::with_capacity(slots.len());
-        for s in slots {
+        // Drafted rows share the page table of the row before them.
+        let drafted: Vec<bool> = (0..slots.len()).map(|b| b > 0 && slots[b].follows(&slots[b - 1])).collect();
+        for (s, &d) in slots.iter().zip(&drafted) {
+            if d {
+                pt_offs.push(pt_offs[pt_offs.len() - 1]);
+                continue;
+            }
             pt_offs.push(pt_packed.len() as u64);
             pt_packed.extend_from_slice(s.page_table);
         }
@@ -1502,7 +1545,7 @@ impl Part for VkExec {
         if let Some(swa) = &self.swa {
             // Same packed layout as the global table, each slot's entries from its own ring lease.
             let mut want = Vec::with_capacity(pt_packed.len());
-            for s in slots {
+            for (s, _) in slots.iter().zip(&drafted).filter(|(_, &d)| !d) {
                 want.extend((0..s.page_table.len()).map(|p| swa.plan.page(s.swa_lease, p)));
             }
             self.upload_swa_pt(&want)?;
@@ -1565,6 +1608,18 @@ impl Part for VkExec {
         for (li, l) in self.layers.iter().enumerate().take(self.span.end).skip(self.span.start) {
             if !matches!(l.mixer, VkMixer::FullAttn { .. }) {
                 let sc = self.slot_scratch.as_ref().unwrap();
+                // Keeps the state of row `b`'s sequence if that row is a draft.
+                let keep = |rec: &mut ocak_vk::Recorder<'_>, b: usize, st: &(Buffer, Option<Buffer>)| {
+                    let Some(snap) = self.rec_snaps.as_ref().filter(|_| drafted[b]).map(|s| &s[rec_idx]) else {
+                        return;
+                    };
+                    let k = drafted[..b].iter().filter(|&&d| d).count() as u64;
+                    rec.copy_buf_region(&st.0, 0, &snap.0, k * st.0.size(), st.0.size());
+                    if let (Some(s), Some(to)) = (&st.1, &snap.1) {
+                        rec.copy_buf_region(s, 0, to, k * s.size(), s.size());
+                    }
+                    rec.barrier();
+                };
                 match &l.mixer {
                     VkMixer::ShortConv {
                         in_proj,
@@ -1577,7 +1632,9 @@ impl Part for VkExec {
                         rec.qmm(in_proj.ty, &in_proj.buf, 0, xin, xoff, &self.bcx, 0, in_proj.k, in_proj.m, batch);
                         rec.barrier();
                         for (b, s) in slots.iter().enumerate() {
-                            let st = &self.slot_states[s.rec_slot].as_ref().unwrap()[rec_idx].0;
+                            let st = &self.slot_states[s.rec_slot].as_ref().unwrap()[rec_idx];
+                            keep(&mut rec, b, st);
+                            let st = &st.0;
                             rec.copy(&self.bcx, (b * 3 * c.n_embd) as u64, &sc.bcx, 0, 3 * ne);
                             rec.barrier();
                             rec.shortconv_step_batch(&sc.bcx, conv_w, st, &sc.xn, ne, *l_cache, 1);
@@ -1616,10 +1673,9 @@ impl Part for VkExec {
                         rec.barrier();
                         let dn_row = (*n_v_heads * *state_dim) as u64;
                         for (b, s) in slots.iter().enumerate() {
-                            let (cs, ss) = {
-                                let p = &self.slot_states[s.rec_slot].as_ref().unwrap()[rec_idx];
-                                (&p.0, p.1.as_ref().unwrap())
-                            };
+                            let st = &self.slot_states[s.rec_slot].as_ref().unwrap()[rec_idx];
+                            keep(&mut rec, b, st);
+                            let (cs, ss) = (&st.0, st.1.as_ref().unwrap());
                             rec.copy(&self.qkv_raw, b as u64 * wqkv.m as u64, &sc.qkv_raw, 0, wqkv.m);
                             rec.copy(&self.alpha_buf, b as u64 * walpha.m as u64, &sc.alpha, 0, walpha.m);
                             rec.copy(&self.beta_buf, b as u64 * wbeta.m as u64, &sc.beta, 0, wbeta.m);
@@ -1823,7 +1879,11 @@ impl Part for VkExec {
             &self.logits_buf2
         };
         self.record_lm_head(&mut rec, &self.xn, 0, lbuf, batch, true);
-        rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
+        match &mut self.slot_hiddens {
+            Some(h) => rec.finish_and_read(&mut [(&self.xn, 0, bytemuck::cast_slice_mut(h))]),
+            None => rec.finish_and_wait(),
+        }
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
 
         let mut all = vec![0f32; slots.len() * c.n_vocab];
         self.ctx

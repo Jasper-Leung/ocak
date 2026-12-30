@@ -1381,6 +1381,7 @@ impl VkExec {
             img_pos_buf: mk(pb * 3)?,
             image_batch: None,
             slot_rows: Vec::new(),
+            slot_hiddens: None,
             image_vis_end: 0,
             canvas,
             denoising: false,

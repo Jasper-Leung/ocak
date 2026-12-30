@@ -43,6 +43,7 @@ fn draft_slot() -> super::ActiveSlot {
         forced_tok: None,
         mtp_drafted: 0,
         mtp_accepted: 0,
+        mtp_seq: None,
     }
 }
 
@@ -1632,4 +1633,60 @@ fn all_logits_match_single_steps_deltanet() {
     let home = std::env::var("HOME").unwrap_or_default();
     let model = std::env::var("OCAK_TEST_SCORE_MODEL").unwrap_or_else(|_| format!("{home}/models/Qwen3.5-4B-Q4_K_M.gguf"));
     all_logits_match_single_steps(&model);
+}
+
+/// Two replies in one step, each with drafts of the model's own head, are the ones that come out without drafts.
+#[test]
+#[cfg(feature = "vulkan")]
+fn drafts_of_two_slots_keep_their_replies() {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::sampler::SamplerParams;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model = std::env::var("OCAK_TEST_SLOT_DRAFT_MODEL").unwrap_or(format!("{home}/models/RVN-IQ2_S-mtp.gguf"));
+    if !std::path::Path::new(&model).exists() {
+        return;
+    }
+    let opts = EngineOptions {
+        backend: BackendKind::Vulkan,
+        max_ctx: 2048,
+        kv_pages: 256,
+    };
+    let mut eng = NativeEngine::load(&model, opts).unwrap();
+    let mk = |p: &str, temperature: f32, max_tokens: usize| GenRequest {
+        prompt: p.to_string().into(),
+        parse_special: false,
+        max_tokens,
+        sampler: SamplerParams {
+            temperature,
+            seed: 7,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        forced_call: None,
+        logprobs: None,
+        thinking: None,
+        images: Vec::new(),
+    };
+    let reqs = [
+        mk("def fibonacci(n):\n    \"\"\"Return the n-th number.\"\"\"\n", 0.0, 80),
+        mk("The history of the lighthouse began", 0.8, 61),
+    ];
+    let mut run = |drafts: &str| {
+        std::env::set_var("OCAK_SLOTS_MTP", drafts);
+        eng.clear_kv();
+        let mut slots: Vec<_> = reqs.iter().map(|r| eng.open_slot(r.clone()).unwrap()).collect();
+        while !eng.step_slots(&mut slots, |_, _, _| true).unwrap().iter().all(|d| *d) {}
+        let out: Vec<_> = slots.into_iter().map(|s| eng.close_slot(s)).collect();
+        std::env::remove_var("OCAK_SLOTS_MTP");
+        out
+    };
+    let (plain, drafted) = (run("0"), run("1"));
+    assert_eq!(plain.iter().map(|r| r.timings.mtp_drafted).sum::<usize>(), 0);
+    for (p, d) in plain.iter().zip(&drafted) {
+        assert_eq!(p.tokens, d.tokens);
+        assert!(d.timings.mtp_accepted > 5, "{} accepted", d.timings.mtp_accepted);
+    }
 }

@@ -111,6 +111,8 @@ struct MtpGpu {
     head_hadamard: Option<(Option<Buffer>, Buffer, u32)>,
     /// Batched prompt-warmup scratch (allocated on first use).
     warm: Option<WarmBufs>,
+    /// KV caches of the slots that draft, by slot; while one is in use it is swapped with `kv`.
+    seqs: std::collections::HashMap<usize, Buffer>,
 }
 
 #[cfg(feature = "vulkan")]
@@ -644,6 +646,7 @@ impl MtpDrafter {
             moe,
             head_hadamard,
             warm: None,
+            seqs: Default::default(),
             ctx,
             head_buf,
             head_ty,
@@ -802,6 +805,63 @@ impl MtpDrafter {
             return true;
         }
         false
+    }
+
+    /// Whether slots can draft, each with a cache of its own (`open_seq`): on Vulkan only.
+    pub fn has_seqs(&self) -> bool {
+        #[cfg(feature = "vulkan")]
+        return self.gpu.is_some();
+        #[cfg(not(feature = "vulkan"))]
+        false
+    }
+
+    /// Positions of a slot's own cache. A longer reply starts over at 0, without its earlier rows.
+    pub fn seq_len(&self) -> usize {
+        self.max_ctx.min(4096)
+    }
+
+    /// Gives slot `id` a cache of its own, with the first `n` rows of the single-request one. False without a GPU cache or
+    /// memory for it.
+    #[cfg(feature = "vulkan")]
+    pub fn open_seq(&mut self, id: usize, n: usize) -> bool {
+        let page = ocak_vk::kv_page_words(self.cfg.n_head_kv, self.cfg.head_dim) as u64 * 4;
+        let pages = self.seq_len().div_ceil(16) as u64 + 1;
+        let Some(gp) = self.gpu.as_mut() else { return false };
+        if !gp.seqs.contains_key(&id) {
+            if !crate::qwen4_vk::vram_fits(&gp.ctx, pages * page) {
+                return false;
+            }
+            let Ok(b) = gp.ctx.create_device_buffer(pages * page) else {
+                return false;
+            };
+            gp.seqs.insert(id, b);
+        }
+        let bytes = (n.div_ceil(16) as u64).min(pages) * page;
+        let Ok(mut rec) = gp.ctx.try_begin() else { return false };
+        rec.copy_buf_region(&gp.kv, 0, &gp.seqs[&id], 0, bytes);
+        rec.finish_and_wait().is_ok()
+    }
+
+    /// Exchanges the cache in use with that of slot `id`; a second call undoes it.
+    #[cfg(feature = "vulkan")]
+    pub fn swap_seq(&mut self, id: usize) {
+        if let Some(gp) = self.gpu.as_mut() {
+            if let Some(b) = gp.seqs.get_mut(&id) {
+                std::mem::swap(b, &mut gp.kv);
+            }
+        }
+    }
+
+    /// Ends slot `id`; with `keep`, its first rows become those of the single-request cache.
+    #[cfg(feature = "vulkan")]
+    pub fn close_seq(&mut self, id: usize, keep: Option<usize>) {
+        let page = ocak_vk::kv_page_words(self.cfg.n_head_kv, self.cfg.head_dim) as u64 * 4;
+        let Some(gp) = self.gpu.as_mut() else { return };
+        let Some(b) = gp.seqs.remove(&id) else { return };
+        if let (Some(n), Ok(mut rec)) = (keep, gp.ctx.try_begin()) {
+            rec.copy_buf_region(&b, 0, &gp.kv, 0, (n.div_ceil(16) as u64 * page).min(b.size()));
+            let _ = rec.finish_and_wait();
+        }
     }
 
     pub fn reset(&mut self) {

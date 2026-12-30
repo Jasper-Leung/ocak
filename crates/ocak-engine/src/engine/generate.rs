@@ -201,6 +201,11 @@ impl NativeEngine {
     {
         let _ = self.exec.set_rope_delta(0);
         if let Some(id) = slot.rec_slot.take() {
+            #[cfg(feature = "vulkan")]
+            if let Some(m) = self.mtp.as_mut().filter(|_| slot.mtp_seq == Some(true)) {
+                m.close_seq(id, Some(slot.mtp_pos));
+                slot.solo_mtp_pos = Some(slot.mtp_pos);
+            }
             let r = self.exec.slot_state_load(id);
             self.release_rec_slot(id);
             if let Err(e) = r {
@@ -1624,6 +1629,7 @@ impl NativeEngine {
                 forced_tok,
                 mtp_drafted,
                 mtp_accepted,
+                mtp_seq: None,
                 park_snap,
             })));
         }

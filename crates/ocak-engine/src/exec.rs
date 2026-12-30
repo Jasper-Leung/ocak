@@ -64,6 +64,19 @@ pub struct SlotStep<'a> {
     pub swa_lease: usize,
 }
 
+impl SlotStep<'_> {
+    /// Whether this row is the token after `prev` in the same sequence.
+    pub fn follows(&self, prev: &SlotStep<'_>) -> bool {
+        std::ptr::eq(self.page_table, prev.page_table) && self.rec_slot == prev.rec_slot && self.pos == prev.pos + 1
+    }
+}
+
+/// Logits and hidden states of the rows of `Executor::forward_multi_verify`.
+pub struct SlotRows {
+    pub logits: Vec<Vec<f32>>,
+    pub hiddens: Vec<Vec<f32>>,
+}
+
 #[cfg(feature = "hip")]
 pub struct HipMtpShared {
     pub ctx: std::sync::Arc<ocak_hip::HipContext>,
@@ -282,6 +295,17 @@ pub trait Executor: Send {
     /// returning one logits vector per slot when supported.
     fn forward_multi_slot(&mut self, _slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
         Ok(None)
+    }
+    /// `forward_multi_slot` with drafts: rows that follow each other in one sequence (`SlotStep::follows`) are its next token
+    /// and drafts after it. Returns the logits and the normalized hidden state of every row; the recurrent state before each
+    /// drafted row is kept for `restore_slot_rows`. At most `max_verify_drafts` drafted rows in all.
+    fn forward_multi_verify(&mut self, _rows: &[SlotStep<'_>]) -> Result<Option<SlotRows>, EngineError> {
+        Ok(None)
+    }
+    /// After `forward_multi_verify`: puts slot `id` back to its state before the `k`-th drafted row of that step, for each
+    /// `(id, k)`.
+    fn restore_slot_rows(&mut self, _back: &[(usize, usize)]) -> Result<(), EngineError> {
+        Ok(())
     }
     /// Hybrid models: reserves device memory for sequence-slot `id`'s own recurrent state so several
     /// sequences can be decoded together. False when unsupported or the memory is not available.
