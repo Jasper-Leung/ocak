@@ -259,6 +259,9 @@ pub trait Executor: Send {
     ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>, EngineError> {
         Ok(None)
     }
+    /// Takes back logits rows of `forward_verify_logits` / `forward_verify2` that are no longer needed, for the next
+    /// verify to write into (each is ~1 MB with a 248k vocabulary). Optional: other rows are simply dropped.
+    fn recycle_logits(&mut self, _rows: Vec<Vec<f32>>) {}
     /// Restore the recurrent state saved after token `k` of the last verification.
     fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
         if k == 0 {

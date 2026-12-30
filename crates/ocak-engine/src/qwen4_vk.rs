@@ -596,7 +596,9 @@ pub struct Qwen4VkExec {
     /// device argmax of each row (~1 MB of logits per row saved).
     vlogits_out: bool,
     /// Verify outputs of the last verify: logits rows, argmax per row, and the 4-stream residual rows.
-    vout: (Vec<f32>, Vec<u32>, Vec<f32>),
+    vout: (Vec<Vec<f32>>, Vec<u32>, Vec<f32>),
+    /// Logits rows handed back by `recycle_logits`, for the next verify.
+    spare_logits: Vec<Vec<f32>>,
     /// Also read back the last token's 4-stream residual (the MTP head's `h`) after a plain forward.
     want_h: bool,
     h_last: Vec<f32>,
@@ -1675,6 +1677,7 @@ impl Qwen4VkExec {
             vbt: 0,
             vlogits_out: false,
             vout: (Vec::new(), Vec::new(), Vec::new()),
+            spare_logits: Vec::new(),
             want_h: false,
             h_last: Vec::new(),
             collect_from: None,
@@ -3079,10 +3082,11 @@ impl Qwen4VkExec {
         r.map(|_| true)
     }
 
-    fn verify_rows(&self) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    /// The logits rows (moved out) and the residual rows of the last verify.
+    fn verify_rows(&mut self) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
         let hw = self.vout.2.len() / self.vout.1.len().max(1);
         (
-            self.vout.0.chunks(self.n_vocab).map(<[f32]>::to_vec).collect(),
+            std::mem::take(&mut self.vout.0),
             self.vout.2.chunks(hw.max(1)).map(<[f32]>::to_vec).collect(),
         )
     }
@@ -4763,15 +4767,17 @@ impl Qwen4VkExec {
                 rec.argmax_at(&v.vlogits, r as u64 * nv as u64, &v.vargmax, r, nv as u32);
             }
             rec.barrier();
-            let mut lg = vec![0f32; if self.vlogits_out { bt as usize * nv } else { 0 }];
+            let mut lg: Vec<Vec<f32>> = (0..if self.vlogits_out { bt } else { 0 })
+                .map(|_| self.spare_logits.pop().unwrap_or_else(|| vec![0f32; nv]))
+                .collect();
             let mut am = vec![0u32; bt as usize];
             let mut rows = vec![0f32; bt as usize * hw];
             let mut reads: Vec<(&Buffer, u64, &mut [u8])> = vec![
                 (&v.vargmax, 0, bytemuck::cast_slice_mut(&mut am)),
                 (&self.b.res, 0, bytemuck::cast_slice_mut(&mut rows)),
             ];
-            if self.vlogits_out {
-                reads.push((&v.vlogits, 0, bytemuck::cast_slice_mut(&mut lg)));
+            for (r, row) in lg.iter_mut().enumerate() {
+                reads.push((&v.vlogits, (r * nv * 4) as u64, bytemuck::cast_slice_mut(row)));
             }
             rec.finish_and_read(&mut reads).map_err(be)?;
             self.vout = (lg, am, rows);
@@ -5135,6 +5141,12 @@ impl Executor for Qwen4VkExec {
         Ok(self
             .verify(tokens, pos0, false)?
             .then(|| (self.vout.1.clone(), self.verify_rows().1)))
+    }
+
+    fn recycle_logits(&mut self, rows: Vec<Vec<f32>>) {
+        let room = (self.ver_cap + 1).saturating_sub(self.spare_logits.len());
+        self.spare_logits
+            .extend(rows.into_iter().filter(|r| r.len() == self.n_vocab).take(room));
     }
 
     fn forward_verify2(
