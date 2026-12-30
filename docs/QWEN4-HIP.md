@@ -5,23 +5,58 @@ Native **HIP (ROCm)** execution path for **Qwen4-35B-A3B**, a Mixture-of-Experts
 
 This project lives on the `qwen4-hip` branch of the `sdav142-arch/ocak-hip` fork and is developed
 for a consumer 12 GB AMD card: **Radeon RX 6700 XT** (`gfx1031`, built as `gfx1030` via
-`HSA_OVERRIDE_GFX_VERSION=10.3.0`), using the `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` model. The goal is
-to make Qwen4-35B-A3B prefill and decode fast and correct on native HIP while keeping the model's
-VRAM footprint inside the 12 GB budget.
+`HSA_OVERRIDE_GFX_VERSION=10.3.0`), using the `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` model and the
+`Qwen4-35B-A3B-UD-IQ4_XS` model. The goal is to make Qwen4-35B-A3B prefill and decode fast and
+correct on native HIP while keeping the model's VRAM footprint inside the 12 GB budget.
 
 This document collects the project-specific Qwen4 HIP notes that previously lived in `README.md`;
 the repository `README.md` is kept as the upstream Ocak README.
 
-Latest code milestone: dynamic growable/shrinkable device KV cache, Phase 1 MoE IQ decode kernel
-tuning, and the opt-in wide BF16 matvec for Phase 2 (see commit list below).
+Latest code milestone (2026-12-29): branch fast-forwarded onto the merged upstream master
+(`08b4479`), then IQ4_XS/Q5_K expert kernels (`9a0ebfd`), gap fixes for staging/cache/Q5_K
+(`cd4a53b`), and rocBLAS FP16 solution tuning (`3df9d61`). See "Today's progress" below and the
+detailed sections at the end.
+
+## Today's progress (2026-12-29)
+
+- **Master merge update**: fast-forwarded local `qwen4-hip` to `08b4479` (merged master, including
+  upstream fixes for the HIP path, IQ kernel reduction order, `HipBuffer::zero()` wait, and
+  Qwen4-isolated changes).
+- **`9a0ebfd` — IQ4_XS and Q5_K expert kernels**: added `qmmg_iq4_xs`, `qmvid_q8_iq4_xs`,
+  row-packed `qmvid_q8_iq4_xs_b32`, float `qmv_id_iq4_xs`; IQ4 codebook unpacked in registers via
+  two `v_perm_b32` lookups. Added `qmmg_q5_k`, `qmvid_q8_q5_k`, `qmvid_q8_q5_k_b32` for the IQ4
+  model's MTP experts. IQ4 prefill/decode went from ~300/30 tok/s fallback to ~592-620/51-52 tok/s
+  with `PARITY OK` vs Vulkan.
+- **`cd4a53b` — gap fixes**:
+  - Prefill GTT->VRAM staging is now opt-in (`OCAK_QWEN4_STAGE_MIN=N`, default off; direct GTT
+    faster on IQ4/IQ3: IQ4 745-token prefill 590.8 vs 464.9 tok/s). Staged/direct remains bitwise
+    (`STAGE_AB_MATCH`).
+  - Model-aware expert-cache default: target 35 slots per GTT layer, capped 1536 MiB, solving GTT
+    layer count iteratively. IQ4: 14/40 VRAM + 26 GTT + 1479 MiB cache (35 slots/layer) on the
+    test run (live free VRAM can give 13/27/1536); IQ3: 25/40 VRAM + 15 GTT + 672 MiB (34 slots).
+  - Q5_K `k<=512` row-packed 16-lane decode + aligned `w32` qh loads: `k=512,m=2048` 62.2 ->
+    10.9 us/call; `k=2048,m=512` 10.4 -> 8.4 us/call.
+  - IQ4 warm 512/128 median **610.2 prefill / 66.7 decode tok/s** (3 runs: 610.2/66.7,
+    631.5/71.4, 562.6/62.9; MTP 74/74), up from ~51-52 decode. IQ3 ~690-725 prefill / ~82 decode
+    (host page-cache variance).
+- **`3df9d61` — rocBLAS solution tuning**: added `RocBlasGemm::gemm_f16_solution`, 39-row
+  `F16_SOLUTIONS` table for gfx1030 / rocBLAS 5.8.0 (buckets 64..512, exact `ldc=m` layout),
+  version/arch guard with default fallback, and tuned `FP16_WINS` (152 entries, covers actual IQ4
+  PLE/router/indexer shapes). Tuned FP16 GEMMs are 2.8-7.6x faster than default rocBLAS picks;
+  still opt-in (`OCAK_HIP_PREFILL_BLAS=1`), non-bitwise, limited to F32/BF16/F16 dense layers
+  (~5% of IQ4 prefill kernels); decode and quantized weights unaffected.
+- **Gates**: `cargo +1.97.0 fmt --check`, clippy, no-default check clean; `ocak-hip` 54 passed /
+  6 ignored; engine qwen4 12 passed / 9 ignored; IQ3/IQ4 `qwen4_hip_parity` `PARITY OK`; MTP check
+  default and `STAGE_MIN=8` `maxdiff 0.0000`, `HIP MTP CHECK OK`.
 
 ## Key points
 
-- **12 GB budget, 35B MoE**: 26/40 routed-expert layers in VRAM (6928 MiB), 14 in pinned GTT
-  (4620 MiB), 0 on CPU, with a model-aware VRAM expert cache (default target 35 slots per GTT
-  layer, 640..1536 MiB; IQ4 gets 1479 MiB) and opt-in `2 x 330 MiB` GTT-to-VRAM prefill staging
-  (`OCAK_QWEN4_STAGE_MIN=N`; direct GTT is faster by default). The model directory is read-only; the
-  PLE n-gram table stays host-mmap.
+- **12 GB budget, 35B MoE**: placement depends on live free VRAM (desktop use moves it by one
+  layer): IQ3 ~25-26/40 routed-expert layers in VRAM +14-15 in pinned GTT; IQ4 ~13-14/40 VRAM +
+  26-27 GTT; 0 CPU when the GTT budget fits. Model-aware VRAM expert cache targets 35 slots per GTT
+  layer (640..1536 MiB): IQ3 ~672 MiB, IQ4 ~1479-1536 MiB. Prefill GTT-to-VRAM staging is opt-in
+  (`OCAK_QWEN4_STAGE_MIN=N`; direct GTT is faster by default). The model directory is read-only;
+  the PLE n-gram table stays host-mmap.
 - **Native HIP executor**: device-resident 4-stream residual pipeline, full decode hipGraph, cached
   batched verify graph for both greedy and sampled verify, a growable device sparse indexer/attention
   cache (base 5120 positions, grows on demand up to max_ctx), chunkwise Gated DeltaNet prefill, and
@@ -32,22 +67,26 @@ tuning, and the opt-in wide BF16 matvec for Phase 2 (see commit list below).
   and grouped-Q8 dead-column skipping. The main gates are `qwen4_hip_parity` (`PARITY OK`),
   `qwen4_hip_mtp_check` (`maxdiff 0.0000`, `HIP MTP CHECK OK`) and `ab_fix.sh` staged-vs-direct
   (`AB PASS`).
-- **Current measured snapshot** on the RX 6700 XT (quick-lossless-wins batch, `BATCH_MAX = 512`):
-  default 512/128 warm **1026.0 prefill / 83.8 decode tok/s**, MTP **74/74**; 6.2k warm **843.2 / 65.3**;
-  11.7k warm **819.4 / 63.0**; decode audit 16/64: **186 stream syncs**, **9,746 kernel launches**,
-  **7.9 MiB D2H / 162 calls**; placement remains **26/40 VRAM (6928 MiB of 7044 MiB), 14 GTT,
-  0 CPU**. Opt-in `OCAK_HIP_PREFILL_BLAS=1` adds rocBLAS dense prefill for F32/F16/BF16
-  (~3–4% warm gain, non-bitwise, off by default).
+- **Current measured snapshot** on the RX 6700 XT (2026-12-29, `BATCH_MAX = 512`):
+  - IQ3 512/128 warm ~**690-725 prefill / 82 decode tok/s**, MTP 74/74 (same model earlier gave
+    1026 / 83.8 when host page cache was clean); IQ3 placement ~25/40 VRAM + 15 GTT, 672 MiB cache.
+  - IQ4_XS 512/128 warm median **610.2 prefill / 66.7 decode tok/s** (MTP 74/74); Vulkan same run
+    **1036.7 / 107.1**; placement 14/40 VRAM + 26 GTT, 1479 MiB cache (or 13/27/1536).
+  - Decode audit (16/64, IQ3 quick-wins baseline): 186 stream syncs, 9,746 kernel launches,
+    7.9 MiB D2H / 162 calls.
+  - Opt-in `OCAK_HIP_PREFILL_BLAS=1` uses tuned gfx1030/rocBLAS 5.8.0 FP16 solution indices for
+    F32/BF16/F16 dense prefill (non-bitwise, off by default); only those layers benefit.
 - **Long-context Q8 KV**: device KV and MTP KV switch to packed 9-word Q8 blocks automatically when
   `max_ctx > attention.indexer.top_k` (2048 in this model), cutting KV bytes to ~28% of f32 and
   keeping 26/40 VRAM layers in place. `OCAK_QWEN4_KV_Q8=0` forces f32; `=1` forces Q8.
 - **Escape hatches**: `OCAK_QWEN4_KV_Q8=0`, `OCAK_QWEN4_KV_BASE=256`, `OCAK_QWEN4_KV_GROW=0`,
   `OCAK_QWEN4_SHRINK=0`, `OCAK_QWEN4_KV_RESERVE_MB=1024`, `OCAK_QWEN4_IDLE_SHRINK_MS=0`,
   `OCAK_HIP_QMV_BF16_WG=1` (opt-in wide BF16 matvec; non-bitwise),
-  `OCAK_HIP_PREFILL_BLAS=1` (opt-in rocBLAS dense prefill for F32/F16/BF16; non-bitwise),
+  `OCAK_HIP_PREFILL_BLAS=1` (opt-in tuned rocBLAS dense prefill for F32/F16/BF16; non-bitwise),
   `OCAK_QWEN4_MTP_DEV=0`, `OCAK_QWEN4_QMV_SW=0`, `OCAK_QWEN4_VERIFY_BATCH=0`,
   `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`, `OCAK_QWEN4_HIP_GRAPH=0`,
-  `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=8`, `OCAK_QWEN4_NO_STAGE=1`,
+  `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=N` (opt-in staging, default off),
+  `OCAK_QWEN4_NO_STAGE=1`, `OCAK_QWEN4_EXPERT_CACHE_MB=640..1536`,
   `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_PROFILE=1`,
   `OCAK_HIP_PROFILE_KERNELS=1`, `HIP_AUDIT=1`.
 
@@ -567,7 +606,8 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   `hip_qmvid_row_packed_matches_legacy_bitwise` covers IQ4_XS row-packed vs legacy geometry
   bitwise. The decode microbenchmark covers IQ4_XS and Q5_K (IQ4_XS `k=2048,m=512`: 9.3 us/call;
   `k=512,m=2048`: 11.8 us/call).
-- Measured on `UD-IQ4_XS` (RX 6700 XT, 14/40 VRAM + 26 GTT, 1479 MiB cache, MTP 74/74):
+- Measured on `UD-IQ4_XS` (RX 6700 XT, 14/40 VRAM + 26 GTT, 1479 MiB cache, MTP 74/74; live free
+  VRAM can instead yield 13/27 with 1536 MiB):
   - `qwen4_hip_parity`: `PARITY OK (text match)` against Vulkan.
   - default 512/128 warm (3 runs): prefill 610.2 / 631.5 / 562.6, decode 66.7 / 71.4 / 62.9
     (median **610.2 / 66.7**; Vulkan same run 1036.7 / 107.1). Before the cache/staging/Q5_K
