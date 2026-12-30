@@ -542,7 +542,7 @@ impl NativeEngine {
             let prefix_ok = df.try_reuse_prefix(&tokens[..cache_n]);
             if !has_images && self.verify_cap > 0 && prefix_ok && n_tapped > 0 {
                 let pos0 = prompt_len.saturating_sub(n_tapped);
-                match df.inject(&taps, &tokens[pos0..pos0 + n_tapped], pos0, n_tapped) {
+                match df.inject(&taps, &tokens[..pos0], &tokens[pos0..pos0 + n_tapped]) {
                     Ok(()) => true,
                     Err(e) => {
                         eprintln!("ocak: dflash inject failed ({e}); disabling for this turn");
@@ -989,7 +989,7 @@ impl NativeEngine {
                             // Steps without drafts since the last one: the drafter catches up.
                             let taps = self.exec.take_layer_taps();
                             let n = (taps.len() / (df.target_layers().len() * self.cfg.n_embd)).min(pos);
-                            if let Err(e) = df.inject(&taps, &tokens[pos - n..pos], pos - n, n) {
+                            if let Err(e) = df.inject(&taps, &tokens[..pos - n], &tokens[pos - n..pos]) {
                                 eprintln!("ocak: dflash inject failed ({e}); disabling for this turn");
                                 use_dflash = false;
                             }
@@ -1230,7 +1230,7 @@ impl NativeEngine {
                                         let n = before + acc + 1;
                                         let mut toks = tokens[pos - before..pos].to_vec();
                                         toks.extend_from_slice(&vtoks[..acc + 1]);
-                                        if let Err(e) = df.inject(&taps[..n * feat_dim], &toks, pos - before, n) {
+                                        if let Err(e) = df.inject(&taps[..n * feat_dim], &tokens[..pos - before], &toks) {
                                             eprintln!("ocak: dflash inject failed ({e}); disabling");
                                             use_dflash = false;
                                         }
@@ -1565,7 +1565,7 @@ impl NativeEngine {
             let n = (taps.len() / (df.target_layers().len() * self.cfg.n_embd)).min(eval_len);
             // `tokens` lacks an accepted end-of-turn token that `eval_len` counts; no rows are left then.
             if let Some(toks) = tokens.get(eval_len - n..eval_len) {
-                if let Err(e) = df.inject(&taps, toks, eval_len - n, n) {
+                if let Err(e) = df.inject(&taps, &tokens[..eval_len - n], toks) {
                     eprintln!("ocak: dflash inject failed ({e})");
                 }
             }
