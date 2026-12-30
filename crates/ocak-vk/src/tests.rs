@@ -112,6 +112,29 @@ fn rand_weights(ty: WType, k: usize, m: usize, rng: &mut Lcg) -> Vec<u8> {
     v
 }
 
+/// Reads the source: `Pipelines::destroy` lists its fields by hand, and one left out is never freed.
+#[test]
+fn every_pipeline_field_is_destroyed() {
+    let src = include_str!("pipelines.rs");
+    let (_, src) = src.split_once("pub(crate) struct Pipelines {").unwrap();
+    let (fields, src) = src.split_once("impl Pipelines {").unwrap();
+    let (_, src) = src.split_once("fn destroy").unwrap();
+    let (list, _) = src.split_once("dev.destroy_pipeline(").unwrap();
+    let listed: Vec<&str> = list
+        .split("self.")
+        .skip(1)
+        .map(|s| s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap())
+        .collect();
+    let fields: Vec<&str> = fields
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub(crate) ")?.split_once(':'))
+        .filter_map(|(name, ty)| ty.contains("PipelineBundle").then_some(name))
+        .collect();
+    assert!(fields.len() > 100, "found only {} fields", fields.len());
+    let missing: Vec<&&str> = fields.iter().filter(|f| !listed.contains(f)).collect();
+    assert!(missing.is_empty(), "never destroyed: {missing:?}");
+}
+
 #[test]
 fn vk_qmv_all_types_match_cpu() {
     let c = ctx();
