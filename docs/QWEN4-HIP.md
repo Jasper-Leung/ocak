@@ -652,3 +652,40 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   path). Remains opt-in (`OCAK_HIP_PREFILL_BLAS=1`) because it is non-bitwise; only F32/BF16/F16
   dense weights use it, so end-to-end prefill gain is bounded by those layers (~5% of IQ4 kernels).
   Quantized dense/expert weights still use the exact HIP kernels; decode is unchanged.
+
+
+## Decode expert-cache overlap and MTP expert cache
+
+- **Split cache fill**: `HipExpertCache::resolve_at` / `fill_tensors` separate LRU slot resolution
+  from the weight copies, so gate/up and down fills can be issued independently. A persistent
+  `cache_stream` plus fork/gateup/down events (and per-token events for verify batches) let the main
+  stream run the shared-expert branch while gate/up copies, then gate/up matvecs while the down copy
+  finishes. Separate `sh_x`/`sh_xq`/`sh_xsc` scratch keep the shared branch from overwriting the
+  routed-expert input; `mv_from_dev_q8` takes explicit activation buffers for the non-fused shared
+  down path (`OCAK_QWEN4_CACHE_OVERLAP=0` disables overlap for A/B checks).
+- **Short-batch verify overlap**: for `batch < 8` on a cached GTT layer, `ffn_batch_dev` resolves all
+  tokens first when `slots >= batch * n_used` (later tokens only evict older slots, so earlier token
+  slots remain valid), queues every token's gate/up + down copies on the cache stream under
+  per-token events, and overlaps the shared branch and earlier tokens' matvecs. When the pool is
+  smaller, it falls back to per-token overlap (whose down fill hides behind that token's gate/up
+  matvecs). The single-token decode and MTP draft graphs use the same split-fill helper.
+- **MTP expert cache**: the MTP block's routed experts get their own VRAM LRU cache (default 48
+  slots, `OCAK_QWEN4_MTP_CACHE=N`, enabled for `>= 8` slots and `>= n_used`, matching Vulkan).
+  `mtp_cache_reserve` estimates the cache bytes from the MTP expert tensor slices and subtracts them
+  from the adaptive expert-cache/VRAM budget before placement, so planned VRAM still equals
+  `free - reserve` (reserve floors unchanged). IQ3: 48 slots / 81.0 MiB; IQ4: 48 slots / 99.0 MiB.
+- **Lossless**: the same cache/resolve/fill and matvec kernels run, only stream scheduling changes.
+  `qwen4_long_ab` decode dumps are byte-identical with overlap on/off on both IQ3 and IQ4;
+  `qwen4_hip_mtp_check` verify rows and rollback are `maxdiff 0.0000` (40/60 IQ3, 52/60 IQ4),
+  including the small-cache fallback (`OCAK_QWEN4_EXPERT_CACHE_MB=300`) and no-cache path (`=60`).
+- **Measured on RX 6700 XT**:
+  - MTP draft latency microbench (80 decode steps): IQ3 **2.09 -> 1.70 ms**; IQ4 **2.24 -> 1.77 ms**
+    with the MTP expert cache.
+  - 512/128 warm decode medians (3 runs each; old = `MTP_CACHE=0 OVERLAP=0`, new = defaults):
+    IQ3 **82.1 -> 90.5 tok/s** (+10.2%); IQ4 **70.0 -> 73.8 tok/s** (+5.4%). Prefill is unchanged
+    within host/page-cache noise (IQ3 ~733 vs ~723; IQ4 ~556 vs ~590).
+  - With `OCAK_QWEN4_VERIFY_BATCH=0` (sequential verify), overlap alone lifts IQ3 52.7 -> 60.9
+    tok/s (+15.5%) and IQ4 40.9 -> 48.2 tok/s (+17.8%).
+- **Gates**: fmt / CI clippy / no-default check clean; `ocak-engine` qwen4 12 passed/9 ignored;
+  `ocak-hip` 54 passed/6 ignored; parity OK on IQ3 and IQ4; IQ4 `qwen4_hip_stage_ab` n=64
+  `STAGE_AB_MATCH`; MTP check variants OK (default / `OVERLAP=0` / `VERIFY_BATCH=0` / `MTP_CACHE=0`).

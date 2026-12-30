@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 /// Max rows per batched prefill pass (dense qmm scratch is sized for this).
 const BATCH_MAX: usize = 512;
+/// Per-token stride of the expert-cache miss lists (>= (1 + 2 * MAX_IDS) * 4).
+const CACHE_MISS_STRIDE: usize = 512;
 /// Keep Split-K selection at the historical 256-token chunk's geometry so larger prefill chunks
 /// preserve the exact per-token arithmetic of the 256-token goldens.
 const PREFILL_SPLIT_GY_CAP: u32 = 2;
@@ -618,6 +620,70 @@ fn argmax_f32(v: &[f32]) -> u32 {
     best as u32
 }
 
+/// Overlap cache fills with the shared-expert branch and gate/up matvecs (default on; A/B switch).
+fn cache_overlap_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        !matches!(
+            std::env::var("OCAK_QWEN4_CACHE_OVERLAP").ok().as_deref(),
+            Some("0") | Some("false") | Some("FALSE")
+        )
+    })
+}
+
+/// Default MTP expert-cache slots (matching the Vulkan default); `OCAK_QWEN4_MTP_CACHE` overrides.
+fn mtp_cache_slots() -> usize {
+    std::env::var("OCAK_QWEN4_MTP_CACHE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(48)
+        .min(128)
+}
+
+/// Per-expert byte slices (gate, up, down) of the MTP block's routed experts, for cache sizing.
+fn mtp_cache_slices(mg: &GgufFile, n_layers: usize) -> Option<[u64; 3]> {
+    let il = mg.arch_u64("block_count")? as usize - 1;
+    if mg.arch_u64("nextn_predict_layers") != Some(1) || il != n_layers {
+        return None;
+    }
+    let p = format!("blk.{il}");
+    let slice = |name: &str| -> Option<u64> {
+        let ti = mg.tensor(&format!("{p}.{name}"))?;
+        let ty = hip_wtype(ti.ty).ok()?;
+        let k = ti.ne[0] as u32;
+        let rows = ti.ne[1] as u32;
+        Some(ty.row_bytes(k) as u64 * rows as u64)
+    };
+    Some([
+        slice("ffn_gate_exps.weight")?,
+        slice("ffn_up_exps.weight")?,
+        slice("ffn_down_exps.weight")?,
+    ])
+}
+
+/// VRAM reserved for the MTP expert cache, carved from the existing expert-cache budget.
+fn mtp_cache_reserve(g: &GgufFile, n_layers: usize, n_used: usize) -> usize {
+    let slots = mtp_cache_slots();
+    if !mtp_experts_enabled() || slots < 8 || slots < n_used {
+        return 0;
+    }
+    let Some(path) = find_mtp_file(g) else {
+        return 0;
+    };
+    let slices = if path == g.path {
+        mtp_cache_slices(g, n_layers)
+    } else {
+        GgufFile::open(&path).ok().and_then(|mg| mtp_cache_slices(&mg, n_layers))
+    };
+    match slices {
+        Some(s) => {
+            let bytes = slots as u64 * s.iter().sum::<u64>() + 4096;
+            bytes.try_into().unwrap_or(0)
+        }
+        None => 0,
+    }
+}
+
 /// The MTP GGUF belonging to `g`: `OCAK_MTP_FROM`, the embedded block, or `mtp-<file name>` next to it.
 fn find_mtp_file(g: &GgufFile) -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("OCAK_MTP_FROM") {
@@ -959,6 +1025,13 @@ pub struct Qwen4HipExec {
     g: Arc<GgufFile>,
     ctx: Arc<HipContext>,
     stream: HipStream,
+    /// Second stream for overlapping expert cache fills with shared-expert compute.
+    cache_stream: HipStream,
+    cache_fork: HipEvent,
+    cache_gateup: HipEvent,
+    cache_down: HipEvent,
+    /// Per-token gate/up and down fill events for pipelined short-batch verify.
+    cache_ev_tok: Vec<HipEvent>,
     kernels: HipKernels,
     iq_kernels: HipIqKernels,
     iq_tbl: HipBuffer,
@@ -1018,6 +1091,10 @@ pub struct Qwen4HipExec {
     x: HipBuffer,
     xq: HipBuffer,
     xsc: HipBuffer,
+    /// Separate activation buffers for the shared expert branch so it can overlap expert-cache fills.
+    sh_x: HipBuffer,
+    sh_xq: HipBuffer,
+    sh_xsc: HipBuffer,
     // Device PLE scratch: emb (n_embd), key/keyn/qn/g/nrm (hc*n_embd), value (n_embd).
     ple_emb: HipBuffer,
     ple_key_buf: HipBuffer,
@@ -1623,6 +1700,13 @@ impl Qwen4HipExec {
 
         let ctx = HipContext::new_default().map_err(be)?;
         let stream = ctx.create_stream().map_err(be)?;
+        let cache_stream = ctx.create_stream().map_err(be)?;
+        let cache_fork = ctx.create_event(false).map_err(be)?;
+        let cache_gateup = ctx.create_event(false).map_err(be)?;
+        let cache_down = ctx.create_event(false).map_err(be)?;
+        let cache_ev_tok = (0..16)
+            .map(|_| ctx.create_event(false).map_err(be))
+            .collect::<Result<Vec<_>, _>>()?;
         let kernels = HipKernels::compile(&ctx).map_err(be)?;
         let iq_kernels = HipIqKernels::compile(&ctx).map_err(be)?;
         let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).map_err(be)?;
@@ -1969,6 +2053,9 @@ impl Qwen4HipExec {
         let x = mk_f32(ch)?; // must hold ch elements when quantizing hc-row inputs (up gemv)
         let xq = ctx.alloc_buffer(ch.max(256)).map_err(map_e)?;
         let xsc = ctx.alloc_buffer((ch / 32 + 1) * 16).map_err(map_e)?;
+        let sh_x = mk_f32(ch)?;
+        let sh_xq = ctx.alloc_buffer(ch.max(256)).map_err(map_e)?;
+        let sh_xsc = ctx.alloc_buffer((ch / 32 + 1) * 16).map_err(map_e)?;
         let ple_emb = mk_f32(n_embd)?;
         let ple_key_buf = mk_f32(ch)?;
         let ple_keyn_buf = mk_f32(ch)?;
@@ -2137,6 +2224,9 @@ impl Qwen4HipExec {
             .sum();
         let vram_override = env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB");
         let reserve = if output_gpu.is_some() { 1536usize << 20 } else { 1024 << 20 };
+        // MTP experts get their own small VRAM cache (Vulkan default 48 slots), carved from the same
+        // cache budget so total planned VRAM = free - reserve is unchanged.
+        let mtp_reserve = if exps_on { mtp_cache_reserve(&g, layers.len(), n_used) } else { 0 };
         // Default cache: keep ~35 expert slots per GTT layer (the old sweep saturated there), so a model
         // with large experts and many GTT layers (UD-IQ4_XS) gets more cache while a smaller one stays near
         // 640 MiB. GTT layer count depends on the cache budget, so iterate the fixed point a few times.
@@ -2147,14 +2237,15 @@ impl Qwen4HipExec {
             let avg_layer = (experts_total / layers.len().max(1)) as u64;
             let avg_expert = (avg_layer / n_expert.max(1) as u64).max(1);
             let target_slots = 35u64;
-            let mut cache = 640usize << 20;
+            let max_cache = (1536usize << 20).saturating_sub(mtp_reserve).max(640 << 20);
+            let mut cache = (640usize << 20).min(max_cache);
             for _ in 0..4 {
-                let vb = free_vram.saturating_sub(reserve).saturating_sub(cache);
+                let vb = free_vram.saturating_sub(reserve).saturating_sub(cache).saturating_sub(mtp_reserve);
                 let n_vram = ((vb as u64) / avg_layer.max(1)).min(layers.len() as u64);
                 let n_gtt = (layers.len() as u64).saturating_sub(n_vram).max(1);
                 let need = n_gtt * target_slots * avg_expert;
-                let next = (need as usize).clamp(640 << 20, 1536 << 20);
-                let aligned = (next + ((1 << 20) - 1)) & !((1 << 20) - 1);
+                let next = (need as usize).clamp(640 << 20, max_cache);
+                let aligned = ((next + ((1 << 20) - 1)) & !((1 << 20) - 1)).min(max_cache);
                 if aligned == cache {
                     break;
                 }
@@ -2166,7 +2257,12 @@ impl Qwen4HipExec {
             // amdgpu happily overcommits VRAM and then migrates live buffers to GTT, which is 20-40x
             // slower for every weight touched; a hard hipMalloc failure at load is the good case.
             vram_override
-                .unwrap_or_else(|| free_vram.saturating_sub(reserve).saturating_sub(cache_budget))
+                .unwrap_or_else(|| {
+                    free_vram
+                        .saturating_sub(reserve)
+                        .saturating_sub(cache_budget)
+                        .saturating_sub(mtp_reserve)
+                })
                 .min(free_vram.saturating_sub(128 << 20))
         } else {
             0
@@ -2263,6 +2359,7 @@ impl Qwen4HipExec {
             let vram_budget_2 = free_vram
                 .saturating_sub(reserve)
                 .saturating_sub(arena_needed.max(cache_budget))
+                .saturating_sub(mtp_reserve)
                 .min(free_vram.saturating_sub(128 << 20));
             let (vp2, gp2) = place(vram_budget_2);
             if vp2.len() >= vram_pick.len() {
@@ -2485,7 +2582,8 @@ impl Qwen4HipExec {
         }
         // Room for every routed id of a full batch (small-batch verify resolves per token at an offset).
         let cache_slot_ids = ctx.alloc_buffer(BATCH_MAX * n_used * 4).map_err(map_e)?;
-        let cache_misses = ctx.alloc_buffer((1 + 2 * crate::expert_cache::MAX_IDS) * 4).map_err(map_e)?;
+        // One miss list per batch token for the pipelined short-batch verify path (512-byte stride).
+        let cache_misses = ctx.alloc_buffer(BATCH_MAX * CACHE_MISS_STRIDE).map_err(map_e)?;
         if audit::enabled() {
             for (il, l) in layers.iter().enumerate() {
                 let dev = if !placed.contains(&il) {
@@ -2544,6 +2642,11 @@ impl Qwen4HipExec {
             g,
             ctx,
             stream,
+            cache_stream,
+            cache_fork,
+            cache_gateup,
+            cache_down,
+            cache_ev_tok,
             kernels,
             iq_kernels,
             iq_tbl,
@@ -2595,6 +2698,9 @@ impl Qwen4HipExec {
             x,
             xq,
             xsc,
+            sh_x,
+            sh_xq,
+            sh_xsc,
             ple_emb,
             ple_key_buf,
             ple_keyn_buf,
@@ -2769,6 +2875,39 @@ impl Qwen4HipExec {
                 }
                 _ => {
                     eprintln!("ocak: qwen4exp HIP MTP experts could not be placed in pinned GTT; using CPU");
+                }
+            }
+        }
+        if mtp_experts_gtt {
+            let slots = mtp_cache_slots();
+            if slots >= 8 && slots >= self.n_used {
+                let (gk, gm0) = (ffn.gate_exps.info.ne[0] as u32, ffn.gate_exps.info.ne[1] as u32);
+                let (uk, um0) = (ffn.up_exps.info.ne[0] as u32, ffn.up_exps.info.ne[1] as u32);
+                let (dk, dm0) = (ffn.down_exps.info.ne[0] as u32, ffn.down_exps.info.ne[1] as u32);
+                if let (Ok(tg), Ok(tu), Ok(td)) = (
+                    hip_wtype(ffn.gate_exps.info.ty),
+                    hip_wtype(ffn.up_exps.info.ty),
+                    hip_wtype(ffn.down_exps.info.ty),
+                ) {
+                    let slices = [
+                        tg.row_bytes(gk) as u64 * gm0 as u64,
+                        tu.row_bytes(uk) as u64 * um0 as u64,
+                        td.row_bytes(dk) as u64 * dm0 as u64,
+                    ];
+                    match crate::expert_cache::HipExpertCache::new(&self.ctx, &slices, self.n_expert, slots) {
+                        Some(c) => {
+                            audit::register_expert_cache(
+                                c.state.clone(),
+                                (crate::expert_cache::counter_offset(self.n_expert, c.slots) * 4) as u64,
+                            );
+                            eprintln!(
+                                "ocak: qwen4exp HIP MTP expert cache: {slots} VRAM slots ({:.1} MiB)",
+                                (slices.iter().sum::<u64>() * slots as u64) as f64 / (1024.0 * 1024.0)
+                            );
+                            ffn.cache = Some(c);
+                        }
+                        None => eprintln!("ocak: qwen4exp HIP MTP expert cache did not fit in VRAM; reading GTT experts"),
+                    }
                 }
             }
         }
@@ -4275,6 +4414,56 @@ impl Qwen4HipExec {
         }
     }
 
+    /// Like `gpu_mm_launch_from_x`, but against explicit `x_f32`/`xq`/`xsc` buffers (no BLAS path; used
+    /// for the small-batch shared expert branch that overlaps routed-expert cache fills).
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_mm_launch_from_x_q8(
+        &self,
+        w: &HipMat,
+        n: usize,
+        x_f32: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+    ) -> Result<(), EngineError> {
+        let split = (n >= 64).then_some(&self.split_buf);
+        if w.ty.is_iq() {
+            self.iq_kernels
+                .qmm_with_split_capped(
+                    w.ty,
+                    &self.stream,
+                    &w.buf,
+                    xq,
+                    xsc,
+                    y,
+                    &self.iq_tbl,
+                    split,
+                    w.k,
+                    w.m,
+                    n as u32,
+                    PREFILL_SPLIT_GY_CAP,
+                )
+                .map_err(be)
+        } else {
+            self.kernels
+                .qmm_with_split_capped(
+                    w.ty,
+                    &self.stream,
+                    &w.buf,
+                    x_f32,
+                    xq,
+                    xsc,
+                    y,
+                    split,
+                    w.k,
+                    w.m,
+                    n as u32,
+                    PREFILL_SPLIT_GY_CAP,
+                )
+                .map_err(be)
+        }
+    }
+
     /// Run a batched matmul in groups of up to 8 rows through the decode `qmv` kernels, which keep
     /// each row's accumulation order identical to a single-token matvec. Used by the MTP warmup path
     /// when its KV state must stay bit-identical to the per-token path.
@@ -4315,12 +4504,13 @@ impl Qwen4HipExec {
         Ok(())
     }
 
-    /// Matvec of `w` against an activation that already sits in `x_dev` (f32) and `xq`/`xsc` (Q8).
-    fn mv_from_dev(&self, w: &HipMat, x_dev: &HipBuffer, y: &HipBuffer) -> Result<(), EngineError> {
+    /// Matvec of `w` against an activation held in explicit `x_dev` (f32) and `xq`/`xsc` (Q8).
+    #[allow(clippy::too_many_arguments)]
+    fn mv_from_dev_q8(&self, w: &HipMat, x_dev: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, y: &HipBuffer) -> Result<(), EngineError> {
         if w.ty == HipWType::Q8_0 && qmv_subwarp_enabled() {
             if let Some(moe) = self.moe_ops.as_ref() {
                 if moe
-                    .qmv1_q8_0_subwarp(&self.stream, &w.buf, &self.xq, &self.xsc, y, w.k, w.m, w.ty.row_bytes(w.k))
+                    .qmv1_q8_0_subwarp(&self.stream, &w.buf, xq, xsc, y, w.k, w.m, w.ty.row_bytes(w.k))
                     .map_err(be)?
                 {
                     return Ok(());
@@ -4329,13 +4519,18 @@ impl Qwen4HipExec {
         }
         if w.ty.is_iq() {
             self.iq_kernels
-                .qmv(w.ty, &self.stream, &w.buf, &self.xq, &self.xsc, y, &self.iq_tbl, w.k, w.m, 1)
+                .qmv(w.ty, &self.stream, &w.buf, xq, xsc, y, &self.iq_tbl, w.k, w.m, 1)
                 .map_err(be)
         } else {
             self.kernels
-                .qmv(w.ty, &self.stream, &w.buf, x_dev, &self.xq, &self.xsc, y, w.k, w.m, 1)
+                .qmv(w.ty, &self.stream, &w.buf, x_dev, xq, xsc, y, w.k, w.m, 1)
                 .map_err(be)
         }
+    }
+
+    /// Matvec of `w` against an activation that already sits in `x_dev` (f32) and `self.xq`/`self.xsc` (Q8).
+    fn mv_from_dev(&self, w: &HipMat, x_dev: &HipBuffer, y: &HipBuffer) -> Result<(), EngineError> {
+        self.mv_from_dev_q8(w, x_dev, &self.xq, &self.xsc, y)
     }
 
     /// Runs the 4-stream hyper-connection mixer on device: `res_dev` -> `cur_dev` (+ the inject tail).
@@ -5246,31 +5441,84 @@ impl Qwen4HipExec {
         let us_buf = self.by.sub_buffer(batch * n_ff * 4, batch * n_ff * 4).map_err(be)?;
         self.gpu_mm_launch(&f.gate_sh, batch, &gs_buf)?;
         self.gpu_mm_launch(&f.up_sh, batch, &us_buf)?;
-        self.routed_experts_batch_gpu_launch(moe, sc, f, gb, ub, db, &[], &[], &[], batch, true)?;
-        // Stage 2B: the set is free once all three weight-reading matmuls are enqueued; record it on the
-        // main stream and prefetch the next same-parity GTT layer into it on the copy stream.
-        if let Some(k) = staged_k {
-            let s = st.unwrap();
-            s.free[k % 2].record(&self.stream).map_err(be)?;
-            if k + 2 < s.gtt_layers.len() {
-                self.stage_fill(s, k + 2)?;
+        if batch < 8 && self.cache_overlap_ok(f) && f.cache.as_ref().is_some_and(|c| c.slots as usize >= batch * self.n_used) {
+            // Pipelined verify batch: resolve every token up front and stream all fills while the
+            // shared branch and earlier tokens' matvecs run on the main stream.
+            self.routed_experts_batch_gpu_launch_overlap(moe, sc, f, gb, ub, db, batch, &gs_buf, &us_buf, gin)?;
+        } else if batch < 8 && self.cache_overlap_ok(f) {
+            // Cache too small for all tokens at once: still overlap each token's down fill with its
+            // gate/up matvecs; token 0 hides the shared-expert branch behind its gate/up copy.
+            let k = f.gate_exps.info.ne[0] as usize;
+            let xsc_bytes = (k / 32) * 16;
+            for t in 0..batch {
+                let xq_t = self.bxq.sub_buffer(t * k, k).map_err(be)?;
+                let xsc_t = self.bxsc.sub_buffer(t * xsc_bytes, xsc_bytes).map_err(be)?;
+                let id_off = (t * self.n_used) as u32;
+                let row_off = (t * self.n_embd) as u32;
+                let ok = if t == 0 {
+                    self.routed_experts_gpu_launch_overlap_at(
+                        moe,
+                        sc,
+                        f,
+                        gb,
+                        ub,
+                        db,
+                        &self.bx,
+                        row_off,
+                        &xq_t,
+                        &xsc_t,
+                        id_off,
+                        row_off,
+                        || self.shared_ffn_batch_dev(f, batch, &gs_buf, &us_buf, gin),
+                    )?
+                } else {
+                    self.routed_experts_gpu_launch_overlap_at(
+                        moe,
+                        sc,
+                        f,
+                        gb,
+                        ub,
+                        db,
+                        &self.bx,
+                        row_off,
+                        &xq_t,
+                        &xsc_t,
+                        id_off,
+                        row_off,
+                        || Ok(()),
+                    )?
+                };
+                if !ok {
+                    return Err(EngineError::Backend("qwen4exp: cache overlap unsupported in batch verify".into()));
+                }
             }
+        } else {
+            self.routed_experts_batch_gpu_launch(moe, sc, f, gb, ub, db, &[], &[], &[], batch, true)?;
+            // Stage 2B: the set is free once all three weight-reading matmuls are enqueued; record it on the
+            // main stream and prefetch the next same-parity GTT layer into it on the copy stream.
+            if let Some(k) = staged_k {
+                let s = st.unwrap();
+                s.free[k % 2].record(&self.stream).map_err(be)?;
+                if k + 2 < s.gtt_layers.len() {
+                    self.stage_fill(s, k + 2)?;
+                }
+            }
+            self.ops
+                .swiglu_q8(
+                    &self.stream,
+                    &gs_buf,
+                    &us_buf,
+                    &self.bx,
+                    &self.bxq,
+                    &self.bxsc,
+                    (batch * n_ff) as u32,
+                )
+                .map_err(be)?;
+            self.gpu_mm_launch(&f.down_sh, batch, &self.by)?;
+            self.kernels
+                .dot_sig(&self.stream, &self.cur_batch, gin, &self.sg_batch, self.n_embd as u32, batch as u32)
+                .map_err(be)?;
         }
-        self.ops
-            .swiglu_q8(
-                &self.stream,
-                &gs_buf,
-                &us_buf,
-                &self.bx,
-                &self.bxq,
-                &self.bxsc,
-                (batch * n_ff) as u32,
-            )
-            .map_err(be)?;
-        self.gpu_mm_launch(&f.down_sh, batch, &self.by)?;
-        self.kernels
-            .dot_sig(&self.stream, &self.cur_batch, gin, &self.sg_batch, self.n_embd as u32, batch as u32)
-            .map_err(be)?;
         moe.add_scaled_id(
             &self.stream,
             &sc.out,
@@ -5604,33 +5852,12 @@ impl Qwen4HipExec {
             1,
         )
         .map_err(be)?;
-        self.routed_experts_gpu_launch(moe, sc, f, gb, ub, db, &[], &[], &[], true, true)?;
-        self.ops
-            .swiglu_q8(&self.stream, &self.lo, &self.xn, &self.x, &self.xq, &self.xsc, self.n_ff_sh as u32)
-            .map_err(be)?;
-        // Shared-expert down projection + scalar gate: fused into one launch for the Q8_0/k=512 case.
-        let down_fused = f.down_sh.ty == HipWType::Q8_0
-            && moe
-                .qwen4_sh_down_dotsig(
-                    &self.stream,
-                    &f.down_sh.buf,
-                    &self.xq,
-                    &self.xsc,
-                    &self.lo,
-                    f.down_sh.k,
-                    f.down_sh.m,
-                    HipWType::Q8_0.row_bytes(f.down_sh.k),
-                    x_dev,
-                    gin,
-                    &self.sg_dev,
-                    self.n_embd as u32,
-                )
-                .map_err(be)?;
-        if !down_fused {
-            self.mv_from_dev(&f.down_sh, &self.x, &self.lo)?;
-            self.kernels
-                .dot_sig(&self.stream, x_dev, gin, &self.sg_dev, self.n_embd as u32, 1)
-                .map_err(be)?;
+        let overlap = self.routed_experts_gpu_launch_overlap_at(moe, sc, f, gb, ub, db, &self.x, 0, &self.xq, &self.xsc, 0, 0, || {
+            self.shared_ffn_dev(moe, f, x_dev, gin, &self.sh_x, &self.sh_xq, &self.sh_xsc)
+        })?;
+        if !overlap {
+            self.routed_experts_gpu_launch(moe, sc, f, gb, ub, db, &[], &[], &[], true, true)?;
+            self.shared_ffn_dev(moe, f, x_dev, gin, &self.x, &self.xq, &self.xsc)?;
         }
         // Fused add_scaled_id + hc_combine: val = fma(sg[0], lo, sc.out); res[s*n+d] += 2*sigmoid(inject[s])*val.
         // Writes the updated residual directly into res_dev (the following layer runs a plain rms_norm).
@@ -6525,6 +6752,499 @@ impl Qwen4HipExec {
             }
         }
         out
+    }
+
+    /// Shared-expert SwiGLU + Q8 + down + scalar gate, writing `lo`/`sg_dev`. The caller supplies the
+    /// activation buffers so the overlap path can use separate scratch from the routed expert input.
+    #[allow(clippy::too_many_arguments)]
+    fn shared_ffn_dev(
+        &self,
+        moe: &HipMoeOps,
+        f: &HipFfn,
+        x_dev: &HipBuffer,
+        gin: &HipBuffer,
+        x: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+    ) -> Result<(), EngineError> {
+        self.ops
+            .swiglu_q8(&self.stream, &self.lo, &self.xn, x, xq, xsc, self.n_ff_sh as u32)
+            .map_err(be)?;
+        let down_fused = f.down_sh.ty == HipWType::Q8_0
+            && moe
+                .qwen4_sh_down_dotsig(
+                    &self.stream,
+                    &f.down_sh.buf,
+                    xq,
+                    xsc,
+                    &self.lo,
+                    f.down_sh.k,
+                    f.down_sh.m,
+                    HipWType::Q8_0.row_bytes(f.down_sh.k),
+                    x_dev,
+                    gin,
+                    &self.sg_dev,
+                    self.n_embd as u32,
+                )
+                .map_err(be)?;
+        if !down_fused {
+            self.mv_from_dev_q8(&f.down_sh, x, xq, xsc, &self.lo)?;
+            self.kernels
+                .dot_sig(&self.stream, x_dev, gin, &self.sg_dev, self.n_embd as u32, 1)
+                .map_err(be)?;
+        }
+        Ok(())
+    }
+
+    /// Shared-expert SwiGLU + Q8 + down + scalar gate for a short batch, using the separate overlap
+    /// buffers so the routed-token cache fill can run concurrently.
+    fn shared_ffn_batch_dev(&self, f: &HipFfn, batch: usize, gs: &HipBuffer, us: &HipBuffer, gin: &HipBuffer) -> Result<(), EngineError> {
+        self.ops
+            .swiglu_q8(
+                &self.stream,
+                gs,
+                us,
+                &self.sh_x,
+                &self.sh_xq,
+                &self.sh_xsc,
+                (batch * self.n_ff_sh) as u32,
+            )
+            .map_err(be)?;
+        self.gpu_mm_launch_from_x_q8(&f.down_sh, batch, &self.sh_x, &self.sh_xq, &self.sh_xsc, &self.by)?;
+        self.kernels
+            .dot_sig(&self.stream, &self.cur_batch, gin, &self.sg_batch, self.n_embd as u32, batch as u32)
+            .map_err(be)?;
+        Ok(())
+    }
+
+    /// Whether a GTT-cached layer can take the overlapped fill path.
+    fn cache_overlap_ok(&self, f: &HipFfn) -> bool {
+        if !cache_overlap_enabled() || f.cache.is_none() {
+            return false;
+        }
+        let (Ok(ty_g), Ok(ty_u), Ok(ty_d)) = (
+            hip_wtype(f.gate_exps.info.ty),
+            hip_wtype(f.up_exps.info.ty),
+            hip_wtype(f.down_exps.info.ty),
+        ) else {
+            return false;
+        };
+        ex_q8_type(ty_g) && ex_q8_type(ty_u) && ex_q8_type(ty_d)
+    }
+
+    /// Pipelined short-batch overlap for a GTT-cached layer. All `batch` lookups resolve first (safe
+    /// when `slots >= batch * n_used`: later tokens only evict older slots), then the cache stream
+    /// copies every token's gate/up and down experts under per-token events. The main stream runs the
+    /// shared-expert branch while those copies start, then each token's matvecs as its events land.
+    #[allow(clippy::too_many_arguments)]
+    fn routed_experts_batch_gpu_launch_overlap(
+        &self,
+        moe: &HipMoeOps,
+        sc: &HipExScratch,
+        f: &HipFfn,
+        gb: &HipBuffer,
+        ub: &HipBuffer,
+        db: &HipBuffer,
+        batch: usize,
+        gs_buf: &HipBuffer,
+        us_buf: &HipBuffer,
+        gin: &HipBuffer,
+    ) -> Result<(), EngineError> {
+        let cache = f.cache.as_ref().expect("cache_overlap_ok checked");
+        let gate_m = &f.gate_exps;
+        let up_m = &f.up_exps;
+        let down_m = &f.down_exps;
+        let (k_gu, rows_gu) = (gate_m.info.ne[0] as u32, gate_m.info.ne[1] as u32);
+        let (k_d, rows_d) = (down_m.info.ne[0] as u32, down_m.info.ne[1] as u32);
+        let (Ok(ty_g), Ok(ty_u), Ok(ty_d)) = (hip_wtype(gate_m.info.ty), hip_wtype(up_m.info.ty), hip_wtype(down_m.info.ty)) else {
+            return Err(EngineError::Backend("qwen4exp: cache overlap type mismatch".into()));
+        };
+        let (g_slice, u_slice, d_slice) = (
+            ty_g.row_bytes(k_gu) as u64 * rows_gu as u64,
+            ty_u.row_bytes(k_gu) as u64 * rows_gu as u64,
+            ty_d.row_bytes(k_d) as u64 * rows_d as u64,
+        );
+        let count = self.n_used as u32;
+        let srcs = [gb, ub, db];
+        let slices = [g_slice, u_slice, d_slice];
+        let miss_bytes = (1 + 2 * crate::expert_cache::MAX_IDS) * 4;
+        let miss_at = |t: usize| self.cache_misses.sub_buffer(t * CACHE_MISS_STRIDE, miss_bytes).map_err(be);
+        for t in 0..batch {
+            let miss_t = miss_at(t)?;
+            cache
+                .resolve_at(
+                    &self.stream,
+                    moe,
+                    &sc.ids,
+                    (t * self.n_used) as u32,
+                    &self.cache_slot_ids,
+                    &miss_t,
+                    count,
+                    self.n_expert as u32,
+                )
+                .map_err(be)?;
+        }
+        self.cache_fork.record(&self.stream).map_err(be)?;
+        self.cache_stream.wait_event(&self.cache_fork).map_err(be)?;
+        for t in 0..batch {
+            let miss_t = miss_at(t)?;
+            cache
+                .fill_tensors(&self.cache_stream, moe, &miss_t, count, &srcs, &slices, 0, 2)
+                .map_err(be)?;
+            self.cache_ev_tok[2 * t].record(&self.cache_stream).map_err(be)?;
+            cache
+                .fill_tensors(&self.cache_stream, moe, &miss_t, count, &srcs, &slices, 2, 3)
+                .map_err(be)?;
+            self.cache_ev_tok[2 * t + 1].record(&self.cache_stream).map_err(be)?;
+        }
+        self.shared_ffn_batch_dev(f, batch, gs_buf, us_buf, gin)?;
+        let (e, nu) = (self.n_embd as u32, self.n_used as u32);
+        let xsc_bytes = (k_gu as usize / 32) * 16;
+        for t in 0..batch {
+            let row_off = t as u32 * e;
+            let id_off = t as u32 * nu;
+            let xq_t = self.bxq.sub_buffer(t * k_gu as usize, k_gu as usize).map_err(be)?;
+            let xsc_t = self.bxsc.sub_buffer(t * xsc_bytes, xsc_bytes).map_err(be)?;
+            self.stream.wait_event(&self.cache_ev_tok[2 * t]).map_err(be)?;
+            let mut done = moe
+                .qmv_id_q8_batch(
+                    &self.stream,
+                    ty_g,
+                    &cache.bufs[0],
+                    &xq_t,
+                    &xsc_t,
+                    &self.iq_tbl,
+                    &self.cache_slot_ids,
+                    id_off,
+                    count,
+                    &sc.gate,
+                    0,
+                    k_gu,
+                    rows_gu,
+                    g_slice,
+                    0,
+                )
+                .map_err(be)?;
+            if !done {
+                moe.qmv_id_batch(
+                    &self.stream,
+                    ty_g,
+                    &cache.bufs[0],
+                    &self.iq_tbl,
+                    &self.cache_slot_ids,
+                    id_off,
+                    count,
+                    &self.bx,
+                    row_off,
+                    0,
+                    &sc.gate,
+                    0,
+                    k_gu,
+                    rows_gu,
+                    g_slice,
+                )
+                .map_err(be)?;
+            }
+            done = moe
+                .qmv_id_q8_batch(
+                    &self.stream,
+                    ty_u,
+                    &cache.bufs[1],
+                    &xq_t,
+                    &xsc_t,
+                    &self.iq_tbl,
+                    &self.cache_slot_ids,
+                    id_off,
+                    count,
+                    &sc.up,
+                    0,
+                    k_gu,
+                    rows_gu,
+                    u_slice,
+                    0,
+                )
+                .map_err(be)?;
+            if !done {
+                moe.qmv_id_batch(
+                    &self.stream,
+                    ty_u,
+                    &cache.bufs[1],
+                    &self.iq_tbl,
+                    &self.cache_slot_ids,
+                    id_off,
+                    count,
+                    &self.bx,
+                    row_off,
+                    0,
+                    &sc.up,
+                    0,
+                    k_gu,
+                    rows_gu,
+                    u_slice,
+                )
+                .map_err(be)?;
+            }
+            self.ops
+                .swiglu(&self.stream, &sc.gate, &sc.up, &sc.act, count * rows_gu)
+                .map_err(be)?;
+            self.kernels
+                .quant_q8(&self.stream, &sc.act, &sc.qbuf, &sc.qsc, count * k_d / 32)
+                .map_err(be)?;
+            self.stream.wait_event(&self.cache_ev_tok[2 * t + 1]).map_err(be)?;
+            done = moe
+                .qmv_id_q8_batch(
+                    &self.stream,
+                    ty_d,
+                    &cache.bufs[2],
+                    &sc.qbuf,
+                    &sc.qsc,
+                    &self.iq_tbl,
+                    &self.cache_slot_ids,
+                    id_off,
+                    count,
+                    &sc.down,
+                    0,
+                    k_d,
+                    rows_d,
+                    d_slice,
+                    k_d / 32,
+                )
+                .map_err(be)?;
+            if !done {
+                moe.qmv_id_batch(
+                    &self.stream,
+                    ty_d,
+                    &cache.bufs[2],
+                    &self.iq_tbl,
+                    &self.cache_slot_ids,
+                    id_off,
+                    count,
+                    &sc.act,
+                    0,
+                    0,
+                    &sc.down,
+                    0,
+                    k_d,
+                    rows_d,
+                    d_slice,
+                )
+                .map_err(be)?;
+            }
+            moe.add_scaled_id(&self.stream, &sc.out, row_off, &sc.down, 0, &sc.wts, e, id_off, count, true, 1)
+                .map_err(be)?;
+        }
+        Ok(())
+    }
+
+    /// Cached routed-expert FFN at a routed-id/activation/output offset: resolve ids on the main stream,
+    /// fill gate/up and down on the cache stream, run `pre_gateup` on the main stream while gate/up
+    /// copies, then run gate/up matvecs while the down copy finishes. Returns false when this shape/type
+    /// cannot use it (before touching `pre_gateup`).
+    #[allow(clippy::too_many_arguments)]
+    fn routed_experts_gpu_launch_overlap_at<F>(
+        &self,
+        moe: &HipMoeOps,
+        sc: &HipExScratch,
+        f: &HipFfn,
+        gb: &HipBuffer,
+        ub: &HipBuffer,
+        db: &HipBuffer,
+        x_buf: &HipBuffer,
+        x_off: u32,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        id_off: u32,
+        out_off: u32,
+        pre_gateup: F,
+    ) -> Result<bool, EngineError>
+    where
+        F: FnOnce() -> Result<(), EngineError>,
+    {
+        if !self.cache_overlap_ok(f) {
+            return Ok(false);
+        }
+        let cache = f.cache.as_ref().unwrap();
+        let gate_m = &f.gate_exps;
+        let up_m = &f.up_exps;
+        let down_m = &f.down_exps;
+        let (k_gu, rows_gu) = (gate_m.info.ne[0] as u32, gate_m.info.ne[1] as u32);
+        let (k_d, rows_d) = (down_m.info.ne[0] as u32, down_m.info.ne[1] as u32);
+        let (Ok(ty_g), Ok(ty_u), Ok(ty_d)) = (hip_wtype(gate_m.info.ty), hip_wtype(up_m.info.ty), hip_wtype(down_m.info.ty)) else {
+            return Ok(false);
+        };
+        let (g_slice, u_slice, d_slice) = (
+            ty_g.row_bytes(k_gu) as u64 * rows_gu as u64,
+            ty_u.row_bytes(k_gu) as u64 * rows_gu as u64,
+            ty_d.row_bytes(k_d) as u64 * rows_d as u64,
+        );
+        let count = self.n_used as u32;
+        let srcs = [gb, ub, db];
+        let slices = [g_slice, u_slice, d_slice];
+        cache
+            .resolve_at(
+                &self.stream,
+                moe,
+                &sc.ids,
+                id_off,
+                &self.cache_slot_ids,
+                &self.cache_misses,
+                count,
+                self.n_expert as u32,
+            )
+            .map_err(be)?;
+        self.cache_fork.record(&self.stream).map_err(be)?;
+        self.cache_stream.wait_event(&self.cache_fork).map_err(be)?;
+        cache
+            .fill_tensors(&self.cache_stream, moe, &self.cache_misses, count, &srcs, &slices, 0, 2)
+            .map_err(be)?;
+        self.cache_gateup.record(&self.cache_stream).map_err(be)?;
+        cache
+            .fill_tensors(&self.cache_stream, moe, &self.cache_misses, count, &srcs, &slices, 2, 3)
+            .map_err(be)?;
+        self.cache_down.record(&self.cache_stream).map_err(be)?;
+        // Caller work (shared expert branch) runs on the main stream while gate/up fill is in flight.
+        pre_gateup()?;
+        self.stream.wait_event(&self.cache_gateup).map_err(be)?;
+        let mut done = moe
+            .qmv_id_q8_batch(
+                &self.stream,
+                ty_g,
+                &cache.bufs[0],
+                xq,
+                xsc,
+                &self.iq_tbl,
+                &self.cache_slot_ids,
+                id_off,
+                count,
+                &sc.gate,
+                0,
+                k_gu,
+                rows_gu,
+                g_slice,
+                0,
+            )
+            .map_err(be)?;
+        if !done {
+            moe.qmv_id_batch(
+                &self.stream,
+                ty_g,
+                &cache.bufs[0],
+                &self.iq_tbl,
+                &self.cache_slot_ids,
+                id_off,
+                count,
+                x_buf,
+                x_off,
+                0,
+                &sc.gate,
+                0,
+                k_gu,
+                rows_gu,
+                g_slice,
+            )
+            .map_err(be)?;
+        }
+        done = moe
+            .qmv_id_q8_batch(
+                &self.stream,
+                ty_u,
+                &cache.bufs[1],
+                xq,
+                xsc,
+                &self.iq_tbl,
+                &self.cache_slot_ids,
+                id_off,
+                count,
+                &sc.up,
+                0,
+                k_gu,
+                rows_gu,
+                u_slice,
+                0,
+            )
+            .map_err(be)?;
+        if !done {
+            moe.qmv_id_batch(
+                &self.stream,
+                ty_u,
+                &cache.bufs[1],
+                &self.iq_tbl,
+                &self.cache_slot_ids,
+                id_off,
+                count,
+                x_buf,
+                x_off,
+                0,
+                &sc.up,
+                0,
+                k_gu,
+                rows_gu,
+                u_slice,
+            )
+            .map_err(be)?;
+        }
+        self.ops
+            .swiglu(&self.stream, &sc.gate, &sc.up, &sc.act, count * rows_gu)
+            .map_err(be)?;
+        self.kernels
+            .quant_q8(&self.stream, &sc.act, &sc.qbuf, &sc.qsc, count * k_d / 32)
+            .map_err(be)?;
+        // The down weight copy overlaps the gate/up matvecs and routed activation.
+        self.stream.wait_event(&self.cache_down).map_err(be)?;
+        done = moe
+            .qmv_id_q8_batch(
+                &self.stream,
+                ty_d,
+                &cache.bufs[2],
+                &sc.qbuf,
+                &sc.qsc,
+                &self.iq_tbl,
+                &self.cache_slot_ids,
+                id_off,
+                count,
+                &sc.down,
+                0,
+                k_d,
+                rows_d,
+                d_slice,
+                k_d / 32,
+            )
+            .map_err(be)?;
+        if !done {
+            moe.qmv_id_batch(
+                &self.stream,
+                ty_d,
+                &cache.bufs[2],
+                &self.iq_tbl,
+                &self.cache_slot_ids,
+                id_off,
+                count,
+                &sc.act,
+                0,
+                0,
+                &sc.down,
+                0,
+                k_d,
+                rows_d,
+                d_slice,
+            )
+            .map_err(be)?;
+        }
+        moe.add_scaled_id(
+            &self.stream,
+            &sc.out,
+            out_off,
+            &sc.down,
+            0,
+            &sc.wts,
+            self.n_embd as u32,
+            id_off,
+            count,
+            true,
+            1,
+        )
+        .map_err(be)?;
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
