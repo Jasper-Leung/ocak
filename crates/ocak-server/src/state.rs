@@ -608,6 +608,31 @@ impl AppState {
         Ok(found.into_iter().flatten().collect())
     }
 
+    /// Whether closing `ocakd` saves the loaded model's cache or conversation (`OCAK_KV_CACHE_FILE`).
+    pub fn saves_on_close() -> bool {
+        std::env::var_os("OCAK_KV_CACHE_FILE").is_some_and(|v| !v.is_empty())
+    }
+
+    /// Ends the running replies at their next token, refuses new ones and writes `OCAK_KV_CACHE_FILE`. The evaluation of a
+    /// prompt cannot be cut short: when one outlasts the wait, nothing is written and the file stays as it was.
+    pub async fn save_on_close(&self) {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+        self.batcher.close();
+        let Ok(mut native) = tokio::time::timeout(WAIT, self.native.lock()).await else {
+            tracing::warn!("the model is still busy: closing without saving the conversation");
+            return;
+        };
+        if let Some(mut a) = native.take() {
+            // The engine goes back in place: its teardown is left to the end of the process, as without a file.
+            *native = tokio::task::spawn_blocking(move || {
+                a.engine.clear_kv();
+                a
+            })
+            .await
+            .ok();
+        }
+    }
+
     /// Stops all llama-server bridge processes (called on shutdown: `AppState` itself is kept
     /// alive by background tasks, so the handles' `Drop` would never run).
     pub async fn shutdown(&self) {
