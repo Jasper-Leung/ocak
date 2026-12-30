@@ -417,10 +417,18 @@ impl VkExec {
             (Some(m), _) if moe_gtt_layers > 0 && !uma && cfg.canvas.is_none() => {
                 let bytes = |i: usize, n: &str| g.tensor(&format!("blk.{i}.{n}")).map_or(0, |t| t.n_bytes);
                 let layer_bytes: Vec<u64> = span.clone().map(|i| stage_names.iter().map(|n| bytes(i, n)).sum()).collect();
+                // The draft head's block follows the last layer.
+                let head = whole && cfg.spec().supports_mtp_drafter && std::env::var_os("OCAK_DISABLE_MTP").is_none();
+                let head_bytes = if head {
+                    stage_names.iter().map(|n| bytes(cfg.n_layer, n)).sum()
+                } else {
+                    0
+                };
                 let (resident, slots) = crate::expert_cache::plan_for_host(
                     span.len().saturating_sub(moe_gtt_layers),
                     m,
                     &layer_bytes,
+                    head_bytes,
                     crate::gpu_mem::free_host_visible(&ctx),
                 );
                 (span.start + resident, slots)

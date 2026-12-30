@@ -86,7 +86,7 @@ pub const TARGET_QWEN3_GEMMA4: usize = 32;
 /// The same with 256 experts per layer (Qwen3.5-35B-A3B), as far as host memory allows: Ornith 35B decodes at 68 tok/s
 /// with 32, 73 with 48 and 77 with 64.
 #[cfg(feature = "vulkan")]
-const TARGETS_256: [usize; 4] = [64, 56, 48, 40];
+const TARGETS_256: [usize; 5] = [64, 56, 48, 40, 36];
 /// With fewer than 256 experts per layer a cache holds at least the experts of this many tokens: MiniCPM5 MoE uses 16 of
 /// 160, so the 32 that suit 8 used experts are only two tokens' worth.
 #[cfg(feature = "vulkan")]
@@ -136,22 +136,40 @@ pub fn plan(
     (r, slots)
 }
 
+/// Host memory that has to be left free next to the experts of a draft head.
+pub const HEAD_HOST_MARGIN: u64 = 1 << 30;
+
 /// `plan` for the generic Vulkan executor. `layer_bytes`: the experts of each layer, the last layers go to host memory;
-/// `free_host`: what is left of that.
+/// `free_host`: what is left of that; `head_bytes`: the experts of a draft head, which go there later (`HEAD_HOST_MARGIN`).
 #[cfg(feature = "vulkan")]
-pub fn plan_for_host(resident_now: usize, m: &crate::config::MoeConfig, layer_bytes: &[u64], free_host: u64) -> (usize, usize) {
+pub fn plan_for_host(
+    resident_now: usize,
+    m: &crate::config::MoeConfig,
+    layer_bytes: &[u64],
+    head_bytes: u64,
+    free_host: u64,
+) -> (usize, usize) {
     let with = |target| plan(true, target, layer_bytes.len(), resident_now, m.n_expert, m.n_used, None);
+    let smallest = with(TARGET_QWEN3_GEMMA4);
     // A bigger cache moves more layers to host memory. Running out of it loses the device, so some is left for other
-    // programs, a draft head and what the driver evicts from VRAM.
-    let fits =
-        |&(resident, _): &(usize, usize)| layer_bytes[resident..].iter().sum::<u64>() + crate::gpu_mem::host_reserve(1536) <= free_host;
+    // programs and what the driver evicts from VRAM.
+    let reserve = crate::gpu_mem::host_reserve(1536);
+    let fits = |&(resident, _): &(usize, usize), reserve: u64| layer_bytes[resident..].iter().sum::<u64>() + reserve <= free_host;
+    // A draft head is worth more than a bigger cache, so its room comes first, unless even the smallest cache leaves none.
+    // The model's other host buffers (about 250 MiB) are allocated between this plan and the head.
+    let with_head = reserve.max(head_bytes + HEAD_HOST_MARGIN + (384 << 20));
+    let reserve = if head_bytes > 0 && fits(&smallest, with_head) {
+        with_head
+    } else {
+        reserve
+    };
     TARGETS_256
         .into_iter()
         .filter(|_| m.n_expert >= 256)
         .chain(Some(TARGET_TOKENS * m.n_used).filter(|&t| m.n_expert < 256 && t > TARGET_QWEN3_GEMMA4))
         .map(with)
-        .find(fits)
-        .unwrap_or_else(|| with(TARGET_QWEN3_GEMMA4))
+        .find(|p| fits(p, reserve))
+        .unwrap_or(smallest)
 }
 
 #[cfg(feature = "vulkan")]
@@ -525,10 +543,15 @@ mod tests {
                 n_ff_shexp: 512,
                 bias_on_logit: false,
             };
-            let run = |m: &_, gb: u64| super::plan_for_host(16, m, &[450 << 20; 40], gb << 30);
+            let run = |m: &_, gb: u64| super::plan_for_host(16, m, &[450 << 20; 40], 0, gb << 30);
             let (big, mid, small) = (run(&m, 32), run(&m, 16), run(&m, 8));
             assert!(big.1 >= 64 && (40..64).contains(&mid.1) && (32..40).contains(&small.1));
             assert_eq!(small, super::plan(true, super::TARGET_QWEN3_GEMMA4, 40, 16, 256, 8, None));
+            // A draft head takes its room before the cache grows.
+            let with_head = super::plan_for_host(16, &m, &[450 << 20; 40], 2 << 30, 16 << 30);
+            assert!(with_head.0 > mid.0 && with_head.1 < mid.1);
+            // Without room for it at any cache size it changes nothing.
+            assert_eq!(super::plan_for_host(16, &m, &[450 << 20; 40], 8 << 30, 16 << 30), mid);
             m.n_expert = 128;
             assert_eq!(run(&m, 32), super::plan(true, super::TARGET_QWEN3_GEMMA4, 40, 16, 128, 8, None));
             // MiniCPM5 MoE uses 16 experts per token: a cache for three tokens while host memory lasts, else as before.

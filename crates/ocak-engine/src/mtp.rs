@@ -554,7 +554,7 @@ impl MtpDrafter {
                 let tis = [&self.ffn_gate, &self.ffn_up, &self.ffn_down];
                 let bytes: u64 = tis.iter().map(|t| t.n_bytes).sum();
                 let gtt = host_experts || !crate::qwen4_vk::vram_fits(&ctx, bytes);
-                if gtt && crate::gpu_mem::free_host_visible(&ctx) < bytes + (1 << 30) {
+                if gtt && crate::gpu_mem::free_host_visible(&ctx) < bytes + crate::expert_cache::HEAD_HOST_MARGIN {
                     return Err(EngineError::Backend("not enough host memory".into()));
                 }
                 let mut slices = [0u64; 3];
