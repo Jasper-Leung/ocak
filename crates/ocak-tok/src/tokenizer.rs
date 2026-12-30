@@ -71,6 +71,8 @@ pub struct Tokenizer {
     /// Text is brought to Unicode's composed form (NFC) first.
     nfc: bool,
     chat_template: Option<String>,
+    /// Tekken-family vocabulary (Mistral / NemoChonk): tool calls often carry code as a JSON string.
+    tekken: bool,
     word_piece: Option<WordPiece>,
     unigram: Option<Unigram>,
     sep: Option<u32>,
@@ -417,6 +419,7 @@ impl Tokenizer {
             },
             nfc: pre == "raon",
             chat_template,
+            tekken: matches!(pre, "tekken" | "pixtral" | "tekken-num3"),
             word_piece,
             unigram,
             sep: match kind {
@@ -442,6 +445,14 @@ impl Tokenizer {
     }
     pub fn is_eog(&self, id: u32) -> bool {
         self.eog.contains(&id)
+    }
+    /// Ordinary vocabulary tokens (normal or byte); everything else separates text.
+    pub fn is_plain(&self, id: u32) -> bool {
+        matches!(self.token_types.get(id as usize).copied(), Some(1 | 6))
+    }
+    /// Mistral's tekken tokenizer family (including pixtral / tekken-num3).
+    pub fn is_tekken(&self) -> bool {
+        self.tekken
     }
     /// All end-of-generation token ids.
     pub fn eog_ids(&self) -> impl Iterator<Item = u32> + '_ {

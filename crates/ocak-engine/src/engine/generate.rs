@@ -676,6 +676,7 @@ impl NativeEngine {
             mut use_dflash,
             pending_snap,
         } = st;
+        self.lookup.start_prompt(&self.tokenizer, &tokens);
         // Cleared once a step has given the hidden row that MTP drafts start from.
         let mut no_hidden = hidden.is_none();
         let mut hidden_buf = hidden.unwrap_or_default();
@@ -852,6 +853,7 @@ impl NativeEngine {
                 stat_n = 0;
             }
             tokens.push(next_tok);
+            self.lookup.push(next_tok);
             let (emit, stopped) = stopf.push(&piece);
             full_text.push_str(&emit);
             if stopped {
@@ -911,6 +913,7 @@ impl NativeEngine {
                 logits_buf.copy_from_slice(self.exec.logits());
                 eval_len = shifted.len();
                 tokens = shifted;
+                self.lookup.start_prompt(&self.tokenizer, &tokens);
                 continue 'gen;
             }
 
@@ -940,6 +943,7 @@ impl NativeEngine {
             // The head finds its first draft unlikely: a plain step.
             let mut unsure = false;
             let mut t_step = Instant::now();
+            let mut lookup_guess: Vec<u32> = Vec::new();
             // Drafting with DFlash only while it is faster than going without (`DraftGate`).
             #[cfg(feature = "vulkan")]
             let dflash_wants = use_dflash && self.dflash.as_ref().is_some_and(|d| d.gate.draft_now());
@@ -948,7 +952,7 @@ impl NativeEngine {
             // A copied passage: drafts from prompt lookup cost nothing and are nearly always right.
             let copies = use_dflash || (use_self && self.exec.copies_beside_self_drafts());
             let copying = copies && use_lookup && self.prompt_lookup && lk_cool == 0 && {
-                let len = lookup_draft(&tokens, 1).1;
+                let len = self.lookup.match_len();
                 len >= COPY_MATCH && self.lookup_gates[lg].worth(len)
             };
             let dflash_now = dflash_wants && !copying;
@@ -974,9 +978,10 @@ impl NativeEngine {
                     let k = lookup_cap
                         .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
                         .min(self.max_ctx.saturating_sub(tokens.len() + 1));
-                    let (d, len) = lookup_draft(&tokens, k);
+                    let (d, len) = self.lookup.guess(k);
                     if len >= MTP_COPY_MATCH && d.len() >= 2 {
                         mtp_due.push((hidden_buf.clone(), next_tok));
+                        lookup_guess = d.clone();
                         copied = d;
                     }
                 }
@@ -1029,10 +1034,15 @@ impl NativeEngine {
                     if !drafter_now {
                         drafts = match self.draft.as_mut() {
                             Some(d) => d.draft_tokens(&tokens, k),
-                            None => match lookup_draft(&tokens, k) {
-                                (d, len) if self.lookup_gates[lg].worth(len) => d,
-                                _ => Vec::new(),
-                            },
+                            None => {
+                                let (d, len) = self.lookup.guess(k);
+                                if self.lookup_gates[lg].worth(len) {
+                                    lookup_guess = d.clone();
+                                    d
+                                } else {
+                                    Vec::new()
+                                }
+                            }
                         };
                     }
                 } else if copy_now {
@@ -1170,6 +1180,7 @@ impl NativeEngine {
                                     stat_n = 0;
                                 }
                                 tokens.push(dt);
+                                self.lookup.push(dt);
                                 let (emit, stopped) = stopf.push(&p2);
                                 full_text.push_str(&emit);
                                 let early = if stopped {
@@ -1233,6 +1244,15 @@ impl NativeEngine {
                                         }
                                     }
                                 }
+                            }
+                            if !lookup_guess.is_empty() {
+                                let n = acc.min(lookup_guess.len());
+                                let mut news = lookup_guess[..n].to_vec();
+                                if acc < lookup_guess.len() {
+                                    news.push(chosen);
+                                }
+                                self.lookup.learn(&lookup_guess[..news.len()], &news);
+                                lookup_guess.clear();
                             }
                             #[cfg(feature = "vulkan")]
                             if use_dflash {
@@ -1382,6 +1402,7 @@ impl NativeEngine {
                                         stat_n = 0;
                                     }
                                     tokens.push(dt);
+                                    self.lookup.push(dt);
                                     let (emit, stopped) = stopf.push(&p2);
                                     full_text.push_str(&emit);
                                     if stopped {
@@ -1480,6 +1501,7 @@ impl NativeEngine {
                                     stat_n = 0;
                                 }
                                 tokens.push(dt);
+                                self.lookup.push(dt);
                                 let (emit, stopped) = stopf.push(&p2);
                                 full_text.push_str(&emit);
                                 if stopped {
