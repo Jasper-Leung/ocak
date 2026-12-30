@@ -295,7 +295,11 @@ mod tests {
         let stream = ctx.create_stream().unwrap();
         let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).unwrap();
         let count = 4u32;
-        for (gty, hty) in [(GgmlType::IQ3S, HipWType::IQ3S), (GgmlType::IQ3XXS, HipWType::IQ3XXS)] {
+        for (gty, hty) in [
+            (GgmlType::IQ3S, HipWType::IQ3S),
+            (GgmlType::IQ3XXS, HipWType::IQ3XXS),
+            (GgmlType::IQ4XS, HipWType::IQ4XS),
+        ] {
             for (k, m) in [(512usize, 40usize), (2048usize, 40usize)] {
                 let mut rng = Lcg(0x51ed + k as u64 + m as u64);
                 let w = rand_weights(gty, k, m, &mut rng);
@@ -821,6 +825,41 @@ mod tests {
                     b[i],
                     a[i]
                 );
+            }
+            if ctx.info.gfx_arch == "gfx1030" && gemm.version().starts_with("5.8.0") {
+                if let Some(sol) = crate::blas::tuned_f16_solution(m as u32, k as u32, batch as u32) {
+                    let by_sol_f16 = ctx.alloc_buffer(batch * m * 2).unwrap();
+                    let by_sol = ctx.alloc_buffer(batch * m * 4).unwrap();
+                    let mut c = vec![0f32; batch * m];
+                    unsafe {
+                        gemm.gemm_f16_solution(
+                            crate::blas::ROCBLAS_OPERATION_TRANSPOSE,
+                            crate::blas::ROCBLAS_OPERATION_NONE,
+                            m as i32,
+                            batch as i32,
+                            k as i32,
+                            w_f16.as_device_ptr(),
+                            k as i32,
+                            bx_f16.as_device_ptr(),
+                            k as i32,
+                            by_sol_f16.as_device_ptr(),
+                            m as i32,
+                            sol,
+                        )
+                    }
+                    .unwrap();
+                    bops.f16_to_f32_rows(&stream, &by_sol_f16, &by_sol, (batch * m) as u32).unwrap();
+                    stream.synchronize().unwrap();
+                    by_sol.download(bytemuck::cast_slice_mut(&mut c)).unwrap();
+                    for i in 0..a.len() {
+                        assert!(
+                            (a[i] - c[i]).abs() <= tol,
+                            "F16 solution {sol} k={k} m={m} batch={batch} [{i}]: blas {} vs qmm {} (tol {tol})",
+                            c[i],
+                            a[i]
+                        );
+                    }
+                }
             }
         }
     }
@@ -1683,6 +1722,7 @@ mod tests {
         for (ty, hty) in [
             (GgmlType::Q2_0, HipWType::Q2_0),
             (GgmlType::Q4K, HipWType::Q4K),
+            (GgmlType::Q5K, HipWType::Q5K),
             (GgmlType::Q6K, HipWType::Q6K),
             (GgmlType::IQ3S, HipWType::IQ3S),
             (GgmlType::IQ4NL, HipWType::IQ4NL),
@@ -2651,24 +2691,52 @@ mod tests {
                     let by_f16 = ctx.alloc_buffer(batch * m * 2).unwrap();
                     let by_blas16 = ctx.alloc_buffer(batch * m * 4).unwrap();
                     let gemm16 = crate::blas::RocBlasGemm::new(&stream).unwrap();
+                    let sol16 = if ctx.info.gfx_arch == "gfx1030" && gemm16.version().starts_with("5.8.0") {
+                        crate::blas::tuned_f16_solution(m as u32, k as u32, batch as u32)
+                    } else {
+                        None
+                    };
+                    let run_gemm16 = || {
+                        let default = || unsafe {
+                            gemm16.gemm_f16(
+                                crate::blas::ROCBLAS_OPERATION_TRANSPOSE,
+                                crate::blas::ROCBLAS_OPERATION_NONE,
+                                m as i32,
+                                batch as i32,
+                                k as i32,
+                                w_f16_buf.as_device_ptr(),
+                                k as i32,
+                                bx_f16.as_device_ptr(),
+                                k as i32,
+                                by_f16.as_device_ptr(),
+                                m as i32,
+                            )
+                        };
+                        let r = match sol16 {
+                            Some(sol) => unsafe {
+                                gemm16.gemm_f16_solution(
+                                    crate::blas::ROCBLAS_OPERATION_TRANSPOSE,
+                                    crate::blas::ROCBLAS_OPERATION_NONE,
+                                    m as i32,
+                                    batch as i32,
+                                    k as i32,
+                                    w_f16_buf.as_device_ptr(),
+                                    k as i32,
+                                    bx_f16.as_device_ptr(),
+                                    k as i32,
+                                    by_f16.as_device_ptr(),
+                                    m as i32,
+                                    sol,
+                                )
+                            }
+                            .or_else(|_| default()),
+                            None => default(),
+                        };
+                        r.unwrap();
+                    };
                     // warm
                     bops.f32_to_f16_rows(&stream, &bx_buf, &bx_f16, (batch * k) as u32).unwrap();
-                    unsafe {
-                        gemm16.gemm_f16(
-                            crate::blas::ROCBLAS_OPERATION_TRANSPOSE,
-                            crate::blas::ROCBLAS_OPERATION_NONE,
-                            m as i32,
-                            batch as i32,
-                            k as i32,
-                            w_f16_buf.as_device_ptr(),
-                            k as i32,
-                            bx_f16.as_device_ptr(),
-                            k as i32,
-                            by_f16.as_device_ptr(),
-                            m as i32,
-                        )
-                    }
-                    .unwrap();
+                    run_gemm16();
                     bops.f16_to_f32_rows(&stream, &by_f16, &by_blas16, (batch * m) as u32).unwrap();
                     stream.synchronize().unwrap();
 
@@ -2688,22 +2756,7 @@ mod tests {
                     let e1 = ctx.create_event(true).unwrap();
                     e0.record(&stream).unwrap();
                     for _ in 0..n {
-                        unsafe {
-                            gemm16.gemm_f16(
-                                crate::blas::ROCBLAS_OPERATION_TRANSPOSE,
-                                crate::blas::ROCBLAS_OPERATION_NONE,
-                                m as i32,
-                                batch as i32,
-                                k as i32,
-                                w_f16_buf.as_device_ptr(),
-                                k as i32,
-                                bx_f16.as_device_ptr(),
-                                k as i32,
-                                by_f16.as_device_ptr(),
-                                m as i32,
-                            )
-                        }
-                        .unwrap();
+                        run_gemm16();
                     }
                     e1.record(&stream).unwrap();
                     e1.synchronize().unwrap();
@@ -2725,22 +2778,7 @@ mod tests {
                     // Correctness: compare FP16 total output to Ocak qmm.
                     // Run full pipeline once.
                     bops.f32_to_f16_rows(&stream, &bx_buf, &bx_f16, (batch * k) as u32).unwrap();
-                    unsafe {
-                        gemm16.gemm_f16(
-                            crate::blas::ROCBLAS_OPERATION_TRANSPOSE,
-                            crate::blas::ROCBLAS_OPERATION_NONE,
-                            m as i32,
-                            batch as i32,
-                            k as i32,
-                            w_f16_buf.as_device_ptr(),
-                            k as i32,
-                            bx_f16.as_device_ptr(),
-                            k as i32,
-                            by_f16.as_device_ptr(),
-                            m as i32,
-                        )
-                    }
-                    .unwrap();
+                    run_gemm16();
                     bops.f16_to_f32_rows(&stream, &by_f16, &by_blas16, (batch * m) as u32).unwrap();
                     stream.synchronize().unwrap();
                     let mut a = vec![0f32; batch * m];
@@ -2849,12 +2887,14 @@ mod tests {
         let count = 8u32;
         let types = [
             (GgmlType::IQ3S, HipWType::IQ3S),
+            (GgmlType::IQ4XS, HipWType::IQ4XS),
             (GgmlType::IQ2S, HipWType::IQ2S),
             (GgmlType::IQ3XXS, HipWType::IQ3XXS),
             (GgmlType::IQ2XXS, HipWType::IQ2XXS),
             (GgmlType::IQ2XS, HipWType::IQ2XS),
             (GgmlType::IQ1M, HipWType::IQ1M),
             (GgmlType::Q4K, HipWType::Q4K),
+            (GgmlType::Q5K, HipWType::Q5K),
         ];
         let shapes = [(2048usize, 512usize), (512usize, 2048usize)];
         let warmup = 10usize;
@@ -4820,6 +4860,7 @@ mod tests {
             (GgmlType::IQ2S, HipWType::IQ2S),
             (GgmlType::IQ1M, HipWType::IQ1M),
             (GgmlType::IQ3S, HipWType::IQ3S),
+            (GgmlType::IQ4XS, HipWType::IQ4XS),
             (GgmlType::NVFP4, HipWType::NVFP4),
             (GgmlType::Q4K, HipWType::Q4K),
             (GgmlType::Q6K, HipWType::Q6K),
@@ -4991,9 +5032,11 @@ mod tests {
             (GgmlType::IQ2XS, HipWType::IQ2XS),
             (GgmlType::IQ2S, HipWType::IQ2S),
             (GgmlType::IQ1M, HipWType::IQ1M),
+            (GgmlType::IQ4XS, HipWType::IQ4XS),
             (GgmlType::Q8_0, HipWType::Q8_0),
             (GgmlType::Q6K, HipWType::Q6K),
             (GgmlType::Q4K, HipWType::Q4K),
+            (GgmlType::Q5K, HipWType::Q5K),
             (GgmlType::NVFP4, HipWType::NVFP4),
         ] {
             let rb = ty.row_bytes(k).unwrap();

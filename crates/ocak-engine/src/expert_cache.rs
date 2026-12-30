@@ -424,6 +424,51 @@ impl HipExpertCache {
         (MAX_IDS as u32).min(self.slots) / n_used.max(1)
     }
 
+    /// Resolves ids to cache slots without copying weights yet; pairs with `fill_tensors`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_at(
+        &self,
+        stream: &ocak_hip::HipStream,
+        moe: &ocak_hip::HipMoeOps,
+        ids: &ocak_hip::HipBuffer,
+        id_off: u32,
+        slot_ids: &ocak_hip::HipBuffer,
+        misses: &ocak_hip::HipBuffer,
+        count: u32,
+        n_expert: u32,
+    ) -> Result<(), ocak_hip::HipError> {
+        let off_bytes = id_off as usize * 4;
+        let len_bytes = count as usize * 4;
+        let ids_sub = ids.sub_buffer(off_bytes, len_bytes)?;
+        let slots_sub = slot_ids.sub_buffer(off_bytes, len_bytes)?;
+        moe.moe_cache_resolve(stream, &ids_sub, &self.state, &slots_sub, misses, count, n_expert, self.slots)
+    }
+
+    /// Copies missing experts for tensors `from..to` (no barrier); lets callers overlap gate/up and down fills.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_tensors(
+        &self,
+        stream: &ocak_hip::HipStream,
+        moe: &ocak_hip::HipMoeOps,
+        misses: &ocak_hip::HipBuffer,
+        count: u32,
+        srcs: &[&ocak_hip::HipBuffer],
+        slice_bytes: &[u64],
+        from: usize,
+        to: usize,
+    ) -> Result<(), ocak_hip::HipError> {
+        let to = to.min(srcs.len());
+        for i in (from..to).step_by(2) {
+            let v0 = (slice_bytes[i] / 16) as u32;
+            let (s1, b1, v1) = match srcs.get(i + 1).filter(|_| i + 1 < to) {
+                Some(&s1) => (s1, &self.bufs[i + 1], (slice_bytes[i + 1] / 16) as u32),
+                None => (srcs[i], &self.bufs[i], 0),
+            };
+            moe.moe_cache_fill(stream, misses, srcs[i], &self.bufs[i], s1, b1, v0, v1, count)?;
+        }
+        Ok(())
+    }
+
     /// Like `record`, reading/writing ids from element offset `id_off` (when a multi-token batch needs more
     /// than `MAX_IDS` slot assignments and runs in smaller token groups).
     #[allow(clippy::too_many_arguments)]
