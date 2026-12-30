@@ -378,11 +378,11 @@ impl Dory2VkExec {
                 rec.barrier();
                 if bt >= 16 {
                     rec.attention_prefill(&b.q, 0, &work[run.idx], 0, &b.pt, 0, &b.y, 0, nh, n_kv, hd, pos0, 0, bt);
+                } else if seqs.is_empty() {
+                    rec.attention_tokens(&b.q, 0, &work[run.idx], 0, &b.pt, 0, &b.y, 0, nh, n_kv, hd, pos0, 0, bt);
                 } else {
-                    for t in 0..bt {
-                        let (kv, pos) = seqs
-                            .get(t as usize)
-                            .map_or_else(|| (&work[run.idx], pos0 + t), |(s, p)| (&s.kv[run.idx], *p));
+                    for (t, (s, pos)) in seqs.iter().enumerate() {
+                        let (kv, pos) = (&s.kv[run.idx], *pos);
                         let off = t as u64 * (nh * hd) as u64;
                         rec.attention_swa(&b.q, off, kv, 0, &b.pt, 0, &b.y, off, nh, n_kv, hd, pos, 0);
                     }

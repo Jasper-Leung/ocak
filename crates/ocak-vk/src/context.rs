@@ -215,6 +215,20 @@ pub(crate) fn attn_gqa_chunk(n_t: u32, amd_apu: bool) -> u32 {
     min_chunk.max(n_t.div_ceil(target_splits))
 }
 
+/// Keys per part of `Recorder::attention_parts` for a token that sees `n_keys` of context: small parts fill the GPU at short
+/// contexts, large ones save merging at long ones. RX 6700 XT, one token / eight, us: 64 keys at 1000 14 / 47, 256 at 4000
+/// 38 / 76, 512 at 12000 90 / 159. Multiples of the kernel's 32-key tiles.
+pub(crate) fn part_keys(n_keys: u32) -> u32 {
+    match n_keys {
+        0..=400 => 32,
+        401..=1500 => 64,
+        1501..=3000 => 128,
+        3001..=8192 => 256,
+        8193..=49152 => 512,
+        _ => n_keys.div_ceil(96).next_power_of_two(),
+    }
+}
+
 /// Context length from which two draft tokens share one attention pass (`attention_pair`); `OCAK_ATTN_PAIR_MIN` overrides.
 const ATTN_PAIR_MIN_TOKENS: u32 = 2048;
 /// Fewest workgroups per split, over all tokens of a batch, for pairs. A pair takes 1.5-1.7x as long as one token, which only
@@ -1608,6 +1622,7 @@ impl VkContext {
             defer_barriers: false,
             scratch_cursor: 0,
             attn_split: true,
+            no_parts: false,
             held_merges: None,
             q8_cursor: 0,
             q8_wraps: 0,

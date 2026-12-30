@@ -2196,6 +2196,68 @@ fn vk_attention_prefill_bench() {
 
 #[test]
 #[ignore = "benchmark"]
+fn vk_draft_attention_bench() {
+    // Attention of 1..8 tokens at a long context, as in decoding and checking drafts: the decode kernels (pairs where they
+    // pay) with OCAK_ATTN_ROWS=0, `attention_parts` without. OCAK_BENCH_HD / OCAK_BENCH_CTX pick a shape.
+    let c = VkContext::new().expect("vulkan init");
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
+    for &(nh, nkv, hd) in &[
+        (24u32, 8u32, 128u32),
+        (32, 8, 128),
+        (32, 2, 128),
+        (16, 16, 128),
+        (16, 8, 128),
+        (64, 8, 64),
+        (32, 32, 64),
+        (16, 4, 256),
+        (8, 8, 256),
+        (8, 2, 512),
+    ] {
+        if env("OCAK_BENCH_HD").is_some_and(|v| v != hd) {
+            continue;
+        }
+        for ctx in [60u32, 300, 1000, 4000, 12000, 33000] {
+            if env("OCAK_BENCH_CTX").is_some_and(|v| v != ctx) {
+                continue;
+            }
+            let n_pages = (ctx + 16).div_ceil(16) as usize;
+            let bytes = (n_pages * kv_page_words(nkv as usize, hd as usize) * 4) as u64;
+            // Several caches, as many layers have: more than the last-level cache holds.
+            let n_kv = (300_000_000 / bytes).clamp(2, 32) as usize;
+            let kvs: Vec<_> = (0..n_kv).map(|_| c.create_device_buffer(bytes).unwrap()).collect();
+            let pt: Vec<u32> = (0..n_pages as u32).collect();
+            let bpt = c.create_device_buffer((pt.len() * 4) as u64).unwrap();
+            c.upload(&bpt, 0, bytemuck::cast_slice(&pt)).unwrap();
+            let row = (nh * hd) as u64;
+            let bq = c.create_device_buffer(16 * row * 4).unwrap();
+            let bo = c.create_device_buffer(16 * row * 4).unwrap();
+            let mut line = format!("hd={hd} nh={nh} nkv={nkv} ctx={ctx}, us for");
+            for n in [1u32, 2, 4, 8, 12] {
+                let run = |k: usize| {
+                    let mut rec = c.begin();
+                    for i in 0..k {
+                        rec.attention_tokens(&bq, 0, &kvs[i % n_kv], 0, &bpt, 0, &bo, 0, nh, nkv, hd, ctx, 0, n);
+                        rec.barrier();
+                    }
+                    rec.finish_and_wait().unwrap();
+                };
+                run(20);
+                let us = (0..5)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        run(32);
+                        t.elapsed().as_secs_f64() / 32.0 * 1e6
+                    })
+                    .fold(f64::MAX, f64::min);
+                line += &format!(" {n}: {us:.0}");
+            }
+            eprintln!("{line}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
 fn vk_row_tiles_bench() {
     // Matvecs for 2 to 8 tokens (drafts, several chats) in the shapes of small and large models. The weight copies are
     // larger than the Infinity Cache together.
@@ -3322,6 +3384,84 @@ fn vk_held_attention_merges_match_bitwise() {
     assert_eq!(run(false), run(true), "{rows} rows");
 }
 
+/// Tokens checked together (`attention_tokens`) get the bits they get alone, whatever parts the KV cache is split into, and
+/// the values of the plain kernel.
+#[test]
+fn vk_attention_tokens_match_single_bitwise() {
+    let c = ctx();
+    let mut rng = Lcg(79);
+    let n_tok = 3100usize;
+    let mut checked = 0;
+    for (nh, nkv, hd, window, sinks) in [
+        (24usize, 8usize, 128usize, 0u32, false),
+        (32, 2, 128, 0, false),
+        (16, 16, 128, 700, false),
+        (64, 8, 64, 0, true),
+        (32, 32, 64, 1000, true),
+        (16, 4, 256, 0, false),
+        (8, 4, 256, 512, false),
+        (8, 2, 512, 0, false),
+        (16, 1, 512, 0, false),
+    ] {
+        let kv_dim = nkv * hd;
+        let n_pages = n_tok.div_ceil(16);
+        let up = |v: &[f32]| {
+            let b = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+            c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+            b
+        };
+        let mut rand = |n: usize| (0..n).map(|_| rng.f()).collect::<Vec<f32>>();
+        let (bk, bv) = (up(&rand(n_tok * kv_dim)), up(&rand(n_tok * kv_dim)));
+        let bpt = c.create_device_buffer((n_pages * 4) as u64).unwrap();
+        c.upload(&bpt, 0, bytemuck::cast_slice(&(0..n_pages as u32).rev().collect::<Vec<_>>()))
+            .unwrap();
+        let bkv = c.create_device_buffer((n_pages * kv_page_words(nkv, hd) * 4) as u64).unwrap();
+        let mut rec = c.begin();
+        rec.kv_write_batch(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, 0, kv_dim as u32, hd as u32, n_tok as u32);
+        rec.finish_and_wait().unwrap();
+        let bs = up(&rand(nh));
+        let (h, k, d) = (nh as u32, nkv as u32, hd as u32);
+        // Near the ends of parts and where their size changes.
+        for (pos, n) in [
+            (30u32, 5u32),
+            (60, 8),
+            (395, 15),
+            (1023, 2),
+            (1240, 7),
+            (1495, 12),
+            (2996, 9),
+            (3085, 15),
+        ] {
+            let q = rand(n as usize * nh * hd);
+            let run = |how: u32| {
+                let (bq, bo) = (up(&q), c.create_device_buffer((q.len() * 4) as u64).unwrap());
+                let mut rec = c.begin();
+                rec.set_defer_barriers(true);
+                rec.set_attn_sinks(sinks.then_some(&bs));
+                match how {
+                    0 => (0..n).for_each(|t| {
+                        let off = (t * h * d) as u64;
+                        rec.attention_swa(&bq, off, &bkv, 0, &bpt, 0, &bo, off, h, k, d, pos + t, window);
+                    }),
+                    1 => rec.attention_tokens(&bq, 0, &bkv, 0, &bpt, 0, &bo, 0, h, k, d, pos, window, n),
+                    _ => rec.attention_batch(&bq, 0, &bkv, 0, &bpt, 0, &bo, 0, h, k, d, pos, window, n),
+                }
+                rec.finish_and_wait().unwrap();
+                let mut o = vec![0f32; q.len()];
+                c.download(&bo, 0, bytemuck::cast_slice_mut(&mut o)).unwrap();
+                o
+            };
+            let (single, together, plain) = (run(0), run(1), run(2));
+            let at = format!("nh {nh}, nkv {nkv}, hd {hd}, window {window}, pos {pos}, {n} tokens");
+            assert_eq!(single, together, "{at}");
+            let err = single.iter().zip(&plain).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            assert!(err < 2e-3, "{at}: max err {err}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 72);
+}
+
 /// Two tokens per split pass against one at a time: head sizes of both builds, groups of 2, 4, 6 (idle rows) and 8, and
 /// key counts around the edges of a split and of a page. The later token's key must not reach the earlier one.
 #[test]
@@ -3353,6 +3493,7 @@ fn vk_paired_attention_matches_single_bitwise() {
             let run = |pair: bool| {
                 let (bq, bo) = (up(&q), c.create_device_buffer((q.len() * 4) as u64).unwrap());
                 let mut rec = c.begin();
+                rec.no_parts = true;
                 rec.hold_attn_merges();
                 let paired = pair && rec.attention_pair(&bq, 0, &bkv, 0, &bpt, 0, &bo, 0, h, k, d, pos);
                 if !paired {

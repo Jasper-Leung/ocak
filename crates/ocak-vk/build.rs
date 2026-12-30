@@ -353,6 +353,28 @@ fn main() {
             "shaders/attention_prefill_rows.comp",
             &["-DHD=512u", "-DDL=16u", "-DBK=8u", "-DR=16u", "-DRPL=4u", "-DFDOT2"],
         ),
+        // For one or a few tokens (decoding, checking drafts), 8 rows: the registers of 4 rows per lane let more waves run.
+        // The parameters that decide the order of the sums (DL, BK) are those of the builds above, so are the results.
+        (
+            "attention_prefill_64s_f2",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=64u", "-DDL=4u", "-DBK=32u", "-DR=8u", "-DRPL=4u", "-DFDOT2"],
+        ),
+        (
+            "attention_prefill_128s_f2",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=128u", "-DDL=8u", "-DBK=32u", "-DR=8u", "-DRPL=4u", "-DFDOT2"],
+        ),
+        (
+            "attention_prefill_256s_f2",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=256u", "-DDL=8u", "-DBK=16u", "-DR=8u", "-DRPL=4u", "-DFDOT2"],
+        ),
+        (
+            "attention_prefill_512s_f2",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=512u", "-DDL=16u", "-DBK=8u", "-DR=8u", "-DRPL=4u", "-DFDOT2"],
+        ),
         (
             "attention_prefill_64r_p16",
             "shaders/attention_prefill_rows.comp",
@@ -378,6 +400,26 @@ fn main() {
             "attention_prefill_512r_p16",
             "shaders/attention_prefill_rows.comp",
             &["-DHD=512u", "-DDL=32u", "-DBK=8u", "-DR=48u", "-DRPL=6u"],
+        ),
+        (
+            "attention_prefill_64s_p16",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=64u", "-DDL=4u", "-DBK=32u", "-DR=8u", "-DRPL=4u"],
+        ),
+        (
+            "attention_prefill_128s_p16",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=128u", "-DDL=8u", "-DBK=16u", "-DR=8u", "-DRPL=4u"],
+        ),
+        (
+            "attention_prefill_256s_p16",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=256u", "-DDL=16u", "-DBK=16u", "-DR=8u", "-DRPL=4u"],
+        ),
+        (
+            "attention_prefill_512s_p16",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=512u", "-DDL=32u", "-DBK=8u", "-DR=8u", "-DRPL=4u"],
         ),
         // The register builds without VK_VALVE_shader_mixed_float_dot_product. ms per call at 12k tokens on an RX 6700 XT
         // (the shared-memory builds with 48 KB / 32 KB, and the _f2 builds): head_dim 128 19.1 (21.1, 13.7), 256 22.6
@@ -700,15 +742,23 @@ fn main() {
         "attention_prefill_256q_f2",
         "attention_prefill_128qs_f2",
         "attention_prefill_64r_f2",
+        "attention_prefill_64s_f2",
         "attention_prefill_128r_f2",
+        "attention_prefill_128s_f2",
         "attention_prefill_128r48_f2",
         "attention_prefill_64r_p16",
+        "attention_prefill_64s_p16",
         "attention_prefill_128r_p16",
+        "attention_prefill_128s_p16",
         "attention_prefill_128r48_p16",
         "attention_prefill_256r_f2",
+        "attention_prefill_256s_f2",
         "attention_prefill_256r_p16",
+        "attention_prefill_256s_p16",
         "attention_prefill_512r_f2",
+        "attention_prefill_512s_f2",
         "attention_prefill_512r_p16",
+        "attention_prefill_512s_p16",
     ];
     let twins: Vec<(String, String, Vec<String>)> = jobs
         .iter()
@@ -853,7 +903,7 @@ enum Compiler {
 fn compile(c: &Compiler, name: &str, src: &str, defs: &[String], dst: &Path) {
     let status = match c {
         Compiler::Glslc(bin) => {
-            // spirv-opt would unroll this one's loops: five times the size (there are 40 builds), and no faster.
+            // spirv-opt would unroll this one's loops: five times the size (there are 72 builds), and no faster.
             let opt = if src.ends_with("attention_prefill_rows.comp") {
                 "-O0"
             } else {

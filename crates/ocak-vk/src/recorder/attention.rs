@@ -32,6 +32,12 @@ struct InklingRow {
     kv: [vk::Buffer; 2],
 }
 
+/// Prompts of up to this many tokens after at least `PARTS_MIN_KEYS` go through `attention_parts`. RX 6700 XT, 64 tokens at
+/// 4000 / 12000 / 33000: 0.45 / 1.2 / 3.4 ms instead of 0.48 / 1.4 / 3.9 (head size 128), 0.46 / 1.3 / 3.7 instead of 0.61 /
+/// 2.0 / 5.3 (512); 16 tokens up to 5x faster. At 1000 it does not pay.
+const PARTS_MAX_ROWS: u32 = 64;
+const PARTS_MIN_KEYS: u32 = 4000;
+
 /// Whether inkling_attn_split.comp takes this shape, as `Recorder::inkling_attn_slots` needs.
 pub fn inkling_attn_splits(n_head: u32, n_head_kv: u32, hd: u32, n_rel: u32) -> bool {
     let kv = n_head_kv.max(1);
@@ -1267,6 +1273,29 @@ impl<'a> Recorder<'a> {
         sliding_window: u32,
         batch: u32,
     ) {
+        // A few tokens after a long context, such as a short question in a long chat: they leave most of the GPU idle unless
+        // the keys are split up.
+        if batch <= PARTS_MAX_ROWS
+            && pos >= PARTS_MIN_KEYS
+            && self.attention_parts(
+                q,
+                q_off,
+                kv,
+                layer_kv_off,
+                page_table,
+                pt_off,
+                out,
+                out_off,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                pos,
+                sliding_window,
+                batch,
+            )
+        {
+            return;
+        }
         let group = n_heads / n_kv_heads.max(1);
         let shape_ok = group != 0 && n_heads.is_multiple_of(n_kv_heads) && head_dim.is_multiple_of(2);
         let build = if shape_ok {
@@ -1300,6 +1329,7 @@ impl<'a> Recorder<'a> {
             }
             _ => (pipe, rows),
         };
+        let in_rows = self.ctx.pipelines.attention_prefill_rows.iter().any(|b| std::ptr::eq(&b.1, pipe));
         let has_sinks = self.attn_sinks.is_some() as u32;
         let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
         let pc = [
@@ -1316,6 +1346,8 @@ impl<'a> Recorder<'a> {
             self.attn_vis_end,
             self.attn_softcap.to_bits(),
             has_sinks,
+            0,
+            0,
         ];
         if let Some(bs) = kv_hadamard_k_bs(head_dim) {
             self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, batch, false, None);
@@ -1324,7 +1356,8 @@ impl<'a> Recorder<'a> {
         self.dispatch_raw(
             pipe,
             &[q.buf, kv.buf, page_table.buf, out.buf, sinks_buf],
-            bytemuck::cast_slice(&pc),
+            // Only the builds without shared memory have the last two words.
+            bytemuck::cast_slice(&pc[..if in_rows { 15 } else { 13 }]),
             n_kv_heads,
             batch.div_ceil(rows / group),
             1,
@@ -1464,6 +1497,24 @@ impl<'a> Recorder<'a> {
         pos: u32,
         sliding_window: u32,
     ) {
+        if self.attention_parts(
+            q,
+            q_off,
+            kv,
+            layer_kv_off,
+            page_table,
+            pt_off,
+            out,
+            out_off,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            pos,
+            sliding_window,
+            1,
+        ) {
+            return;
+        }
         let t_start = if sliding_window > 0 && pos >= sliding_window {
             pos + 1 - sliding_window
         } else {
@@ -1712,6 +1763,247 @@ impl<'a> Recorder<'a> {
                 n_heads,
             };
             self.held_merges.as_mut().unwrap().push(merge);
+        }
+        true
+    }
+
+    /// Attention for `batch` tokens from `pos` on (adjacent rows of `q` and `out`), for decoding and for checking drafts: in
+    /// one pass over the KV cache where `attention_parts` can, else token by token, in pairs where they pay.
+    pub fn attention_tokens(
+        &mut self,
+        q: &Buffer,
+        q_off: u64,
+        kv: &Buffer,
+        layer_kv_off: u64,
+        page_table: &Buffer,
+        pt_off: u64,
+        out: &Buffer,
+        out_off: u64,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        pos: u32,
+        sliding_window: u32,
+        batch: u32,
+    ) {
+        if self.attention_parts(
+            q,
+            q_off,
+            kv,
+            layer_kv_off,
+            page_table,
+            pt_off,
+            out,
+            out_off,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            pos,
+            sliding_window,
+            batch,
+        ) {
+            return;
+        }
+        let held = self.held_merges.is_some();
+        if !held {
+            self.hold_attn_merges();
+        }
+        // Long contexts: two tokens per pass, so the KV cache is read half as often.
+        let pairs = sliding_window == 0
+            && self.attn_vis_end == 0
+            && self.ctx.attn_pairs_pay(n_heads, n_kv_heads, head_dim, batch as usize, pos as usize);
+        let mut t = 0;
+        while t < batch {
+            let row = (t * n_heads * head_dim) as u64;
+            let (qo, oo, p) = (q_off + row, out_off + row, pos + t);
+            if pairs
+                && t + 1 < batch
+                && self.attention_pair(
+                    q,
+                    qo,
+                    kv,
+                    layer_kv_off,
+                    page_table,
+                    pt_off,
+                    out,
+                    oo,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    p,
+                )
+            {
+                t += 2;
+                continue;
+            }
+            self.attention_swa(
+                q,
+                qo,
+                kv,
+                layer_kv_off,
+                page_table,
+                pt_off,
+                out,
+                oo,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                p,
+                sliding_window,
+            );
+            t += 1;
+        }
+        if !held {
+            self.finish_attn_merges();
+        }
+    }
+
+    /// `attention_tokens` with the kernel of `attention_prefill_rows` on parts of the KV cache, side by side, then the merges.
+    /// The parts depend on a token's position only, so it gets the same result alone and with others. Returns false, with
+    /// nothing recorded, where the tokens have to take another way.
+    fn attention_parts(
+        &mut self,
+        q: &Buffer,
+        q_off: u64,
+        kv: &Buffer,
+        layer_kv_off: u64,
+        page_table: &Buffer,
+        pt_off: u64,
+        out: &Buffer,
+        out_off: u64,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        pos: u32,
+        sliding_window: u32,
+        batch: u32,
+    ) -> bool {
+        let p = &self.ctx.pipelines;
+        let group = n_heads / n_kv_heads.max(1);
+        if group == 0 || !n_heads.is_multiple_of(n_kv_heads) || batch == 0 {
+            return false;
+        }
+        let build = |need: u32| {
+            let few = p.attention_prefill_few.iter().find(|b| b.0 == head_dim && need <= b.2);
+            let many = p.attention_prefill_rows.iter().filter(|b| b.0 == head_dim && group <= b.2);
+            few.or_else(|| many.min_by_key(|b| (b.2 % group) * 1000 / b.2))
+        };
+        // (first part, parts) of n tokens from position p on; a multiple of 4 parts, as attention_merge.comp adds them up
+        // in fours: an empty part at the end changes nothing then.
+        let parts = |p: u32, n: u32, chunk: u32| {
+            let from = if sliding_window > 0 {
+                (p + 1).saturating_sub(sliding_window)
+            } else {
+                0
+            };
+            (from / chunk, ((p + n).div_ceil(chunk) - from / chunk).next_multiple_of(4))
+        };
+        let row_floats = |parts: u32| n_heads as u64 * parts as u64 * (head_dim as u64 + 2);
+        let limit = self.ctx.attn_scratch_bytes / 4;
+        let last = pos + batch - 1;
+        let fits = |p: u32| {
+            let n = parts(p, 1, part_keys(p + 1)).1;
+            n <= 1024 && row_floats(n) <= limit
+        };
+        if build(group).is_none()
+            || self.no_parts
+            || self.ctx.is_small_gpu()
+            || pos < attn_split_min_tokens()
+            || pos < self.attn_vis_end
+            || !fits(pos)
+            || !fits(last)
+        {
+            return false;
+        }
+        let row = (n_heads * head_dim) as u64;
+        if let Some(bs) = kv_hadamard_k_bs(head_dim) {
+            self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, batch, false, None);
+            self.dep_barrier();
+        }
+        let held = self.held_merges.is_some();
+        if !held {
+            self.hold_attn_merges();
+        }
+        let scratch = self.ctx.attn_scratch;
+        let has_sinks = self.attn_sinks.is_some() as u32;
+        let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
+        let mut t = 0;
+        while t < batch {
+            let at = pos + t;
+            let chunk = part_keys(at + 1);
+            let mut n = 1;
+            while t + n < batch
+                && part_keys(at + n + 1) == chunk
+                && parts(at + n, 1, chunk).0 == parts(at, 1, chunk).0
+                && (n + 1) as u64 * row_floats(parts(at, n + 1, chunk).1) <= limit
+                && parts(at, n + 1, chunk).1 <= 1024
+            {
+                n += 1;
+            }
+            let (first, n_parts) = parts(at, n, chunk);
+            let bytes = n as u64 * row_floats(n_parts) * 4;
+            if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
+                // Reusing scratch: every earlier part and merge in this recording has to be done.
+                self.run_held_merges();
+                self.barrier();
+                self.scratch_cursor = 0;
+            }
+            let scratch_off = off_u32(self.scratch_cursor / 4);
+            self.scratch_cursor += bytes;
+            let (_, pipe, rows) = build(group * n).expect("checked above");
+            let pc = [
+                off_u32(q_off + t as u64 * row),
+                off_u32(layer_kv_off),
+                off_u32(pt_off),
+                scratch_off,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                at,
+                sliding_window,
+                n,
+                0,
+                self.attn_softcap.to_bits(),
+                0,
+                chunk,
+                first,
+            ];
+            self.dispatch_raw(
+                pipe,
+                &[q.buf, kv.buf, page_table.buf, scratch, sinks_buf],
+                bytemuck::cast_slice(&pc),
+                n_kv_heads,
+                n.div_ceil(rows / group),
+                n_parts,
+            );
+            // One merge for all rows, except that the sinks are per head.
+            let per = if has_sinks != 0 { 1 } else { n };
+            for u in (0..n).step_by(per as usize) {
+                let merge = AttnMerge {
+                    bufs: [scratch, out.buf, sinks_buf],
+                    pc: [
+                        scratch_off + off_u32(u as u64 * row_floats(n_parts)),
+                        off_u32(out_off + (t + u) as u64 * row),
+                        head_dim,
+                        n_parts,
+                        has_sinks,
+                    ],
+                    n_heads: n_heads * per,
+                };
+                self.held_merges.as_mut().unwrap().push(merge);
+            }
+            t += n;
+        }
+        let had = kv_hadamard_v_bs(head_dim);
+        if !held || had.is_some() {
+            self.run_held_merges();
+        }
+        if !held {
+            self.held_merges = None;
+        }
+        if let Some(bs) = had {
+            self.dep_barrier();
+            self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, batch, true, None);
         }
         true
     }

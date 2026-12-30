@@ -47,6 +47,11 @@ layout(set = 0, binding = 4) readonly buffer Sinks { float sinks[]; };
 layout(push_constant) uniform PC {
     uint q_off; uint layer_kv_off; uint pt_off; uint out_off; uint n_heads; uint n_kv_heads; uint head_dim; uint pos0;
     uint sliding_window; uint n_tok; uint vis_end; float softcap; uint has_sinks;
+    // Not 0: a workgroup attends only the keys of part first + z, [part * chunk, (part + 1) * chunk), and writes the state
+    // attention_merge.comp takes, [maximum, sum of weights, output not yet divided by it] per head and part, from out_off
+    // on. A row's result does not depend on the rows next to it, so one token gives the same bits as several at once.
+    uint chunk;
+    uint first;
 } pc;
 
 // KV formats: blocks of 32 values in B / 4 data words and a scale. A pair of values is taken out of a word with one
@@ -103,6 +108,7 @@ void main() {
     uint rows = bq * group;   // rows in use (group need not divide R)
     uint q0 = gl_WorkGroupID.y * bq;
     uint r0 = gl_SubgroupID * RPL;
+    if (r0 >= rows || q0 + r0 / group >= pc.n_tok) return;
     uint dl = gl_SubgroupInvocationID % DL;
     uint cg = gl_SubgroupInvocationID / DL;
     uint d0 = dl * DPL;
@@ -132,6 +138,12 @@ void main() {
     uint max_kv = max(max_qpos, pc.vis_end > 0u ? pc.vis_end - 1u : 0u);
     uint t_lo = (pc.sliding_window > 0u && min_qpos + 1u > pc.sliding_window) ? (min_qpos + 1u - pc.sliding_window) : 0u;
     t_lo = (t_lo / BK) * BK;
+    uint t_end = max_kv;
+    if (pc.chunk != 0u) {
+        uint part = pc.first + gl_WorkGroupID.z;
+        t_lo = max(t_lo, part * pc.chunk);
+        t_end = min(t_end, (part + 1u) * pc.chunk - 1u);
+    }
 
     float m[RPL];
     float l[RPL];
@@ -150,7 +162,7 @@ void main() {
     const uint sk = kvh * HWK + dl * DPL / 32u * KF(W) + KF(W) - 1u;
     const uint sv = kvh * HWV + dl * DPL / 32u * VF(W) + VF(W) - 1u;
 
-    [[dont_unroll]] for (uint t0 = t_lo; t0 <= max_kv; t0 += BK) {
+    [[dont_unroll]] for (uint t0 = t_lo; t0 <= t_end; t0 += BK) {
         // KPL consecutive keys, all in one page of 16 K rows and 16 V rows.
         uint tk = t0 + cg * KPL;
         bool page_ok = tk <= max_kv;
@@ -289,6 +301,19 @@ void main() {
         if (!valid[r] || cg != 0u) continue;
         uint row = r0 + r;
         uint h = kvh * group + row % group;
+        if (pc.chunk != 0u) {
+            uint b = pc.out_off + (((q0 + row / group) * pc.n_heads + h) * gl_NumWorkGroups.z + gl_WorkGroupID.z) * (HD + 2u);
+            if (dl == 0u) {
+                o[b] = mx / LOG2E;
+                o[b + 1u] = ls;
+            }
+            b += 2u + d0;
+            [[unroll]] for (uint p = 0u; p < PPL; p++) {
+                o[b + VF(D0)(p)] = acc[r][p].x / PSC;
+                o[b + VF(D0)(p) + VF(DS)] = acc[r][p].y / PSC;
+            }
+            continue;
+        }
         float inv = 1.0 / ls;
         if (pc.has_sinks != 0u) {
             float sk2 = sinks[h] * LOG2E;

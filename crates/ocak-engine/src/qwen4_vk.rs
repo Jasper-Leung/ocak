@@ -3431,26 +3431,8 @@ impl Qwen4VkExec {
         } else if bt >= 16 {
             rec.attention_prefill(&b.q, 0, kv, 0, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0, bt);
         } else {
-            // Small batches (MTP speculative verify): per-token decode attention keeps
-            // split-K parallelism instead of launching 256-row flash prefill for 2-3 queries.
-            let qd = (nh * hdu) as u64;
-            for t in 0..bt as u64 {
-                rec.attention_swa(
-                    &b.q,
-                    t * qd,
-                    kv,
-                    0,
-                    &b.pt,
-                    0,
-                    &b.attn,
-                    t * qd,
-                    nh,
-                    nkv,
-                    hdu,
-                    pos0 as u32 + t as u32,
-                    0,
-                );
-            }
+            // Small batches (MTP speculative verify).
+            rec.attention_tokens(&b.q, 0, kv, 0, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0, bt);
         }
         rec.barrier();
         rec.mul_sigmoid(&b.attn, &b.g, bt * nh * hdu);

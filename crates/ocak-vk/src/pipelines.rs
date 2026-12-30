@@ -294,6 +294,8 @@ pub(crate) struct Pipelines {
     /// Without shared memory, several query rows per lane (`attention_prefill_rows.comp`): used before the builds above
     /// when the heads that share a KV head fit its rows. Empty unless `attn_rows` (see `context.rs`).
     pub(crate) attention_prefill_rows: Vec<(u32, PipelineBundle, u32)>,
+    /// The same with 8 rows, for one or a few tokens (`Recorder::attention_tokens`).
+    pub(crate) attention_prefill_few: Vec<(u32, PipelineBundle, u32)>,
     /// The `attention_prefill_q` build for contexts of up to `PREFILL_SHORT_KEYS` tokens.
     pub(crate) attention_prefill_short: Option<(u32, PipelineBundle, u32)>,
     /// Prefill attention on the matrix units (`coopmat_attn`), `None` unless that path is on.
@@ -531,6 +533,7 @@ impl Pipelines {
         .chain(self.attention_prefill_512.iter())
         .chain(self.attention_prefill_q.iter().map(|(_, p, _)| p))
         .chain(self.attention_prefill_rows.iter().map(|(_, p, _)| p))
+        .chain(self.attention_prefill_few.iter().map(|(_, p, _)| p))
         .chain(self.attention_prefill_short.iter().map(|(_, p, _)| p))
         .chain(self.attention_prefill_cm.iter())
         .chain(self.qmmqg.iter())
@@ -1557,7 +1560,7 @@ impl Pipelines {
             },
             attention_prefill_rows: if has_fp16 && attn_rows {
                 let bp_rows = |hd: u32, spv: &[u8], name: &'static str, rows: u32| {
-                    build_pipeline(device, spv, name, 5, 52, use_push_desc, 32, true, cache).map(|p| (hd, p, rows))
+                    build_pipeline(device, spv, name, 5, 60, use_push_desc, 32, true, cache).map(|p| (hd, p, rows))
                 };
                 if has_mixed_dot {
                     vec![
@@ -1574,6 +1577,28 @@ impl Pipelines {
                         bp_rows(128, kv_spv!("attention_prefill_128r48_p16"), "attention_prefill_128r48_p16", 48)?,
                         bp_rows(256, kv_spv!("attention_prefill_256r_p16"), "attention_prefill_256r_p16", 24)?,
                         bp_rows(512, kv_spv!("attention_prefill_512r_p16"), "attention_prefill_512r_p16", 48)?,
+                    ]
+                }
+            } else {
+                vec![]
+            },
+            attention_prefill_few: if has_fp16 && attn_rows {
+                let bp_rows = |hd: u32, spv: &[u8], name: &'static str, rows: u32| {
+                    build_pipeline(device, spv, name, 5, 60, use_push_desc, 32, true, cache).map(|p| (hd, p, rows))
+                };
+                if has_mixed_dot {
+                    vec![
+                        bp_rows(64, kv_spv!("attention_prefill_64s_f2"), "attention_prefill_64s_f2", 8)?,
+                        bp_rows(128, kv_spv!("attention_prefill_128s_f2"), "attention_prefill_128s_f2", 8)?,
+                        bp_rows(256, kv_spv!("attention_prefill_256s_f2"), "attention_prefill_256s_f2", 8)?,
+                        bp_rows(512, kv_spv!("attention_prefill_512s_f2"), "attention_prefill_512s_f2", 8)?,
+                    ]
+                } else {
+                    vec![
+                        bp_rows(64, kv_spv!("attention_prefill_64s_p16"), "attention_prefill_64s_p16", 8)?,
+                        bp_rows(128, kv_spv!("attention_prefill_128s_p16"), "attention_prefill_128s_p16", 8)?,
+                        bp_rows(256, kv_spv!("attention_prefill_256s_p16"), "attention_prefill_256s_p16", 8)?,
+                        bp_rows(512, kv_spv!("attention_prefill_512s_p16"), "attention_prefill_512s_p16", 8)?,
                     ]
                 }
             } else {

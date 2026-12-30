@@ -754,12 +754,13 @@ impl NemotronHVkExec {
                             0,
                             bt,
                         );
+                    } else if seqs.is_empty() {
+                        let (q, o) = (&self.b.q, &self.b.attn_out);
+                        rec.attention_tokens(q, 0, kv, 0, &self.b.pt, 0, o, 0, nh, *n_kv, hd, pos0 as u32, 0, bt);
                     } else {
                         let qd = (nh * hd) as u64;
-                        for t in 0..bt as u64 {
-                            let (kv, pos) = seqs
-                                .get(t as usize)
-                                .map_or((kv, pos0 as u32 + t as u32), |(s, p)| (&s.kv[*idx], *p));
+                        for (t, (s, pos)) in seqs.iter().enumerate() {
+                            let (t, kv, pos) = (t as u64, &s.kv[*idx], *pos);
                             rec.attention_swa(
                                 &self.b.q,
                                 t * qd,

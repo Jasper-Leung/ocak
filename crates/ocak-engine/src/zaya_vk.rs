@@ -442,10 +442,7 @@ impl ZayaVkExec {
             if n >= 16 {
                 rec.attention_prefill(&b.qkv, off, &s.kv[l], 0, &b.pt, 0, &b.y, off, nh, n_kv, hd, pos, 0, n);
             } else {
-                for t in 0..n {
-                    let off = off + t as u64 * qd as u64;
-                    rec.attention_swa(&b.qkv, off, &s.kv[l], 0, &b.pt, 0, &b.y, off, nh, n_kv, hd, pos + t, 0);
-                }
+                rec.attention_tokens(&b.qkv, off, &s.kv[l], 0, &b.pt, 0, &b.y, off, nh, n_kv, hd, pos, 0, n);
             }
         };
         if mode != Mode::Canvas {

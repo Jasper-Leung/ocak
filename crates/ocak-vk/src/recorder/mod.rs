@@ -21,6 +21,8 @@ pub struct Recorder<'a> {
     pub(crate) defer_barriers: bool,
     pub(crate) scratch_cursor: u64,
     pub(crate) attn_split: bool,
+    /// Tests: keep `attention_parts` out of the way of the kernels other GPUs use.
+    pub(crate) no_parts: bool,
     /// Merges of split attention put off by `hold_attn_merges` (`None`: each follows its own split pass).
     pub(crate) held_merges: Option<Vec<AttnMerge>>,
     pub(crate) q8_cursor: u64,
