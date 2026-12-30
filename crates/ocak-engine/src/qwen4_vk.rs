@@ -3787,14 +3787,20 @@ impl Qwen4VkExec {
     /// Whether a prompt chunk of `bt` tokens copies this layer's experts to VRAM before its matmuls.
     fn copies_experts(&self, e: &GExp, bt: u32) -> bool {
         let types = [e.gate.ty, e.up.ty, e.down.ty];
-        e.in_gtt() && Self::grouped_for(e, bt) && crate::expert_cache::copy_experts_first(&self.ctx, bt, 160, &types)
+        e.in_gtt() && self.grouped_for(e, bt) && crate::expert_cache::copy_experts_first(&self.ctx, bt, 160, &types)
     }
 
     /// Whether `rec_routed` runs `bt` tokens through the expert-grouped matmuls (host-resident layers then read a
     /// VRAM staging copy of all their experts).
-    fn grouped_for(e: &GExp, bt: u32) -> bool {
-        bt >= if e.in_gtt() || e.is_disk() { 32 } else { 8 }
-            && ocak_vk::has_tiled_qmm(e.gate.ty)
+    fn grouped_for(&self, e: &GExp, bt: u32) -> bool {
+        // Read in place, a host layer is faster grouped from a few tokens on; a copy of all experts needs more of them.
+        let types = [e.gate.ty, e.up.ty, e.down.ty];
+        let in_place = |rows| e.in_gtt() && !crate::expert_cache::copy_experts_first(&self.ctx, rows, 160, &types);
+        bt >= if (e.in_gtt() || e.is_disk()) && !in_place(bt.min(31)) {
+            32
+        } else {
+            8
+        } && ocak_vk::has_tiled_qmm(e.gate.ty)
             && ocak_vk::has_tiled_qmm(e.up.ty)
             && ocak_vk::has_tiled_qmm(e.down.ty)
             && e.gate.k.is_multiple_of(32)
@@ -3824,7 +3830,7 @@ impl Qwen4VkExec {
         if let Some(l) = sh {
             rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, bt * l.gate_sh.m);
         }
-        let grouped = !multi && Self::grouped_for(e, bt);
+        let grouped = !multi && self.grouped_for(e, bt);
         let (mut cache_bias, miss_skip) = cache_routing();
         let (mut k_max, mut k_from) = active_experts();
         if il == self.layers.len() {

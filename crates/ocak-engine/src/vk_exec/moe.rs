@@ -5,6 +5,8 @@ use super::*;
 /// Prompt batches below this read host-resident experts in place (`copy_experts_first`): break-even at about 190 tokens
 /// for Qwen3-30B-A3B Q4_K_M, 220 for gpt-oss-20b, 270 for Gemma 4 26B.
 const STAGE_MIN_ROWS: u32 = 160;
+/// The same with 256 experts, of which a prompt uses fewer: about 500 tokens for Ornith 35B Q4_K_M.
+const STAGE_MIN_ROWS_256: u32 = 400;
 
 impl VkExec {
     pub(super) fn print_expert_cache_stats(&self) {
@@ -140,8 +142,9 @@ impl VkExec {
             && vg.k.is_multiple_of(32)
             && vd.k.is_multiple_of(32);
         // Host-resident experts: one DMA copy per tensor into VRAM so the grouped matmuls read each expert once.
+        let stage_min = if n_exp >= 256 { STAGE_MIN_ROWS_256 } else { STAGE_MIN_ROWS };
         let staged = match &self.moe_stage {
-            Some(st) if grouped && moe.in_gtt && copy_experts_first(&self.ctx, batch, STAGE_MIN_ROWS, &[vg.ty, vu.ty, vd.ty]) => {
+            Some(st) if grouped && moe.in_gtt && copy_experts_first(&self.ctx, batch, stage_min, &[vg.ty, vu.ty, vd.ty]) => {
                 rec.copy_buf_bytes(&vg.buf, &st[0], moe.g_slice * n_exp as u64);
                 rec.copy_buf_bytes(&vu.buf, &st[1], moe.u_slice * n_exp as u64);
                 rec.copy_buf_bytes(&vd.buf, &st[2], moe.d_slice * n_exp as u64);
