@@ -111,7 +111,6 @@ impl RocBlas {
 
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::missing_safety_doc)]
-    #[allow(clippy::too_many_arguments)]
     pub unsafe fn gemm_ex_algo(
         &self,
         handle: *mut c_void,
