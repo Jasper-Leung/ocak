@@ -45,4 +45,12 @@ for f in "" vulkan hip; do
 done
 step "unit tests" tests --workspace --exclude ocak-vk
 step "shader limits" cargo test --workspace --lib -- shader_limits
+# A model divided over the same GPU two and three times computes what the whole one does.
+if [ $full = 1 ]; then
+  for m in Qwen3-1.7B-Q4_K_M LFM2.5-2.6B-Q4_K_M; do
+    m="${OCAK_MODELS_DIR:-$HOME/models}/$m.gguf"
+    [ ! -f "$m" ] || step "split over several GPUs: $(basename "$m" .gguf)" env OCAK_SPLIT_MODEL="$m" \
+      cargo test -p ocak-engine --lib -- --ignored split_matches_the_whole_model_bitwise
+  done
+fi
 echo "local_check: all passed"

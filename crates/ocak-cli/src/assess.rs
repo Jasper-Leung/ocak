@@ -122,11 +122,13 @@ pub fn run(model: &str, models_dir: &Path, o: AssessOpts) -> Result<()> {
         ocak_gguf::GgufFile::open(&path).with_context(|| format!("reading {}", path.display()))?
     };
     let mut free = FreeMem::now(o.backend);
+    let mut gpus = fit::Gpus::now();
     if let Some(v) = o.vram_gib {
+        gpus = fit::Gpus::default(); // about some other PC
         free.vram = Some((v * (1u64 << 30) as f64) as u64);
         free.uma = false;
     }
-    let r = fit::assess(&g, o.backend, o.ctx, free).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let r = gpus.assess(&g, o.backend, o.ctx, free).map_err(|e| anyhow::anyhow!("{e}"))?;
     if o.json {
         println!("{}", serde_json::to_string_pretty(&r)?);
     } else {

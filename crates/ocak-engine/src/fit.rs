@@ -354,6 +354,33 @@ fn moe_layers(g: &GgufFile, arch: &str) -> usize {
         .count()
 }
 
+/// The GPUs of this PC, for estimates that look at more than the selected one.
+#[derive(Default)]
+pub struct Gpus {
+    #[cfg(feature = "vulkan")]
+    cards: Option<crate::split::Cards>,
+}
+
+impl Gpus {
+    pub fn now() -> Self {
+        Self {
+            #[cfg(feature = "vulkan")]
+            cards: crate::split::cards_here(),
+        }
+    }
+
+    /// `assess`, and what the other GPUs change: with `--gpus` the estimate is for all of them, without it a note tells
+    /// when they would help.
+    pub fn assess(&self, g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem) -> Result<FitReport, EngineError> {
+        let one = assess(g, backend, req_ctx, free)?;
+        #[cfg(feature = "vulkan")]
+        if let Some(cards) = &self.cards {
+            return crate::split::assess_cards(g, req_ctx, free, one, cards);
+        }
+        Ok(one)
+    }
+}
+
 /// Fit of `g` on `backend` with a `req_ctx`-token context and `free` memory.
 pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem) -> Result<FitReport, EngineError> {
     let cfg = ModelConfig::from_gguf(g)?;

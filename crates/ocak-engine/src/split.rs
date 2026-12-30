@@ -4,7 +4,7 @@
 use crate::config::{BothWays, ModelConfig};
 use crate::engine::{kv_budget_margin, plan_memory, BackendKind, MemPlan};
 use crate::exec::{EngineError, Executor, Out, SlotStep};
-use crate::fit::DenseLayout;
+use crate::fit::{DenseLayout, FitReport, FreeMem, Verdict};
 use crate::qwen4_vk::Qwen4VkExec;
 use crate::vk_exec::{ImageRows, Verified, VkExec};
 use ocak_gguf::GgufFile;
@@ -110,6 +110,77 @@ fn free_on(d: &VkDeviceInfo) -> u64 {
     } else {
         crate::gpu_mem::clamp_to_host(free)
     }
+}
+
+/// What a card keeps free for itself.
+fn margin(d: &VkDeviceInfo) -> u64 {
+    kv_budget_margin(Some(d.vram_bytes), d.discrete, !d.discrete, false)
+}
+
+/// Free memory of several cards as if they were one: less the margin of each but the first, and less what is left over
+/// where the next layer (up to `largest` bytes) does not fit any more. `cards`: free memory and margin.
+fn together(cards: &[(u64, u64)], largest: u64) -> u64 {
+    let lost: u64 = cards.iter().skip(1).map(|c| c.1 + largest).sum();
+    cards.iter().map(|c| c.0).sum::<u64>().saturating_sub(lost)
+}
+
+/// The cards an estimate can count on besides the selected one.
+pub(crate) struct Cards {
+    /// Free memory and margin of each.
+    mem: Vec<(u64, u64)>,
+    largest_card: u64,
+    /// `--gpus` lists them; otherwise they are only there.
+    listed: bool,
+}
+
+/// The cards of `--gpus`, else every discrete one; `None` when that is just one.
+pub(crate) fn cards_here() -> Option<Cards> {
+    let devs = VkContext::list_devices().ok()?;
+    let list = crate::gpu_list();
+    let cards = pick_cards(&devs, list.as_deref().unwrap_or("all")).ok()?;
+    let mem = cards.iter().map(|d| {
+        let twins = cards.iter().filter(|o| o.index == d.index).count() as u64;
+        (free_on(d) / twins, margin(d))
+    });
+    (cards.len() > 1).then(|| Cards {
+        mem: mem.collect(),
+        largest_card: cards.iter().map(|d| d.vram_bytes).max().unwrap_or(0),
+        listed: list.is_some(),
+    })
+}
+
+/// The estimate `one` for a single card, with what several cards change about it: the estimate for all of them when
+/// `--gpus` lists them, a hint when they are only there.
+pub(crate) fn assess_cards(g: &GgufFile, ctx: usize, free: FreeMem, mut one: FitReport, cards: &Cards) -> Result<FitReport, EngineError> {
+    let cfg = ModelConfig::from_gguf(g)?;
+    let more_room = !matches!(one.verdict, Verdict::Fits | Verdict::Cpu);
+    if one.backend != "vulkan" || !more_room || one_card_only(&cfg).is_some() {
+        return Ok(one);
+    }
+    let vram = together(&cards.mem, DenseLayout::new(g, &cfg, None, 0).largest_layer());
+    let all = FreeMem {
+        vram: Some(vram),
+        vram_total: Some(cards.largest_card),
+        uma: false,
+        shared: false,
+        ..free
+    };
+    let mut wide = crate::fit::assess(g, BackendKind::Vulkan, ctx, all)?;
+    if cards.listed {
+        wide.notes
+            .push(format!("divided over the {} GPUs of --gpus (experimental)", cards.mem.len()));
+        return Ok(wide);
+    }
+    // Less than a layer or two more is not worth the hand-over between the cards.
+    let gain = vram.saturating_sub(one.free_vram.unwrap_or(0));
+    if wide.verdict == Verdict::Fits {
+        one.notes
+            .push("it would fit in the VRAM of all GPUs of this PC together: try `--gpus all` (experimental)".into());
+    } else if gain > 2 << 30 && wide.verdict != Verdict::TooBig {
+        one.notes
+            .push("more of it would be in VRAM with all GPUs of this PC together: try `--gpus all` (experimental)".into());
+    }
+    Ok(one)
 }
 
 /// What the division needs to know of a card.
@@ -391,14 +462,13 @@ pub(crate) fn plan(
     }
     // The context is planned as if the cards were one, less what each needs for itself and what is left over where a
     // layer does not fit any more.
-    let margin = |d: &VkDeviceInfo| kv_budget_margin(Some(d.vram_bytes), d.discrete, !d.discrete, false);
     let qwen4 = is_qwen4(cfg).then(|| Model::qwen4(g, cfg, max_ctx.min(32768))).flatten();
     let largest = match &qwen4 {
         Some(m) => m.layers.iter().map(|l| l.dense).max().unwrap_or(0),
         None => DenseLayout::new(g, cfg, None, 0).largest_layer(),
     };
-    let extra: u64 = cards[1..].iter().map(|d| margin(d) + largest).sum();
-    let free = infos.iter().map(|c| c.free).sum::<u64>().saturating_sub(extra);
+    let all: Vec<_> = infos.iter().zip(&cards).map(|(c, d)| (c.free, margin(d))).collect();
+    let free = together(&all, largest);
     let widest = cards.iter().map(|d| d.vram_bytes).max().unwrap_or(0);
     let mut mem = plan_memory(g, cfg, backend, max_ctx, kv_pages, Some(free), Some((widest, true)), false)?;
     if mem.max_ctx < max_ctx.min(cfg.n_ctx_train) {
@@ -1416,6 +1486,44 @@ mod tests {
             both: gb(400),
             used,
         }
+    }
+
+    #[test]
+    fn several_cards_count_less_than_their_sum() {
+        assert_eq!(together(&[(12, 1), (8, 1), (8, 2)], 3), 28 - (1 + 3) - (2 + 3));
+        assert_eq!(together(&[(12, 1)], 3), 12);
+        assert_eq!(together(&[(2, 1), (1, 1)], 9), 0);
+    }
+
+    /// Needs a model that is larger than 12 GiB: skipped without it.
+    #[test]
+    fn estimates_mention_other_cards() {
+        let Some(home) = std::env::var_os("HOME") else { return };
+        let path = std::path::Path::new(&home).join("models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+        let Ok(g) = GgufFile::open(&path) else { return };
+        let gib = |n: u64| n << 30;
+        let free = FreeMem {
+            vram: Some(gib(11)),
+            vram_total: Some(gib(12)),
+            host: Some(gib(24)),
+            ..Default::default()
+        };
+        let with = |second: u64, listed: bool| {
+            let cards = Cards {
+                mem: vec![(gib(11), 512 << 20), (gib(second), 512 << 20)],
+                largest_card: gib(12),
+                listed,
+            };
+            let one = crate::fit::assess(&g, BackendKind::Vulkan, 8192, free).unwrap();
+            assert_eq!(one.verdict, Verdict::LayersInHost);
+            assess_cards(&g, 8192, free, one, &cards).unwrap()
+        };
+        let hint = |r: &FitReport, text: &str| r.notes.iter().any(|n| n.contains(text) && n.contains("--gpus"));
+        assert!(hint(&with(11, false), "would fit"));
+        assert!(hint(&with(4, false), "more of it"));
+        assert!(!hint(&with(1, false), ""));
+        assert_eq!(with(11, false).verdict, Verdict::LayersInHost);
+        assert_eq!(with(11, true).verdict, Verdict::Fits);
     }
 
     fn card(free_gib: f64, rate: f64) -> Card {

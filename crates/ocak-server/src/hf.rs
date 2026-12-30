@@ -414,14 +414,15 @@ pub(crate) fn fit(st: &AppState, repo: &str, ctx: usize, free: ocak_engine::fit:
     };
     let head = cached_header(st, repo, reference)?;
     let stem = model_stem(&reference[0].0);
+    let gpus = ocak_engine::fit::Gpus::now();
     let mut out = Vec::new();
     for m in models.iter().filter(|m| model_stem(&m[0].0) == stem) {
         let exact = m[0].0 == reference[0].0;
         let report = if exact {
-            ocak_engine::fit::assess(&head, st.cfg.backend, ctx, free)
+            gpus.assess(&head, st.cfg.backend, ctx, free)
         } else {
             let g = head.scaled(size(m)).map_err(|e| e.to_string())?;
-            ocak_engine::fit::assess(&g, st.cfg.backend, ctx, free)
+            gpus.assess(&g, st.cfg.backend, ctx, free)
         };
         out.push(match report {
             Ok(r) => json!({ "path": m[0].0, "exact": exact, "fit": r }),
