@@ -1086,6 +1086,40 @@ impl Executor for VkExec {
         }
     }
 
+    fn save_ring_sequence(&self, pages: &[u32], lease: usize, out: &mut dyn std::io::Write) -> Result<bool, EngineError> {
+        if self.swa.is_none() || pages.iter().any(|&p| p as usize >= self.kv_cap_pages) {
+            return Ok(false);
+        }
+        if pages.is_empty() {
+            return Ok(true);
+        }
+        let mut piece = Vec::new();
+        for (layer, at, n) in self.ring_sequence_pieces(pages, lease) {
+            piece.resize(n, 0u8);
+            self.ctx
+                .download(&self.kv[layer], at, &mut piece)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            out.write_all(&piece).map_err(|e| EngineError::Backend(e.to_string()))?;
+        }
+        Ok(true)
+    }
+
+    fn load_ring_sequence(&mut self, pages: &[u32], lease: usize, from: &mut dyn std::io::Read) -> Result<bool, EngineError> {
+        let Some(&last) = pages.iter().max().filter(|_| self.swa.is_some()) else {
+            return Ok(false);
+        };
+        self.ensure_kv_cap(last as usize + 1)?;
+        let mut piece = Vec::new();
+        for (layer, at, n) in self.ring_sequence_pieces(pages, lease) {
+            piece.resize(n, 0u8);
+            from.read_exact(&mut piece).map_err(|e| EngineError::Backend(e.to_string()))?;
+            self.ctx
+                .upload(&self.kv[layer], at, &piece)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+        }
+        Ok(true)
+    }
+
     fn supports_recurrent_export(&self) -> bool {
         true
     }

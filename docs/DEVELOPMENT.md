@@ -25,7 +25,8 @@ The engine and the two generic GPU executors are split by topic; the main file h
 
 - `engine.rs` (loading, `NativeEngine`): `engine/generate.rs` (one request, the decode loop), `slots.rs` (several requests at
   once), `prefix.rs` (snapshots, parked sequences, sliding-window leases), `memory.rs` (what fits: expert layers, KV pages,
-  context), `drafts.rs`, `images.rs`, `json.rs`, `kv_file.rs` (prefixes on disk), `canvas.rs` (DiffusionGemma), `tests.rs`.
+  context), `drafts.rs`, `images.rs`, `json.rs`, `kv_file.rs` (prefixes on disk), `seq_file.rs` (a whole
+  conversation on disk), `canvas.rs` (DiffusionGemma), `tests.rs`.
 - `vk_exec.rs` (the `Executor` interface on Vulkan): `vk_exec/load.rs`, `layers.rs` (recording of all layers), `moe.rs`,
   `kv.rs`, `canvas.rs`, `lora.rs`.
 - `hip_exec.rs`: `hip_exec/load.rs`, `decode.rs`, `prefill.rs`, `moe.rs`, `ops.rs`.

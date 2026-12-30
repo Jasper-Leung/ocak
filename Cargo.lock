@@ -1299,6 +1299,7 @@ version = "0.22.0"
 dependencies = [
  "bytemuck",
  "chelys-mp3",
+ "crc32fast",
  "half",
  "libc",
  "ocak-cpu",

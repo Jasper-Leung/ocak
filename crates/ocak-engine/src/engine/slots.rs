@@ -230,7 +230,8 @@ impl NativeEngine {
                 self.max_ctx
             );
         }
-        if let Some(path) = self.kv_cache_path.clone() {
+        // An image prompt cannot adopt a sliding-window ring.
+        if let Some(path) = self.kv_cache_path.clone().filter(|_| !has_images || self.swa.is_none()) {
             match self.load_kv_cache(&path, &tokens) {
                 Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV pages from {}", path.display()),
                 Ok(_) => {}

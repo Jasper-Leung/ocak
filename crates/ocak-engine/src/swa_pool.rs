@@ -115,6 +115,22 @@ impl SwaPlan {
         out.clear();
         out.extend((0..n).map(|p| self.page(lease, p)));
     }
+
+    /// Physical pages that hold a sequence in KV layer `layer`, as runs `(first, count)`: the whole ring of `lease` in a
+    /// sliding-window layer, else `pages` in their order.
+    pub fn page_runs(&self, layer: usize, lease: usize, pages: &[u32]) -> Vec<(u32, usize)> {
+        if self.layer_swa.get(layer) == Some(&true) {
+            return vec![(self.page(lease, 0), self.ring_pages)];
+        }
+        let mut runs: Vec<(u32, usize)> = Vec::new();
+        for &p in pages {
+            match runs.last_mut() {
+                Some((first, n)) if *first as usize + *n == p as usize => *n += 1,
+                _ => runs.push((p, 1)),
+            }
+        }
+        runs
+    }
 }
 
 #[derive(Debug)]
@@ -178,14 +194,11 @@ impl SwaLeases {
     /// `adopt`, also returning the tokens the ring holds, so a caller that fails before writing to it can `retain` it
     /// again unchanged.
     pub fn adopt_keeping(&mut self, plan: &SwaPlan, tokens: &[u32], matched_pages: usize) -> Option<(usize, usize, Vec<u32>)> {
-        let limit = tokens.len().saturating_sub(1);
         let mut best: Option<(usize, usize)> = None; // (index, resume)
         for (i, r) in self.retained.iter().enumerate() {
-            let lcp = r.tokens.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
-            let k = (lcp / PAGE_TOKENS).min(matched_pages) * PAGE_TOKENS;
-            if k == 0 || !ring_holds_window(plan, self.written[r.lease], k) {
+            let Some(k) = resume_at(plan, &r.tokens, self.written[r.lease], tokens, matched_pages) else {
                 continue;
-            }
+            };
             if best.is_none_or(|(_, bk)| k > bk) {
                 best = Some((i, k));
             }
@@ -198,6 +211,23 @@ impl SwaLeases {
     pub fn n_retained(&self) -> usize {
         self.retained.len()
     }
+
+    /// The retained rings, the last finished sequence first: lease, tokens, one past the last position written.
+    pub fn retained(&self) -> impl Iterator<Item = (usize, &[u32], usize)> {
+        self.retained
+            .iter()
+            .rev()
+            .map(|r| (r.lease, r.tokens.as_slice(), self.written[r.lease]))
+    }
+}
+
+/// Where `prompt` can resume in a ring that holds `held` and was written up to `written`: their common prefix in whole
+/// pages, at most `matched_pages` and short of the prompt's last token, if the ring still holds the window before it.
+pub fn resume_at(plan: &SwaPlan, held: &[u32], written: usize, prompt: &[u32], matched_pages: usize) -> Option<usize> {
+    let limit = prompt.len().saturating_sub(1);
+    let lcp = held.iter().zip(prompt).take(limit).take_while(|(a, b)| a == b).count();
+    let k = (lcp / PAGE_TOKENS).min(matched_pages) * PAGE_TOKENS;
+    ring_holds_window(plan, written, k).then_some(k)
 }
 
 /// Whether a ring written for positions `0..end` still holds every key of the window before position `k`
@@ -249,6 +279,14 @@ mod tests {
         assert_eq!(p.page(1, 0), p.ring_pages as u32);
         assert_eq!(p.page(1, p.ring_pages), p.ring_pages as u32);
         assert_eq!(p.page(0, p.ring_pages + 3), 3);
+    }
+
+    #[test]
+    fn page_runs_join_neighbours_and_take_the_whole_ring() {
+        let p = plan();
+        assert_eq!(p.page_runs(0, 2, &[7, 8]), [(2 * p.ring_pages as u32, p.ring_pages)]);
+        assert_eq!(p.page_runs(1, 2, &[4, 5, 6, 9, 3, 2]), [(4, 3), (9, 1), (3, 1), (2, 1)]);
+        assert!(p.page_runs(1, 2, &[]).is_empty());
     }
 
     #[test]

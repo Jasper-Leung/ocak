@@ -344,6 +344,31 @@ pub trait Executor: Send {
     fn parked_bytes(&self) -> u64 {
         0
     }
+    /// Writes the first `len` positions (caches, recurrent state, host-side history) of the working sequence, or of the
+    /// parked one with that id, to `out`, in pieces; false (nothing written) when unsupported. With `len` 0 it writes
+    /// nothing and only tells whether it is supported.
+    fn save_sequence(&self, _parked: Option<usize>, _len: usize, _out: &mut dyn std::io::Write) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+    /// Positions the working sequence has, or the parked one with that id; `None` when unknown.
+    fn sequence_len(&self, _parked: Option<usize>) -> Option<usize> {
+        None
+    }
+    /// Reads what `save_sequence` wrote for `len` positions back into the working state; false (nothing changed) when it
+    /// does not fit. After an error the working state is undefined until `reset_recurrent`.
+    fn load_sequence(&mut self, _len: usize, _from: &mut dyn std::io::Read) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+    /// Writes a sequence of a sliding-window model to `out`, in pieces: its global KV `pages` and the whole ring of `lease`;
+    /// false (nothing written) when unsupported. Without `pages` it writes nothing and only tells whether it is supported.
+    fn save_ring_sequence(&self, _pages: &[u32], _lease: usize, _out: &mut dyn std::io::Write) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+    /// Reads what `save_ring_sequence` wrote for as many pages into `pages` and the ring of `lease`; false when
+    /// unsupported. After an error these hold damaged data.
+    fn load_ring_sequence(&mut self, _pages: &[u32], _lease: usize, _from: &mut dyn std::io::Read) -> Result<bool, EngineError> {
+        Ok(false)
+    }
     /// Whether `forward_multi_slot` can decode hybrid models (needs `slot_state_*`).
     fn supports_hybrid_slots(&self) -> bool {
         false
@@ -409,6 +434,11 @@ pub trait Executor: Send {
     /// Ends the plan and returns the copies it took: position, whether it is the one of the instructions, and the state.
     fn take_linear_snaps(&mut self) -> Vec<(usize, bool, Vec<u8>)> {
         Vec::new()
+    }
+    /// Whether `data`, from a file, is a whole state of `export_linear_state` for this model, after `len` tokens. Asked only of
+    /// executors with `load_sequence`.
+    fn linear_state_fits(&self, _data: &[u8], _len: usize) -> bool {
+        true
     }
     /// Optional shared Vulkan context + lm_head weight for GPU-accelerated MTP drafting.
     #[cfg(feature = "vulkan")]

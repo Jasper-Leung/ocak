@@ -4,7 +4,7 @@ use super::*;
 
 /// Where an image's patch tokens start in the expanded prompt, and which request image it is.
 pub(super) struct ImageSpan {
-    start: usize,
+    pub(super) start: usize,
     pub(super) image: usize,
 }
 
