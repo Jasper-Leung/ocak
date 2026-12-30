@@ -501,7 +501,7 @@ impl<'a> Recorder<'a> {
         // workgroups: split the K blocks across workgroup z and sum the partials.
         let target = crate::select::qmm_splitk_target(kblocks, self.ctx.is_small_gpu());
         let splits = if gx * gy < target {
-            (target / (gx * gy)).min(kblocks / 32).min(32)
+            (target / (gx * gy)).min(kblocks / 32).clamp(1, 32)
         } else {
             1
         };
