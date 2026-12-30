@@ -206,6 +206,7 @@ impl NativeEngine {
                 m.close_seq(id, Some(slot.mtp_pos));
                 slot.solo_mtp_pos = Some(slot.mtp_pos);
             }
+            self.linear_snaps.clear();
             let r = self.exec.slot_state_load(id);
             self.release_rec_slot(id);
             if let Err(e) = r {
@@ -388,6 +389,7 @@ impl NativeEngine {
             // live one is parked first where the executor can).
             if !self.rec_ok {
                 self.park_live()?;
+                self.linear_snaps.clear();
             }
             (0, Vec::new())
         } else if has_images {
@@ -478,6 +480,8 @@ impl NativeEngine {
                 bounds.dedup();
             }
             bounds.push(prompt_len);
+            let snap_plan = self.linear_snaps_plan(&tokens, cache_n);
+            self.exec.plan_linear_snaps(snap_plan);
             for &seg_end in &bounds {
                 let is_last = seg_end == prompt_len;
                 let seg = &tokens[seg_start..seg_end];
@@ -514,6 +518,7 @@ impl NativeEngine {
                     r
                 };
                 if let Err(e) = res {
+                    self.exec.take_linear_snaps();
                     self.pager.release(&pages);
                     return Err(e);
                 }
@@ -526,6 +531,7 @@ impl NativeEngine {
                         match self.exec.export_linear_state() {
                             Ok(b) => mid_snap = b.map(|b| (tokens[..seg_end].to_vec(), b)),
                             Err(e) => {
+                                self.exec.take_linear_snaps();
                                 self.pager.release(&pages);
                                 return Err(e);
                             }
@@ -533,6 +539,9 @@ impl NativeEngine {
                     }
                 }
                 seg_start = seg_end;
+            }
+            for (at, pinned, state) in self.exec.take_linear_snaps() {
+                self.linear_snaps.add(&tokens, at, pinned, state);
             }
             if collect_mtp && rows_ok && tail_rows.len() == prompt_len - win_start {
                 let n_rows = prompt_len - 1 - win_start;
@@ -1627,6 +1636,7 @@ impl NativeEngine {
         if let Some(rec_slot) = handed_over {
             debug_assert_eq!(eval_len, tokens.len());
             let mut park_snap = None;
+            let mut marks = LinearSnaps::new(0);
             if rec_slot.is_some() && !self.rec_ok {
                 // As in `prepare_slot`: the working state no longer belongs to this sequence. `close_slot` parks it, with
                 // the turn-start snapshot that the end of this function would keep, so the next turn still resumes.
@@ -1635,7 +1645,13 @@ impl NativeEngine {
                     .linear_snap
                     .take()
                     .filter(|(st, _)| turn_snap_arch(&self.cfg.arch) && tokens.starts_with(st));
-                park_snap = Some(pending_snap.or(keep));
+                if pending_snap.is_some() {
+                    self.keep_turn_snap(&tokens, keep);
+                    park_snap = Some(pending_snap);
+                } else {
+                    park_snap = Some(keep);
+                }
+                marks = self.linear_snaps.take();
             }
             let mtp_ok = rec_slot.is_some() && use_mtp && !hidden_buf.is_empty() && self.slot_mtp_ok(req);
             return Ok(Generated::Slot(Box::new(ActiveSlot {
@@ -1678,6 +1694,7 @@ impl NativeEngine {
                 mtp_accepted,
                 mtp_seq: None,
                 park_snap,
+                marks,
             })));
         }
 
@@ -1727,7 +1744,12 @@ impl NativeEngine {
                 .take()
                 .filter(|(st, _)| turn_snap_arch(&self.cfg.arch) && tokens.len() >= st.len() && tokens[..st.len()] == st[..]);
             if end_snap_holds(&self.cfg.arch, eval_len.saturating_sub(prompt_len)) {
-                self.linear_snap = pending_snap.or(keep);
+                if pending_snap.is_some() {
+                    self.keep_turn_snap(&tokens, keep);
+                    self.linear_snap = pending_snap;
+                } else {
+                    self.linear_snap = keep;
+                }
             }
         }
         self.pager.release(&pages);

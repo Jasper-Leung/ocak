@@ -1,6 +1,7 @@
 //! Prefix reuse of models with recurrent state or sliding-window rings: snapshots, parked sequences and leases.
 
 use super::*;
+use crate::linear_snaps::{instructions_end, SnapPlan};
 
 // ---------------------------------------------------------------------------------------------
 // Recurrent-state prefix reuse (hybrid models)
@@ -21,6 +22,8 @@ pub(super) struct ParkedSeq {
     pub(super) len: usize,
     pub(super) tokens: Vec<u32>,
     pub(super) snap: Option<(Vec<u32>, Vec<u8>)>,
+    /// Its states from further back (`NativeEngine::linear_snaps`).
+    pub(super) marks: LinearSnaps,
     pub(super) used: u64,
     /// A finished slot's full sequence (token history + recurrent state), not the solo working state.
     pub(super) slot: bool,
@@ -398,6 +401,30 @@ impl NativeEngine {
         (k >= linear_snap_min() && k > cache_n && k + 1 < tokens.len()).then_some(k)
     }
 
+    /// Where the evaluation of `tokens` from `cache_n` on copies the state for `linear_snaps`; `None` when that is off.
+    pub(super) fn linear_snaps_plan(&self, tokens: &[u32], cache_n: usize) -> Option<SnapPlan> {
+        if !self.linear_snaps.enabled() {
+            return None;
+        }
+        let end = self
+            .tokenizer
+            .token_id(turn_marker(&self.cfg.arch))
+            .and_then(|m| instructions_end(tokens, m, &self.tokenizer.encode("system", false, false)));
+        self.linear_snaps.plan(cache_n, tokens.len(), end, self.exec.prefill_chunk_tokens())
+    }
+
+    /// Keeps the turn-start state that a newer one replaces among `linear_snaps`, unless the computer is short of RAM.
+    pub(super) fn keep_turn_snap(&mut self, tokens: &[u32], old: Option<(Vec<u32>, Vec<u8>)>) {
+        #[cfg(feature = "vulkan")]
+        let room = crate::gpu_mem::host_has_room(0);
+        #[cfg(not(feature = "vulkan"))]
+        let room = true;
+        if let Some((st, mut state)) = old.filter(|_| self.linear_snaps.enabled() && room) {
+            state.shrink_to_fit();
+            self.linear_snaps.add(tokens, st.len(), false, state);
+        }
+    }
+
     /// Parks the live sequence (if it is worth keeping) and brings back a parked one that `tokens` extend further than
     /// the live one, so `match_prefix_for_prompt` then resumes from it as from the live state.
     fn swap_in_parked(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
@@ -406,6 +433,9 @@ impl NativeEngine {
         }
         let limit = tokens.len().saturating_sub(1);
         let live_n = resume_len(&self.linear_cached, self.linear_snap.as_ref(), tokens, limit);
+        // A state from further back does not make `tokens` a continuation: the live sequence is still parked before the
+        // rest of it is overwritten.
+        let back_n = self.linear_snaps.resume_at(tokens, limit).unwrap_or(0);
         let best = self
             .parked
             .iter()
@@ -413,7 +443,7 @@ impl NativeEngine {
             .filter(|(_, p)| !p.slot)
             .map(|(i, p)| (resume_len(&p.tokens, p.snap.as_ref(), tokens, limit), i))
             .max()
-            .filter(|&(n, _)| n > live_n);
+            .filter(|&(n, _)| n > live_n.max(back_n));
         if best.is_none() && live_n > 0 {
             return Ok(());
         }
@@ -422,10 +452,12 @@ impl NativeEngine {
         let resume = best.map(|(_, i)| self.parked.remove(i));
         self.park_live()?;
         if let Some(p) = resume {
+            self.linear_snaps.clear();
             if self.exec.unpark_sequence(p.id)? {
                 eprintln!("ocak: resumed a parked {}-token sequence from host memory", p.len);
                 self.linear_cached = p.tokens;
                 self.linear_snap = p.snap;
+                self.linear_snaps = p.marks;
             } else {
                 self.linear_cached.clear();
                 self.linear_snap = None;
@@ -442,6 +474,7 @@ impl NativeEngine {
         }
         let tokens = std::mem::take(&mut self.linear_cached);
         let snap = self.linear_snap.take();
+        let marks = self.linear_snaps.for_parked(len);
         self.park_clock += 1;
         if let Some(p) = self
             .parked
@@ -449,6 +482,7 @@ impl NativeEngine {
             .find(|p| !p.slot && p.tokens == tokens && p.snap.as_ref().map(|s| &s.0) == snap.as_ref().map(|s| &s.0))
         {
             p.used = self.park_clock;
+            p.marks = marks;
             return Ok(());
         }
         self.evict_parked();
@@ -460,6 +494,7 @@ impl NativeEngine {
                 len,
                 tokens,
                 snap,
+                marks,
                 used: self.park_clock,
                 slot: false,
             });
@@ -472,10 +507,15 @@ impl NativeEngine {
         Ok(())
     }
 
-    /// Gives parked conversations up, least recently used first, while the computer is short of RAM.
+    /// Gives parked conversations up, least recently used first, while the computer is short of RAM. Their `marks` go
+    /// before any whole conversation does.
     fn trim_parked(&mut self) {
         #[cfg(feature = "vulkan")]
         while !crate::gpu_mem::host_has_room(0) {
+            if let Some(p) = self.parked.iter_mut().filter(|p| !p.marks.is_empty()).min_by_key(|p| p.used) {
+                p.marks.clear();
+                continue;
+            }
             let Some(i) = parked_lru_index(&self.parked) else { break };
             let old = self.parked.remove(i);
             self.exec.drop_parked(old.id);
@@ -511,6 +551,7 @@ impl NativeEngine {
             self.parked.push(p);
             return Err(e);
         }
+        self.linear_snaps.clear();
         if self.exec.unpark_sequence(p.id)? {
             eprintln!("ocak: reused a parked {n}-token slot sequence");
             Ok(Some(n))
@@ -535,6 +576,7 @@ impl NativeEngine {
         tokens: &[u32],
         eval_len: usize,
         solo: Option<Option<(Vec<u32>, Vec<u8>)>>,
+        marks: LinearSnaps,
     ) -> Result<(), EngineError> {
         let slot = solo.is_none();
         let snap = solo.flatten();
@@ -546,6 +588,9 @@ impl NativeEngine {
         if let Some(p) = self.parked.iter_mut().find(|p| p.slot == slot && p.tokens == tokens) {
             p.used = self.park_clock;
             p.snap = snap.or(p.snap.take());
+            if !marks.is_empty() {
+                p.marks = marks;
+            }
             return Ok(());
         }
         // Recycle vacant executor indices rather than growing its sparse vector on every slot close.
@@ -558,6 +603,7 @@ impl NativeEngine {
                 len,
                 tokens: tokens.to_vec(),
                 snap,
+                marks,
                 used: self.park_clock,
                 slot,
             });
@@ -575,16 +621,27 @@ impl NativeEngine {
             let snap = self.linear_snap.take();
             let limit = tokens.len().saturating_sub(1);
             let lcp = cached.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
+            let back_n = self.linear_snaps.resume_at(tokens, limit).unwrap_or(0);
             if (end_snap_arch(&self.cfg.arch) || turn_snap_arch(&self.cfg.arch)) && !(lcp > 0 && lcp == cached.len()) {
                 // The next chat turn re-renders the previous reply, so it rarely extends the whole previous
                 // sequence; it does extend the previous prompt, whose end-of-prefill state was kept.
                 if let Some((st, blob)) = &snap {
                     let n = st.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
-                    if n > 0 && n == st.len() && self.exec.import_linear_state(blob)? {
+                    if n > 0 && n == st.len() && n >= back_n && self.exec.import_linear_state(blob)? {
+                        self.linear_snaps.keep(tokens, n);
                         if turn_snap_arch(&self.cfg.arch) {
                             self.linear_snap = snap;
                         }
                         return Ok((n, Vec::new()));
+                    }
+                }
+                // An older message changed: the last state before the change, over the caches it was taken from.
+                if let Some(state) = self.linear_snaps.state(back_n) {
+                    if self.exec.import_linear_state(state)? {
+                        eprintln!("ocak: resumed from the state kept at token {back_n}");
+                        self.linear_snaps.keep(tokens, back_n);
+                        self.linear_snap = snap.filter(|(st, _)| tokens.starts_with(st));
+                        return Ok((back_n, Vec::new()));
                     }
                 }
             }
@@ -601,6 +658,7 @@ impl NativeEngine {
                 a if lcp == cached.len() && (end_snap_arch(a) || turn_snap_arch(a)) && self.linear_reuse() => lcp,
                 _ => 0,
             };
+            self.linear_snaps.keep(tokens, usable);
             if usable > 0 {
                 return Ok((usable, Vec::new()));
             }

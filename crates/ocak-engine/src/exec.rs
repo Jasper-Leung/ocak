@@ -403,6 +403,13 @@ pub trait Executor: Send {
     fn keep_linear_state(&mut self, _at: Option<usize>) -> Option<(usize, Vec<u8>)> {
         None
     }
+    /// Copies the linear state between chunks of the next `forward_batch*` calls where `plan` asks for it (nothing without
+    /// one), until `take_linear_snaps`. An executor without such chunks keeps none.
+    fn plan_linear_snaps(&mut self, _plan: Option<crate::linear_snaps::SnapPlan>) {}
+    /// Ends the plan and returns the copies it took: position, whether it is the one of the instructions, and the state.
+    fn take_linear_snaps(&mut self) -> Vec<(usize, bool, Vec<u8>)> {
+        Vec::new()
+    }
     /// Optional shared Vulkan context + lm_head weight for GPU-accelerated MTP drafting.
     #[cfg(feature = "vulkan")]
     fn mtp_gpu_shared(

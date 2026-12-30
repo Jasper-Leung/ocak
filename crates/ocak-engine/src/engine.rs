@@ -4,6 +4,7 @@ use crate::decision::Decision;
 use crate::exec::{EngineError, Executor, Out, SlotStep, NO_TOKEN};
 #[cfg(feature = "hip")]
 use crate::hip_exec::HipExec;
+use crate::linear_snaps::{extra_snaps, LinearSnaps};
 use crate::lookup::{Lookup, LookupGate};
 use crate::sampler::{argmax_f32, Sampler, SamplerParams};
 use crate::stop::StopFilter;
@@ -330,6 +331,9 @@ pub struct NativeEngine {
     /// Inkling: the conv-history state right after the last prompt's prefill (tokens, blob), valid while the
     /// generation after it stayed short enough not to wrap the sliding-window KV ring.
     linear_snap: Option<(Vec<u32>, Vec<u8>)>,
+    /// Qwen4: states from further back in the live sequence (`OCAK_LINEAR_SNAPS`). They hold for the working caches only:
+    /// a parked sequence and one that moves to a slot take theirs along.
+    linear_snaps: LinearSnaps,
     /// The executor exports its linear state (`export_linear_state`), so snapshots can be taken; probed at load.
     linear_export: bool,
     /// Earlier sequences parked in host memory (Qwen4): a request that cannot use the live state parks it first, and one
@@ -767,6 +771,7 @@ impl NativeEngine {
         // CPU fallbacks of these executors keep no exportable state: no snapshots (and no prefill split for one).
         let linear_export =
             cfg_hybrid && !rec_ok && (turn_snap_arch(&cfg.arch) || cfg.arch == "nemochonk") && exec.export_linear_state()?.is_some();
+        let extra_snaps_ok = linear_export && cfg.arch == "qwen4exp" && std::env::var("OCAK_NO_LINEAR_SNAP").is_err();
         let rec_budget = rec_budget_bytes();
         let rerank = match (g.tensor("cls.output.weight"), g.get_str("tokenizer.chat_template.rerank")) {
             (Some(t), Some(prompt)) if t.ne[0] == cfg.n_embd as u64 => {
@@ -803,6 +808,7 @@ impl NativeEngine {
             swa,
             swa_solo: None,
             linear_snap: None,
+            linear_snaps: LinearSnaps::new(if extra_snaps_ok { extra_snaps() } else { 0 }),
             linear_export,
             parked: Vec::new(),
             park_next: 0,
@@ -968,6 +974,7 @@ impl NativeEngine {
         self.rec.clear();
         self.linear_cached.clear();
         self.linear_snap = None;
+        self.linear_snaps.clear();
         for p in std::mem::take(&mut self.parked) {
             self.exec.drop_parked(p.id);
         }
@@ -1026,6 +1033,7 @@ impl NativeEngine {
     fn scratch_eval<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, EngineError>) -> Result<T, EngineError> {
         self.linear_cached.clear();
         self.linear_snap = None;
+        self.linear_snaps.clear();
         let lease = match &mut self.swa {
             Some((_, leases)) => Some(leases.acquire().ok_or(EngineError::SlotsBusy)?),
             None => None,
