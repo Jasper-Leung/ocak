@@ -657,21 +657,62 @@ fn top_k_scan_into(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
     if out.len() < k || idx >= logits.len() {
         return;
     }
-    let refresh = |top: &[(u32, f32)]| {
-        top.iter()
-            .enumerate()
-            .fold((0usize, f32::INFINITY), |b, (i, c)| if c.1 < b.1 { (i, c.1) } else { b })
-    };
-    let (mut min_i, mut min_v) = refresh(out);
-    // Phase 2: hot scan over the remaining vocabulary. Because `min_v` is finite,
-    // `v > min_v` is false for all NaN and -inf values, so `v.is_finite()` only runs
-    // on the rare elements that beat the current k-th threshold.
+    // Phase 2: hot scan over the remaining vocabulary.
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe { top_k_rest_avx2(logits, idx, out) };
+        return;
+    }
+    top_k_rest(logits, idx, out);
+}
+
+/// Position and value of the smallest candidate (the first one on ties).
+fn min_cand(top: &[(u32, f32)]) -> (usize, f32) {
+    top.iter()
+        .enumerate()
+        .fold((0usize, f32::INFINITY), |b, (i, c)| if c.1 < b.1 { (i, c.1) } else { b })
+}
+
+/// Goes on with `top_k_scan_into` from `idx`, `out` holding k finite candidates.
+fn top_k_rest(logits: &[f32], idx: usize, out: &mut [(u32, f32)]) {
+    let (mut min_i, mut min_v) = min_cand(out);
+    // Because `min_v` is finite, `v > min_v` is false for all NaN and -inf values, so `v.is_finite()`
+    // only runs on the rare elements that beat the current k-th threshold.
     for (offset, &v) in logits[idx..].iter().enumerate() {
         if v > min_v && v.is_finite() {
             out[min_i] = ((idx + offset) as u32, v);
-            (min_i, min_v) = refresh(out);
+            (min_i, min_v) = min_cand(out);
         }
     }
+}
+
+/// `top_k_rest` that skips blocks of 32 without a larger value: same replacements in the same order, so the
+/// candidates come out in the same places (the later stable sort keeps that order on ties).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn top_k_rest_avx2(logits: &[f32], mut idx: usize, out: &mut [(u32, f32)]) {
+    use std::arch::x86_64::*;
+    let n = logits.len();
+    let p = logits.as_ptr();
+    let (mut min_i, mut min_v) = min_cand(out);
+    while idx + 32 <= n {
+        let m = _mm256_set1_ps(min_v);
+        let g0 = _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_loadu_ps(p.add(idx)), m);
+        let g1 = _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_loadu_ps(p.add(idx + 8)), m);
+        let g2 = _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_loadu_ps(p.add(idx + 16)), m);
+        let g3 = _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_loadu_ps(p.add(idx + 24)), m);
+        if _mm256_movemask_ps(_mm256_or_ps(_mm256_or_ps(g0, g1), _mm256_or_ps(g2, g3))) != 0 {
+            for i in idx..idx + 32 {
+                let v = *p.add(i);
+                if v > min_v && v.is_finite() {
+                    out[min_i] = (i as u32, v);
+                    (min_i, min_v) = min_cand(out);
+                }
+            }
+        }
+        idx += 32;
+    }
+    top_k_rest(logits, idx, out);
 }
 
 /// `top_k_scan` for larger k: a min-heap of the k best, O(n log k) instead of an O(k) minimum search per
@@ -843,6 +884,88 @@ mod tests {
             a.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
             b.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
             assert_eq!(a, b, "k={k}");
+        }
+    }
+
+    /// The AVX2 scan gives the scalar scan's candidates, bit for bit and in the same places, and the same token.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn avx2_top_k_matches_the_scalar_scan() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut rng = 2026u64;
+        let mut u = move || (splitmix64(&mut rng) >> 40) as f32 / (1u64 << 24) as f32;
+        let bits = |c: &[(u32, f32)]| c.iter().map(|c| (c.0, c.1.to_bits())).collect::<Vec<_>>();
+        for case in 0..3000usize {
+            let n = if case % 100 == 0 { 248_320 } else { 1 + (u() * 700.0) as usize };
+            // Rounding makes ties; the last kind rises, so that nearly every value replaces a candidate.
+            let step = [0.0f32, 0.0, 0.25, 2.0][case % 4];
+            let rising = if case % 5 == 4 { 30.0 / n as f32 } else { 0.0 };
+            let mut l: Vec<f32> = (0..n)
+                .map(|i| {
+                    let v = u() * 20.0 - 10.0 + if u() < 0.01 { 15.0 } else { 0.0 } + rising * i as f32;
+                    if step > 0.0 {
+                        (v / step).round() * step
+                    } else {
+                        v
+                    }
+                })
+                .collect();
+            if case % 3 == 0 {
+                for v in l.iter_mut() {
+                    match (u() * 40.0) as u32 {
+                        0 => *v = f32::NAN,
+                        1 => *v = f32::INFINITY,
+                        2 => *v = f32::NEG_INFINITY,
+                        3 => *v = -0.0,
+                        _ => {}
+                    }
+                }
+            }
+            for top_k in [0usize, 1, 20, 40, 64] {
+                let penalty = case % 2 == 1;
+                let p = SamplerParams {
+                    temperature: [0.7f32, 0.2, 1.5][case % 3],
+                    top_k,
+                    top_p: [0.95f32, 1.0, 0.5][case / 3 % 3],
+                    min_p: [0.0f32, 0.05][case / 9 % 2],
+                    repeat_penalty: if penalty { 1.3 } else { 1.0 },
+                    presence_penalty: if penalty { 0.5 } else { 0.0 },
+                    frequency_penalty: if penalty { 0.25 } else { 0.0 },
+                    seed: case as u64 + 1,
+                    ..Default::default()
+                };
+                let mut new = Sampler::new(p.clone());
+                (0..80).for_each(|_| new.accept((u() * n as f32) as u32));
+                let mut row = l.clone();
+                let tok = new.sample(&mut row);
+                if top_k == 0 || tok == NO_TOKEN {
+                    continue; // no top-k scan on this path
+                }
+                // `row` has the penalties now. The scan as it was: fill, then the scalar rest.
+                let mut old: Vec<(u32, f32)> = Vec::new();
+                let mut idx = 0;
+                while idx < n && old.len() < top_k {
+                    if row[idx].is_finite() {
+                        old.push((idx as u32, row[idx]));
+                    }
+                    idx += 1;
+                }
+                if old.len() == top_k {
+                    top_k_rest(&row, idx, &mut old);
+                }
+                let mut got = Vec::new();
+                top_k_scan_into(&row, top_k, &mut got);
+                assert_eq!(bits(&got), bits(&old), "case {case}, top_k {top_k}");
+                if old.is_empty() {
+                    continue;
+                }
+                old.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let mut twin = Sampler::new(p.clone());
+                assert_eq!(tok, twin.sample_sorted(&old, &p), "case {case}, top_k {top_k}");
+                assert_eq!(new.state(), twin.state());
+            }
         }
     }
 
