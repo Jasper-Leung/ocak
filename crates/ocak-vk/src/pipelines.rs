@@ -868,7 +868,7 @@ impl Pipelines {
                 },
                 "deltanet_step_tok",
                 8,
-                24,
+                28,
             )?,
             deltanet_tok_rows: if dn16 { 16 } else { 8 },
             gdp_step: bp(include_bytes!(concat!(env!("OUT_DIR"), "/gdp_step.spv")), "gdp_step", 7, 32)?,

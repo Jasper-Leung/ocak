@@ -242,12 +242,18 @@ struct GMtp {
 /// Speculative-verify state: DeltaNet rollback snapshots (one slot per verified token but the last), the PLE history
 /// before the chunk, and per-row logits / argmax outputs.
 struct Ver {
-    /// Per linear layer: (conv snapshots, ssm snapshots), `cap` slots each.
-    snaps: Vec<(Buffer, Buffer)>,
+    /// Per linear layer: (conv snapshots, ssm snapshot or double-buffer backup, replay qkv_conv, replay interleaved ba).
+    snaps: Vec<(Buffer, Buffer, Buffer, Buffer)>,
     ple_snap: Buffer,
     vlogits: Buffer,
     vargmax: Buffer,
     cap: usize,
+    dblbuf: bool,
+}
+
+fn dn_dblbuf_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_VK_DN_DBLBUF").map_or(true, |v| v != "0"))
 }
 
 struct GLayer {
@@ -398,7 +404,7 @@ fn make_bufs(ctx: &Arc<VkContext>, d: &BufDims, p: usize, cap: usize, pad: usize
         qkv_raw,
         z: dn_z,
         alpha: z(p * d.vh)?,
-        beta: z(p * d.vh)?,
+        beta: z(p * d.vh * 2)?,
         qkv_conv,
         dn_out,
         dn_norm,
@@ -3040,6 +3046,22 @@ impl Qwen4VkExec {
         Ok(cnt)
     }
 
+    fn swap_dn_states(&mut self) {
+        let (_, _, sd, _) = self.cpu.ssm_dims();
+        if !sd.is_multiple_of(32) {
+            return;
+        }
+        if let Some(v) = self.ver.as_mut().filter(|v| v.dblbuf) {
+            let mut li = 0;
+            for l in &mut self.layers {
+                if let GMixer::Linear { ssm_state, .. } = &mut l.mixer {
+                    std::mem::swap(ssm_state, &mut v.snaps[li].1);
+                    li += 1;
+                }
+            }
+        }
+    }
+
     /// Allocates the speculative-verify state (rollback snapshots, per-row logits) for up to `cap` drafted tokens.
     fn ensure_ver(&mut self, cap: usize) -> Result<(), EngineError> {
         if self.ver.as_ref().is_some_and(|v| v.cap >= cap) {
@@ -3048,10 +3070,17 @@ impl Qwen4VkExec {
         self.ver = None;
         let ctx = &self.ctx;
         let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
+        let dblbuf = dn_dblbuf_enabled();
+        let (kh, vh, sd, _) = self.cpu.ssm_dims();
+        let conv_ch = (2 * kh * sd + vh * sd) as u64;
+        let max_bt = cap as u64 + 1;
         let mut snaps = Vec::new();
         for l in &self.layers {
             if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
-                snaps.push((mk(conv_state.size() * cap as u64)?, mk(ssm_state.size() * cap as u64)?));
+                let ssm_bytes = if dblbuf { ssm_state.size() } else { ssm_state.size() * cap as u64 };
+                let rq = if dblbuf { mk(max_bt * conv_ch * 4)? } else { mk(16)? };
+                let rab = if dblbuf { mk(max_bt * (2 * vh as u64) * 4)? } else { mk(16)? };
+                snaps.push((mk(conv_state.size() * cap as u64)?, mk(ssm_bytes)?, rq, rab));
             }
         }
         self.ver = Some(Ver {
@@ -3060,6 +3089,7 @@ impl Qwen4VkExec {
             vlogits: mk((cap as u64 + 1) * self.n_vocab as u64 * 4)?,
             vargmax: mk((cap as u64 + 1) * 4)?,
             cap,
+            dblbuf,
         });
         Ok(())
     }
@@ -3157,7 +3187,7 @@ impl Qwen4VkExec {
         rec.barrier();
     }
 
-    fn rec_linear(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, bt: u32, snap: Option<&(Buffer, Buffer)>) {
+    fn rec_linear(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, bt: u32, snap: Option<&(Buffer, Buffer, Buffer, Buffer)>) {
         let GMixer::Linear {
             qkvz,
             ba,
@@ -3174,17 +3204,23 @@ impl Qwen4VkExec {
         };
         let (eps, _) = self.cpu.eps_base();
         let (kh, vh, sd, k_conv) = self.cpu.ssm_dims();
+        let vhu = vh as u32;
         let conv_ch = (2 * kh * sd + vh * sd) as u32;
         let b = &self.b;
+        let merge_ba = bt < 16 && sd.is_multiple_of(32);
         Self::mm(rec, qkvz, 0, conv_ch, &b.mixed, &b.qkv_raw, bt);
         Self::mm(rec, qkvz, qkvz.rows_off(conv_ch), qkvz.m - conv_ch, &b.mixed, &b.z, bt);
-        Self::mm(rec, ba, 0, vh as u32, &b.mixed, &b.beta, bt);
-        Self::mm(rec, ba, ba.rows_off(vh as u32), vh as u32, &b.mixed, &b.alpha, bt);
+        if merge_ba {
+            Self::mm(rec, ba, 0, 2 * vhu, &b.mixed, &b.beta, bt);
+        } else {
+            Self::mm(rec, ba, 0, vhu, &b.mixed, &b.beta, bt);
+            Self::mm(rec, ba, ba.rows_off(vhu), vhu, &b.mixed, &b.alpha, bt);
+        }
         rec.barrier();
         let n_snap = bt.saturating_sub(1);
         let snap = snap.filter(|_| (2..=9).contains(&bt));
         match snap {
-            Some((cs, _)) => rec.ssm_conv_silu_batch_snap(
+            Some((cs, _, _, _)) => rec.ssm_conv_silu_batch_snap(
                 &b.qkv_raw,
                 conv_w,
                 conv_state,
@@ -3197,7 +3233,14 @@ impl Qwen4VkExec {
             None => rec.ssm_conv_silu_batch(&b.qkv_raw, conv_w, conv_state, &b.qkv_conv, conv_ch, k_conv as u32, bt),
         }
         rec.barrier();
-        rec.deltanet_step_batch_snap(
+        let dblbuf = self.ver.as_ref().is_some_and(|v| v.dblbuf) && snap.is_some() && merge_ba;
+        let dn_snap = if dblbuf {
+            snap.map(|(_, ss, _, _)| (ss, u32::MAX))
+        } else {
+            snap.map(|(_, ss, _, _)| (ss, n_snap))
+        };
+        let ab_stride = if merge_ba { 2 * vhu } else { 0 };
+        rec.deltanet_step_batch_ext(
             &b.qkv_conv,
             &b.alpha,
             &b.beta,
@@ -3206,14 +3249,27 @@ impl Qwen4VkExec {
             ssm_state,
             &b.dn_out,
             kh as u32,
-            vh as u32,
+            vhu,
             sd as u32,
             eps,
             bt,
-            snap.map(|(_, ss)| (ss, n_snap)),
+            dn_snap,
+            ab_stride,
         );
+        if dblbuf {
+            if let Some((_, _, rq, rab)) = snap {
+                // Save compact inputs (~130 KiB/layer) alongside deltanet_step so partial rejects can replay from ssm_bak.
+                rec.copy_buf_region(&b.qkv_conv, 0, rq, 0, (bt * conv_ch) as u64 * 4);
+                if merge_ba {
+                    rec.copy_buf_region(&b.beta, 0, rab, 0, (bt * 2 * vhu) as u64 * 4);
+                } else {
+                    rec.copy_buf_region(&b.beta, 0, rab, 0, (bt * vhu) as u64 * 4);
+                    rec.copy_buf_region(&b.alpha, 0, rab, (bt * vhu) as u64 * 4, (bt * vhu) as u64 * 4);
+                }
+            }
+        }
         rec.barrier();
-        rec.gated_rms_norm_sigmoid_batch(&b.dn_out, norm, &b.z, &b.dn_norm, vh as u32, sd as u32, eps, bt);
+        rec.gated_rms_norm_sigmoid_batch(&b.dn_out, norm, &b.z, &b.dn_norm, vhu, sd as u32, eps, bt);
         rec.barrier();
         Self::mm(rec, out, 0, out.m, &b.dn_norm, &b.block, bt);
         rec.barrier();
@@ -4738,6 +4794,9 @@ impl Qwen4VkExec {
             self.handed.resize(bt as usize * hw, 0.0);
             rec.finish_and_read(&mut [(&self.b.res, 0, bytemuck::cast_slice_mut(&mut self.handed))])
                 .map_err(be)?;
+            if self.vbt >= 2 {
+                self.swap_dn_states();
+            }
             // `restore_recurrent_to` needs the number of verified tokens.
             self.vout = (Vec::new(), vec![0; if self.vbt >= 2 { bt as usize } else { 0 }], Vec::new());
             return Ok(());
@@ -4780,6 +4839,7 @@ impl Qwen4VkExec {
                 reads.push((&v.vlogits, (r * nv * 4) as u64, bytemuck::cast_slice_mut(row)));
             }
             rec.finish_and_read(&mut reads).map_err(be)?;
+            self.swap_dn_states();
             self.vout = (lg, am, rows);
             return Ok(());
         }
@@ -5191,15 +5251,47 @@ impl Executor for Qwen4VkExec {
         let Some(v) = self.ver.as_ref() else {
             return Err(EngineError::Unsupported("no verify state".into()));
         };
+        let (eps, _) = self.cpu.eps_base();
+        let (kh, vh, sd, _) = self.cpu.ssm_dims();
+        let vhu = vh as u32;
+        let merge_ba = bt < 16 && sd.is_multiple_of(32);
         // The CPU history still holds the rejected verify tokens; an export before the next forward must not see them.
         self.cpu.cpu_drop_last(bt - k - 1);
         let mut rec = self.ctx.try_begin().map_err(be)?;
         let mut li = 0;
         for l in &self.layers {
-            if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
+            if let GMixer::Linear {
+                conv_state,
+                ssm_state,
+                dt_bias,
+                a,
+                ..
+            } = &l.mixer
+            {
                 let (cs, ss) = (conv_state.size(), ssm_state.size());
                 rec.copy_buf_region(&v.snaps[li].0, k as u64 * cs, conv_state, 0, cs);
-                rec.copy_buf_region(&v.snaps[li].1, k as u64 * ss, ssm_state, 0, ss);
+                if v.dblbuf && merge_ba {
+                    // Replay k+1 tokens from `v.snaps[li].1` (previous committed state) into `ssm_state`.
+                    let ab_stride = if merge_ba { 2 * vhu } else { 0 };
+                    rec.deltanet_step_batch_ext(
+                        &v.snaps[li].2,
+                        &v.snaps[li].3,
+                        &v.snaps[li].3,
+                        dt_bias,
+                        a,
+                        &v.snaps[li].1,
+                        &self.b.dn_out,
+                        kh as u32,
+                        vhu,
+                        sd as u32,
+                        eps,
+                        (k + 1) as u32,
+                        Some((ssm_state, u32::MAX)),
+                        ab_stride,
+                    );
+                } else {
+                    rec.copy_buf_region(&v.snaps[li].1, k as u64 * ss, ssm_state, 0, ss);
+                }
                 li += 1;
             }
         }
