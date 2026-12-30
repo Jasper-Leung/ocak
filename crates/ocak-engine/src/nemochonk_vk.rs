@@ -55,10 +55,15 @@ fn req_arr9(g: &GgufFile, name: &str) -> Result<[f32; 9], EngineError> {
 
 pub(crate) fn upload_f32(ctx: &Arc<VkContext>, v: &[f32]) -> Result<Buffer, EngineError> {
     let bytes: &[u8] = bytemuck::cast_slice(v);
-    let buf = ctx
-        .create_device_buffer(bytes.len().max(4) as u64)
-        .map_err(|e| EngineError::Backend(e.to_string()))?;
-    ctx.upload(&buf, 0, bytes).map_err(|e| EngineError::Backend(e.to_string()))?;
+    let buf = match ctx.create_device_buffer(bytes.len().max(4) as u64) {
+        Ok(b) => {
+            ctx.upload(&b, 0, bytes).map_err(|e| EngineError::Backend(e.to_string()))?;
+            b
+        }
+        Err(_) => ctx
+            .create_gtt_buffer_from_slice(bytes)
+            .map_err(|e| EngineError::Backend(e.to_string()))?,
+    };
     Ok(buf)
 }
 
@@ -385,15 +390,18 @@ impl NemoChonkVkExec {
             None => crate::gpu_mem::free_vram(&ctx).unwrap_or(ctx.vram_bytes()),
         };
         let free_gtt = crate::gpu_mem::free_gtt(&ctx);
-        // KV caches, recurrent states, scratch buffers and output.weight are already allocated above, so 512 MiB
-        // (matching Qwen4) leaves comfortable driver headroom while fitting an extra MoE layer in VRAM on 12 GB cards.
+        // KV caches, recurrent states, scratch buffers and output.weight are already allocated above, so 512 MiB on
+        // Linux (matching Qwen4) leaves comfortable driver headroom while fitting an extra MoE layer in VRAM on 12 GB
+        // cards. Windows WDDM needs 1024 MiB of headroom to avoid ERROR_OUT_OF_DEVICE_MEMORY on 8 GB cards once
+        // per-layer buffers and the prefill stream buffer are allocated.
+        let default_reserve_mb: u64 = if cfg!(windows) { 1024 } else { 512 };
         let reserve: u64 = std::env::var("OCAK_VRAM_RESERVE_MB")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(512)
+            .unwrap_or(default_reserve_mb)
             << 20;
         let gtt_reserve = crate::gpu_mem::host_reserve(768); // keep GTT headroom for command submission & staging
-        let mut trunk_non_exp: u64 = 0;
+        let mut trunk_non_exp: u64 = ((cfg.n_expert + cfg.n_expert * pb) * 4) as u64; // moe_list_chunk
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
             for s in [
@@ -415,6 +423,23 @@ impl NemoChonkVkExec {
                 if let Some(t) = g.tensor(&p(s)) {
                     trunk_non_exp += t.n_bytes;
                 }
+            }
+            for s in [
+                "attn_norm.weight",
+                "ssm_conv1d.weight",
+                "ssm_dt.bias",
+                "ssm_norm.weight",
+                "ffn_norm.weight",
+                "ffn_pre_exp_norm.weight",
+                "ffn_routed_norm.weight",
+                "exp_probs_b.bias",
+            ] {
+                if let Some(t) = g.tensor(&p(s)) {
+                    trunk_non_exp += t.n_bytes.max(t.n_elems() * 4);
+                }
+            }
+            if let Some(t) = g.tensor(&p("ssm_a.weight")).or_else(|| g.tensor(&p("ssm_a"))) {
+                trunk_non_exp += t.n_bytes.max(t.n_elems() * 4);
             }
         }
         let exp_budget = free_vram.saturating_sub(reserve).saturating_sub(trunk_non_exp);
@@ -438,35 +463,36 @@ impl NemoChonkVkExec {
             }
         }
         let count = |t: u8| tier.iter().filter(|&&x| x == t).count();
-        let (resident_moe, gtt_moe, cpu_moe) = (count(0), count(1), count(2));
+        let (gtt_moe, cpu_moe) = (count(1), count(2));
         // Leftover VRAM goes first to the prefill stream buffer when some layers run on the CPU: up to the largest
         // CPU-tier expert tensor, in whole experts of the largest slice, and only if it holds a useful range (32).
-        let stream_bytes: u64 = if cpu_moe > 0 && std::env::var("OCAK_NEMOCHONK_STREAM").map_or(true, |v| v != "0") {
-            let (mut tensor_max, mut slice_max) = (0u64, 0u64);
-            for (j, &i) in moe_layer_indices.iter().enumerate() {
-                if tier[j] != 2 {
-                    continue;
-                }
-                for s in ["ffn_up_exps.weight", "ffn_down_exps.weight"] {
-                    if let Some(t) = g.tensor(&format!("blk.{i}.{s}")) {
-                        tensor_max = tensor_max.max(t.n_bytes);
-                        slice_max = slice_max.max(t.n_bytes / t.ne[2].max(1));
+        let (stream_bytes, stream_slice_max): (u64, u64) =
+            if cpu_moe > 0 && std::env::var("OCAK_NEMOCHONK_STREAM").map_or(true, |v| v != "0") {
+                let (mut tensor_max, mut slice_max) = (0u64, 0u64);
+                for (j, &i) in moe_layer_indices.iter().enumerate() {
+                    if tier[j] != 2 {
+                        continue;
+                    }
+                    for s in ["ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                        if let Some(t) = g.tensor(&format!("blk.{i}.{s}")) {
+                            tensor_max = tensor_max.max(t.n_bytes);
+                            slice_max = slice_max.max(t.n_bytes / t.ne[2].max(1));
+                        }
                     }
                 }
-            }
-            // `OCAK_NEMOCHONK_STREAM_MB` caps it (less VRAM, more ranges per tensor).
-            let cap = std::env::var("OCAK_NEMOCHONK_STREAM_MB")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map_or(u64::MAX, |mb| mb << 20);
-            let want = tensor_max.min(vram_left).min(cap);
-            match want.checked_div(slice_max) {
-                Some(n) if n >= 32 => n * slice_max,
-                _ => 0,
-            }
-        } else {
-            0
-        };
+                // `OCAK_NEMOCHONK_STREAM_MB` caps it (less VRAM, more ranges per tensor).
+                let cap = std::env::var("OCAK_NEMOCHONK_STREAM_MB")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map_or(u64::MAX, |mb| mb << 20);
+                let want = tensor_max.min(vram_left).min(cap);
+                match want.checked_div(slice_max) {
+                    Some(n) if n >= 32 => (n * slice_max, slice_max),
+                    _ => (0, 0),
+                }
+            } else {
+                (0, 0)
+            };
         vram_left -= stream_bytes;
         // Spend leftover VRAM budget on per-layer ExpertCache LRU slots for GTT MoE layers (only when every routed
         // expert of a token fits: ExpertCache needs at least n_used slots).
@@ -484,24 +510,6 @@ impl NemoChonkVkExec {
         // A tiny cache (e.g. 16/512 slots) thrashes every token and wastes GPU time in moe_cache_fill.
         let min_useful_slots = (cfg.n_expert / 8).max(cfg.n_used);
         let cache_slots = if cache_slots >= min_useful_slots { cache_slots } else { 0 };
-        eprintln!(
-            "ocak: nemochonk vk: {} layers ({} GDP, {} MQA, {} MoE: {} VRAM + {} GTT [{} LRU slots/layer] + {} CPU-mmap{}), max_ctx={}, pb={}",
-            cfg.n_layer,
-            cfg.n_gdp_layers(),
-            cfg.n_mqa_layers(),
-            n_moe,
-            resident_moe,
-            gtt_moe,
-            cache_slots,
-            cpu_moe,
-            if stream_bytes > 0 {
-                format!(", {} MiB prefill stream", stream_bytes >> 20)
-            } else {
-                String::new()
-            },
-            max_ctx,
-            pb
-        );
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
         let mut gdp_idx = 0usize;
@@ -616,17 +624,67 @@ impl NemoChonkVkExec {
             });
         }
 
-        let stream = if stream_bytes > 0 {
-            Some(
-                ctx.create_device_buffer(stream_bytes)
-                    .map_err(|e| EngineError::Backend(e.to_string()))?,
-            )
+        // Allocate the optional prefill stream buffer against live post-upload free VRAM, shrinking on fragmentation
+        // or falling back cleanly to CPU prefill instead of failing load with ERROR_OUT_OF_DEVICE_MEMORY.
+        let stream = if stream_bytes > 0 && stream_slice_max > 0 {
+            let live_free = match crate::gpu_mem::amd_telemetry(&ctx) {
+                Some(t) => Some(t.vram_total_bytes.saturating_sub(t.vram_used_bytes)),
+                None => crate::gpu_mem::free_vram(&ctx),
+            };
+            let capped = match live_free {
+                Some(f) => stream_bytes.min(f.saturating_sub(reserve)),
+                None => stream_bytes,
+            };
+            let mut n = capped / stream_slice_max;
+            let mut got = None;
+            while n >= 32 {
+                if let Ok(buf) = ctx.create_device_buffer(n * stream_slice_max) {
+                    got = Some(buf);
+                    break;
+                }
+                let next = (n * 3) / 4;
+                n = if next < n { next } else { n.saturating_sub(1) };
+            }
+            got
         } else {
             None
         };
-        let moe_list_chunk = ctx
-            .create_device_buffer(((cfg.n_expert + cfg.n_expert * pb) * 4) as u64)
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let actual_stream_bytes = stream.as_ref().map_or(0, Buffer::size);
+        let (mut actual_vram_moe, mut actual_gtt_moe, mut actual_cpu_moe) = (0usize, 0usize, 0usize);
+        for l in &layers {
+            if let VkFfn::Moe { storage, .. } = &l.ffn {
+                match storage {
+                    MoeStorage::Gpu { in_gtt: false, .. } => actual_vram_moe += 1,
+                    MoeStorage::Gpu { in_gtt: true, .. } => actual_gtt_moe += 1,
+                    MoeStorage::Cpu { .. } => actual_cpu_moe += 1,
+                }
+            }
+        }
+        eprintln!(
+            "ocak: nemochonk vk: {} layers ({} GDP, {} MQA, {} MoE: {} VRAM + {} GTT [{} LRU slots/layer] + {} CPU-mmap{}), max_ctx={}, pb={}",
+            cfg.n_layer,
+            cfg.n_gdp_layers(),
+            cfg.n_mqa_layers(),
+            n_moe,
+            actual_vram_moe,
+            actual_gtt_moe,
+            cache_slots,
+            actual_cpu_moe,
+            if actual_stream_bytes > 0 {
+                format!(", {} MiB prefill stream", actual_stream_bytes >> 20)
+            } else {
+                String::new()
+            },
+            max_ctx,
+            pb
+        );
+        let moe_list_chunk_bytes = ((cfg.n_expert + cfg.n_expert * pb) * 4) as u64;
+        let moe_list_chunk = match ctx.create_device_buffer(moe_list_chunk_bytes) {
+            Ok(b) => b,
+            Err(_) => ctx
+                .create_gtt_buffer(moe_list_chunk_bytes)
+                .map_err(|e| EngineError::Backend(e.to_string()))?,
+        };
         let mut exec = Self {
             g,
             ctx,
