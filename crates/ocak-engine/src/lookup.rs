@@ -50,7 +50,9 @@ impl Runs {
             let len = (0..at.min(MAX_MATCH).min(h.len()))
                 .take_while(|&i| self.text[at - 1 - i] == h[h.len() - 1 - i])
                 .count();
-            if best.is_none_or(|b: (usize, usize)| len > b.1) {
+            // Only a place with something after it to copy.
+            let follows = self.text.get(at).is_some_and(|&t| t != SEP);
+            if follows && best.is_none_or(|b: (usize, usize)| len > b.1) {
                 best = Some((at, len));
             }
             at = self.prev[at - 1] as usize;
@@ -100,8 +102,8 @@ impl Lookup {
         if !all.starts_with(&self.ready.text) {
             self.ready = Runs::default();
         }
-        for i in self.ready.text.len()..all.len() {
-            self.ready.push(all[i]);
+        for &t in &all[self.ready.text.len()..] {
+            self.ready.push(t);
         }
     }
 
@@ -314,7 +316,12 @@ mod tests {
         l.push(9);
         let (g, _) = l.guess(3);
         assert_eq!(g, vec![10]); // not into the next text
+
+        // A match at the very end of a prepared text has nothing to copy: the chat's shorter one is used.
+        l.resync_said(&[8, 9, 10, 99, 7, 8, 9, 10]);
+        assert_eq!(l.guess(1), (vec![99], 3));
         l.ready = Default::default();
+        l.resync_said(&[1, 2, 5, 6, 7]);
         assert!(l.guess(3).0.is_empty());
         // The chat itself wins if it matches as well.
         l.resync_said(&[5, 6, 7, 40, 41, 42, 5, 6, 7]);
