@@ -330,6 +330,16 @@ pub(crate) fn qmmt_min_batch(vendor_id: u32, integrated: bool) -> u32 {
         .unwrap_or_else(|| qmmt_default(vendor_id, integrated, qmm_any_width(vendor_id, integrated)))
 }
 
+/// Prompt attention without shared memory (`attention_prefill_rows.comp`), given 32-lane subgroups. Tuned on RADV: it needs
+/// 256 registers per lane. `OCAK_ATTN_ROWS=0|1` overrides it; asking for other builds with `OCAK_ATTN_QREG` turns it off.
+pub(crate) fn attn_rows(radv: bool) -> bool {
+    match std::env::var("OCAK_ATTN_ROWS").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => radv && std::env::var_os("OCAK_ATTN_QREG").is_none(),
+    }
+}
+
 /// Whether the tiled matmuls run at the width the driver picks on GPUs whose pipelines are pinned to 32 lanes (Intel). At
 /// 32 lanes Mesa's compiler spills registers 900-1000 times in the dense int8 ones for Iris Xe, at the 8 lanes it picks
 /// itself 0-46 times: 976 tokens of Ornith-1.5-35B-A3B Q4_K_M went from 34 (matvecs only) to 95 tok/s there (issue #9).

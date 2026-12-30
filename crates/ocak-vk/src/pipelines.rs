@@ -291,7 +291,10 @@ pub(crate) struct Pipelines {
     pub(crate) attention_prefill_256_f2: Option<PipelineBundle>,
     /// Query rows, softmax and P in registers (`QREG`), for exactly this head_dim, with the query rows per workgroup.
     pub(crate) attention_prefill_q: Vec<(u32, PipelineBundle, u32)>,
-    /// The same for contexts of up to `PREFILL_SHORT_KEYS` tokens.
+    /// Without shared memory, several query rows per lane (`attention_prefill_rows.comp`): used before the builds above
+    /// when the heads that share a KV head fit its rows. Empty unless `attn_rows` (see `context.rs`).
+    pub(crate) attention_prefill_rows: Vec<(u32, PipelineBundle, u32)>,
+    /// The `attention_prefill_q` build for contexts of up to `PREFILL_SHORT_KEYS` tokens.
     pub(crate) attention_prefill_short: Option<(u32, PipelineBundle, u32)>,
     /// Prefill attention on the matrix units (`coopmat_attn`), `None` unless that path is on.
     pub(crate) attention_prefill_cm: Option<PipelineBundle>,
@@ -527,6 +530,7 @@ impl Pipelines {
         .chain(self.attention_prefill_256_f2.iter())
         .chain(self.attention_prefill_512.iter())
         .chain(self.attention_prefill_q.iter().map(|(_, p, _)| p))
+        .chain(self.attention_prefill_rows.iter().map(|(_, p, _)| p))
         .chain(self.attention_prefill_short.iter().map(|(_, p, _)| p))
         .chain(self.attention_prefill_cm.iter())
         .chain(self.qmmqg.iter())
@@ -670,6 +674,7 @@ impl Pipelines {
         row_tiles: bool,
         coopmat: bool,
         coopmat_attn: bool,
+        attn_rows: bool,
         has_fp16: bool,
         cache: vk::PipelineCache,
     ) -> Result<Self, VkError> {
@@ -1550,7 +1555,31 @@ impl Pipelines {
             } else {
                 None
             },
-            attention_prefill_short: if !has_fp16 {
+            attention_prefill_rows: if has_fp16 && attn_rows {
+                let bp_rows = |hd: u32, spv: &[u8], name: &'static str, rows: u32| {
+                    build_pipeline(device, spv, name, 5, 52, use_push_desc, 32, true, cache).map(|p| (hd, p, rows))
+                };
+                if has_mixed_dot {
+                    vec![
+                        bp_rows(64, kv_spv!("attention_prefill_64r_f2"), "attention_prefill_64r_f2", 24)?,
+                        bp_rows(128, kv_spv!("attention_prefill_128r_f2"), "attention_prefill_128r_f2", 24)?,
+                        bp_rows(128, kv_spv!("attention_prefill_128r48_f2"), "attention_prefill_128r48_f2", 48)?,
+                        bp_rows(256, kv_spv!("attention_prefill_256r_f2"), "attention_prefill_256r_f2", 16)?,
+                        bp_rows(512, kv_spv!("attention_prefill_512r_f2"), "attention_prefill_512r_f2", 16)?,
+                    ]
+                } else {
+                    vec![
+                        bp_rows(64, kv_spv!("attention_prefill_64r_p16"), "attention_prefill_64r_p16", 24)?,
+                        bp_rows(128, kv_spv!("attention_prefill_128r_p16"), "attention_prefill_128r_p16", 24)?,
+                        bp_rows(128, kv_spv!("attention_prefill_128r48_p16"), "attention_prefill_128r48_p16", 48)?,
+                        bp_rows(256, kv_spv!("attention_prefill_256r_p16"), "attention_prefill_256r_p16", 24)?,
+                        bp_rows(512, kv_spv!("attention_prefill_512r_p16"), "attention_prefill_512r_p16", 48)?,
+                    ]
+                }
+            } else {
+                vec![]
+            },
+            attention_prefill_short: if !has_fp16 || attn_rows {
                 None
             } else {
                 match qreg {
@@ -1564,6 +1593,7 @@ impl Pipelines {
                 }
             },
             attention_prefill_q: match qreg {
+                _ if has_fp16 && attn_rows => vec![],
                 AttnQreg::Off => vec![],
                 _ if has_mixed_dot => vec![
                     (

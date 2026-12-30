@@ -1959,7 +1959,17 @@ fn vk_attention_prefill_matches_batch() {
         (8, 2, 512, 300, 70, 0, 0.0, 0),
         (16, 1, 512, 100, 50, 0, 0.0, 0),
         (8, 2, 512, 0, 70, 0, 0.0, 40),
+        // One token; 1, 3, 8 and 24 heads per KV head; a window that starts inside a tile
+        (8, 8, 128, 0, 1, 0, 0.0, 0),
+        (24, 8, 128, 1000, 300, 0, 0.0, 0),
+        (32, 2, 128, 90, 200, 0, 0.0, 0),
+        (24, 1, 128, 90, 33, 0, 0.0, 0),
+        (32, 1, 128, 90, 33, 0, 0.0, 0),
+        (64, 8, 64, 700, 100, 0, 0.0, 0),
+        (64, 8, 64, 700, 100, 333, 0.0, 0),
+        (12, 4, 256, 1000, 90, 201, 0.0, 0),
     ] {
+        let sinks = hd == 64 && pos0 == 700; // gpt-oss
         let n_ctx = (pos0 + ntok) as usize;
         let n_pages = n_ctx.div_ceil(16);
         // Paged KV cache (whichever layout is active) with a shuffled page table, filled through kv_write.
@@ -1982,20 +1992,31 @@ fn vk_attention_prefill_matches_batch() {
         // The Hadamard KV layouts rotate the queries in place: each kernel gets its own copy.
         let bq2 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
         c.upload(&bq2, 0, bytemuck::cast_slice(&qv)).unwrap();
-        let bo1 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
+        // Rows after the output must stay as they are.
+        let guard = vec![7.0f32; 64 * hd as usize];
+        let bo1 = c.create_device_buffer(((qv.len() + guard.len()) * 4) as u64).unwrap();
+        c.upload(&bo1, (qv.len() * 4) as u64, bytemuck::cast_slice(&guard)).unwrap();
         let bo2 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
+        let sv: Vec<f32> = (0..nh).map(|_| rnd() * 8.0).collect();
+        let bs = c.create_device_buffer((sv.len() * 4) as u64).unwrap();
+        c.upload(&bs, 0, bytemuck::cast_slice(&sv)).unwrap();
         let mut rec = c.begin();
         rec.set_attn_softcap(softcap);
         rec.set_attn_vis_end(vis);
+        rec.set_attn_sinks(sinks.then_some(&bs));
         rec.kv_write_batch(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, 0, kv_dim as u32, hd, n_ctx as u32);
         rec.barrier();
         rec.attention_prefill(&bq, 0, &bkv, 0, &bpt, 0, &bo1, 0, nh, nkv, hd, pos0, sw, ntok);
         rec.attention_batch(&bq2, 0, &bkv, 0, &bpt, 0, &bo2, 0, nh, nkv, hd, pos0, sw, ntok);
         rec.finish_and_wait().unwrap();
-        let mut o1 = vec![0f32; qv.len()];
+        let mut o1 = vec![0f32; qv.len() + guard.len()];
         let mut o2 = vec![0f32; qv.len()];
         c.download(&bo1, 0, bytemuck::cast_slice_mut(&mut o1)).unwrap();
         c.download(&bo2, 0, bytemuck::cast_slice_mut(&mut o2)).unwrap();
+        assert!(
+            o1[qv.len()..] == guard[..],
+            "attention_prefill wrote past its output: nh={nh} hd={hd} ntok={ntok}"
+        );
         let maxerr = o1.iter().zip(&o2).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
         assert!(
             maxerr < 2e-3,
@@ -2098,6 +2119,11 @@ fn vk_attention_prefill_bench() {
         (32u32, 8u32, 128u32, 0u32, 512u32),
         (32, 8, 128, 12000, 512),
         (32, 8, 128, 24000, 512),
+        // MiniCPM5-15B (32 heads, 2 KV heads).
+        (32, 2, 128, 12000, 512),
+        // gpt-oss (64 heads, 8 KV heads).
+        (64, 8, 64, 12000, 512),
+        (64, 8, 64, 0, 512),
         // Qwen3.5 / Qwen4 full-attention layers (16 heads, 4 KV heads, head_dim 256).
         (16, 4, 256, 12000, 512),
         (16, 4, 256, 0, 512),
@@ -2108,6 +2134,8 @@ fn vk_attention_prefill_bench() {
         if std::env::var("OCAK_BENCH_HD").is_ok_and(|v| v != hd.to_string()) {
             continue;
         }
+        // OCAK_BENCH_NTOK=4: this many tokens at once, as when drafts are checked.
+        let ntok = std::env::var("OCAK_BENCH_NTOK").map_or(ntok, |v| v.parse().unwrap());
         let n_ctx = (pos0 + ntok) as usize;
         let n_pages = n_ctx.div_ceil(16);
         let pt: Vec<u32> = (0..n_pages as u32).collect();

@@ -1220,6 +1220,11 @@ impl<'a> Recorder<'a> {
             return None;
         }
         let fits = |b: &&'a (u32, PipelineBundle, u32)| b.0 == head_dim && group <= b.2;
+        // The build whose rows these heads fill best, the smaller one when both do.
+        let unused = |rows: u32| (rows % group) * 1000 / rows;
+        if let Some((_, pipe, rows)) = p.attention_prefill_rows.iter().filter(fits).min_by_key(|b| unused(b.2)) {
+            return Some((pipe, *rows));
+        }
         let short = p
             .attention_prefill_short
             .iter()

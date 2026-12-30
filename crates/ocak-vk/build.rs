@@ -322,6 +322,63 @@ fn main() {
             // spills; HD128's QREG build gains nothing from R = 128 (kept at 64 x 16).
             &["-DHDMAX=256", "-DFDOT2", "-DQREG", "-DR=128u", "-DBK=4u"],
         ),
+        // Without shared memory (attention_prefill_rows.comp): 32-lane subgroups on RADV. ms per call at 12k tokens on an RX
+        // 6700 XT, before -> now: head_dim 64 22.1 -> 9.8, 128 14.0 -> 9.6, 256 16.5 -> 10.0, 512 21.2 -> 10.4. The limit is
+        // the 256 registers of a lane: 8 rows with 32 keys (128) or 32 / 16 keys (256 / 512) spill, up to 4x slower.
+        // Without the mixed-float dot (older Mesa): 26.8 -> 13.6, 15.5 -> 11.3, 20.1 -> 11.5, 24.9 -> 13.2 (11.9 with 24 rows
+        // for 512, but Gemma 4 12B has 16 heads per KV head).
+        (
+            "attention_prefill_64r_f2",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=64u", "-DDL=4u", "-DBK=32u", "-DR=24u", "-DRPL=6u", "-DFDOT2"],
+        ),
+        (
+            "attention_prefill_128r_f2",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=128u", "-DDL=8u", "-DBK=32u", "-DR=24u", "-DRPL=6u", "-DFDOT2"],
+        ),
+        (
+            // For 16 heads per KV head (MiniCPM5-15B), which fill only two thirds of 24 rows.
+            "attention_prefill_128r48_f2",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=128u", "-DDL=8u", "-DBK=32u", "-DR=48u", "-DRPL=6u", "-DFDOT2"],
+        ),
+        (
+            "attention_prefill_256r_f2",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=256u", "-DDL=8u", "-DBK=16u", "-DR=16u", "-DRPL=4u", "-DFDOT2"],
+        ),
+        (
+            "attention_prefill_512r_f2",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=512u", "-DDL=16u", "-DBK=8u", "-DR=16u", "-DRPL=4u", "-DFDOT2"],
+        ),
+        (
+            "attention_prefill_64r_p16",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=64u", "-DDL=4u", "-DBK=32u", "-DR=24u", "-DRPL=6u"],
+        ),
+        (
+            "attention_prefill_128r_p16",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=128u", "-DDL=8u", "-DBK=16u", "-DR=24u", "-DRPL=6u"],
+        ),
+        (
+            // For 16 heads per KV head (MiniCPM5-15B), which fill only two thirds of 24 rows.
+            "attention_prefill_128r48_p16",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=128u", "-DDL=8u", "-DBK=16u", "-DR=48u", "-DRPL=6u"],
+        ),
+        (
+            "attention_prefill_256r_p16",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=256u", "-DDL=16u", "-DBK=16u", "-DR=24u", "-DRPL=6u"],
+        ),
+        (
+            "attention_prefill_512r_p16",
+            "shaders/attention_prefill_rows.comp",
+            &["-DHD=512u", "-DDL=32u", "-DBK=8u", "-DR=48u", "-DRPL=6u"],
+        ),
         // The register builds without VK_VALVE_shader_mixed_float_dot_product. ms per call at 12k tokens on an RX 6700 XT
         // (the shared-memory builds with 48 KB / 32 KB, and the _f2 builds): head_dim 128 19.1 (21.1, 13.7), 256 22.6
         // (48.8 / 58.2, 16.0), 512 25.7 (161, 20.2). Query registers or tiles as fp32 instead of packed fp16: 5-90% slower.
@@ -642,6 +699,16 @@ fn main() {
         "attention_prefill_128q_f2",
         "attention_prefill_256q_f2",
         "attention_prefill_128qs_f2",
+        "attention_prefill_64r_f2",
+        "attention_prefill_128r_f2",
+        "attention_prefill_128r48_f2",
+        "attention_prefill_64r_p16",
+        "attention_prefill_128r_p16",
+        "attention_prefill_128r48_p16",
+        "attention_prefill_256r_f2",
+        "attention_prefill_256r_p16",
+        "attention_prefill_512r_f2",
+        "attention_prefill_512r_p16",
     ];
     let twins: Vec<(String, String, Vec<String>)> = jobs
         .iter()
@@ -786,8 +853,14 @@ enum Compiler {
 fn compile(c: &Compiler, name: &str, src: &str, defs: &[String], dst: &Path) {
     let status = match c {
         Compiler::Glslc(bin) => {
+            // spirv-opt would unroll this one's loops: five times the size (there are 40 builds), and no faster.
+            let opt = if src.ends_with("attention_prefill_rows.comp") {
+                "-O0"
+            } else {
+                "-O"
+            };
             let st = Command::new(bin)
-                .args(["--target-env=vulkan1.3", "-O"])
+                .args(["--target-env=vulkan1.3", opt])
                 .args(defs)
                 .args([src, "-o"])
                 .arg(dst)

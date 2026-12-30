@@ -1,0 +1,305 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#ifdef FDOT2
+// fp16 x fp16 dot with fp32 accumulate (VK_VALVE_shader_mixed_float_dot_product). Without it: packed fp16 multiply-adds,
+// summed up in fp16 over one key (scores) or the keys of one tile (output).
+#extension GL_EXT_spirv_intrinsics : require
+spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
+float fdot2mix(f16vec2 a, f16vec2 b, float c);
+#endif
+// attention_prefill.comp without shared memory: same bindings, push constants and result, for head_dim == HD.
+// There every word of K or V read from shared memory serves two query rows, which caps the kernel at about half of the
+// ALU rate; here a lane holds RPL rows and reads K and V straight from the cache (the layout of llama.cpp's flash_attn
+// on RDNA: 32 lanes, two row groups, queries in registers).
+// A subgroup owns RPL rows. Its lanes split into CG key groups of DL lanes: a key group takes KPL = BK / CG consecutive
+// keys of each tile, its lanes DPL = HD / DL consecutive dims. Every key group runs its own softmax (maximum, sum of
+// weights, output); they are merged once at the end.
+#ifndef HD
+#define HD 128u
+#endif
+#ifndef DL
+#define DL 8u
+#endif
+#ifndef BK
+#define BK 32u
+#endif
+#ifndef R
+#define R 16u
+#endif
+#ifndef RPL
+#define RPL 8u
+#endif
+#define SG 32u                  // the pipeline is pinned to it and needs full subgroups
+#define NT (R / RPL * SG)
+#define CG (SG / DL)
+#define KPL (BK / CG)           // a divisor of the 16 keys of a page
+#define DPL (HD / DL)           // 16 or 32: half a block of the KV formats or a whole one
+#define PPL (DPL / 2u)          // fp16 pairs per lane and row
+layout(local_size_x = NT) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KV { uint kv[]; };
+layout(set = 0, binding = 2) readonly buffer PT { uint pt[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(set = 0, binding = 4) readonly buffer Sinks { float sinks[]; };
+layout(push_constant) uniform PC {
+    uint q_off; uint layer_kv_off; uint pt_off; uint out_off; uint n_heads; uint n_kv_heads; uint head_dim; uint pos0;
+    uint sliding_window; uint n_tok; uint vis_end; float softcap; uint has_sinks;
+} pc;
+
+// KV formats: blocks of 32 values in B / 4 data words and a scale. A pair of values is taken out of a word with one
+// shift and mask, so pair p of a lane holds the dims D0(p) and D0(p) + DS. The integer goes into the mantissa of 1024.0
+// (512.0 for 2 bits), so a value is PAIR - BIAS.
+#define Q8_W 9u
+#define Q8_WPL (DPL / 4u)
+#define Q8_D0(p) ((p) / 2u * 4u + (p) % 2u)
+#define Q8_DS 2u
+#define Q8_FLIP(w) ((w) ^ 0x80808080u)
+#define Q8_PAIR(w, p) (unpackFloat2x16((((w)[(p) / 2u] >> ((p) % 2u * 8u)) & 0x00FF00FFu) | 0x64006400u))
+#define Q8_BIAS 1152.0
+#define Q4_W 5u
+#define Q4_WPL (DPL / 8u)
+#define Q4_D0(p) ((p) / 4u * 8u + (p) % 4u)
+#define Q4_DS 4u
+#define Q4_FLIP(w) (w)
+#define Q4_PAIR(w, p) (unpackFloat2x16((((w)[(p) / 4u] >> ((p) % 4u * 4u)) & 0x000F000Fu) | 0x64006400u))
+#define Q4_BIAS 1032.0
+#define Q2_W 3u
+#define Q2_WPL (DPL / 16u)
+#define Q2_D0(p) ((p) / 8u * 16u + (p) % 8u)
+#define Q2_DS 8u
+#define Q2_FLIP(w) (w)
+#define Q2_PAIR(w, p) (unpackFloat2x16((((w)[(p) / 8u] >> ((p) % 8u * 2u)) & 0x00030003u) * 2u | 0x60006000u))
+#define Q2_BIAS 513.5
+#ifdef KV_K4
+#define KF(x) Q4_##x
+#else
+#define KF(x) Q8_##x
+#endif
+#ifdef KV_V2
+#define VF(x) Q2_##x
+#elif defined(KV_V4)
+#define VF(x) Q4_##x
+#else
+#define VF(x) Q8_##x
+#endif
+#define HWK (HD / 32u * KF(W))
+#define HWV (HD / 32u * VF(W))
+// The weights times the scale of V stay far from fp16's smallest steps with this factor.
+#ifdef FDOT2
+#define PSC 1024.0
+#else
+#define PSC 1.0
+#endif
+// Scores and maxima are kept in base 2: exp2 is one instruction.
+#define LOG2E 1.4426950408889634
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;
+    uint group = pc.n_heads / pc.n_kv_heads;
+    uint bq = R / group;
+    uint rows = bq * group;   // rows in use (group need not divide R)
+    uint q0 = gl_WorkGroupID.y * bq;
+    uint r0 = gl_SubgroupID * RPL;
+    uint dl = gl_SubgroupInvocationID % DL;
+    uint cg = gl_SubgroupInvocationID / DL;
+    uint d0 = dl * DPL;
+    float scale = inversesqrt(float(HD));
+
+    f16vec2 qr[RPL][PPL];
+    bool valid[RPL];
+    uint qpos[RPL];
+    float q_bias[RPL];   // takes KF(BIAS) out of the scores: -BIAS * sum of the lane's query values
+    [[unroll]] for (uint r = 0u; r < RPL; r++) {
+        uint row = r0 + r, tok = q0 + row / group;
+        valid[r] = row < rows && tok < pc.n_tok;
+        qpos[r] = pc.pos0 + tok;
+        uint b = valid[r] ? pc.q_off + (tok * pc.n_heads + kvh * group + row % group) * HD + d0 : 0u;
+        q_bias[r] = 0.0;
+        [[unroll]] for (uint p = 0u; p < PPL; p++) {
+            vec2 v = vec2(q[b + KF(D0)(p)], q[b + KF(D0)(p) + KF(DS)]) * scale;
+            qr[r][p] = f16vec2(valid[r] ? v : vec2(0.0));
+#ifdef FDOT2
+            q_bias[r] = fdot2mix(qr[r][p], f16vec2(-KF(BIAS)), q_bias[r]);
+#endif
+        }
+    }
+
+    uint min_qpos = pc.pos0 + q0;
+    uint max_qpos = pc.pos0 + min(q0 + bq, pc.n_tok) - 1u;
+    uint max_kv = max(max_qpos, pc.vis_end > 0u ? pc.vis_end - 1u : 0u);
+    uint t_lo = (pc.sliding_window > 0u && min_qpos + 1u > pc.sliding_window) ? (min_qpos + 1u - pc.sliding_window) : 0u;
+    t_lo = (t_lo / BK) * BK;
+
+    float m[RPL];
+    float l[RPL];
+    vec2 acc[RPL][PPL];
+    [[unroll]] for (uint r = 0u; r < RPL; r++) {
+        m[r] = -1e30;
+        l[r] = 0.0;
+        [[unroll]] for (uint p = 0u; p < PPL; p++) acc[r][p] = vec2(0.0);
+    }
+
+    const uint rowk = pc.n_kv_heads * HWK;
+    const uint rowv = pc.n_kv_heads * HWV;
+    // This lane's part of a head row: first data word and scale.
+    const uint wk = kvh * HWK + dl * DPL / 32u * KF(W) + (dl * DPL % 32u) * (KF(W) - 1u) / 32u;
+    const uint wv = kvh * HWV + dl * DPL / 32u * VF(W) + (dl * DPL % 32u) * (VF(W) - 1u) / 32u;
+    const uint sk = kvh * HWK + dl * DPL / 32u * KF(W) + KF(W) - 1u;
+    const uint sv = kvh * HWV + dl * DPL / 32u * VF(W) + VF(W) - 1u;
+
+    [[dont_unroll]] for (uint t0 = t_lo; t0 <= max_kv; t0 += BK) {
+        // KPL consecutive keys, all in one page of 16 K rows and 16 V rows.
+        uint tk = t0 + cg * KPL;
+        bool page_ok = tk <= max_kv;
+        uint pb = page_ok ? pc.layer_kv_off + pt[pc.pt_off + (tk >> 4)] * 16u * (rowk + rowv) : 0u;
+        uint bk = pb + (tk & 15u) * rowk;
+        uint bv = pb + 16u * rowk + (tk & 15u) * rowv;
+        uint kw[KPL][KF(WPL)];
+        uint vw[KPL][VF(WPL)];
+        float ks[KPL];
+        float vs[KPL];
+        [[unroll]] for (uint k = 0u; k < KPL; k++) {
+            [[unroll]] for (uint w = 0u; w < KF(WPL); w++) kw[k][w] = kv[bk + k * rowk + wk + w];
+            ks[k] = uintBitsToFloat(kv[bk + k * rowk + sk]) * LOG2E;
+        }
+        [[unroll]] for (uint k = 0u; k < KPL; k++) {
+            [[unroll]] for (uint w = 0u; w < VF(WPL); w++) vw[k][w] = kv[bv + k * rowv + wv + w];
+            vs[k] = uintBitsToFloat(kv[bv + k * rowv + sv]);
+        }
+
+        float s[RPL][KPL];
+        [[unroll]] for (uint k = 0u; k < KPL; k++) {
+#ifdef FDOT2
+            float x[RPL];
+            [[unroll]] for (uint r = 0u; r < RPL; r++) x[r] = q_bias[r];
+#else
+            f16vec2 x[RPL];
+            [[unroll]] for (uint r = 0u; r < RPL; r++) x[r] = f16vec2(0.0hf);
+#endif
+            [[unroll]] for (uint w = 0u; w < KF(WPL); w++) kw[k][w] = KF(FLIP)(kw[k][w]);
+            [[unroll]] for (uint p = 0u; p < PPL; p++) {
+#ifdef FDOT2
+                f16vec2 k2 = KF(PAIR)(kw[k], p);
+                [[unroll]] for (uint r = 0u; r < RPL; r++) x[r] = fdot2mix(qr[r][p], k2, x[r]);
+#else
+                f16vec2 k2 = KF(PAIR)(kw[k], p) - f16vec2(KF(BIAS));
+                [[unroll]] for (uint r = 0u; r < RPL; r++) x[r] = fma(qr[r][p], k2, x[r]);
+#endif
+            }
+#ifdef FDOT2
+            [[unroll]] for (uint r = 0u; r < RPL; r++) s[r][k] = x[r] * ks[k];
+#else
+            [[unroll]] for (uint r = 0u; r < RPL; r++) s[r][k] = (float(x[r].x) + float(x[r].y)) * ks[k];
+#endif
+        }
+        [[unroll]] for (uint r = 0u; r < RPL; r++)
+            [[unroll]] for (uint k = 0u; k < KPL; k++)
+                [[unroll]] for (uint i = 1u; i < DL; i *= 2u) s[r][k] += subgroupShuffleXor(s[r][k], i);
+        if (pc.softcap > 0.0) {
+            float cap = pc.softcap * LOG2E;
+            [[unroll]] for (uint r = 0u; r < RPL; r++)
+                [[unroll]] for (uint k = 0u; k < KPL; k++) s[r][k] = cap * tanh(s[r][k] / cap);
+        }
+        // Only the tiles at the ends of the visible range hold keys that some row must not see.
+        if (t0 + BK > min_qpos + 1u || (pc.sliding_window != 0u && t0 + pc.sliding_window <= max_qpos)) {
+            [[unroll]] for (uint k = 0u; k < KPL; k++) {
+                uint t = tk + k;
+                vs[k] = t <= max_kv ? vs[k] : 0.0;   // rows of the page that were never written
+                [[unroll]] for (uint r = 0u; r < RPL; r++) {
+                    bool ok = t <= qpos[r] ? (pc.sliding_window == 0u || qpos[r] - t < pc.sliding_window) : t < pc.vis_end;
+                    s[r][k] = ok ? s[r][k] : -3.0e38;
+                }
+            }
+        }
+
+        // Running maximum; the sums so far are rescaled only when it moves (rare after the first tiles).
+        float mn[RPL];
+        bool moved = false;
+        [[unroll]] for (uint r = 0u; r < RPL; r++) {
+            mn[r] = m[r];
+            [[unroll]] for (uint k = 0u; k < KPL; k++) mn[r] = max(mn[r], s[r][k]);
+            moved = moved || mn[r] != m[r];
+        }
+        if (moved) {
+            [[unroll]] for (uint r = 0u; r < RPL; r++) {
+                float al = exp2(m[r] - mn[r]);
+                l[r] *= al;
+                m[r] = mn[r];
+                [[unroll]] for (uint p = 0u; p < PPL; p++) acc[r][p] *= al;
+            }
+        }
+#ifndef FDOT2
+        f16vec2 ta[RPL][PPL];
+        [[unroll]] for (uint r = 0u; r < RPL; r++)
+            [[unroll]] for (uint p = 0u; p < PPL; p++) ta[r][p] = f16vec2(0.0hf);
+        [[unroll]] for (uint k = 0u; k < KPL; k++) {
+            float16_t pw[RPL];
+            [[unroll]] for (uint r = 0u; r < RPL; r++) {
+                float e = exp2(s[r][k] - m[r]);
+                l[r] += e;
+                pw[r] = float16_t(e);
+            }
+            [[unroll]] for (uint w = 0u; w < VF(WPL); w++) vw[k][w] = VF(FLIP)(vw[k][w]);
+            [[unroll]] for (uint p = 0u; p < PPL; p++) {
+                f16vec2 v2 = (VF(PAIR)(vw[k], p) - f16vec2(VF(BIAS))) * float16_t(vs[k]);
+                [[unroll]] for (uint r = 0u; r < RPL; r++) ta[r][p] = fma(f16vec2(pw[r]), v2, ta[r][p]);
+            }
+        }
+        [[unroll]] for (uint r = 0u; r < RPL; r++)
+            [[unroll]] for (uint p = 0u; p < PPL; p++) acc[r][p] += vec2(ta[r][p]);
+#else
+        [[unroll]] for (uint k = 0u; k < KPL; k += 2u) {
+            f16vec2 pw[RPL];
+            vec2 sc = vec2(vs[k], vs[k + 1u]) * PSC;
+            [[unroll]] for (uint r = 0u; r < RPL; r++) {
+                vec2 e = exp2(vec2(s[r][k], s[r][k + 1u]) - m[r]);
+                l[r] += e.x + e.y;
+                pw[r] = f16vec2(e * sc);
+            }
+            [[unroll]] for (uint w = 0u; w < VF(WPL); w++) {
+                vw[k][w] = VF(FLIP)(vw[k][w]);
+                vw[k + 1u][w] = VF(FLIP)(vw[k + 1u][w]);
+            }
+            [[unroll]] for (uint p = 0u; p < PPL; p++) {
+                f16vec2 a = VF(PAIR)(vw[k], p) - f16vec2(VF(BIAS)), b = VF(PAIR)(vw[k + 1u], p) - f16vec2(VF(BIAS));
+                f16vec2 v0 = f16vec2(a.x, b.x), v1 = f16vec2(a.y, b.y);
+                [[unroll]] for (uint r = 0u; r < RPL; r++) {
+                    acc[r][p].x = fdot2mix(pw[r], v0, acc[r][p].x);
+                    acc[r][p].y = fdot2mix(pw[r], v1, acc[r][p].y);
+                }
+            }
+        }
+#endif
+    }
+
+    [[unroll]] for (uint r = 0u; r < RPL; r++) {
+        // Merge the key groups.
+        float mx = m[r];
+        [[unroll]] for (uint i = DL; i < SG; i *= 2u) mx = max(mx, subgroupShuffleXor(mx, i));
+        float al = exp2(m[r] - mx);
+        float ls = l[r] * al;
+        [[unroll]] for (uint i = DL; i < SG; i *= 2u) ls += subgroupShuffleXor(ls, i);
+        [[unroll]] for (uint p = 0u; p < PPL; p++) {
+            acc[r][p] *= al;
+            [[unroll]] for (uint i = DL; i < SG; i *= 2u) acc[r][p] += subgroupShuffleXor(acc[r][p], i);
+        }
+        if (!valid[r] || cg != 0u) continue;
+        uint row = r0 + r;
+        uint h = kvh * group + row % group;
+        float inv = 1.0 / ls;
+        if (pc.has_sinks != 0u) {
+            float sk2 = sinks[h] * LOG2E;
+            float mt = max(mx, sk2);
+            float sc = exp2(mx - mt);
+            inv = sc / (ls * sc + exp2(sk2 - mt));
+        }
+        uint b = pc.out_off + ((q0 + row / group) * pc.n_heads + h) * HD + d0;
+        [[unroll]] for (uint p = 0u; p < PPL; p++) {
+            o[b + VF(D0)(p)] = acc[r][p].x * (inv / PSC);
+            o[b + VF(D0)(p) + VF(DS)] = acc[r][p].y * (inv / PSC);
+        }
+    }
+}
