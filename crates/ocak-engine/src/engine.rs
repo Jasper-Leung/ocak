@@ -843,7 +843,7 @@ impl NativeEngine {
             kv_cache_path: std::env::var("OCAK_KV_CACHE_FILE")
                 .ok()
                 .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
+                .map(|s| kv_file::path_for(Path::new(&s), &model_path)),
             kv_cache_loaded: false,
             kv_file: None,
             seq_on_disk: None,
@@ -867,9 +867,9 @@ impl NativeEngine {
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some() || self.native_mtp
     }
-    /// Overrides `OCAK_KV_CACHE_FILE` (disk-backed prefix cache) for this engine.
+    /// Overrides `OCAK_KV_CACHE_FILE` (disk-backed prefix cache) for this engine; `{model}` in it stands for the model too.
     pub fn set_kv_cache_file(&mut self, path: Option<PathBuf>) {
-        self.kv_cache_path = path;
+        self.kv_cache_path = path.map(|p| kv_file::path_for(&p, &self.model_path));
         self.kv_cache_loaded = false;
         self.kv_file = None;
     }

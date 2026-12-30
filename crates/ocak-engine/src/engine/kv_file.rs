@@ -13,6 +13,29 @@ const REPLACES_ANY: usize = 4096;
 const OTHER_KIND: &str = "it holds another kind of conversation";
 const TOO_LONG: &str = "it is longer than the context";
 
+/// Stands for the model in the path of the file.
+const MODEL: &str = "{model}";
+
+/// The file that `path` means for the model at `model` (its canonical path): `{model}` becomes the name of the model file
+/// (at most 64 characters, `_` for all but letters, digits, `-` and `_`, so that Windows takes it) and the CRC-32 of its
+/// path, which tells models of the same name apart. A path without `{model}` stays as it is.
+pub(super) fn path_for(path: &Path, model: &Path) -> PathBuf {
+    let Some(text) = path.to_str().filter(|p| p.contains(MODEL)) else {
+        return path.to_path_buf();
+    };
+    let clean = |c: char| if c.is_alphanumeric() || c == '-' { c } else { '_' };
+    let name: String = model
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .take(64)
+        .map(clean)
+        .collect();
+    let hash = crc32fast::hash(model.display().to_string().as_bytes());
+    text.replace(MODEL, &format!("{name}-{hash:08x}")).into()
+}
+
 impl NativeEngine {
     /// Persists all cached KV prefixes into a compressed disk cache.
     /// Whether every KV-writing layer has the same `(n_head_kv, head_dim)`. The disk KV cache stores one
@@ -695,6 +718,66 @@ mod tests {
 
     fn restore(e: &mut NativeEngine, d: &Dir, prompt: &[u32]) {
         e.restore_sequence(&d.file(), prompt);
+    }
+
+    #[test]
+    fn seq_file_path_names_the_model() {
+        let p = |path: &str, model: &str| path_for(Path::new(path), Path::new(model)).to_str().unwrap().to_owned();
+        for path in ["kv/conversation.bin", "C:\\k v\\last.kv", "{Model}.kv", "model/{}.kv", "été.kv"] {
+            assert_eq!(p(path, "/m/Muse-1.5-IQ3_S.gguf"), path, "no {{model}} in it");
+        }
+        let muse = p("{model}", "/m/Muse-1.5-IQ3_S.gguf");
+        let hash = muse.strip_prefix("Muse-1_5-IQ3_S-").expect("the model's name");
+        assert!(hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit()), "{muse}");
+        assert_eq!(p("kv/{model}/{model}.kv", "/m/Muse-1.5-IQ3_S.gguf"), format!("kv/{muse}/{muse}.kv"));
+        // The same name elsewhere, and one that only looks the same once cleaned.
+        assert_ne!(p("{model}", "/n/Muse-1.5-IQ3_S.gguf"), muse);
+        assert_ne!(p("{model}", "/m/Muse-1_5-IQ3_S.gguf"), muse);
+        // What Windows refuses: some characters, device names, a dot or space at the end, names over 255 characters.
+        let long = "x".repeat(300);
+        for (stem, want) in [
+            ("a<b>c:d\"e|f?g*h\ti", "a_b_c_d_e_f_g_h_i"),
+            ("NUL.q4", "NUL_q4"),
+            ("end. ", "end__"),
+            (long.as_str(), &long[..64]),
+        ] {
+            let got = p("{model}", &format!("/m/{stem}.gguf"));
+            assert_eq!(&got[..got.len() - 9], want);
+        }
+    }
+
+    #[test]
+    fn seq_file_of_each_model() {
+        // The same file name in two directories: two models, which take turns with one setting.
+        let (a, b) = (Dir::new("model-a"), Dir::new("model-b"));
+        let load = |d: &Dir, path: PathBuf| {
+            let (mut e, s) = d.load();
+            e.set_kv_cache_file(Some(path));
+            let file = e.kv_cache_path.clone().unwrap();
+            (e, s, file)
+        };
+        let setting = || a.0.join("{model}.kv");
+        let save = |d: &Dir, c: &[u32]| {
+            let (mut e, _, file) = load(d, setting());
+            e.linear_cached = c.to_vec();
+            e.save_sequence(&file).unwrap();
+            file
+        };
+        let (one, two) = (conversation(10, 5000), conversation(20_000, 6000));
+        let (file_a, file_b) = (save(&a, &one), save(&b, &two));
+        assert_ne!(file_a, file_b);
+        for (d, file, c) in [(&a, &file_a, &one), (&b, &file_b, &two)] {
+            let (mut e, s, again) = load(d, setting());
+            assert_eq!(&again, file, "the same model finds its own");
+            let prompt = next_turn(c);
+            e.restore_sequence(file, &prompt);
+            assert_eq!((s.lock().unwrap().loads, &e.linear_cached), (1, c));
+        }
+        let before = std::fs::read(&file_b).unwrap();
+        assert_eq!(save(&a, &conversation(40_000, 7000)), file_a);
+        assert!(std::fs::read(&file_b).unwrap() == before, "the other model's file stays");
+        // A path without the model's name is the same for both.
+        assert_eq!((load(&a, a.file()).2, load(&b, a.file()).2), (a.file(), a.file()));
     }
 
     #[test]
