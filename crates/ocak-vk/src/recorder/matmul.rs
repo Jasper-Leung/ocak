@@ -1,6 +1,7 @@
 //! Dense matvec / matmul dispatch (float, int8 and tiled kernels, split-K).
 use super::check_matmul;
 use crate::recorder::moe::qmv_id_int8;
+use crate::select::QmmBuild;
 use crate::*;
 
 impl<'a> Recorder<'a> {
@@ -504,6 +505,16 @@ impl<'a> Recorder<'a> {
             (target / (gx * gy)).min(kblocks / 32).clamp(1, 32)
         } else {
             1
+        };
+        let pipe = if cm || g256 || short {
+            pipe
+        } else {
+            match crate::select::qmm_build(ty, k, gx * gy * splits, splits, self.ctx.qmm_cus) {
+                QmmBuild::Plain => None,
+                QmmBuild::Acc => crate::select::qmmq_acc_index(ty).and_then(|i| self.ctx.pipelines.qmmq_acc.get(i)),
+                QmmBuild::AccOneGroup => self.ctx.pipelines.qmmq_acc1_q8_0.as_ref(),
+            }
+            .unwrap_or(pipe)
         };
         let part = batch as u64 * m as u64 * 4;
         if splits >= 2 && part * splits as u64 <= self.ctx.attn_scratch_bytes {

@@ -84,6 +84,15 @@ shared float xsm[BN];              // dx * (sum_lo + sum_hi) per column
 
 #include "dequant_i8.glsl"
 
+// s += the dot product of two words. The accumulating form is one instruction where AMD's Windows driver makes two of a
+// plain dot product and an addition. It saturates, but never gets there, whatever the weight format and the bytes: `s`
+// starts at 0 in each block of 32 columns (of 16 with SCALE16), so it sums at most 32 products of two int8, each at most
+// 128 * 128 in size. |s| <= 32 * 2^14 = 2^19, far below 2^31 - 1.
+#ifdef ACCSAT
+#define ACC(s, a, b) s = dotPacked4x8AccSatEXT(a, b, s)
+#else
+#define ACC(s, a, b) s += dotPacked4x8EXT(a, b)
+#endif
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
@@ -132,6 +141,14 @@ void main() {
 #ifdef ACT256
     float cur[TN];
     for (uint j = 0u; j < TN; j++) cur[j] = 1.0;
+#endif
+
+#ifdef ONE_GROUP
+    // 40 registers held to the end, for more than 128 in all: two of these workgroups then do not fit on one of AMD's
+    // compute units (8 waves of 32 lanes, 1024 registers per SIMD). What is read does not matter. It has to differ between
+    // lanes, or it goes to scalar registers, and to come from memory the loop writes, or it is read after the loop.
+    uvec4 hold[10];
+    for (uint n = 0u; n < 10u; n++) hold[n] = xs[(lid + n * 16u) % (2u * BN)];
 #endif
 
     // Register prefetch: the next K block's weights / activations are loaded from global memory
@@ -276,8 +293,8 @@ void main() {
                 uvec4 xb = xs[kw * (BN / 4u) + ty * 2u + 1u];
                 for (uint i = 0u; i < TM; i++) {
                     for (uint j = 0u; j < 4u; j++) {
-                        ia[j][i] += dotPacked4x8EXT(int(wv[i]), int(xa[j]));
-                        ia[j + 4u][i] += dotPacked4x8EXT(int(wv[i]), int(xb[j]));
+                        ACC(ia[j][i], int(wv[i]), int(xa[j]));
+                        ACC(ia[j + 4u][i], int(wv[i]), int(xb[j]));
                     }
                 }
 #endif
@@ -334,8 +351,8 @@ void main() {
                 uvec4 xb = xs[kw * (BN / 4u) + ty * 2u + 1u];
                 for (uint i = 0u; i < TM; i++) {
                     for (uint j = 0u; j < 4u; j++) {
-                        ia[j][i] += dotPacked4x8EXT(int(wv[i]), int(xa[j]));
-                        ia[j + 4u][i] += dotPacked4x8EXT(int(wv[i]), int(xb[j]));
+                        ACC(ia[j][i], int(wv[i]), int(xa[j]));
+                        ACC(ia[j + 4u][i], int(wv[i]), int(xb[j]));
                     }
                 }
 #endif
@@ -393,4 +410,9 @@ void main() {
 #endif
         }
     }
+#ifdef ONE_GROUP
+    // Never true (an empty batch is not dispatched), but the compiler cannot know.
+    if (pc.batch == 0u)
+        for (uint n = 0u; n < 40u; n++) y[ybase + lid * 40u + n] = uintBitsToFloat(hold[n >> 2][n & 3u]);
+#endif
 }

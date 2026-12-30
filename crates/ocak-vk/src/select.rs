@@ -284,6 +284,67 @@ pub(crate) fn use_qmm_tn16(rdna3_plus: bool) -> bool {
     rdna3_plus
 }
 
+/// Whether `qmm_build` picks the build of each dense int8 prefill matmul (128-token tiles): `OCAK_QMM_ACC=auto`. Any other
+/// value leaves it off.
+pub(crate) fn qmm_acc() -> bool {
+    std::env::var("OCAK_QMM_ACC").is_ok_and(|v| v == "auto")
+}
+
+/// The builds of the dense int8 prefill matmuls `qmm_build` picks from. They give the same bits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum QmmBuild {
+    /// The one without the accumulating instruction (189-227 vector registers: one workgroup per compute unit).
+    Plain,
+    /// With it, the shortest loop: two workgroups per compute unit. It cannot saturate, see `ACC` in qmm_q8.comp.
+    Acc,
+    /// Nearly the same loop, but more than 128 vector registers: one workgroup per compute unit (`ONE_GROUP`).
+    AccOneGroup,
+}
+
+/// Which build of a dense int8 prefill matmul to run, for `groups` workgroups in all, K cut in `splits`, on `cus` compute
+/// units (0: always the plain one). From the kernels timed on an RX 6900 XT (Qwen4 and Muse shapes).
+///
+/// Two workgroups on a compute unit take about twice as long each, so what counts is how many rounds the card needs. With
+/// few workgroups, the last round of two leaves many units idle: 192 workgroups on 80 units are 3 rounds of one, but 2 of
+/// two, which take as long as 4 of one.
+///
+/// Known loss: Qwen4's attn_q (Q8_0, k = 2048) gets `Acc` at 5 rounds against 6 too, about 10% slower than `AccOneGroup` at
+/// 384 tokens and 4% at 320, but 3% faster at 257.
+pub(crate) fn qmm_build(ty: WType, k: u32, groups: u32, splits: u32, cus: u32) -> QmmBuild {
+    if cus == 0 {
+        return QmmBuild::Plain;
+    }
+    let (one, two) = (groups.div_ceil(cus), 2 * groups.div_ceil(2 * cus));
+    let idle = two * 4 > one * 5;
+    match ty {
+        // No build beat the plain one on split K (hc_down).
+        WType::Q8_0 if splits > 1 => QmmBuild::Plain,
+        // Long rows of 8-bit weights gain nothing from two workgroups at once.
+        WType::Q8_0 if idle || k >= 4096 => QmmBuild::AccOneGroup,
+        WType::Q8_0 => QmmBuild::Acc,
+        // These gain enough from the shorter loop to make up for idle units.
+        WType::Q6K | WType::IQ4XS | WType::IQ2XS | WType::IQ2S | WType::IQ2XXS => QmmBuild::Acc,
+        WType::IQ3S | WType::IQ3XXS if !idle => QmmBuild::Acc,
+        // Idle units, or a format not timed yet.
+        _ => QmmBuild::Plain,
+    }
+}
+
+/// Index into `pipelines.qmmq_acc`: the formats `qmm_build` may give `QmmBuild::Acc`.
+pub(crate) fn qmmq_acc_index(ty: WType) -> Option<usize> {
+    match ty {
+        WType::Q6K => Some(0),
+        WType::Q8_0 => Some(1),
+        WType::IQ4XS => Some(2),
+        WType::IQ3S => Some(3),
+        WType::IQ3XXS => Some(4),
+        WType::IQ2XS => Some(5),
+        WType::IQ2S => Some(6),
+        WType::IQ2XXS => Some(7),
+        _ => None,
+    }
+}
+
 /// Whether the GPU is AMD's RDNA3 or later, the first with an int8 dot product of mixed signedness. The name does not
 /// tell: "AMD Radeon AI PRO R9700" is RDNA4, "AMD Radeon Graphics" can be anything.
 pub(crate) fn is_rdna3_plus(vendor_id: u32, mixed_sign_dot: bool) -> bool {
@@ -421,6 +482,38 @@ mod tests {
         assert_eq!(super::qmmt_default(0x8086, true, false), u32::MAX);
         for (v, i) in [(0x8086, false), (0x1002, true), (0x1002, false), (0x10de, false)] {
             assert!(!super::qmm_any_width_default(v, i));
+        }
+    }
+
+    #[test]
+    fn qmm_build_takes_the_fastest_measured_one() {
+        use super::QmmBuild::*;
+        use crate::WType;
+        // Kernels timed on 80 compute units: 3072 tokens for Qwen4, 256 for Muse. (format, k, workgroups, splits)
+        for (ty, k, groups, splits, want) in [
+            (WType::Q6K, 2048, 3072, 1, Acc),         // attn_qkv
+            (WType::Q6K, 2048, 1536, 1, Acc),         // attn_gate
+            (WType::Q8_0, 2048, 3072, 1, Acc),        // attn_q
+            (WType::Q8_0, 256, 3072, 1, Acc),         // hc_up
+            (WType::Q8_0, 512, 768, 1, Acc),          // shared expert, down
+            (WType::Q8_0, 2048, 192, 1, AccOneGroup), // shared expert, up
+            (WType::Q8_0, 4096, 768, 1, AccOneGroup), // ssm_out
+            (WType::Q8_0, 8192, 360, 3, Plain),       // hc_down
+            (WType::IQ3S, 19968, 208, 1, Plain),      // Muse ffn_down
+            (WType::IQ3XXS, 19968, 208, 1, Plain),
+            (WType::IQ4XS, 19968, 208, 1, Acc),
+            (WType::IQ2XS, 19968, 208, 1, Acc),
+            (WType::IQ2S, 19968, 208, 1, Acc),
+            (WType::IQ2XXS, 19968, 208, 1, Acc),
+            (WType::IQ3S, 6656, 624, 1, Acc), // Muse ffn_up
+            (WType::IQ3S, 6656, 384, 3, Acc), // Muse attn_q
+            (WType::IQ3XXS, 6656, 384, 3, Acc),
+            (WType::Q4K, 2048, 3072, 1, Plain), // not timed
+        ] {
+            assert_eq!(super::qmm_build(ty, k, groups, splits, 80), want, "{ty:?} k={k} groups={groups}");
+            assert_eq!(super::qmm_build(ty, k, groups, splits, 0), Plain);
+            assert!(want != Acc || super::qmmq_acc_index(ty).is_some());
+            assert!(want != AccOneGroup || ty == WType::Q8_0);
         }
     }
 
