@@ -38,8 +38,8 @@ mod slots;
 
 use drafts::{draft_tokens_per_step, load_draft_model, load_foreign_mtp};
 use generate::{token_logprob, SoloState, LOOKUP_MAX_DRAFTS, LOOKUP_MAX_DRAFTS_ADAPTIVE, MAX_VERIFY_SPAN, SHORT_DFLASH_DRAFTS};
-use images::ImageSpan;
 pub use images::{audio_pad_token, image_pad_token};
+use images::{images_end, inside_image, ImageSpan};
 use json::Gate;
 #[cfg(any(test, feature = "vulkan"))]
 pub(crate) use memory::kv_budget_margin;
@@ -1374,5 +1374,7 @@ pub fn normalize(v: &mut [f32]) {
     v.iter_mut().for_each(|x| *x /= norm);
 }
 
+#[cfg(test)]
+mod image_tests;
 #[cfg(test)]
 mod tests;

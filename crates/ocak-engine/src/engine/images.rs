@@ -8,6 +8,25 @@ pub(super) struct ImageSpan {
     pub(super) image: usize,
 }
 
+/// What `prefill_with_images` leaves besides the executor's state.
+#[derive(Default)]
+pub(super) struct ImagePrefill {
+    /// Start of the last text run and its hidden rows (the last 256; empty ones before), when asked for.
+    pub(super) tail: Option<(usize, Vec<Vec<f32>>)>,
+    /// The linear state at `snap_at`.
+    pub(super) snap: Option<Vec<u8>>,
+}
+
+/// Where the last image of an expanded prompt ends (0 without images).
+pub(super) fn images_end(spans: &[ImageSpan], images: &[std::sync::Arc<crate::vision::VisionEmbeds>]) -> usize {
+    spans.last().map_or(0, |sp| sp.start + images[sp.image].main.len())
+}
+
+/// Whether position `p` lies inside an image: past its first patch and before its end.
+pub(super) fn inside_image(spans: &[ImageSpan], images: &[std::sync::Arc<crate::vision::VisionEmbeds>], p: usize) -> bool {
+    spans.iter().any(|sp| sp.start < p && p < sp.start + images[sp.image].main.len())
+}
+
 /// The token that stands for one image in a prompt (expanded to one token per image embedding): Gemma 4
 /// `<|image|>` (between `<|image>` and `<image|>`), Gemma 3 `<image_soft_token>` (between `<start_of_image>` and
 /// `<end_of_image>`), Qwen-VL `<|image_pad|>` (between `<|vision_start|>` and `<|vision_end|>`),
@@ -308,7 +327,9 @@ impl NativeEngine {
     /// Prefill from position `from` (earlier positions come from the prefix cache) for a prompt with images:
     /// text runs go through `forward_batch`, image patches one by one with their (t, h, w) RoPE ids and DeepStack
     /// features. After an image the RoPE position falls behind the KV slot by `patches - max(rows, cols)`; the
-    /// total offset stays in the executor for the decode steps.
+    /// total offset stays in the executor for the decode steps. `snap_at`, a position inside the last text run, splits
+    /// that run to export the linear state there.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prefill_with_images(
         &mut self,
         tokens: &[u32],
@@ -317,9 +338,10 @@ impl NativeEngine {
         pages: &[u32],
         from: usize,
         want_hidden: bool,
-    ) -> Result<Option<(usize, Vec<Vec<f32>>)>, EngineError> {
+        snap_at: Option<usize>,
+    ) -> Result<ImagePrefill, EngineError> {
         let n = tokens.len();
-        let mut tail: Option<(usize, Vec<Vec<f32>>)> = None;
+        let mut done = ImagePrefill::default();
         let len_of = |sp: &ImageSpan| images[sp.image].main.len();
         // Gemma: every image token takes its own plain RoPE position, so there is no offset.
         let linear = self.cfg.image_linear_positions();
@@ -394,25 +416,29 @@ impl NativeEngine {
             } else {
                 let end = spans.iter().map(|sp| sp.start).find(|&s| s > pos).unwrap_or(n);
                 self.exec.set_rope_delta(delta_at(pos))?;
+                let stop = snap_at.filter(|&k| end == n && pos < k && k < end).unwrap_or(end);
                 if want_hidden && end == n && end - pos >= 2 {
                     // The last text run: its hidden states warm the MTP drafter (and the last one is the drafter's input).
-                    let rows = self.exec.forward_batch_collect_hiddens_tail(&tokens[pos..end], pos, pages, 256)?;
-                    tail = Some((pos, rows));
+                    let rows = self.exec.forward_batch_collect_hiddens_tail(&tokens[pos..stop], pos, pages, 256)?;
+                    done.tail.get_or_insert((pos, Vec::new())).1.extend(rows);
                 } else {
                     self.exec.forward_batch(
-                        &tokens[pos..end],
+                        &tokens[pos..stop],
                         pos,
                         pages,
                         Out {
-                            logits: end == n,
-                            hidden: want_hidden && end == n,
+                            logits: stop == n,
+                            hidden: want_hidden && stop == n,
                         },
                     )?;
                 }
-                pos = end;
+                if stop < end {
+                    done.snap = self.exec.export_linear_state()?;
+                }
+                pos = stop;
             }
         }
         self.exec.set_rope_delta(delta_at(n))?;
-        Ok(tail)
+        Ok(done)
     }
 }

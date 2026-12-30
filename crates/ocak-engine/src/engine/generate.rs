@@ -379,11 +379,13 @@ impl NativeEngine {
         // Prefix match via RadixPager: never match the very last token so we always get fresh logits for it.
         // Hybrid models can only resume at a page boundary where a recurrent-state snapshot exists.
         let image_reuse = has_images && self.linear_image_reuse();
-        let (cache_n, mut pages) = if image_reuse {
+        // Qwen4 resumes before or after any image, a new one included, but not inside one.
+        let resumes = image_reuse || (has_images && self.resumes_with_images(&cache_keys, &spans, &req.images));
+        let (cache_n, mut pages) = if resumes {
             self.match_prefix_for_prompt(&cache_keys)?
         } else if has_images && self.cfg.is_hybrid {
-            // Hybrid executors keep one sequence's state: nothing of an earlier prompt is reusable here (the live one
-            // is parked first where the executor can).
+            // Hybrid executors keep one sequence's state, and this prompt does not continue it: start from scratch (the
+            // live one is parked first where the executor can).
             if !self.rec_ok {
                 self.park_live()?;
             }
@@ -420,9 +422,9 @@ impl NativeEngine {
             }
         }
         let mut mid_snap: Option<(Vec<u32>, Vec<u8>)> = None;
-        if has_images && self.cfg.is_hybrid && !image_reuse {
-            // A hybrid executor holds one sequence's state: an image prompt starts from scratch, and whatever
-            // state the cached text prefix described is gone afterwards.
+        if has_images && self.cfg.is_hybrid && !resumes {
+            // A hybrid executor holds one sequence's state: an image prompt that does not resume starts from scratch,
+            // and whatever state the cached prefix described is gone afterwards.
             if let Err(e) = self.exec.reset_recurrent() {
                 self.pager.release(&pages);
                 return Err(e);
@@ -434,14 +436,24 @@ impl NativeEngine {
         if has_images {
             // The drafter is warmed from the text after the last image (the image rows have no token ids to pair
             // with), so a question about the picture, the usual shape of such a prompt, still drafts from context.
-            match self.prefill_with_images(&tokens, &spans, &req.images, &pages, cache_n, use_mtp) {
-                Ok(Some((seg_start, rows))) if rows.len() == prompt_len - seg_start && prompt_len - seg_start >= 2 => {
-                    let win_start = prompt_len.saturating_sub(256).max(seg_start);
-                    let tail_rows = &rows[win_start - seg_start..];
-                    let n_rows = prompt_len - 1 - win_start;
-                    mtp_pos += self.warm_mtp(&tail_rows[..n_rows], &tokens[win_start + 1..prompt_len], mtp_pos);
+            let after = cache_n.max(images_end(&spans, &req.images));
+            let turn = self.linear_snap_point(&tokens, after, !self.image_tail_reuse());
+            // A full read keeps its batches, and so its rounding: its snapshot is taken between two of them, before the turn.
+            let (snap_at, keep_at) = if cache_n > 0 { (turn, None) } else { (None, turn) };
+            self.exec.keep_linear_state(keep_at);
+            let done = self.prefill_with_images(&tokens, &spans, &req.images, &pages, cache_n, use_mtp, snap_at);
+            let kept = self.exec.keep_linear_state(None);
+            match done {
+                Ok(done) => {
+                    mid_snap = snap_at.zip(done.snap).or(kept).map(|(k, b)| (cache_keys[..k].to_vec(), b));
+                    let whole = |(start, rows): &(usize, Vec<Vec<f32>>)| rows.len() == prompt_len - start && rows.len() >= 2;
+                    if let Some((seg_start, rows)) = done.tail.filter(whole) {
+                        let win_start = prompt_len.saturating_sub(256).max(seg_start);
+                        let tail_rows = &rows[win_start - seg_start..];
+                        let n_rows = prompt_len - 1 - win_start;
+                        mtp_pos += self.warm_mtp(&tail_rows[..n_rows], &tokens[win_start + 1..prompt_len], mtp_pos);
+                    }
                 }
-                Ok(_) => {}
                 Err(e) => {
                     self.pager.release(&pages);
                     return Err(e);
@@ -1687,12 +1699,17 @@ impl NativeEngine {
             keys.extend_from_slice(&tokens[prompt_len.min(upto)..upto]);
             if upto > prompt_len && !self.cfg.is_hybrid {
                 self.pager.insert_prefix(&keys, &pages);
-            } else if self.linear_image_reuse() {
+            } else if self.linear_image_reuse() || self.image_tail_reuse() {
+                // As for text below.
+                let keep = self
+                    .linear_snap
+                    .take()
+                    .filter(|(st, _)| turn_snap_arch(&self.cfg.arch) && keys.starts_with(st));
                 if upto >= prompt_len && !linear_dirty {
                     self.linear_cached = keys;
                 }
                 if end_snap_holds(&self.cfg.arch, eval_len.saturating_sub(prompt_len)) {
-                    self.linear_snap = pending_snap;
+                    self.linear_snap = pending_snap.or(keep);
                 }
             }
         } else if !self.cfg.is_hybrid {
