@@ -5419,3 +5419,127 @@ fn vk_qmv_id_down_sum_q4k_matches_separate() {
     let max_mag = ref_out.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
     assert!(max_err <= 1e-3 * max_mag, "down_sum max_err={max_err} max_mag={max_mag}");
 }
+
+#[test]
+fn vk_deltanet_dblbuf_and_merged_ba_match_snap() {
+    let c = ctx();
+    let mut rng = Lcg(0xdead_beef_1234_5678);
+    let (nkh, nvh, hd, bt) = (16u32, 32u32, 128u32, 4u32);
+    let conv_ch = (2 * nkh + nvh) * hd;
+    let qkv: Vec<f32> = (0..(bt * conv_ch) as usize).map(|_| rng.f() * 0.2).collect();
+    let alpha: Vec<f32> = (0..(bt * nvh) as usize).map(|_| rng.f() * 0.2).collect();
+    let beta: Vec<f32> = (0..(bt * nvh) as usize).map(|_| rng.f() * 0.2).collect();
+    let mut ba = Vec::with_capacity((bt * 2 * nvh) as usize);
+    for t in 0..bt as usize {
+        ba.extend_from_slice(&beta[t * nvh as usize..(t + 1) * nvh as usize]);
+        ba.extend_from_slice(&alpha[t * nvh as usize..(t + 1) * nvh as usize]);
+    }
+    let dt_bias: Vec<f32> = (0..nvh as usize).map(|_| rng.f() * 0.1).collect();
+    let ssm_a: Vec<f32> = (0..nvh as usize).map(|_| -0.1 - rng.f().abs() * 0.5).collect();
+    let st0: Vec<f32> = (0..(nvh * hd * hd) as usize).map(|_| rng.f() * 0.05).collect();
+
+    let mk = |data: &[f32]| {
+        let b = c.create_device_buffer((data.len() * 4) as u64).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(data)).unwrap();
+        b
+    };
+    let b_qkv = mk(&qkv);
+    let b_a = mk(&alpha);
+    let b_b = mk(&beta);
+    let b_ba = mk(&ba);
+    let b_dt = mk(&dt_bias);
+    let b_sa = mk(&ssm_a);
+    let b_st_ref = mk(&st0);
+    let b_st_src = mk(&st0);
+    let b_st_dst = c.create_device_buffer((st0.len() * 4) as u64).unwrap();
+    let b_st_replay = c.create_device_buffer((st0.len() * 4) as u64).unwrap();
+    let b_snap = c.create_device_buffer(((bt - 1) as usize * st0.len() * 4) as u64).unwrap();
+    let b_out_ref = c.create_device_buffer((bt * nvh * hd * 4) as u64).unwrap();
+    let b_out_new = c.create_device_buffer((bt * nvh * hd * 4) as u64).unwrap();
+
+    let mut rec = c.begin();
+    rec.deltanet_step_batch_snap(
+        &b_qkv,
+        &b_a,
+        &b_b,
+        &b_dt,
+        &b_sa,
+        &b_st_ref,
+        &b_out_ref,
+        nkh,
+        nvh,
+        hd,
+        1e-6,
+        bt,
+        Some((&b_snap, bt - 1)),
+    );
+    rec.deltanet_step_batch_ext(
+        &b_qkv,
+        &b_ba,
+        &b_ba,
+        &b_dt,
+        &b_sa,
+        &b_st_src,
+        &b_out_new,
+        nkh,
+        nvh,
+        hd,
+        1e-6,
+        bt,
+        Some((&b_st_dst, u32::MAX)),
+        2 * nvh,
+    );
+    rec.deltanet_step_batch_ext(
+        &b_qkv,
+        &b_ba,
+        &b_ba,
+        &b_dt,
+        &b_sa,
+        &b_st_src,
+        &b_out_new,
+        nkh,
+        nvh,
+        hd,
+        1e-6,
+        2,
+        Some((&b_st_replay, u32::MAX)),
+        2 * nvh,
+    );
+    let mut o_ref = vec![0f32; (bt * nvh * hd) as usize];
+    let mut o_new = vec![0f32; (bt * nvh * hd) as usize];
+    let mut s_ref = vec![0f32; st0.len()];
+    let mut s_dst = vec![0f32; st0.len()];
+    let mut s_src = vec![0f32; st0.len()];
+    let mut s_snap1 = vec![0f32; st0.len()];
+    let mut s_replay = vec![0f32; st0.len()];
+    rec.finish_and_read(&mut [
+        (&b_out_ref, 0, bytemuck::cast_slice_mut(&mut o_ref)),
+        (&b_out_new, 0, bytemuck::cast_slice_mut(&mut o_new)),
+        (&b_st_ref, 0, bytemuck::cast_slice_mut(&mut s_ref)),
+        (&b_st_dst, 0, bytemuck::cast_slice_mut(&mut s_dst)),
+        (&b_st_src, 0, bytemuck::cast_slice_mut(&mut s_src)),
+        (&b_snap, (st0.len() * 4) as u64, bytemuck::cast_slice_mut(&mut s_snap1)),
+        (&b_st_replay, 0, bytemuck::cast_slice_mut(&mut s_replay)),
+    ])
+    .unwrap();
+    assert_eq!(
+        o_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        o_new.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "outputs differ"
+    );
+    assert_eq!(
+        s_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        s_dst.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "final state differs"
+    );
+    assert_eq!(
+        st0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        s_src.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "src state was mutated!"
+    );
+    assert_eq!(
+        s_snap1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        s_replay.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "replay state differs from snap[1]!"
+    );
+}

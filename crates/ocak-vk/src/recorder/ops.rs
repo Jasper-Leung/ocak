@@ -1300,12 +1300,38 @@ impl<'a> Recorder<'a> {
         batch: u32,
         snap: Option<(&Buffer, u32)>,
     ) {
+        self.deltanet_step_batch_ext(
+            qkv, alpha, beta, dt_bias, ssm_a, state, out, n_k_heads, n_v_heads, head_dim, eps, batch, snap, 0,
+        );
+    }
+
+    /// Extended `deltanet_step_batch_snap`: `snap = Some((dst, u32::MAX))` enables double-buffer mode
+    /// (reads `state` without modifying it and writes only the final state to `dst`), and `ab_stride > 0`
+    /// reads interleaved `[beta(vh), alpha(vh)]` rows from `beta` with that stride.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_step_batch_ext(
+        &mut self,
+        qkv: &Buffer,
+        alpha: &Buffer,
+        beta: &Buffer,
+        dt_bias: &Buffer,
+        ssm_a: &Buffer,
+        state: &Buffer,
+        out: &Buffer,
+        n_k_heads: u32,
+        n_v_heads: u32,
+        head_dim: u32,
+        eps: f32,
+        batch: u32,
+        snap: Option<(&Buffer, u32)>,
+        ab_stride: u32,
+    ) {
         assert!(head_dim <= 128, "deltanet_step supports head_dim <= 128 (got {head_dim})");
         if batch < 16 || !head_dim.is_multiple_of(32) {
             // Decode / MTP verify: 8 rows (32-lane clusters) per workgroup, 16 with `OCAK_VK_DELTANET_SG16`; no token
             // staging.
             let (sb, sn) = snap.map_or((out.buf, 0), |(b, n)| (b.buf, n));
-            let pc = [n_k_heads, n_v_heads, head_dim, eps.to_bits(), batch, sn];
+            let pc = [n_k_heads, n_v_heads, head_dim, eps.to_bits(), batch, sn, ab_stride];
             let bufs = [qkv.buf, alpha.buf, beta.buf, dt_bias.buf, ssm_a.buf, state.buf, out.buf, sb];
             self.dispatch_raw(
                 &self.ctx.pipelines.deltanet_step_tok,
@@ -1317,7 +1343,10 @@ impl<'a> Recorder<'a> {
             );
             return;
         }
-        assert!(snap.is_none(), "deltanet snapshots are only supported for batches < 16");
+        assert!(
+            snap.is_none() && ab_stride == 0,
+            "deltanet snapshots/interleaved ab are only supported for batches < 16"
+        );
         let pc = [n_k_heads, n_v_heads, head_dim, eps.to_bits(), batch];
         let bufs = [qkv.buf, alpha.buf, beta.buf, dt_bias.buf, ssm_a.buf, state.buf, out.buf];
         // 32 state rows (8-lane clusters) per 256-thread workgroup.

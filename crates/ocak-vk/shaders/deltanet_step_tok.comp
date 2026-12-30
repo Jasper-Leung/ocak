@@ -29,7 +29,8 @@ layout(push_constant) uniform PC {
     uint head_dim;
     float eps;
     uint batch;
-    uint snap_n;   // number of rollback snapshots (0: none)
+    uint snap_n;    // 0..8: rollback snapshots; 0xFFFFFFFF: double-buffer (read st, write final state to snap)
+    uint ab_stride; // 0: separate alpha/beta; >0: interleaved [beta(vh), alpha(vh)] in beta with this stride
 } pc;
 
 void main() {
@@ -55,6 +56,10 @@ void main() {
     float sa_h = ssm_a[h];
     float inv_sqrt_hd = inversesqrt(float(hd));
 
+    bool dblbuf = (pc.snap_n == 0xFFFFFFFFu);
+    uint ab_s = (pc.ab_stride > 0u) ? pc.ab_stride : pc.n_v_heads;
+    uint a_base = (pc.ab_stride > 0u) ? pc.n_v_heads : 0u;
+
     for (uint t = 0u; t < pc.batch; t++) {
         uint qo = t * conv_ch + kh * hd;
         uint ko = qo + k_total;
@@ -73,10 +78,11 @@ void main() {
         float qs = inversesqrt(qq + pc.eps) * inv_sqrt_hd;
         float ks = inversesqrt(kk + pc.eps);
 
-        float ab = alpha[t * pc.n_v_heads + h] + dt_b;
+        float a_val = (pc.ab_stride > 0u) ? beta[t * ab_s + a_base + h] : alpha[t * ab_s + h];
+        float ab = a_val + dt_b;
         float sp = (ab > 20.0) ? ab : log(1.0 + exp(ab));
         float g = exp(sp * sa_h);
-        float b = 1.0 / (1.0 + exp(-beta[t * pc.n_v_heads + h]));
+        float b = 1.0 / (1.0 + exp(-beta[t * ab_s + h]));
 
         float sk = 0.0;
         for (uint r = 0u; r < MAXR; r++) {
@@ -93,7 +99,7 @@ void main() {
         }
         sq = subgroupClusteredAdd(sq, CL) * qs;
         if (lane == 0u) o[t * v_total + h * hd + j] = sq;
-        if (t < pc.snap_n) {
+        if (!dblbuf && t < pc.snap_n) {
             uint so = t * pc.n_v_heads * hd * hd + s_base;
             for (uint r = 0u; r < MAXR; r++) {
                 uint i = lane + CL * r;
@@ -103,6 +109,9 @@ void main() {
     }
     for (uint r = 0u; r < MAXR; r++) {
         uint i = lane + CL * r;
-        if (i < hd) st[s_base + i] = s[r];
+        if (i < hd) {
+            if (dblbuf) snap[s_base + i] = s[r];
+            else st[s_base + i] = s[r];
+        }
     }
 }
