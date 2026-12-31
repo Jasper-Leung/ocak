@@ -87,8 +87,8 @@ detailed sections at the end.
   `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`, `OCAK_QWEN4_HIP_GRAPH=0`,
   `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=N` (staging from N tokens; off by default for IQ4_XS),
   `OCAK_QWEN4_NO_STAGE=1`, `OCAK_QWEN4_EXPERT_CACHE_MB=640..1536`,
-  `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_PROFILE=1`,
-  `OCAK_HIP_PROFILE_KERNELS=1`, `HIP_AUDIT=1`.
+  `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_QWEN4_BATCH_MAX=N` (prefill chunk rows, 64..=2048, default 512),
+  `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_PROFILE=1`, `OCAK_HIP_PROFILE_KERNELS=1`, `HIP_AUDIT=1`.
 
 ## Progress on this project
 
@@ -840,6 +840,25 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   Remaining tiny kernels: `hc_reduce_q8` 79 ms, `hc_lo_q8`
   66 ms, `qwen4_ffn_prep` 69 ms, `qwen4_sh_down_dotsig` 52 ms, `hc_combine_norm_q8` 49 ms,
   `add_scaled_id` 37 ms (IQ3 profile).
+- **Prefill chunk size `OCAK_QWEN4_BATCH_MAX` (2026-12-31, approval packet in
+  `~/.opencode/plan/qwen4-hip-batchmax-approval-packet.md`, uncommitted)**: `BATCH_MAX` is now a
+  per-executor `batch_max` (env `OCAK_QWEN4_BATCH_MAX=N`, 64..=2048, default 512; invalid values
+  warn and keep 512). No reserve-floor, placement-algorithm or staging-policy change; batch scratch
+  is still allocated before the expert budget, so placement adapts on its own and a new load line
+  `ocak: qwen4exp HIP prefill batch: N rows, X MiB batch scratch` reports the size. Measured batch
+  scratch: 196.4 MiB at 512, 392.9 MiB at 1024 (+196.4; `max_ctx=2048`, indexer buffers absent).
+  IQ4 6.2k prompt: kernel profile total 9581.7→8763.5 ms (-8.5%), `qmmg_iq4_xs` 3258.8→2882.4 ms
+  (-11.6%), `qmmg_q4_k` 1828.9→1569.8 ms (-14.2%); wall 10.2-11.6→9.0-9.2 s. Placement stays
+  13/40 VRAM (budget 5791→5659 MiB). IQ3 6.2k prompt: 7.10/6.34→6.22/6.25 s (flat/noisy) but
+  loses a VRAM layer (25/40→24/40, budget 6644→6465 MiB) — not worth enabling for IQ3. 512/128:
+  IQ4 prefill 607/636→724/745 tok/s (745-token prompt 2 chunks→1), decode within noise
+  (82.0/82.8 vs 81.8/77.4), MTP 74/74; IQ3 prefill noisy, decode unchanged. Correctness: 4096-token
+  prompt final logits bitwise identical between 512 and 1024 on both IQ3 and IQ4 (maxdiff 0.0,
+  0/248320 non-bitwise); parity text match both models; IQ3 MTP check 36/60. Why not more: per-call
+  `qmmg` time fits fixed ~1.1 ms (weight pass) + ~3.9 µs/token (compute), so the weight pass is
+  only ~36% at 512; 2048 would halve the remainder with another +196 MiB scratch and no placement
+  gain. Verdict: keep default 512 (opt-in only, IQ4 long prompts); changing the default needs
+  approval.
 - **Policy**: default non-bitwise kernels allowed after user approval, with tolerance/parity
   checks and exact old paths kept behind env switches where practical (`OCAK_QWEN4_DENSE_GQA=0`);
   `BATCH_MAX`, VRAM reserve floors and placement changes still require explicit approval.
