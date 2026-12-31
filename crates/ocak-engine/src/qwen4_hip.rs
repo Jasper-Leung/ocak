@@ -2392,17 +2392,16 @@ impl Qwen4HipExec {
         let mut arena_budget = cache_budget;
         let mut set_bytes = 0usize;
         let (mut gm, mut um, mut dm) = (0usize, 0usize, 0usize);
-        // IQ4_XS experts are read directly from GTT about as fast as through the staging copies, which are off for them
-        // unless `OCAK_QWEN4_STAGE_MIN` is set. With smaller experts (IQ3_XXS) staging makes prompts 10-70% faster.
-        let stage_wanted = std::env::var("OCAK_QWEN4_STAGE_MIN").is_ok()
-            || gtt_pick
-                .first()
-                .is_some_and(|&il| hip_wtype(layers[il].ffn.gate_exps.info.ty).is_ok_and(|ty| ty != HipWType::IQ4XS));
+        // Staging is on by default for every GTT expert format, IQ4_XS included (approved 2026-12-31):
+        // with the 1024-row default chunk and the tiled/X2 kernels it gives 25-60% IQ4 prefill gains
+        // and is bitwise-identical to direct reads; measured cost is ~7% graphed decode. The staging
+        // sets alias the decode cache region, and each staged layer's cache is invalidated after its
+        // chunk completes. `OCAK_QWEN4_NO_STAGE=1` disables staging; `OCAK_QWEN4_STAGE_MIN=N` changes
+        // the minimum chunk size (default 64).
         let mut stage_on = exps_on
             && cache_budget > 0
             && !gtt_pick.is_empty()
             && vram_override.is_none()
-            && stage_wanted
             && !std::env::var("OCAK_QWEN4_NO_STAGE").is_ok_and(|v| v == "1" || v == "true");
         if stage_on {
             for &il in &gtt_pick {

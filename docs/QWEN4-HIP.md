@@ -28,10 +28,11 @@ detailed sections at the end.
   model's MTP experts. IQ4 prefill/decode went from ~300/30 tok/s fallback to ~592-620/51-52 tok/s
   with `PARITY OK` vs Vulkan.
 - **`cd4a53b` — gap fixes**:
-  - Prefill GTT->VRAM staging is now off for IQ4_XS experts unless `OCAK_QWEN4_STAGE_MIN=N` is set (direct GTT
+  - Prefill GTT->VRAM staging was off for IQ4_XS experts unless `OCAK_QWEN4_STAGE_MIN=N` was set (direct GTT
     faster on IQ4/IQ3: IQ4 745-token prefill 590.8 vs 464.9 tok/s). Staged/direct remains bitwise
-    (`STAGE_AB_MATCH`). (Revisited 2026-12-31: with `BATCH_MAX=1024` staging is a large IQ4 win on
-    long prompts, see the grouped-kernel section near the end; default still off.)
+    (`STAGE_AB_MATCH`). (Revisited 2026-12-31: with the 1024-row default chunk and tiled/X2 kernels
+    staging is a large IQ4 win; **staging is on by default for IQ4_XS too since 2026-12-31** — see
+    the end of this file.)
   - Model-aware expert-cache default: target 35 slots per GTT layer, capped 1536 MiB, solving GTT
     layer count iteratively. IQ4: 14/40 VRAM + 26 GTT + 1479 MiB cache (35 slots/layer) on the
     test run (live free VRAM can give 13/27/1536); IQ3: 25/40 VRAM + 15 GTT + 672 MiB (34 slots).
@@ -56,7 +57,8 @@ detailed sections at the end.
   layer): IQ3 ~25-26/40 routed-expert layers in VRAM +14-15 in pinned GTT; IQ4 ~13-14/40 VRAM +
   26-27 GTT; 0 CPU when the GTT budget fits. Model-aware VRAM expert cache targets 35 slots per GTT
   layer (640..1536 MiB): IQ3 ~672 MiB, IQ4 ~1479-1536 MiB. Prefill GTT-to-VRAM staging is
-  on for IQ3 experts and off for IQ4_XS (`OCAK_QWEN4_STAGE_MIN=N` turns it on there too). The model directory is read-only;
+  on by default for all expert formats, IQ4_XS included since 2026-12-31 (`OCAK_QWEN4_NO_STAGE=1`
+  disables, `OCAK_QWEN4_STAGE_MIN=N` sets the minimum chunk). The model directory is read-only;
   the PLE n-gram table stays host-mmap.
 - **Native HIP executor**: device-resident 4-stream residual pipeline, full decode hipGraph, cached
   batched verify graph for both greedy and sampled verify, a growable device sparse indexer/attention
@@ -86,8 +88,8 @@ detailed sections at the end.
   `OCAK_HIP_PREFILL_BLAS=1` (opt-in tuned rocBLAS dense prefill for F32/F16/BF16; non-bitwise),
   `OCAK_QWEN4_MTP_DEV=0`, `OCAK_QWEN4_QMV_SW=0`, `OCAK_QWEN4_VERIFY_BATCH=0`,
   `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`, `OCAK_QWEN4_HIP_GRAPH=0`,
-  `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=N` (staging from N tokens; off by default for IQ4_XS),
-  `OCAK_QWEN4_NO_STAGE=1`, `OCAK_QWEN4_EXPERT_CACHE_MB=640..1536`,
+  `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=N` (staging from N tokens, default 64; staging is on
+  by default for all formats), `OCAK_QWEN4_NO_STAGE=1`, `OCAK_QWEN4_EXPERT_CACHE_MB=640..1536`,
   `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_QWEN4_BATCH_MAX=N` (prefill chunk rows, 64..=2048, default 1024),
   `OCAK_HIP_QMMG_X2=0`, `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_QMM_FLOAT_TILED=0`, `OCAK_QWEN4_GDN_CHUNK=1`
   (opt into the WY chunkwise GDN prefill; default is the batched step kernel), `OCAK_HIP_PROFILE=1`,
@@ -627,12 +629,13 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
 
 - **Staging and the expert format**: the notes below were measured with IQ4_XS. Measured again when this was merged
   (another RX 6700 XT, 2-3 runs), IQ3_XXS reads prompts faster with staging: 820 tokens 532 -> 881 tok/s, 2513 tokens
-  519 -> 793, 4579 tokens 524 -> 600. So staging stays on by default there, and is off for IQ4_XS.
-- **Staging now opt-in**: direct GTT reads beat the double-buffered copy pipeline on the current
-  grouped Q8 kernels. `OCAK_QWEN4_STAGE_MIN=N` enables staging; default is off (`OCAK_QWEN4_NO_STAGE=1`
-  still forces it off). On UD-IQ4_XS 745-token prefill: direct 590.8 vs staged 464.9 tok/s; 2111-token
-  prefill: 517.5 vs 459.5. Staged vs direct still bitwise-identical (`qwen4_hip_stage_ab` n=64 on
-  IQ4: `STAGE_AB_MATCH`).
+  519 -> 793, 4579 tokens 524 -> 600. So staging stays on by default there.
+- **Staging was opt-in for IQ4_XS until 2026-12-31**: direct GTT reads beat the double-buffered copy
+  pipeline on the then-current grouped Q8 kernels (UD-IQ4_XS 745-token prefill: direct 590.8 vs
+  staged 464.9 tok/s; 2111-token: 517.5 vs 459.5). Staged vs direct is bitwise-identical
+  (`qwen4_hip_stage_ab` n=64 on IQ4: `STAGE_AB_MATCH`). **Superseded 2026-12-31**: with the 1024-row
+  default chunk and the tiled/X2 kernels, staging is on by default for IQ4_XS too (see the
+  grouped-kernel section near the end; `OCAK_QWEN4_NO_STAGE=1` restores direct reads).
 - **Model-aware expert cache default**: target ~35 slots per GTT layer (the IQ3 sweep saturated
   there), capped at 1536 MiB; GTT layer count is solved by a short fixed-point iteration. UD-IQ4_XS:
   1479 MiB, 35 slots in 26 GTT layers, 14 VRAM layers; IQ3: 672 MiB, 34 slots in 15 GTT layers,
@@ -894,8 +897,13 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   - **Verdict**: best IQ4 opt-in combo is 1024+staging; defaults left unchanged (512, IQ4 staging off)
     pending approval, since flipping `BATCH_MAX` default or IQ4 staging default is a tuning/placement
     decision.
-  - **Update 2026-12-31: `BATCH_MAX` default is now 1024** (approved, see approval packet §9); IQ4
-    staging remains off by default.
+  - **Update 2026-12-31: `BATCH_MAX` default is now 1024 and IQ4_XS staging is on by default**
+    (both approved). With chunk 1024 + staging: IQ4 6.2k prefill 671→1099-1100 tok/s (wall ~9.5-10.3→
+    5.7 s), 512/128 prefill ~650→981-1122 tok/s (~Vulkan parity); measured graphed decode cost
+    ~7% (last-32 84.4→78.3 tok/s). Staging allocation/placement logic is unchanged (arena 2×416 MiB
+    aliases the existing 1437 MiB IQ4 cache budget, 13/40 VRAM layers kept); bitwise-identical
+    (`STAGE_AB_MATCH`, 4096-token logits identical). `OCAK_QWEN4_NO_STAGE=1` disables staging,
+    `OCAK_QWEN4_BATCH_MAX=512` restores the old chunk size.
   - **IQ3 extended to X2 (2026-12-31)**: `qmmg_iq3_s_x2`, `qmmg_iq3_xxs_x2`, `qmmg_iq2_xxs_x2`,
     `qmmg_iq2_s_x2` added (same `OCAK_HIP_QMMG_X2` switch, bitwise test covers all six types). IQ3
     6.2k at `BATCH_MAX=1024`: `qmmg_iq3_s` 931.5→849.0 ms (-8.9%), `qmmg_iq2_s` 275.8→269.9,
