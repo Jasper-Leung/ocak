@@ -806,6 +806,10 @@ impl StrippedTensorMeta {
     pub fn slice_bytes(&self) -> u64 {
         self.n_bytes / self.n_expert() as u64
     }
+
+    pub fn row_bytes(&self) -> usize {
+        self.ty.row_bytes(self.ne[0] as usize).unwrap_or(0)
+    }
 }
 
 /// Parsed split-backbone manifest embedded in a stripped `backbone.gguf`'s KV metadata.
@@ -918,6 +922,10 @@ impl StrippedExpertManifest {
 
     pub fn tensor(&self, name: &str) -> Option<&StrippedTensorMeta> {
         self.by_name.get(name).map(|&i| &self.entries[i])
+    }
+
+    pub fn total_expert_bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.n_bytes).sum()
     }
 
     /// Reconstructs per-layer `LayerDiskDesc` entries (using original `base_off` & `slice_bytes` so
@@ -1044,7 +1052,7 @@ pub fn verify_split_pair(backbone_path: &Path) -> Result<usize, EngineError> {
 
 /// Whether `ocak` can run a model of this architecture from a backbone and its sidecar.
 pub fn runs_split(arch: &str) -> bool {
-    arch == "nemochonk"
+    crate::config::runs_split_arch(arch)
 }
 
 /// Compares every tensor and all metadata of `src` with the backbone and sidecar made from it, byte for byte. The
@@ -1145,7 +1153,7 @@ pub fn split_gguf_experts(
     let arch = g.get_str("general.architecture").unwrap_or_default();
     if delete_source && !runs_split(arch) {
         return Err(EngineError::Backend(format!(
-            "only NemoChonk models run from a split file so far, not {arch}: without --delete-source the original stays usable"
+            "only NemoChonk and gpt-oss models run from a split file so far, not {arch}: without --delete-source the original stays usable"
         )));
     }
 
@@ -2056,6 +2064,49 @@ impl Drop for TensorPrefillPrefetcher {
             let _ = h.join();
         }
     }
+}
+
+/// Reads all experts of a 1..=3 tensor MoE layer sequentially from a `.ocak-exp` sidecar shard using
+/// 4K-aligned ~16 MiB chunks, scattering each tensor slice `k` into `dsts[k]`. Returns bytes read from disk.
+fn read_sidecar_layer_deinterleaved(
+    shard: &ShardFile,
+    desc: &LayerDiskDesc,
+    p: &PackedLayerDesc,
+    dsts: &mut [&mut [u8]],
+    bounce: &mut AlignedBuf,
+) -> Result<u64, EngineError> {
+    debug_assert_eq!(dsts.len(), desc.n_tensors);
+    let stride = p.packed_stride;
+    let n_exp = desc.n_expert;
+    let chunk_exps = ((16 << 20) / stride.max(1)).max(1).min(n_exp.max(1));
+    bounce.ensure(chunk_exps * stride);
+    let mut inner_offs = [0usize; 3];
+    let mut cur = 0usize;
+    for k in 0..desc.n_tensors {
+        inner_offs[k] = cur;
+        cur += desc.slice_bytes[k] as usize;
+    }
+    let mut e0 = 0usize;
+    let mut total_read = 0u64;
+    while e0 < n_exp {
+        let n = (n_exp - e0).min(chunk_exps);
+        let rbytes = n * stride;
+        let file_off = p.base_off + (e0 as u64) * (stride as u64);
+        let raw = bounce.slice_mut(rbytes);
+        read_shard_aligned_zero_copy(shard, file_off, raw, None)?;
+        total_read += rbytes as u64;
+        for j in 0..n {
+            let rec = &raw[j * stride..j * stride + cur];
+            let idx = e0 + j;
+            for k in 0..desc.n_tensors {
+                let sl = desc.slice_bytes[k] as usize;
+                let off = inner_offs[k];
+                dsts[k][idx * sl..(idx + 1) * sl].copy_from_slice(&rec[off..off + sl]);
+            }
+        }
+        e0 += n;
+    }
+    Ok(total_read)
 }
 
 /// Reads experts `e_start..e_start + e_count` of a 2-tensor (`[up, down]`) MoE layer sequentially from a
@@ -3144,6 +3195,31 @@ impl DiskExpertStore {
         Ok(out)
     }
 
+    /// Reads all de-interleaved expert tensors of layer `il` (`2` or `3` tensors) in one single sequential pass
+    /// from the verified `.ocak-exp` sidecar (used when loading VRAM/GTT-resident layers of a split backbone).
+    pub fn read_sidecar_layer_tensors(&self, il: usize) -> Result<Vec<Vec<u8>>, EngineError> {
+        let sc = self
+            .sidecar
+            .as_ref()
+            .ok_or_else(|| EngineError::Backend("read_sidecar_layer_tensors requires a loaded sidecar".into()))?;
+        let desc = self
+            .layers
+            .get(il)
+            .and_then(|d| d.as_ref())
+            .ok_or_else(|| EngineError::Backend(format!("layer {il} missing in DiskExpertStore")))?;
+        let p = sc
+            .layers
+            .get(il)
+            .and_then(|x| x.as_ref())
+            .ok_or_else(|| EngineError::Backend(format!("layer {il} missing in sidecar")))?;
+        let pf_shard = open_prefill_shard(&sc.shard.path, self.prefill_direct_io)?;
+        let mut out: Vec<Vec<u8>> = (0..desc.n_tensors).map(|k| vec![0u8; desc.total_bytes[k] as usize]).collect();
+        let mut slices: Vec<&mut [u8]> = out.iter_mut().map(|v| v.as_mut_slice()).collect();
+        let mut bounce = AlignedBuf::new((16 << 20) + 2 * ALIGN);
+        read_sidecar_layer_deinterleaved(&pf_shard, desc, p, &mut slices, &mut bounce)?;
+        Ok(out)
+    }
+
     /// Launches a half-layer (`0..n_expert/2`, `n_expert/2..n_expert`) ping-pong NVMe prefetcher reading straight
     /// from the verified `.ocak-exp` sidecar. Returns `None` if no sidecar is loaded or buffers do not fit in RAM.
     pub fn start_prefill_prefetch_halves(&self, ctx: &Arc<VkContext>, layers_to_fetch: Vec<usize>) -> Option<HalfLayerPrefillPrefetcher> {
@@ -3350,6 +3426,13 @@ impl DiskExpertStore {
         if bufs.is_empty() {
             return None;
         }
+        let split_sidecar = if self.is_split_backbone() {
+            let sc = self.sidecar.clone()?;
+            let pf_shard = open_prefill_shard(&sc.shard.path, self.prefill_direct_io).ok()?;
+            Some((sc, pf_shard))
+        } else {
+            None
+        };
         let n_bufs = bufs.len();
         let (work_tx, work_rx) = mpsc::channel::<(SharedBuffer, usize)>();
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -3372,10 +3455,31 @@ impl DiskExpertStore {
                         cur = (cur + lens[k]).next_multiple_of(256);
                     }
                     let dst = sb.bytes_mut();
-                    for k in 0..desc.n_tensors {
-                        let start = offs[k] as usize;
-                        let end = start + lens[k] as usize;
-                        read_shard_chunked(&shards[desc.shard_idx[k]], desc.base_off[k], &mut dst[start..end], &mut bounce)?;
+                    if let Some((sc, pf_shard)) = &split_sidecar {
+                        let p = sc
+                            .layers
+                            .get(il)
+                            .and_then(|x| x.as_ref())
+                            .ok_or_else(|| EngineError::Backend(format!("layer {il} missing in sidecar")))?;
+                        let mut out_slices: Vec<&mut [u8]> = Vec::with_capacity(desc.n_tensors);
+                        let mut rem = dst;
+                        let mut consumed = 0usize;
+                        for k in 0..desc.n_tensors {
+                            let skip = offs[k] as usize - consumed;
+                            let (_, after_skip) = rem.split_at_mut(skip);
+                            let len = lens[k] as usize;
+                            let (part, tail) = after_skip.split_at_mut(len);
+                            out_slices.push(part);
+                            rem = tail;
+                            consumed = offs[k] as usize + len;
+                        }
+                        read_sidecar_layer_deinterleaved(pf_shard, desc, p, &mut out_slices, &mut bounce)?;
+                    } else {
+                        for k in 0..desc.n_tensors {
+                            let start = offs[k] as usize;
+                            let end = start + lens[k] as usize;
+                            read_shard_chunked(&shards[desc.shard_idx[k]], desc.base_off[k], &mut dst[start..end], &mut bounce)?;
+                        }
                     }
                     Ok((sb, il, offs, lens, t0.elapsed().as_secs_f64()))
                 })();
@@ -5480,6 +5584,262 @@ mod tests {
         for (name, _, _, _) in &tensors_spec {
             let rti = rest.tensor(name).expect("restored tensor");
             assert_eq!(rest.tensor_data(rti), expected_bytes[*name].as_slice(), "mismatch on {name}");
+        }
+        drop(rest);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpt_oss_split_backbone_config_memory_fit_and_single_pass_load() {
+        assert!(runs_split("nemochonk"));
+        assert!(runs_split("gpt-oss"));
+        assert!(!runs_split("qwen3moe"));
+
+        let dir = std::env::temp_dir().join(format!("ocak-split-gptoss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("gpt-oss-tiny.gguf");
+        let bb_path = dir.join("gpt-oss-tiny-backbone.gguf");
+        let restored_path = dir.join("gpt-oss-tiny-restored.gguf");
+
+        let n_layer = 2usize;
+        let n_embd = 64u64;
+        let n_ff = 64u64;
+        let n_exp = 4u64;
+        let n_vocab = 16u64;
+        let mut tensors_spec: Vec<(String, u32, [u64; 4], usize)> = vec![
+            (
+                "token_embd.weight".into(),
+                2,
+                [n_embd, n_vocab, 1, 1],
+                (n_embd * n_vocab * 4) as usize,
+            ),
+            ("output_norm.weight".into(), 1, [n_embd, 1, 1, 1], (n_embd * 4) as usize),
+            ("output.weight".into(), 2, [n_embd, n_vocab, 1, 1], (n_embd * n_vocab * 4) as usize),
+        ];
+        for i in 0..n_layer {
+            tensors_spec.extend([
+                (format!("blk.{i}.attn_norm.weight"), 1, [n_embd, 1, 1, 1], (n_embd * 4) as usize),
+                (format!("blk.{i}.ffn_norm.weight"), 1, [n_embd, 1, 1, 1], (n_embd * 4) as usize),
+                (
+                    format!("blk.{i}.attn_q.weight"),
+                    2,
+                    [n_embd, n_embd, 1, 1],
+                    (n_embd * n_embd * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.attn_k.weight"),
+                    2,
+                    [n_embd, n_embd, 1, 1],
+                    (n_embd * n_embd * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.attn_v.weight"),
+                    2,
+                    [n_embd, n_embd, 1, 1],
+                    (n_embd * n_embd * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.attn_output.weight"),
+                    2,
+                    [n_embd, n_embd, 1, 1],
+                    (n_embd * n_embd * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.ffn_gate_inp.weight"),
+                    2,
+                    [n_embd, n_exp, 1, 1],
+                    (n_embd * n_exp * 4) as usize,
+                ),
+                (format!("blk.{i}.ffn_gate_inp.bias"), 1, [n_exp, 1, 1, 1], (n_exp * 4) as usize),
+                (
+                    format!("blk.{i}.ffn_gate_exps.weight"),
+                    3,
+                    [n_embd, n_ff, n_exp, 1],
+                    (n_embd * n_ff * n_exp * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.ffn_up_exps.weight"),
+                    3,
+                    [n_embd, n_ff, n_exp, 1],
+                    (n_embd * n_ff * n_exp * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.ffn_down_exps.weight"),
+                    3,
+                    [n_ff, n_embd, n_exp, 1],
+                    (n_ff * n_embd * n_exp * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.ffn_gate_exps.bias"),
+                    2,
+                    [n_ff, n_exp, 1, 1],
+                    (n_ff * n_exp * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.ffn_up_exps.bias"),
+                    2,
+                    [n_ff, n_exp, 1, 1],
+                    (n_ff * n_exp * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.ffn_down_exps.bias"),
+                    2,
+                    [n_embd, n_exp, 1, 1],
+                    (n_embd * n_exp * 4) as usize,
+                ),
+            ]);
+        }
+
+        let u32_kvs: &[(&str, u32)] = &[
+            ("gpt-oss.block_count", n_layer as u32),
+            ("gpt-oss.embedding_length", n_embd as u32),
+            ("gpt-oss.feed_forward_length", n_ff as u32),
+            ("gpt-oss.expert_feed_forward_length", n_ff as u32),
+            ("gpt-oss.attention.head_count", 2),
+            ("gpt-oss.attention.head_count_kv", 2),
+            ("gpt-oss.attention.key_length", 32),
+            ("gpt-oss.attention.value_length", 32),
+            ("gpt-oss.attention.sliding_window", 128),
+            ("gpt-oss.context_length", 2048),
+            ("gpt-oss.expert_count", n_exp as u32),
+            ("gpt-oss.expert_used_count", 2),
+        ];
+        let mut expected_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut gbuf = Vec::new();
+        gbuf.extend_from_slice(b"GGUF");
+        gbuf.extend_from_slice(&3u32.to_le_bytes());
+        gbuf.extend_from_slice(&(tensors_spec.len() as u64).to_le_bytes());
+        gbuf.extend_from_slice(&((1 + u32_kvs.len()) as u64).to_le_bytes());
+        gguf_put_str(&mut gbuf, "general.architecture");
+        gbuf.extend_from_slice(&8u32.to_le_bytes());
+        gguf_put_str(&mut gbuf, "gpt-oss");
+        for &(k, v) in u32_kvs {
+            gguf_put_str(&mut gbuf, k);
+            gbuf.extend_from_slice(&4u32.to_le_bytes()); // U32
+            gbuf.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut off = 0u64;
+        for (name, nd, ne, nb) in &tensors_spec {
+            gguf_put_str(&mut gbuf, name);
+            gbuf.extend_from_slice(&nd.to_le_bytes());
+            for d in &ne[..*nd as usize] {
+                gbuf.extend_from_slice(&d.to_le_bytes());
+            }
+            gbuf.extend_from_slice(&0u32.to_le_bytes()); // F32
+            gbuf.extend_from_slice(&off.to_le_bytes());
+            off = (off + *nb as u64).div_ceil(32) * 32;
+        }
+        gbuf.resize(gbuf.len().div_ceil(32) * 32, 0);
+        for (t_idx, (name, _, _, nb)) in tensors_spec.iter().enumerate() {
+            let mut data = vec![0u8; *nb];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = ((t_idx * 43 + i * 17 + (i >> 6) * 19) & 0xFF) as u8;
+            }
+            expected_bytes.insert(name.clone(), data.clone());
+            gbuf.extend_from_slice(&data);
+            let pad = nb.div_ceil(32) * 32 - nb;
+            gbuf.extend(std::iter::repeat_n(0u8, pad));
+        }
+        std::fs::write(&src_path, &gbuf).unwrap();
+
+        // Reference config, memory plan & fit assessment on the whole GGUF.
+        let orig = GgufFile::open_as_stored(&src_path).unwrap();
+        let orig_cfg = crate::ModelConfig::from_gguf(&orig).unwrap();
+        let orig_mem = crate::engine::plan_memory(
+            &orig,
+            &orig_cfg,
+            crate::BackendKind::Vulkan,
+            2048,
+            0,
+            Some(8u64 << 30),
+            Some((8u64 << 30, true)),
+            false,
+        )
+        .unwrap();
+        let orig_fit = crate::fit::assess(
+            &orig,
+            crate::BackendKind::Vulkan,
+            2048,
+            crate::fit::FreeMem {
+                vram: Some(8u64 << 30),
+                vram_total: Some(8u64 << 30),
+                host: Some(16u64 << 30),
+                host_total: Some(16u64 << 30),
+                gtt: Some(8u64 << 30),
+                shared: false,
+                uma: false,
+            },
+        )
+        .unwrap();
+        drop(orig);
+
+        // Split with full byte-for-byte verification + source deletion (now enabled for `gpt-oss`!).
+        let rep = split_gguf_experts(&src_path, &bb_path, None, true).unwrap();
+        assert_eq!(rep.n_moe_layers, n_layer);
+        assert_eq!(rep.deleted_sources, vec![src_path.clone()]);
+        assert!(!src_path.exists());
+
+        // Split backbone must produce identical ModelConfig, MemPlan, and FitReport!
+        let bb = GgufFile::open_as_stored(&bb_path).unwrap();
+        assert!(bb.tensor("blk.0.ffn_gate_exps.weight").is_none());
+        assert!(bb.tensor("blk.0.ffn_gate_exps.bias").is_some());
+        let bb_cfg = crate::ModelConfig::from_gguf(&bb).unwrap();
+        assert_eq!(
+            bb_cfg.moe.map(|m| (m.n_expert, m.n_used, m.n_ff_exp, m.leading_dense)),
+            orig_cfg.moe.map(|m| (m.n_expert, m.n_used, m.n_ff_exp, m.leading_dense))
+        );
+        let bb_mem = crate::engine::plan_memory(
+            &bb,
+            &bb_cfg,
+            crate::BackendKind::Vulkan,
+            2048,
+            0,
+            Some(8u64 << 30),
+            Some((8u64 << 30, true)),
+            false,
+        )
+        .unwrap();
+        assert_eq!(bb_mem.n_cpu_moe, orig_mem.n_cpu_moe);
+        assert_eq!(bb_mem.max_ctx, orig_mem.max_ctx);
+        assert_eq!(bb_mem.n_pages, orig_mem.n_pages);
+        let bb_fit = crate::fit::assess(
+            &bb,
+            crate::BackendKind::Vulkan,
+            2048,
+            crate::fit::FreeMem {
+                vram: Some(8u64 << 30),
+                vram_total: Some(8u64 << 30),
+                host: Some(16u64 << 30),
+                host_total: Some(16u64 << 30),
+                gtt: Some(8u64 << 30),
+                shared: false,
+                uma: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(bb_fit.verdict, orig_fit.verdict);
+
+        // Verify single-pass 3-tensor sidecar load (`read_sidecar_layer_tensors`) matches exact bytes.
+        let manifest = StrippedExpertManifest::from_gguf(&bb).unwrap();
+        let store = DiskExpertStore::from_split_sidecar(&manifest, &[true, true], &[false, true], RamBudgetPolicy::fixed(0)).unwrap();
+        for il in 0..n_layer {
+            let ts = store.read_sidecar_layer_tensors(il).unwrap();
+            assert_eq!(ts.len(), 3);
+            assert_eq!(ts[0], expected_bytes[&format!("blk.{il}.ffn_gate_exps.weight")]);
+            assert_eq!(ts[1], expected_bytes[&format!("blk.{il}.ffn_up_exps.weight")]);
+            assert_eq!(ts[2], expected_bytes[&format!("blk.{il}.ffn_down_exps.weight")]);
+        }
+        drop(store);
+        drop(bb);
+
+        // Restore must recreate every tensor bit-exact.
+        restore_split_gguf(&bb_path, &restored_path).unwrap();
+        let rest = GgufFile::open_as_stored(&restored_path).unwrap();
+        assert_eq!(rest.tensors.len(), tensors_spec.len());
+        for (name, _, _, _) in &tensors_spec {
+            let rti = rest.tensor(name).expect("restored tensor");
+            assert_eq!(rest.tensor_data(rti), expected_bytes[name].as_slice(), "mismatch on {name}");
         }
         drop(rest);
         let _ = std::fs::remove_dir_all(&dir);

@@ -49,7 +49,7 @@ pub(crate) use memory::kv_budget_margin;
 use memory::placement_free_vram;
 #[cfg(test)]
 use memory::{cap_kv_pages_for_vulkan, choose_n_cpu_moe, kv_page_bytes, vram_total_free, VK_MAX_KV_BYTES};
-pub(crate) use memory::{effective_backend, load_free_vram, plan_memory, MemPlan};
+pub(crate) use memory::{effective_backend, load_free_vram, model_weight_file_bytes, plan_memory, MemPlan};
 #[cfg(feature = "hip")]
 use memory::{vram_free_bytes, HIP_MTP_MARGIN};
 pub(crate) use prefix::RecSnapCache;
@@ -413,12 +413,12 @@ impl NativeEngine {
         let split_file = g.get_str("ocak.experts_sidecar").is_some();
         let split_unsupported = || {
             EngineError::Unsupported(
-                "this file holds a model without its experts (made by `ocak split-experts`), which runs for NemoChonk on Vulkan \
-                 only; `ocak split-experts --restore` puts the whole model back together"
+                "this file holds a model without its experts (made by `ocak split-experts`), which runs for NemoChonk and gpt-oss on \
+                 Vulkan only; `ocak split-experts --restore` puts the whole model back together"
                     .into(),
             )
         };
-        if split_file && g.get_str("general.architecture") != Some("nemochonk") {
+        if split_file && !g.get_str("general.architecture").is_some_and(crate::config::runs_split_arch) {
             return Err(split_unsupported());
         }
         let cfg = ModelConfig::from_gguf(&g)?;
@@ -515,7 +515,7 @@ impl NativeEngine {
             kv_bytes,
             ..
         } = mem;
-        let vram_bytes = g.file_len() + kv_bytes + 32 * 1024 * 1024;
+        let vram_bytes = memory::model_weight_file_bytes(&g) + kv_bytes + 32 * 1024 * 1024;
         // Phi-3 LongRoPE: the factor set follows the context actually used (the clamps above may have shrunk the
         // requested one below the original training context).
         let mut g = g;

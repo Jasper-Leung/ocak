@@ -26,8 +26,16 @@ pub(crate) fn effective_backend(g: &GgufFile, cfg: &ModelConfig, backend: Backen
         note!(log, "ocak: Neutrino-2's packed weights run on Vulkan (no HIP path yet)");
         return BackendKind::Vulkan;
     }
+    if g.get_str("ocak.experts_sidecar").is_some() {
+        note!(
+            log,
+            "ocak: {} split backbone runs on Vulkan (no HIP path for split files)",
+            cfg.arch
+        );
+        return BackendKind::Vulkan;
+    }
     let spills = spec.hip_spills_experts || cfg.moe.is_some_and(|m| m.gemma4);
-    if !spills && vram_total_free(BackendKind::Hip).is_some_and(|free| g.file_len() + (1536 << 20) > free) {
+    if !spills && vram_total_free(BackendKind::Hip).is_some_and(|free| model_weight_file_bytes(g) + (1536 << 20) > free) {
         note!(log, "ocak: {} runs on Vulkan (weights exceed free VRAM)", cfg.arch);
         return BackendKind::Vulkan;
     }
@@ -112,7 +120,7 @@ fn plan_memory_with(
 ) -> Result<MemPlan, EngineError> {
     let spec = cfg.spec();
     let mut max_ctx = req_ctx.min(cfg.n_ctx_train.max(2048));
-    let mut weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(g, &cfg.arch, n_cpu_moe));
+    let mut weight_bytes = model_weight_file_bytes(g).saturating_sub(offloaded_expert_bytes(g, &cfg.arch, n_cpu_moe));
     // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
     let generic = !spec.custom_exec;
     let (total_vram, discrete) = vram_info.map_or((None, false), |(t, d)| (Some(t), d));
@@ -419,8 +427,9 @@ pub(super) fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, f
     }
     let Some(free) = free_vram else { return fixed };
     let budget = free.saturating_sub(reserve);
+    let total_model_bytes = model_weight_file_bytes(g);
     let derived = (0..=n_layers)
-        .find(|&n| g.file_len().saturating_sub(offloaded_expert_bytes(g, arch, n)) <= budget)
+        .find(|&n| total_model_bytes.saturating_sub(offloaded_expert_bytes(g, arch, n)) <= budget)
         .unwrap_or(n_layers);
     // The fixed default is tuned for a 12 GB card; with the free VRAM known, a bigger card keeps more layers resident.
     let n = derived.min(n_layers);
@@ -433,6 +442,15 @@ pub(super) fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, f
     n
 }
 
+/// Total model weight file bytes, including experts stripped into a companion `.ocak-exp` sidecar.
+pub(crate) fn model_weight_file_bytes(g: &GgufFile) -> u64 {
+    #[cfg(feature = "vulkan")]
+    if let Some(m) = crate::disk_expert_store::StrippedExpertManifest::from_gguf(g) {
+        return g.file_len().saturating_add(m.total_expert_bytes());
+    }
+    g.file_len()
+}
+
 /// Layers with routed experts that `offloaded_expert_bytes` can move (0 for models that place experts themselves).
 fn moe_layer_count(g: &GgufFile, arch: &str) -> usize {
     if crate::arch::arch_spec(arch).is_none_or(|s| s.moe_vram_reserve_mb == 0) {
@@ -441,10 +459,20 @@ fn moe_layer_count(g: &GgufFile, arch: &str) -> usize {
     if arch == "inkling2_loop" {
         return g.arch_u64("block_count").unwrap_or(0) as usize;
     }
+    #[cfg(feature = "vulkan")]
+    let split_manifest = crate::disk_expert_store::StrippedExpertManifest::from_gguf(g);
+    let has = |name: &str| {
+        if g.tensor(name).is_some() {
+            return true;
+        }
+        #[cfg(feature = "vulkan")]
+        if split_manifest.as_ref().is_some_and(|m| m.tensor(name).is_some()) {
+            return true;
+        }
+        false
+    };
     (0..512)
-        .filter(|i| {
-            g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some() || g.tensor(&format!("blk.{i}.ffn_gate_up_exps.weight")).is_some()
-        })
+        .filter(|i| has(&format!("blk.{i}.ffn_gate_exps.weight")) || has(&format!("blk.{i}.ffn_gate_up_exps.weight")))
         .count()
 }
 
@@ -550,10 +578,22 @@ fn offloaded_expert_bytes(g: &GgufFile, arch: &str, n_cpu: usize) -> u64 {
     let mut sum = 0u64;
     let is_stacked_moe = crate::arch::arch_spec(arch).is_some_and(|s| s.moe_vram_reserve_mb > 0 && arch != "inkling2_loop");
     if is_stacked_moe {
+        #[cfg(feature = "vulkan")]
+        let split_manifest = crate::disk_expert_store::StrippedExpertManifest::from_gguf(g);
+        let bytes_of = |name: &str| -> Option<u64> {
+            if let Some(t) = g.tensor(name) {
+                return Some(t.n_bytes);
+            }
+            #[cfg(feature = "vulkan")]
+            if let Some(m) = split_manifest.as_ref().and_then(|m| m.tensor(name)) {
+                return Some(m.n_bytes);
+            }
+            None
+        };
         let mut layers = Vec::new();
         for i in 0..512 {
-            if g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some()
-                || g.tensor(&format!("blk.{i}.ffn_gate_up_exps.weight")).is_some()
+            if bytes_of(&format!("blk.{i}.ffn_gate_exps.weight")).is_some()
+                || bytes_of(&format!("blk.{i}.ffn_gate_up_exps.weight")).is_some()
             {
                 layers.push(i);
             }
@@ -565,8 +605,8 @@ fn offloaded_expert_bytes(g: &GgufFile, arch: &str, n_cpu: usize) -> u64 {
                 "ffn_down_exps.weight",
                 "ffn_gate_up_exps.weight",
             ] {
-                if let Some(t) = g.tensor(&format!("blk.{i}.{name}")) {
-                    sum += t.n_bytes;
+                if let Some(b) = bytes_of(&format!("blk.{i}.{name}")) {
+                    sum += b;
                 }
             }
         }
