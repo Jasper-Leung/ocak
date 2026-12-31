@@ -39,6 +39,8 @@ mod lookup;
 pub mod mtp;
 pub mod nemochonk_exec;
 #[cfg(feature = "vulkan")]
+pub mod nemochonk_mtp;
+#[cfg(feature = "vulkan")]
 pub mod nemochonk_vk;
 pub mod nemotron_h_exec;
 #[cfg(feature = "vulkan")]
