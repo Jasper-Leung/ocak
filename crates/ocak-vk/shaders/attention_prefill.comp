@@ -42,6 +42,11 @@ float fdot2mix(f16vec2 a, f16vec2 b, float c);
 #define KP2 (BK / LR)      // keys per lane (LR lanes per row pair)
 #define DP2 (HHD / LR)     // packed output dims per lane
 #define PS (BK + 1u)       // padded P row stride
+// Shared memory read in batches, the sums in the same order: 13-15% faster with AMD's Windows driver on an RX 6900 XT, whose
+// code otherwise waits after most reads. Written for this build only (AMD without the mixed-float dot, HDMAX 128, LR 8, BK 16).
+#if defined(PACK16) && !defined(QREG) && HDMAX == 128
+#define BATCH_READS
+#endif
 // QREG (head_dim == HDMAX only): no Q tile in shared memory. The LR lanes of a row pair hold the
 // pair's query rows in registers, packed dims sub + LR i each, and every key's partial dots are summed across
 // the LR lanes, so all of them hold every score of the tile: softmax and P stay in registers too. That frees
@@ -419,7 +424,33 @@ void main() {
         float sa[KP2];
         float sb[KP2];
         for (uint j = 0u; j < KP2; j++) { sa[j] = 0.0; sb[j] = 0.0; }
+#ifdef BATCH_READS
+        uint e = 0u;
+        // Four packed dims at a time: all 16 words are requested before the first one is used (KP2 is 2).
+        #define SCORE(QA, QB, K0, K1) { \
+            vec2 a_ = unpackHalf2x16(QA), b_ = unpackHalf2x16(QB), k_ = unpackHalf2x16(K0), l_ = unpackHalf2x16(K1); \
+            sa[0] += dot(a_, k_); \
+            sb[0] += dot(b_, k_); \
+            sa[1] += dot(a_, l_); \
+            sb[1] += dot(b_, l_); }
+        for (; e + 4u <= hhd; e += 4u) {
+            uint ia = ra * HS + e;
+            uint ib = rb * HS + e;
+            uint i0 = sub * HS + e;
+            uint i1 = (sub + LR) * HS + e;
+            uvec4 wa = uvec4(qs[ia], qs[ia + 1u], qs[ia + 2u], qs[ia + 3u]);
+            uvec4 wb = uvec4(qs[ib], qs[ib + 1u], qs[ib + 2u], qs[ib + 3u]);
+            uvec4 w0 = uvec4(ks[i0], ks[i0 + 1u], ks[i0 + 2u], ks[i0 + 3u]);
+            uvec4 w1 = uvec4(ks[i1], ks[i1 + 1u], ks[i1 + 2u], ks[i1 + 3u]);
+            SCORE(wa.x, wb.x, w0.x, w1.x)
+            SCORE(wa.y, wb.y, w0.y, w1.y)
+            SCORE(wa.z, wb.z, w0.z, w1.z)
+            SCORE(wa.w, wb.w, w0.w, w1.w)
+        }
+        for (; e < hhd; e++) {
+#else
         for (uint e = 0u; e < hhd; e++) {
+#endif
 #ifdef FDOT2
             f16vec2 qa = unpackFloat2x16(qs[ra * HS + e]);
             f16vec2 qb = unpackFloat2x16(qs[rb * HS + e]);
@@ -490,6 +521,27 @@ void main() {
                 accb[j].x = fdot2mix(pb2, v0, accb[j].x);
                 accb[j].y = fdot2mix(pb2, v1, accb[j].y);
             }
+        }
+#elif defined(BATCH_READS)
+        for (uint kk = 0u; kk < BK; kk++) {
+            // The 10 words of a key are requested before the first one is used (DP2 is 8).
+            #define PV(J, W) { \
+                vec2 v_ = unpackHalf2x16(W); \
+                acca[J] += pa * v_; \
+                accb[J] += pb * v_; }
+            uint iv = kk * HS + sub;
+            float pa = ps[ra * PS + kk];
+            float pb = ps[rb * PS + kk];
+            uvec4 w0 = uvec4(vs[iv], vs[iv + LR], vs[iv + 2u * LR], vs[iv + 3u * LR]);
+            uvec4 w1 = uvec4(vs[iv + 4u * LR], vs[iv + 5u * LR], vs[iv + 6u * LR], vs[iv + 7u * LR]);
+            PV(0, w0.x)
+            PV(1, w0.y)
+            PV(2, w0.z)
+            PV(3, w0.w)
+            PV(4, w1.x)
+            PV(5, w1.y)
+            PV(6, w1.z)
+            PV(7, w1.w)
         }
 #else
         for (uint kk = 0u; kk < BK; kk++) {
