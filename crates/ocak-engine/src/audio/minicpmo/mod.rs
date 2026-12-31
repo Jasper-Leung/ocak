@@ -8,6 +8,7 @@ mod encoder;
 mod flow;
 mod ops;
 pub mod token2wav;
+pub mod tts;
 mod vocoder;
 
 use crate::exec::EngineError;
