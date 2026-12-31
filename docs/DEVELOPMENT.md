@@ -8,6 +8,7 @@
 - **Shader compiler**: `glslc` (shaderc) or `glslangValidator`; `build.rs` compiles all kernels to
   SPIR-V in parallel. The packaged ones on Ubuntu 22.04 and 24.04 are too old
   (`GL_EXT_integer_dot_product`): use `glslc` from the [Vulkan SDK](https://vulkan.lunarg.com/).
+  With `glslangValidator` on Windows, have `spirv-opt` (SPIRV-Tools) in the PATH too.
 - *Optional* — HIP backend: the ROCm runtime and HIPRTC (`libamdhip64.so`, `libhiprtc.so` in the
   library path or `/opt/rocm/lib`; on Arch `hip-runtime-amd`). Nothing from ROCm is needed to
   build; it is loaded at run time. Tested on `gfx1031` (RX 6700 XT).
@@ -201,10 +202,12 @@ Decided against, or not possible here, with the reason:
   kernel APIs; a shared layer-graph description would remove it but touches every hot path and both
   benchmarks' tuning. Not done.
 - **Published builds have less optimized shaders than local ones** (checked on v0.19.0): the Windows release compiles
-  all shaders with `glslangValidator`, without an optimizer, and the Linux release uses `glslc` from shaderc 2026.1, whose
+  all shaders with `glslangValidator`, without an optimizer (except the `128s` builds of `attention_prefill_rows.comp`,
+  which need `spirv-opt` for AMD's Windows driver), and the Linux release uses `glslc` from shaderc 2026.1, whose
   `-O` fails on the 32 mixed-float-dot shaders, so those stay unoptimized. On RADV this makes no difference (same speed
-  on 7 models, same results within rounding: the driver optimizes them itself). Not measured on AMD's Windows
-  driver, NVIDIA or Intel. If Windows speeds look low, try running `spirv-opt -O` on the shaders in the release build.
+  on 7 models, same results within rounding: the driver optimizes them itself). The effect on the other shaders is
+  not measured with AMD's Windows driver, nor on NVIDIA or Intel. If Windows speeds look low, try running `spirv-opt -O` on
+  the shaders in the release build.
 - **Vision (Qwen3-VL, Qwen3.5 family, Qwen4)**: image requests draft with the MTP head (warmed from the text after the last image; Qwen4: 82% of drafts accepted on a chart question against 87% on text), prompt-lookup speculation and slot batching work, and the GPU vision encoder is built for
   64- and 72-wide attention heads (Qwen3-VL 2B/4B and 8B; other widths fall back to the CPU encoder). See docs/VISION-PLAN.md.
 - **Vision (Gemma 3 / Gemma 4)**: `vision_gemma.rs` (CPU reference for the `gemma4v`, `gemma4uv` and `gemma3`
