@@ -15,6 +15,26 @@ use ocak_vk::{Buffer, SharedBuffer, VkContext, WType};
 use std::ops::Range;
 use std::sync::Arc;
 
+/// Whether lossy expert pruning / cache-routing bias may apply to this model.
+/// Controlled by `OCAK_EXPERT_PRUNE_MODELS` (comma-separated case-insensitive substrings matched against
+/// `general.name` and the GGUF filename). When unset or empty, returns `true` for backward compatibility.
+fn expert_prune_allowed(allow_list: Option<&str>, model_name: &str, path_name: &str) -> bool {
+    let Some(raw) = allow_list else {
+        return true;
+    };
+    let pats: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if pats.is_empty() {
+        return true;
+    }
+    let name = model_name.to_ascii_lowercase();
+    let path = path_name.to_ascii_lowercase();
+    pats.iter().any(|p| name.contains(p) || path.contains(p))
+}
+
 /// `(OCAK_EXPERT_K_ACTIVE, OCAK_EXPERT_K_ACTIVE_MIN_LAYER)`: from that layer on, only the first so many of a token's
 /// experts run (0 = all).
 fn active_experts() -> (u32, usize) {
@@ -582,6 +602,7 @@ pub struct Qwen4VkExec {
     /// First capacity: the tiers are this doubled.
     cap_base: usize,
     shrink_on: bool,
+    prune_allowed: bool,
     gguf: Arc<GgufFile>,
     gs: GrowState,
     /// Text RoPE offset (positions after images) and, for the chunk being recorded, whether it needs the multimodal
@@ -1708,6 +1729,21 @@ impl Qwen4VkExec {
             bd,
             cap_base: cap,
             shrink_on: !grow_off && !std::env::var("OCAK_QWEN4_SHRINK").is_ok_and(|v| v == "0"),
+            prune_allowed: {
+                let allow = std::env::var("OCAK_EXPERT_PRUNE_MODELS").ok();
+                let mname = g.get_str("general.name").unwrap_or("");
+                let pname = g.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let ok = expert_prune_allowed(allow.as_deref(), mname, pname);
+                let (ak, _) = active_experts();
+                let (ab, ms) = cache_routing();
+                if ak > 0 || ab > 0.0 || ms > 0.0 {
+                    eprintln!(
+                        "ocak: qwen4 expert_prune={ok} for {mname} ({pname}) [allow={:?}, k_active={ak}, cache_bias={ab}]",
+                        allow.as_deref().unwrap_or("*")
+                    );
+                }
+                ok
+            },
             gguf: Arc::clone(&g),
             gs: GrowState {
                 budget: budget_for,
@@ -4016,8 +4052,8 @@ impl Qwen4VkExec {
             rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, bt * l.gate_sh.m);
         }
         let grouped = !multi && self.grouped_for(e, bt);
-        let (mut cache_bias, miss_skip) = cache_routing();
-        let (mut k_max, mut k_from) = active_experts();
+        let (mut cache_bias, miss_skip) = if self.prune_allowed { cache_routing() } else { (0.0, 0.0) };
+        let (mut k_max, mut k_from) = if self.prune_allowed { active_experts() } else { (0, 0) };
         if il == self.layers.len() {
             let (mk, mb) = mtp_routing();
             if mk > 0 {
@@ -4281,8 +4317,8 @@ impl Qwen4VkExec {
             rec.swiglu(&self.b.sh_g, 0, &self.b.sh_u, 0, &self.b.sh_mid, 0, bt * l.gate_sh.m);
         }
 
-        let (cache_bias, miss_skip) = cache_routing();
-        let (k_max, k_from) = active_experts();
+        let (cache_bias, miss_skip) = if self.prune_allowed { cache_routing() } else { (0.0, 0.0) };
+        let (k_max, k_from) = if self.prune_allowed { active_experts() } else { (0, 0) };
         let k_active = if k_max < n_used && self.first + il >= k_from && !stream_prefill {
             k_max
         } else {
@@ -6302,5 +6338,22 @@ mod tests {
         // Below `min_slots = 12` (~585 MiB), planner exits DiskCached cleanly without panicking.
         let (_p_tiny, s_tiny) = pi.plan(400 * mib);
         assert!(s_tiny.is_none());
+    }
+
+    #[test]
+    fn expert_prune_allowed_matches_allowlist() {
+        assert!(expert_prune_allowed(None, "Agent Venus 35BA3B", "Agent-Venus.gguf"));
+        assert!(expert_prune_allowed(Some("  "), "Agent Venus 35BA3B", "Agent-Venus.gguf"));
+        assert!(expert_prune_allowed(
+            Some("Qwen4"),
+            "Qwen4-35B-A3B",
+            "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+        ));
+        assert!(!expert_prune_allowed(
+            Some("Qwen4"),
+            "Agent Venus 35BA3B",
+            "Agent-Venus-35BA3B-IQ4_XS.gguf"
+        ));
+        assert!(expert_prune_allowed(Some("foo, qwen4"), "unknown", "Qwen4-35B-A3B-UD-IQ4_XS.gguf"));
     }
 }
