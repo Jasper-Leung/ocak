@@ -37,6 +37,17 @@ pub(super) fn part(x: &Grid, from: usize, to: usize) -> Grid {
     y
 }
 
+/// The values of each step side by side, `[step][channel]`.
+pub(super) fn steps(x: &Grid) -> Vec<f32> {
+    let mut y = vec![0f32; x.x.len()];
+    y.par_chunks_mut(x.ch).enumerate().for_each(|(t, r)| {
+        for (c, v) in r.iter_mut().enumerate() {
+            *v = x.x[c * x.len + t];
+        }
+    });
+    y
+}
+
 /// What the convolutions of a stage keep between two pieces, in the order in which they run.
 #[derive(Clone, Default)]
 pub(super) struct Memory {
@@ -111,23 +122,27 @@ unsafe fn activate_avx2(r: &mut [f32], act: Act) {
     activate_any(r, act);
 }
 
+/// `avx2` comes from `has_avx2`.
+pub(super) fn activate_row(avx2: bool, r: &mut [f32], act: Act) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        // Safety: `has_avx2` checked what the function needs.
+        return unsafe { activate_avx2(r, act) };
+    }
+    let _ = avx2;
+    activate_any(r, act);
+}
+
 pub(super) fn activate(x: &mut Grid, act: Act) {
     let avx2 = has_avx2();
-    x.each_row(|_, r| {
-        #[cfg(target_arch = "x86_64")]
-        if avx2 {
-            // Safety: `has_avx2` checked what the function needs.
-            return unsafe { activate_avx2(r, act) };
-        }
-        let _ = avx2;
-        activate_any(r, act);
-    });
+    x.each_row(|_, r| activate_row(avx2, r, act));
 }
 
 /// Channels of a head, keys side by side in memory, and queries that a kernel or a task takes.
 pub(super) const HD: usize = 64;
+pub(super) const HEADS: usize = 8;
 const TILE: usize = 16;
-const ROWS: usize = 6;
+pub(super) const ROWS: usize = 6;
 const TASK: usize = 2 * ROWS;
 
 /// Keys and values of one head that later pieces attend to. They stay in their slots, and the slots have no gaps; `order`
@@ -180,6 +195,44 @@ impl Past {
     pub fn append(&mut self, k: &Grid, v: &Grid, h: usize, from: usize, to: usize) {
         for t in from..to {
             self.push(|c| k.x[(h * HD + c) * k.len + t], |c| v.x[(h * HD + c) * v.len + t]);
+        }
+    }
+
+    /// Appends head `h` of steps `[step][channel]` of all heads.
+    pub fn append_steps(&mut self, k: &[f32], v: &[f32], h: usize) {
+        for (k, v) in k.chunks_exact(HEADS * HD).zip(v.chunks_exact(HEADS * HD)) {
+            let (k, v) = (&k[h * HD..][..HD], &v[h * HD..][..HD]);
+            self.push(|c| k[c], |c| v[c]);
+        }
+    }
+
+    /// Attention of up to 6 queries over what is remembered. `add` changes the scores of a query before the softmax; it
+    /// gets the number of the query, and the scores by slot. `avx2` comes from `has_avx2`.
+    pub fn look(&self, avx2: bool, q: &[[f32; HD]], scores: &mut Vec<f32>, sums: &mut [[f32; HD]], mut add: impl FnMut(usize, &mut [f32])) {
+        assert!(q.len() <= ROWS && sums.len() == q.len());
+        let row = self.k.len() / HD * TILE;
+        scores.resize(ROWS * row, 0.0);
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            // Safety: `has_avx2` checked what the function needs.
+            unsafe { products_avx2(q, &self.k, scores, row) };
+        } else {
+            products::<false>(q, &self.k, scores, row);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        products::<false>(q, &self.k, scores, row);
+        for (t, (sum, s)) in sums.iter_mut().zip(scores.chunks_exact_mut(row)).enumerate() {
+            let s = &mut s[..self.len()];
+            add(t, s);
+            let all = 1.0 / exp_scaled(avx2, s, 1.0 / (HD as f32).sqrt());
+            s.iter_mut().for_each(|v| *v *= all);
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                // Safety: as above.
+                *sum = unsafe { weighted_avx2(s, &self.v) };
+                continue;
+            }
+            *sum = weighted::<false>(s, &self.v);
         }
     }
 
@@ -274,8 +327,7 @@ pub(super) fn attend(q: &Grid, past: &[Past], add: impl Fn(usize, usize, &mut [f
         .flat_map(|(i, s)| s.par_chunks_mut(TASK).enumerate().map(move |(j, s)| (i, j * TASK, s)))
         .for_each(|(i, first, sums)| {
             let (p, h, lane) = (&past[i], i % heads, i / heads);
-            let row = p.k.len() / HD * TILE;
-            let mut scores = vec![0f32; ROWS * row];
+            let mut scores = Vec::new();
             for (j, sums) in sums.chunks_mut(ROWS).enumerate() {
                 let first = first + j * ROWS;
                 let mut some = [[0f32; HD]; ROWS];
@@ -284,29 +336,7 @@ pub(super) fn attend(q: &Grid, past: &[Past], add: impl Fn(usize, usize, &mut [f
                         *v = q.x[(h * HD + c) * q.len + lane * n + first + t];
                     }
                 }
-                let some = &some[..sums.len()];
-                #[cfg(target_arch = "x86_64")]
-                if avx2 {
-                    // Safety: `has_avx2` checked what the function needs.
-                    unsafe { products_avx2(some, &p.k, &mut scores, row) };
-                } else {
-                    products::<false>(some, &p.k, &mut scores, row);
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                products::<false>(some, &p.k, &mut scores, row);
-                for (t, (sum, s)) in sums.iter_mut().zip(scores.chunks_exact_mut(row)).enumerate() {
-                    let s = &mut s[..p.len()];
-                    add(i, first + t, s);
-                    let all = 1.0 / exp_scaled(avx2, s, 1.0 / (HD as f32).sqrt());
-                    s.iter_mut().for_each(|v| *v *= all);
-                    #[cfg(target_arch = "x86_64")]
-                    if avx2 {
-                        // Safety: as above.
-                        *sum = unsafe { weighted_avx2(s, &p.v) };
-                        continue;
-                    }
-                    *sum = weighted::<false>(s, &p.v);
-                }
+                p.look(avx2, &some[..sums.len()], &mut scores, sums, |t, s| add(i, first + t, s));
             }
         });
     let mut y = Grid::new(q.ch, q.len);
