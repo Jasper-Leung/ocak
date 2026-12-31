@@ -20,7 +20,9 @@ use std::sync::Arc;
 /// Default max rows per batched prefill pass (dense qmm scratch is sized for this).
 /// `OCAK_QWEN4_BATCH_MAX` overrides it at load time (`env_batch_max`); larger chunks cut the number
 /// of full expert-weight passes over GTT at the cost of proportionally larger batch scratch.
-const BATCH_MAX: usize = 512;
+/// 1024 (was 512; approved 2026-12-31): bitwise-neutral, +18.7% IQ3 512/128 prefill with decode
+/// unchanged, and IQ4 keeps its 13/40 VRAM placement in the tested state.
+const BATCH_MAX: usize = 1024;
 
 /// `BATCH_MAX` override for batched prefill chunks: `OCAK_QWEN4_BATCH_MAX=N` with `64 <= N <= 2048`;
 /// anything else warns and keeps the 512 default.
@@ -2120,7 +2122,8 @@ impl Qwen4HipExec {
         let by = ctx.alloc_buffer(batch_max * xn_rows * 4).map_err(map_e)?;
         let split_buf = mk_f32(2 * 1024 * 1024)?;
         // Device-resident batched prefill scratch (allocated before the expert budget; ~393 KiB per
-        // batch row, ~196 MiB at 512, so `OCAK_QWEN4_BATCH_MAX` trades VRAM budget for chunk size).
+        // batch row: ~196 MiB at 512, ~393 MiB at the 1024 default), so `OCAK_QWEN4_BATCH_MAX` trades
+        // VRAM budget for chunk size.
         let max_hc_up_k = layers
             .iter()
             .flat_map(|l| [&l.hc_attn, &l.hc_ffn])

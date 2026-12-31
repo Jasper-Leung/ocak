@@ -88,7 +88,7 @@ detailed sections at the end.
   `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`, `OCAK_QWEN4_HIP_GRAPH=0`,
   `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=N` (staging from N tokens; off by default for IQ4_XS),
   `OCAK_QWEN4_NO_STAGE=1`, `OCAK_QWEN4_EXPERT_CACHE_MB=640..1536`,
-  `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_QWEN4_BATCH_MAX=N` (prefill chunk rows, 64..=2048, default 512),
+  `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_QWEN4_BATCH_MAX=N` (prefill chunk rows, 64..=2048, default 1024),
   `OCAK_HIP_QMMG_X2=0`, `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_QMM_FLOAT_TILED=0`, `OCAK_QWEN4_GDN_CHUNK=1`
   (opt into the WY chunkwise GDN prefill; default is the batched step kernel), `OCAK_HIP_PROFILE=1`,
   `OCAK_HIP_PROFILE_KERNELS=1`, `OCAK_HIP_PROFILE_EVENTS=1`, `OCAK_HIP_PROFILE_BATCH=1` (keep the
@@ -847,8 +847,11 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   `add_scaled_id` 37 ms (IQ3 profile).
 - **Prefill chunk size `OCAK_QWEN4_BATCH_MAX` (2026-12-31, approval packet in
   `~/.opencode/plan/qwen4-hip-batchmax-approval-packet.md`, uncommitted)**: `BATCH_MAX` is now a
-  per-executor `batch_max` (env `OCAK_QWEN4_BATCH_MAX=N`, 64..=2048, default 512; invalid values
-  warn and keep 512). No reserve-floor, placement-algorithm or staging-policy change; batch scratch
+  per-executor `batch_max` (env `OCAK_QWEN4_BATCH_MAX=N`, 64..=2048; default is now **1024**, changed
+  from 512 on 2026-12-31 after the tiled/X2/HD128 kernels landed: IQ3 512/128 prefill 1158→1375 tok/s
+  (+18.7%) with decode unchanged 97.6→97.4, IQ4 13/40 VRAM kept in the tested state; 4096-token
+  logits bitwise identical between 512 and 1024 on both models; invalid values warn and keep the
+  default). No reserve-floor, placement-algorithm or staging-policy change; batch scratch
   is still allocated before the expert budget, so placement adapts on its own and a new load line
   `ocak: qwen4exp HIP prefill batch: N rows, X MiB batch scratch` reports the size. Measured batch
   scratch: 196.4 MiB at 512, 392.9 MiB at 1024 (+196.4; `max_ctx=2048`, indexer buffers absent).
@@ -862,8 +865,8 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   0/248320 non-bitwise); parity text match both models; IQ3 MTP check 36/60. Why not more: per-call
   `qmmg` time fits fixed ~1.1 ms (weight pass) + ~3.9 µs/token (compute), so the weight pass is
   only ~36% at 512; 2048 would halve the remainder with another +196 MiB scratch and no placement
-  gain. Verdict: keep default 512 (opt-in only, IQ4 long prompts); changing the default needs
-  approval.
+  gain. (Originally kept at 512 as opt-in; the default was later raised to 1024 — see the bullet
+  above and approval packet §9.)
 - **Grouped-kernel prefetch `OCAK_HIP_QMMG_X2` + IQ4 staging/chunk combo (2026-12-31, commit `87e8737`)**: 
   new `qmmg_iq4_xs_x2` / `qmmg_q4_k_x2` double the k-block prefetch depth (two 32-k blocks per
   barrier pair, same pattern as `qmmg_nvfp4_x2`); bitwise identical to the single-block kernels
@@ -891,13 +894,15 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   - **Verdict**: best IQ4 opt-in combo is 1024+staging; defaults left unchanged (512, IQ4 staging off)
     pending approval, since flipping `BATCH_MAX` default or IQ4 staging default is a tuning/placement
     decision.
+  - **Update 2026-12-31: `BATCH_MAX` default is now 1024** (approved, see approval packet §9); IQ4
+    staging remains off by default.
   - **IQ3 extended to X2 (2026-12-31)**: `qmmg_iq3_s_x2`, `qmmg_iq3_xxs_x2`, `qmmg_iq2_xxs_x2`,
     `qmmg_iq2_s_x2` added (same `OCAK_HIP_QMMG_X2` switch, bitwise test covers all six types). IQ3
     6.2k at `BATCH_MAX=1024`: `qmmg_iq3_s` 931.5→849.0 ms (-8.9%), `qmmg_iq2_s` 275.8→269.9,
     `qmmg_iq2_xxs` 128.6→125.0, `qmmg_iq3_xxs` 126.0→121.4; kernel total 5742→5692 ms (-0.9%),
     wall 6.27→5.83 s (1000→1075 tok/s); 512/128 prefill 1094→1107 tok/s. 4096-token logits
     bitwise unchanged.
-- **Dense float prefill tiled kernels (2026-12-31, commit `02d5f52`)**: the legacy `qmm_f32`/`qmm_f16`/
+- **Dense float prefill tiled kernels (2026-12-31)**:  the legacy `qmm_f32`/`qmm_f16`/
   `qmm_bf16` were 32×32-tile 16×16-thread scalar kernels and ran 4.2× (BF16) / 2.7× (f32) slower
   than Vulkan's `qmmt_bf16`/`qmmt_f32` (IQ3 6.2k: HIP 461 / 169 ms vs VK 109 / 62 ms). Added
   `qmm_f32_tiled` / `qmm_bf16_tiled` / `qmm_f16_tiled`: BM=64 rows × BN=128 tokens × BK=32, 256
@@ -937,7 +942,8 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   Still ~1.3× behind Vulkan's 195 ms.
 - **Policy**: default non-bitwise kernels allowed after user approval, with tolerance/parity
   checks and exact old paths kept behind env switches where practical (`OCAK_QWEN4_DENSE_GQA=0`);
-  `BATCH_MAX`, VRAM reserve floors and placement changes still require explicit approval.
+  `BATCH_MAX` default changes (512→1024 approved 2026-12-31, `OCAK_QWEN4_BATCH_MAX=512` restores),
+  VRAM reserve floors and placement changes still require explicit approval.
 - **Measured snapshot** (RX 6700 XT):
   - 512/128: IQ3 ~841-847 prefill / 79-82 decode (MTP 74/74); IQ4 ~628-636 / 58-76 (74/74);
     run-to-run host noise dominates.
