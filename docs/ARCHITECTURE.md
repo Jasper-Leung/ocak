@@ -169,6 +169,13 @@ necessary. MoE models place as many expert layers as fit in VRAM and keep the re
 memory (GTT, read over PCIe) or, for Xing, compute them on the CPU. Inkling prioritizes its
 looped middle layers for VRAM because they run three times per token.
 
+When the experts of a MoE model do not fit in RAM either, `VkExec` reads them from the model file (`vk_exec/disk.rs`,
+`OCAK_EXPERT_DISK_CACHE`). Every layer keeps a cache of experts in VRAM, `DiskExpertStore` keeps recently used ones in RAM, and
+the rest is read when a token needs it. The CPU has to know the routed experts first, so each such layer cuts the command
+buffer in two (`Recorder::flush`). Prompt batches of 512 rows or more read whole layers, one ahead of the GPU; each batch
+reads the whole file once, so the plan gives up a little expert cache for 2048-row batches. The experts a prompt used most
+stay in RAM for the answer.
+
 ## Power management
 
 `ocak-sysfs` reads the GPU's counters (sysfs on AMD, NVML on NVIDIA) and Linux battery state (`/sys/class/power_supply`).

@@ -450,6 +450,30 @@ impl<'a> Recorder<'a> {
         }
     }
 
+    /// Copies to a buffer that the CPU reads once the recording up to here has run.
+    pub fn copy_to_host(&mut self, src: &Buffer, src_off: u64, dst: &crate::SharedBuffer, dst_off: u64, bytes: u64) {
+        self.copy_buf_region(src, src_off, &dst.buf, dst_off, bytes);
+        let bar = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)];
+        unsafe {
+            self.ctx.device.cmd_pipeline_barrier(
+                self.exec.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &bar,
+                &[],
+                &[],
+            );
+        }
+    }
+
+    /// Fills `dst` with zeros (after a `flush`: nothing before it may still use the buffer).
+    pub fn fill_zero(&mut self, dst: &Buffer) {
+        unsafe { self.ctx.device.cmd_fill_buffer(self.exec.cmd_buf, dst.buf, 0, vk::WHOLE_SIZE, 0) };
+    }
+
     pub fn copy_buf_region(&mut self, src: &Buffer, src_off: u64, dst: &Buffer, dst_off: u64, bytes: u64) {
         self.copy_buf_regions(&[(src, src_off, dst, dst_off, bytes)]);
     }

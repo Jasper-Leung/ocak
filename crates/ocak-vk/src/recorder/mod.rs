@@ -336,6 +336,19 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
+    /// `split`, then waits for the GPU: everything recorded so far has run, and its results can be read.
+    pub fn flush(&mut self) -> Result<(), VkError> {
+        if !self.can_split() {
+            return Err(VkError::Load(
+                "the recording cannot be cut here (profiling, or no push descriptors)".into(),
+            ));
+        }
+        self.split()?;
+        // The fence stays signaled: the next `split` finds it so and resets it.
+        unsafe { self.ctx.device.wait_for_fences(&[self.exec.alt_fence], true, u64::MAX)? };
+        Ok(())
+    }
+
     /// Whether the GPU is still busy with what the last `split` submitted.
     pub fn split_running(&self) -> Result<bool, VkError> {
         Ok(self.exec.split_pending && unsafe { !self.ctx.device.get_fence_status(self.exec.alt_fence)? })

@@ -2333,6 +2333,7 @@ function planBadge(e) {
     fits_experts_streamed: ['ok', 'Fits, experts in RAM'],
     layers_in_host: ['gated', 'Partly in RAM (slow)'],
     cpu: ['', 'Runs on the CPU'],
+    experts_on_disk: ['gated', 'Runs from disk (slow)'],
     too_big: ['gated', 'Too big'],
   }[f.verdict] || ['', f.verdict];
   // A context cut to less than half of what the server is set to is worth knowing before a download.

@@ -1,5 +1,6 @@
 //! Loading: weights to the GPU, and the choices made for the device.
 
+use super::disk::DiskMode;
 use super::*;
 
 /// Prefill batch, at most `most`, of a model whose batch buffers take `row_bytes` per token, with `free` bytes of VRAM left.
@@ -11,6 +12,22 @@ pub(super) fn fit_prefill_batch(most: usize, free: u64, row_bytes: u64, ring_chu
         pb /= 2;
     }
     pb
+}
+
+/// What the batch buffers hold per token, in floats. `conv_ch`, `v_dim` and `v_heads`: the largest of any layer.
+fn batch_row_floats(cfg: &ModelConfig, conv_ch: usize, v_dim: usize, v_heads: usize) -> usize {
+    let scratch_ff = cfg.moe.map_or(cfg.n_ff, |m| m.scratch_ff(cfg.n_ff));
+    let (n_expert, n_used, moe_embd) = cfg.moe.map_or((0, 0, 0), |m| (m.n_expert, m.n_used, cfg.n_embd));
+    (7 + cfg.n_deepstack.max(1)) * cfg.n_embd
+        + 5 * cfg.n_head * cfg.head_dim
+        + 2 * cfg.kv_dim()
+        + 3 * scratch_ff
+        + n_used * moe_embd
+        + 2 * (n_expert + n_used)
+        + 3 * cfg.per_layer_dim * cfg.n_layer
+        + 2 * conv_ch
+        + 3 * v_dim
+        + 2 * v_heads
 }
 
 /// Times both ways of computing with weights in host memory on this machine (about 0.1 s), with the model's own FFN
@@ -301,18 +318,37 @@ fn upload_weight_split_gate_up(
     Ok((mk_part(&raw[..half])?, mk_part(&raw[half..])?))
 }
 
-/// Uploads a stacked expert tensor (`[k, m, n_expert]`): `m` is the per-expert row count. In host-visible
-/// memory when `gtt`, or when the device allocation fails.
-fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool) -> Result<(WeightBuf, u64, bool), EngineError> {
-    let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
-    let raw = g.tensor_data(ti);
-    let (buf, in_gtt) = if gtt {
-        (ctx.create_gtt_buffer_from_slice(raw), true)
-    } else {
-        match ctx.create_device_buffer_from_slice(raw) {
-            Ok(b) => (Ok(b), false),
-            Err(_) => (ctx.create_gtt_buffer_from_slice(raw), true),
+/// Where a layer's experts are.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Vram,
+    Host,
+    /// Only in the model file (`disk`).
+    File,
+}
+
+impl Place {
+    fn memory(gtt: bool) -> Self {
+        if gtt {
+            Self::Host
+        } else {
+            Self::Vram
         }
+    }
+}
+
+/// Uploads a stacked expert tensor (`[k, m, n_expert]`): `m` is the per-expert row count. In host-visible
+/// memory when `place` says so, or when the device allocation fails; an empty stand-in for `Place::File`.
+fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, place: Place) -> Result<(WeightBuf, u64, bool), EngineError> {
+    let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
+    let host = || ctx.create_gtt_buffer_from_slice(g.tensor_data(ti));
+    let (buf, in_gtt) = match place {
+        Place::File => (ctx.create_device_buffer(16), true),
+        Place::Host => (host(), true),
+        Place::Vram => match ctx.create_device_buffer_from_slice(g.tensor_data(ti)) {
+            Ok(b) => (Ok(b), false),
+            Err(_) => (host(), true),
+        },
     };
     let buf = buf.map_err(|e| EngineError::Backend(e.to_string()))?;
     let m = ti.ne[1] as u32;
@@ -376,7 +412,6 @@ impl VkExec {
                 cfg.head_dim
             )));
         }
-        g.prefetch_background();
         let ctx = match ctx {
             Some(c) => c,
             None => VkContext::new().map_err(|e| EngineError::Backend(e.to_string()))?,
@@ -412,6 +447,7 @@ impl VkExec {
         // Qwen3-MoE / Gemma 4 MoE with host-resident experts: keep fewer layers fully resident and give the others a VRAM expert
         // cache (same total VRAM), see `expert_cache`. On UMA (APU / integrated GPU), VRAM and GTT are the same
         // physical system RAM, so caching or staging GTT experts into "VRAM" only wastes RAM and bandwidth.
+        let mut on_disk = false;
         let (resident_layers, cache_slots) = match (&cfg.moe, g4_moe) {
             // A canvas is too many tokens for the cache.
             (Some(m), _) if moe_gtt_layers > 0 && !uma && cfg.canvas.is_none() => {
@@ -424,14 +460,45 @@ impl VkExec {
                 } else {
                     0
                 };
-                let (resident, slots) = crate::expert_cache::plan_for_host(
-                    span.len().saturating_sub(moe_gtt_layers),
-                    m,
-                    &layer_bytes,
-                    head_bytes,
-                    crate::gpu_mem::free_host_visible(&ctx),
-                );
-                (span.start + resident, slots)
+                let in_vram = span.len().saturating_sub(moe_gtt_layers);
+                let free_host = crate::gpu_mem::free_host_visible(&ctx);
+                let (resident, slots) = crate::expert_cache::plan_for_host(in_vram, m, &layer_bytes, head_bytes, free_host);
+                let in_host = layer_bytes[resident..].iter().sum::<u64>();
+                let free = free_host.saturating_sub(crate::gpu_mem::host_reserve(1536));
+                let mode = DiskMode::from_env();
+                let wanted = mode.wants(in_host, free, ocak_sysfs::amdgpu::host_memory().total_bytes);
+                if !wanted && in_host > free {
+                    eprintln!(
+                        "ocak: {} MiB of experts go to host memory, which has {} MiB free: OCAK_EXPERT_DISK_CACHE=auto reads them from the model file instead",
+                        in_host >> 20,
+                        free_host >> 20
+                    );
+                }
+                let plan = wanted
+                    .then(|| {
+                        let batch = ((PREFILL_BATCH_MOE - PREFILL_BATCH) * batch_row_floats(&cfg, 0, 0, 0) * 4) as u64;
+                        let expert = layer_bytes.iter().max().map_or(1, |b| b / m.n_expert as u64).max(1);
+                        disk::plan(span.len(), in_vram, m.n_expert, m.n_used, batch.div_ceil(expert) as usize)
+                    })
+                    .flatten();
+                let grouped = |n: &&str| {
+                    let t = g.tensor(&format!("blk.{}.{n}", cfg.n_layer - 1));
+                    t.is_some_and(|t| t.ne[0].is_multiple_of(32) && (t.n_bytes / m.n_expert as u64).is_multiple_of(16))
+                };
+                let can =
+                    whole && stage_names.iter().filter(|n| !n.is_empty()).all(grouped) && ctx.try_begin().is_ok_and(|r| r.can_split());
+                match plan.filter(|_| can) {
+                    Some((resident, slots)) => {
+                        on_disk = true;
+                        (span.start + resident, slots)
+                    }
+                    None => {
+                        if wanted {
+                            eprintln!("ocak: expert disk mode is not possible here (too little free VRAM, several GPUs, or the driver)");
+                        }
+                        (span.start + resident, slots)
+                    }
+                }
             }
             _ => (span.start + span.len().saturating_sub(moe_gtt_layers), 0),
         };
@@ -459,6 +526,18 @@ impl VkExec {
                 _ => None,
             }
         } else {
+            None
+        };
+        let disk_io = if on_disk {
+            if moe_stage.is_none() {
+                return Err(EngineError::Backend(
+                    "expert disk mode: no VRAM left for one layer's experts".into(),
+                ));
+            }
+            let names: Vec<&str> = stage_names.into_iter().filter(|n| !n.is_empty()).collect();
+            Some(disk::DiskIo::new(&ctx, &g, &cfg, &names, resident_layers..span.end)?)
+        } else {
+            g.prefetch_background();
             None
         };
         let mut layers: Vec<VkLayer> = Vec::with_capacity(cfg.n_layer);
@@ -887,8 +966,9 @@ impl VkExec {
             let (gate, up, down, moe) = if g4_moe {
                 // Gemma 4 MoE: dense MLP weights as usual, experts (fused gate|up, down) possibly in host memory.
                 let gtt = i >= resident_layers;
-                let (exp_gu, gu_slice, gu_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_gate_up_exps.weight"))?, gtt)?;
-                let (exp_down, d_slice, d_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_down_exps.weight"))?, gtt)?;
+                let place = if gtt && on_disk { Place::File } else { Place::memory(gtt) };
+                let (exp_gu, gu_slice, gu_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_gate_up_exps.weight"))?, place)?;
+                let (exp_down, d_slice, d_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_down_exps.weight"))?, place)?;
                 let rs = g.tensor_to_f32(req_tensor(&g, &p("ffn_gate_inp.scale"))?);
                 let inv = 1.0 / (cfg.n_embd as f32).sqrt();
                 let router_w: Vec<f32> = rs.iter().map(|v| v * inv).collect();
@@ -928,6 +1008,7 @@ impl VkExec {
                         u_slice: 0,
                         d_slice: 0,
                         in_gtt: gu_gtt || d_gtt,
+                        on_disk: place == Place::File,
                         cache: if gtt && cache_slots > 0 && gu_gtt && d_gtt {
                             let n = cfg.moe.as_ref().map_or(0, |m| m.n_expert);
                             crate::expert_cache::ExpertCache::new(&ctx, &[gu_slice, d_slice], n, cache_slots)
@@ -939,9 +1020,10 @@ impl VkExec {
             } else if let Some(m) = cfg.moe.filter(|m| i >= m.leading_dense) {
                 // The last `moe_gtt_layers` layers keep their experts in host-visible memory.
                 let gtt = i >= resident_layers;
-                let (gate, g_slice, g_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_gate_exps.weight"))?, gtt)?;
-                let (up, u_slice, u_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_up_exps.weight"))?, gtt)?;
-                let (down, d_slice, d_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_down_exps.weight"))?, gtt)?;
+                let place = if gtt && on_disk { Place::File } else { Place::memory(gtt) };
+                let (gate, g_slice, g_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_gate_exps.weight"))?, place)?;
+                let (up, u_slice, u_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_up_exps.weight"))?, place)?;
+                let (down, d_slice, d_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_down_exps.weight"))?, place)?;
                 let router = upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?;
                 let exp_probs_b = if let Some(name) = crate::config::router_bias_name(&g, i).filter(|_| m.sigmoid) {
                     Some(upload_f32(&ctx, &g, &name)?)
@@ -998,6 +1080,7 @@ impl VkExec {
                         u_slice,
                         d_slice,
                         in_gtt: g_gtt || u_gtt || d_gtt,
+                        on_disk: place == Place::File,
                         cache: if gtt && cache_slots > 0 && g_gtt && u_gtt && d_gtt {
                             crate::expert_cache::ExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], m.n_expert, cache_slots)
                         } else {
@@ -1040,6 +1123,11 @@ impl VkExec {
                     None,
                 )
             };
+            if moe.as_ref().is_some_and(|m| m.on_disk && m.cache.is_none()) {
+                return Err(EngineError::Backend(
+                    "expert disk mode: the expert caches do not fit in VRAM".into(),
+                ));
+            }
             layers.push(VkLayer {
                 routers,
                 cpu_ffn,
@@ -1173,16 +1261,7 @@ impl VkExec {
         // Everything large is allocated by now, so the free VRAM is what the batch buffers below can use.
         let pb = match crate::gpu_mem::free_vram(&ctx) {
             Some(free) if cfg.moe.is_some() || cfg.both_ways != BothWays::No => {
-                let row_floats = (7 + cfg.n_deepstack.max(1)) * cfg.n_embd
-                    + 5 * qd
-                    + 2 * cfg.kv_dim()
-                    + 3 * scratch_ff
-                    + moe_dims.1 * moe_dims.2
-                    + 2 * (moe_dims.0 + moe_dims.1)
-                    + 3 * cfg.per_layer_dim * cfg.n_layer
-                    + 2 * max_conv_ch
-                    + 3 * max_v_dim
-                    + 2 * max_v_heads;
+                let row_floats = batch_row_floats(&cfg, max_conv_ch, max_v_dim, max_v_heads);
                 let most = if cfg.both_ways == BothWays::No {
                     PREFILL_BATCH_MOE
                 } else {
@@ -1301,6 +1380,7 @@ impl VkExec {
             tap_accum: Vec::new(),
             tap_steps: false,
             cpu_ffn_io,
+            disk: std::sync::Mutex::new(disk_io),
             o_host,
             tap_max_rows: 0,
             kv,

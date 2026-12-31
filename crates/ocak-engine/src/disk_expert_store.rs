@@ -1140,6 +1140,8 @@ pub struct DiskExpertStore {
     low_mem: LowMemWatcher,
     last_check: Instant,
     last_grow: Instant,
+    /// The size of the RAM cache when its growth was last reported.
+    logged_bytes: u64,
     bounce: AlignedBuf,
     stats: DiskStoreStats,
     direct_io: bool,
@@ -1285,6 +1287,7 @@ impl DiskExpertStore {
             low_mem: LowMemWatcher::new(),
             last_check: now - ADAPT_CHECK_INTERVAL,
             last_grow: now - GROW_COOLDOWN,
+            logged_bytes: initial_bytes,
             bounce,
             stats: DiskStoreStats::default(),
             direct_io,
@@ -1588,15 +1591,20 @@ impl DiskExpertStore {
         let (before, after) = self.adapt_step(avail, low, can_grow);
         if after > before {
             self.last_grow = now;
-            eprintln!(
-                "ocak: L2 expert RAM cache expanded {} -> {} MiB ({} slots; avail RAM {} MiB, reserve {} MiB)",
-                before >> 20,
-                after >> 20,
-                self.cache.capacity_slots(),
-                avail >> 20,
-                self.policy.reserve_bytes >> 20
-            );
+            // It grows in many small steps: say so when it has doubled.
+            if after >= 2 * self.logged_bytes {
+                eprintln!(
+                    "ocak: L2 expert RAM cache expanded {} -> {} MiB ({} slots; avail RAM {} MiB, reserve {} MiB)",
+                    self.logged_bytes >> 20,
+                    after >> 20,
+                    self.cache.capacity_slots(),
+                    avail >> 20,
+                    self.policy.reserve_bytes >> 20
+                );
+                self.logged_bytes = after;
+            }
         } else if after < before {
+            self.logged_bytes = after;
             eprintln!(
                 "ocak: L2 expert RAM cache shrunk {} -> {} MiB ({} slots; avail RAM {} MiB, reserve {} MiB, low_mem={})",
                 before >> 20,
@@ -1641,6 +1649,23 @@ impl DiskExpertStore {
                 layer_f[e] = layer_f[e].saturating_add(c.min(64) as u16);
             }
         }
+    }
+
+    /// Announces `hot` (expert, rows) of layer `il` before `fetch_experts_batch` reads them: they get room in L2 and stay.
+    pub fn keep_used(&mut self, il: usize, hot: &[(usize, u32)]) {
+        let Some(layer_f) = self.freq.get_mut(il) else {
+            return;
+        };
+        for &(e, c) in hot {
+            if let Some(f) = layer_f.get_mut(e) {
+                *f = f.saturating_add(c.min(64) as u16);
+            }
+        }
+        let new = hot
+            .iter()
+            .filter(|h| !self.cache.index.contains_key(&(il as u16, h.0 as u16)))
+            .count();
+        self.grow_for_prewarm(new);
     }
 
     /// Expands elastic L2 across multiple chunks when pre-warming if ample host RAM is available
@@ -2071,6 +2096,7 @@ mod tests {
             low_mem: LowMemWatcher::new(),
             last_check: Instant::now(),
             last_grow: Instant::now(),
+            logged_bytes: 0,
             bounce: AlignedBuf::new(4096),
             stats: DiskStoreStats::default(),
             direct_io: false,
@@ -2163,6 +2189,7 @@ mod tests {
             low_mem: LowMemWatcher::new(),
             last_check: Instant::now(),
             last_grow: Instant::now(),
+            logged_bytes: 0,
             bounce: AlignedBuf::new(4096),
             stats: DiskStoreStats::default(),
             direct_io: false,
@@ -2300,6 +2327,7 @@ mod tests {
             low_mem: LowMemWatcher::new(),
             last_check: now,
             last_grow: now,
+            logged_bytes: 0,
             bounce: AlignedBuf::new(16 * 1024),
             stats: DiskStoreStats::default(),
             direct_io: true,
