@@ -494,8 +494,9 @@ mod tests {
         let dead = child.id();
         drop(child);
         let me = std::process::id();
+        // The other tests share the counter of `write`: a small number could be the next one it takes.
         let keep = [
-            format!("conversation.bin.{me}-77.tmp"),
+            format!("conversation.bin.{me}-{}.tmp", usize::MAX),
             "conversation.bin.tmp".into(),
             format!("other.bin.{dead}-0.tmp"),
         ];
