@@ -166,7 +166,7 @@ Whisper medium's with a view of one second ahead, takes about 0.4 s per 30 s of 
 ```bash
 curl http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "model": "MiniCPM-o-5_5-Q4_K_M", "messages": [{"role": "user", "content": "Tell me a joke."}],
-  "modalities": ["text", "audio"], "audio": {"voice": "default", "format": "wav"}}' \
+  "modalities": ["text", "audio"], "audio": {"voice": "normal", "format": "wav"}}' \
   | jq -r '.choices[0].message.audio.data' | base64 -d > joke.wav
 ```
 
@@ -175,13 +175,14 @@ curl http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/jso
 - **The reply** has `audio: {"id", "data", "transcript", "expires_at"}` and `content: null`: the text is the `transcript`. With
   `stream: true` the pieces of both come as `delta.audio.transcript` and `delta.audio.data` (base64, about one second each);
   the text is far ahead of the sound, and `finish_reason` comes after the last sound.
-- **Formats**: `wav` (default without `stream`), `mp3` and `pcm16` (24 kHz, one channel; default with `stream`). There is one voice, so
-  `audio.voice` can be anything. It speaks English and Chinese.
+- **Formats**: `wav` (default without `stream`), `mp3` and `pcm16` (24 kHz, one channel; default with `stream`). 
+- **Voice**: there is one, which speaks English and Chinese, in two forms: `"voice": "normal"` sounds best, `"fast"` is made 1.6 to 2 times
+  as fast and sounds a little less natural. Any other name gets the default, `normal` unless `OCAK_VOICE_FAST=1` is set. Only one
+  form is in memory; changing it loads the other one, which takes about a second. On the web page it is a setting.
 - **The next turn** can send the text as `content`, or only `"audio": {"id": ...}`: the server remembers the text of its last 512
   spoken replies until it is restarted.
 - **Speed**: the voice runs on the CPU, next to the text model. On a Ryzen 5 5600 the first sound comes after about 1 s, and
-  the rest 1.3 to 1.5 times as fast as it is spoken. On a slower CPU try `OCAK_VOICE_FAST=1` (see
-  [CONFIGURATION.md](CONFIGURATION.md)). It takes up to 2 GB of RAM while the model is loaded. Two replies are spoken at the same
+  the rest 1.3 to 1.5 times as fast as it is spoken. On a slower CPU try the `fast` voice. It takes up to 2 GB of RAM while the model is loaded. Two replies are spoken at the same
   time, both slower; more wait for their turn.
 - **Limits**: a spoken reply does not think first, takes no `n` above 1 and no `response_format`, and its text is written without drafts
   and not next to other replies. A tool call is not spoken, only the text before it. `/v1/responses` and `/v1/messages` have no spoken

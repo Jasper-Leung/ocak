@@ -442,7 +442,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     };
 
     let voice = match speaks.zip(voice_dir) {
-        Some((format, dir)) => match st.voices.get(&entry, dir).await {
+        Some((format, dir)) => match st.voices.get(&entry, dir, crate::voice::fast(req.audio.as_ref())).await {
             Ok(v) => Some((v, format)),
             Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
         },

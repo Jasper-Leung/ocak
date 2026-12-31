@@ -164,7 +164,8 @@ for its codes at first and 0.90 s after a minute. With `ocak_cpu::pool::install`
 
 ## What is missing
 
-1. **Listening**: whether 8 bits can be the usual way. Only speech recognizers have judged the audio.
+1. **A faster normal voice** for slower CPUs: by ear, both forms are easy to understand, but the normal one sounds clearly better, so it is
+   the default and 8 bits a choice (`"voice": "fast"`).
 2. **Other voices**: needs the speaker model, the speech tokenizer and the state after a recording.
 3. **More than one reply at a time**: a spoken reply's text runs alone (`needs_solo`), as slots do not give hidden states.
 4. Full-duplex conversation.

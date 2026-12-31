@@ -25,6 +25,7 @@ const REMEMBERED_SECS: u64 = 3600;
 /// A loaded voice.
 pub(crate) struct Voice {
     speech: SpeechOutput,
+    fast: bool,
     /// `<tool_call>`: from there on the reply is not meant to be heard.
     tool_call: Option<u32>,
 }
@@ -47,15 +48,14 @@ impl Default for Voices {
 }
 
 impl Voices {
-    /// The voice in `dir`, loaded if it is not. `entry` is the chat model it belongs to.
-    pub(crate) async fn get(&self, entry: &CatalogEntry, dir: PathBuf) -> Result<Arc<Voice>, String> {
+    /// The voice in `dir`, loaded if it is not, in its fast or its normal form. `entry` is the chat model it belongs to.
+    pub(crate) async fn get(&self, entry: &CatalogEntry, dir: PathBuf, fast: bool) -> Result<Arc<Voice>, String> {
         let mut slot = self.loaded.lock().await;
-        if let Some((_, v)) = slot.as_ref().filter(|(id, _)| *id == entry.id) {
+        if let Some((_, v)) = slot.as_ref().filter(|(id, v)| *id == entry.id && v.fast == fast) {
             return Ok(Arc::clone(v));
         }
         *slot = None;
         let model = entry.path.clone();
-        let fast = std::env::var("OCAK_VOICE_FAST").is_ok_and(|v| v == "1");
         let voice = tokio::task::spawn_blocking(move || -> Result<Voice, String> {
             let g = ocak_gguf::GgufFile::open(&model).map_err(|e| e.to_string())?;
             let speech = match fast {
@@ -74,7 +74,7 @@ impl Voices {
             }
             let tokens = g.strings("tokenizer.ggml.tokens");
             let tool_call = tokens.and_then(|t| t.iter().position(|t| t == "<tool_call>")).map(|i| i as u32);
-            Ok(Voice { speech, tool_call })
+            Ok(Voice { speech, fast, tool_call })
         })
         .await
         .map_err(|e| e.to_string())?
@@ -135,8 +135,18 @@ pub(crate) enum Format {
     Mp3,
 }
 
-/// Whether a request wants a spoken reply (`modalities` with "audio"), and its `audio.format`. There is one voice, so any
-/// `audio.voice` is it.
+/// Whether `audio.voice` asks for the voice's fast form: "fast" or "normal". Any other name (there is only one voice, and
+/// clients send OpenAI's) gets the default, which is normal without `OCAK_VOICE_FAST=1`.
+pub(crate) fn fast(audio: Option<&Value>) -> bool {
+    let voice = audio.map(|a| &a["voice"]);
+    match voice.and_then(|v| v.as_str().or_else(|| v["id"].as_str())) {
+        Some("fast") => true,
+        Some("normal") => false,
+        _ => std::env::var("OCAK_VOICE_FAST").is_ok_and(|v| v == "1"),
+    }
+}
+
+/// Whether a request wants a spoken reply (`modalities` with "audio"), and its `audio.format`.
 pub(crate) fn wanted(modalities: Option<&Value>, audio: Option<&Value>, stream: bool) -> Result<Option<Format>, String> {
     let list = match modalities {
         None | Some(Value::Null) => return Ok(None),
@@ -314,6 +324,14 @@ mod tests {
         assert!(w(both, json!({"format": "opus"}), false).is_err());
         assert!(w(json!(["video"]), Value::Null, false).is_err());
         assert!(w(json!("audio"), Value::Null, false).is_err());
+    }
+
+    #[test]
+    fn the_fast_voice_is_chosen_by_name() {
+        assert!(fast(Some(&json!({"voice": "fast"}))) && fast(Some(&json!({"voice": {"id": "fast"}}))));
+        assert!(!fast(Some(&json!({"voice": "normal"}))));
+        // Not set in tests.
+        assert!(!fast(Some(&json!({"voice": "alloy"}))) && !fast(Some(&json!({}))) && !fast(None));
     }
 
     #[test]

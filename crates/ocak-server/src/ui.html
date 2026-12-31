@@ -514,6 +514,12 @@
       <div class="fields" id="sampFields"></div>
       <div class="actions"><button id="sampReset">Reset to model defaults</button></div>
     </section>
+    <section id="ownVoiceSec" hidden>
+      <h3>Spoken answers</h3>
+      <p class="note2">How the model's own voice is made, for the speaker button below the input. Fast is for slower processors and sounds a little less natural.</p>
+      <label class="field-label" for="ownVoice">Voice quality</label>
+      <select id="ownVoice" style="width:100%"><option value="normal">Normal (best sound)</option><option value="fast">Fast</option></select>
+    </section>
     <section id="voiceSec" hidden>
       <h3>Read aloud</h3>
       <p class="note2">Voice for the speaker button under a reply. It reads English text; the other voices do so with an accent.</p>
@@ -1071,7 +1077,8 @@ function showModel() {
   }
   // Models with a voice of their own can speak their answers.
   const vb = $('voiceBtn'), on = voiceOn();
-  vb.hidden = !hasVoice();
+  vb.hidden = $('ownVoiceSec').hidden = !hasVoice();
+  $('ownVoice').value = settings.own_voice === 'fast' ? 'fast' : 'normal';
   vb.setAttribute('aria-pressed', String(on));
   vb.title = on ? 'Answers are spoken (click for text only)' : 'Speak the answers';
 }
@@ -2359,6 +2366,7 @@ async function stopRec() {
 $('attachBtn').onclick = () => $('fileInput').click();
 $('fileInput').onchange = () => { addFiles([...$('fileInput').files]); $('fileInput').value = ''; };
 $('micBtn').onclick = () => (rec ? stopRec() : startRec());
+$('ownVoice').onchange = () => { settings.own_voice = $('ownVoice').value; saveSettings(); };
 $('voiceBtn').onclick = () => { settings.speak = !settings.speak; saveSettings(); showModel(); if (!settings.speak && speech && !busy) stopSpeech(); };
 // Images pasted into the box (screenshots, copied pictures) are attached too.
 $('input').addEventListener('paste', e => {
@@ -2702,7 +2710,7 @@ async function send(text, clips) {
     ...(settings.max_tokens > 0 ? { max_tokens: settings.max_tokens } : {}),
     stream_options: { include_usage: true },
     chat_template_kwargs: { enable_thinking: settings.thinking },
-    ...(voice ? { modalities: ['text', 'audio'], audio: { voice: 'default', format: 'pcm16' } } : {}),
+    ...(voice ? { modalities: ['text', 'audio'], audio: { voice: settings.own_voice === 'fast' ? 'fast' : 'normal', format: 'pcm16' } } : {}),
   };
   try {
     const res = await fetch('/v1/chat/completions', {
