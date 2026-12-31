@@ -27,8 +27,8 @@ pub struct SpeechOutput {
     sound: Arc<Token2Wav>,
 }
 
-/// The one file in `dir/tts` that holds the model.
-fn tts_file(dir: &Path) -> Result<PathBuf, EngineError> {
+/// The file in `dir/tts` that holds the model; with `fast` one in Q8_0, if there is one.
+fn tts_file(dir: &Path, fast: bool) -> Result<PathBuf, EngineError> {
     let dir = dir.join("tts");
     let entries = std::fs::read_dir(&dir).map_err(|e| bad(format!("{}: {e}", dir.display())))?;
     let mut files: Vec<PathBuf> = entries
@@ -39,22 +39,33 @@ fn tts_file(dir: &Path) -> Result<PathBuf, EngineError> {
         })
         .collect();
     files.sort();
+    let small = |p: &PathBuf| p.to_string_lossy().ends_with("-Q8_0.gguf");
     files
-        .into_iter()
-        .next()
+        .iter()
+        .find(|p| small(p) == fast)
+        .or(files.first())
+        .cloned()
         .ok_or_else(|| bad(format!("{} has no *-tts-*.gguf", dir.display())))
 }
 
 impl SpeechOutput {
     /// From a folder with `tts/*-tts-*.gguf` and `token2wav-gguf/*.gguf`, as in the model's repository.
     pub fn load(dir: &Path) -> Result<Self, EngineError> {
-        Self::from_files(&tts_file(dir)?, &dir.join("token2wav-gguf"))
+        Self::from_files(&tts_file(dir, false)?, &dir.join("token2wav-gguf"), false)
     }
 
-    pub fn from_files(tts: &Path, token2wav: &Path) -> Result<Self, EngineError> {
+    /// The same with 8-bit matrices, much faster and a little less exact: the flow matching's are made while loading, and
+    /// the model that writes the codes is read from `tts/*-tts-Q8_0.gguf` when that file is there (`llama-quantize` makes it
+    /// from the F16 one).
+    pub fn load_fast(dir: &Path) -> Result<Self, EngineError> {
+        Self::from_files(&tts_file(dir, true)?, &dir.join("token2wav-gguf"), true)
+    }
+
+    /// `fast`: 8-bit matrices in the flow matching.
+    pub fn from_files(tts: &Path, token2wav: &Path, fast: bool) -> Result<Self, EngineError> {
         Ok(Self {
             tts: Arc::new(Tts::load(tts)?),
-            sound: Arc::new(Token2Wav::load(token2wav)?),
+            sound: Arc::new(Token2Wav::load_as(token2wav, fast)?),
         })
     }
 
@@ -155,6 +166,85 @@ mod tests {
     use ocak_gguf::GgufFile;
     use std::time::Instant;
 
+    fn var(k: &str) -> String {
+        std::env::var(k).unwrap_or_else(|_| panic!("set {k}"))
+    }
+
+    /// `OCAK_TEST_MINICPMO_INT8=1`: 8-bit matrices. `OCAK_TEST_MINICPMO_TTS_FILE=<file>`: this model for the codes.
+    fn voice() -> SpeechOutput {
+        let (dir, fast) = (
+            var("OCAK_TEST_MINICPMO_SPEECH"),
+            std::env::var_os("OCAK_TEST_MINICPMO_INT8").is_some(),
+        );
+        let dir = Path::new(&dir);
+        let t = Instant::now();
+        let voice = match std::env::var("OCAK_TEST_MINICPMO_TTS_FILE") {
+            Ok(tts) => SpeechOutput::from_files(Path::new(&tts), &dir.join("token2wav-gguf"), fast),
+            Err(_) if fast => SpeechOutput::load_fast(dir),
+            Err(_) => SpeechOutput::load(dir),
+        }
+        .unwrap();
+        println!("loaded in {:.2?}", t.elapsed());
+        voice
+    }
+
+    #[test]
+    fn the_smaller_file_is_only_for_the_fast_way() {
+        let dir = std::env::temp_dir().join(format!("ocak-tts-file-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tts")).unwrap();
+        let name = |fast| tts_file(&dir, fast).map(|p| p.file_name().unwrap().to_string_lossy().into_owned());
+        assert!(name(false).is_err() && name(true).is_err());
+        for (add, plain, fast) in [("F16", "F16", "F16"), ("Q8_0", "F16", "Q8_0")] {
+            std::fs::write(dir.join(format!("tts/x-tts-{add}.gguf")), b"").unwrap();
+            assert_eq!(name(false).unwrap(), format!("x-tts-{plain}.gguf"));
+            assert_eq!(name(true).unwrap(), format!("x-tts-{fast}.gguf"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Longer texts, five times each, to be written down by a speech recognizer (scripts/minicpmo_speech_check.py):
+    /// `OCAK_TEST_MINICPMO_TEXTS=<file with a name and pieces of token numbers in each line> OCAK_TEST_MINICPMO_OUT=<folder>`.
+    #[test]
+    #[ignore]
+    fn reads_longer_texts() {
+        let Ok(texts) = std::env::var("OCAK_TEST_MINICPMO_TEXTS") else {
+            eprintln!("skipped: no OCAK_TEST_MINICPMO_TEXTS");
+            return;
+        };
+        let (voice, out) = (voice(), std::path::PathBuf::from(var("OCAK_TEST_MINICPMO_OUT")));
+        let (mut long, mut took, mut wait) = (0.0, 0.0, 0f32);
+        for line in std::fs::read_to_string(texts).unwrap().lines() {
+            let (name, pieces) = line.split_once(' ').unwrap();
+            let pieces: Vec<Vec<u32>> = pieces
+                .split('|')
+                .map(|p| p.split_whitespace().map(|t| t.parse().unwrap()).collect())
+                .collect();
+            for seed in 0..5 {
+                let sampling = Sampling {
+                    seed,
+                    ..Sampling::default()
+                };
+                let (mut s, mut all, t) = (voice.start(sampling).unwrap(), Vec::new(), Instant::now());
+                for (i, p) in pieces.iter().enumerate() {
+                    s.text(p, &vec![0.0; p.len() * voice.hidden_size()], i + 1 == pieces.len()).unwrap();
+                    while let Some(a) = s.next_audio().unwrap() {
+                        if all.is_empty() {
+                            wait = wait.max(t.elapsed().as_secs_f32());
+                        }
+                        all.extend(a);
+                    }
+                }
+                took += t.elapsed().as_secs_f32();
+                long += all.len() as f32 / SAMPLE_RATE as f32;
+                std::fs::write(out.join(format!("{name}-{seed}.wav")), crate::audio::tts::wav(&all)).unwrap();
+            }
+        }
+        println!(
+            "{long:.1} s of speech in {took:.1} s: {:.2} s per second of computing; the first piece after {wait:.2} s at most",
+            long / took
+        );
+    }
+
     /// Text to audio in pieces, with the text of the reference's fixture. Its random hidden states make the model stop
     /// early, there too; with zeros it says everything. The same seed gives the same speech, others run
     /// beside it, and it has a sensible length. `OCAK_TEST_MINICPMO_WAV=<file>` keeps it to listen to.
@@ -162,16 +252,8 @@ mod tests {
     #[test]
     #[ignore]
     fn text_becomes_audio() {
-        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
         let f = GgufFile::open(var("OCAK_TEST_MINICPMO_TTS")).unwrap();
-        let voice = match std::env::var("OCAK_TEST_MINICPMO_TTS_FILE") {
-            Ok(tts) => SpeechOutput::from_files(
-                Path::new(&tts),
-                &Path::new(&var("OCAK_TEST_MINICPMO_SPEECH")).join("token2wav-gguf"),
-            ),
-            Err(_) => SpeechOutput::load(Path::new(&var("OCAK_TEST_MINICPMO_SPEECH"))),
-        }
-        .unwrap();
+        let voice = voice();
         let text: Vec<(Vec<u32>, Vec<f32>)> = (0..)
             .map_while(|i| {
                 let t = f.tensor_data(f.tensor(&format!("{i}.tokens"))?);

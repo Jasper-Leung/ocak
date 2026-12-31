@@ -3,7 +3,9 @@
 //! guidance and without, and the difference is exaggerated.
 
 use super::bad;
-use super::ops::{activate, attend, conv, linear, Act, Past, HD};
+use super::flow8;
+pub(super) use super::ops::HEADS;
+use super::ops::{activate, attend, linear, Act, Past, HD};
 use crate::audio::conformer::f32s;
 use crate::audio::conv::{Conv, Grid};
 use crate::exec::EngineError;
@@ -12,24 +14,23 @@ use ocak_gguf::GgufFile;
 use rayon::prelude::*;
 
 pub(super) const MELS: usize = super::MELS;
-const D: usize = 512;
-const HEADS: usize = 8;
+pub(super) const D: usize = 512;
 const LAYERS: usize = 16;
 /// With and without guidance.
-const LANES: usize = 2;
+pub(super) const LANES: usize = 2;
 const GUIDANCE: f32 = 0.7;
 /// The last frames of the voice are never forgotten: so many.
-const TAIL: usize = 100;
+pub(super) const TAIL: usize = 100;
 /// Channels of the time signal.
 const TIME: usize = 256;
 
 /// Scale and shift of a norm, and what the result is multiplied by.
-struct Ada {
-    norm: Norm,
-    gate: Vec<f32>,
+pub(super) struct Ada {
+    pub norm: Norm,
+    pub gate: Vec<f32>,
 }
 
-struct Layer {
+pub(super) struct Layer {
     q: Conv,
     k: Conv,
     v: Conv,
@@ -45,9 +46,14 @@ struct Layer {
     ada: Vec<[Ada; 3]>,
 }
 
+enum Layers {
+    Float(Vec<Layer>),
+    Int8(Vec<flow8::Layer>),
+}
+
 pub(super) struct Flow {
     entry: Conv,
-    layers: Vec<Layer>,
+    layers: Layers,
     /// Norm before the last matrix, of each step.
     norms: Vec<Norm>,
     out: Conv,
@@ -60,9 +66,9 @@ pub(super) struct Flow {
 #[derive(Clone)]
 pub(super) struct State {
     /// `[step][layer][lane][head]`.
-    past: Vec<Past>,
+    pub past: Vec<Past>,
     /// `[step][layer][lane]`: the last two inputs of the first and of the second convolution.
-    ends: Vec<(Grid, Grid)>,
+    pub ends: Vec<(Grid, Grid)>,
 }
 
 impl State {
@@ -149,35 +155,57 @@ fn lanes(c: &Conv, x: &Grid, ends: [&mut Grid; LANES]) -> Grid {
     out
 }
 
+/// What layer `i` does to its values in each step: before the attention, the convolutions and the feed-forward network.
+pub(super) fn ada(g: &GgufFile, i: usize, times: &Grid) -> Result<Vec<[Ada; 3]>, EngineError> {
+    // `[9 * channel][step]`: shift, scale and gate for the attention, the feed-forward network and the convolutions.
+    let ada = linear(g, &format!("estimator.blocks.{i}.adaLN_modulation.1"), D, 9 * D)?.run(times, 0, 1);
+    let some = |j: usize, t: usize| (0..D).map(|c| ada.row(j * D + c)[t]).collect::<Vec<f32>>();
+    let of = |j: usize, t: usize| Ada {
+        norm: scaled(some(j, t), some(j + 1, t)),
+        gate: some(j + 2, t),
+    };
+    Ok((0..times.len).map(|t| [of(0, t), of(6, t), of(3, t)]).collect())
+}
+
 impl Layer {
     /// `times` holds the time signal of each step.
     fn load(g: &GgufFile, i: usize, times: &Grid) -> Result<Self, EngineError> {
-        let n = |s: &str| format!("estimator.blocks.{i}.{s}");
-        let norm = |s: &str, d| Norm::load(g, &n(&format!("{s}.weight")), &n(&format!("{s}.bias")), d, 1e-5);
-        // `[9 * channel][step]`: shift, scale and gate for the attention, the feed-forward network and the convolutions.
-        let ada = linear(g, &n("adaLN_modulation.1"), D, 9 * D)?.run(times, 0, 1);
-        let some = |j: usize, t: usize| (0..D).map(|c| ada.row(j * D + c)[t]).collect::<Vec<f32>>();
-        let of = |j: usize, t: usize| Ada {
-            norm: scaled(some(j, t), some(j + 1, t)),
-            gate: some(j + 2, t),
+        Self::make(
+            &|name, len| f32s(g, &format!("estimator.blocks.{i}.{name}"), len),
+            ada(g, i, times)?,
+        )
+    }
+
+    /// `of(name, length)` gives the weights.
+    pub fn make(of: &dyn Fn(&str, usize) -> Result<Vec<f32>, EngineError>, ada: Vec<[Ada; 3]>) -> Result<Self, EngineError> {
+        let norm = |s: &str, d| {
+            Ok::<_, EngineError>(Norm {
+                w: of(&format!("{s}.weight"), d)?,
+                b: of(&format!("{s}.bias"), d)?,
+                eps: 1e-5,
+            })
+        };
+        let matrix = |s: &str, inp: usize, out: usize, taps: usize| {
+            let w = of(&format!("{s}.weight"), taps * inp * out)?;
+            Ok::<_, EngineError>(Conv::new(&w, of(&format!("{s}.bias"), out)?, out, inp, taps))
         };
         Ok(Self {
-            q: linear(g, &n("attn.to_q"), D, D)?,
-            k: linear(g, &n("attn.to_k"), D, D)?,
-            v: linear(g, &n("attn.to_v"), D, D)?,
+            q: matrix("attn.to_q", D, D, 1)?,
+            k: matrix("attn.to_k", D, D, 1)?,
+            v: matrix("attn.to_v", D, D, 1)?,
             q_norm: norm("attn.q_norm", HD)?,
             k_norm: norm("attn.k_norm", HD)?,
-            out: linear(g, &n("attn.proj"), D, D)?,
-            c1: conv(g, &n("conv.block.1"), D, D, 3)?,
+            out: matrix("attn.proj", D, D, 1)?,
+            c1: matrix("conv.block.1", D, D, 3)?,
             c_norm: norm("conv.block.3", D)?,
-            c2: conv(g, &n("conv.block.6"), D, D, 3)?,
-            up: linear(g, &n("mlp.fc1"), D, 4 * D)?,
-            down: linear(g, &n("mlp.fc2"), 4 * D, D)?,
-            ada: (0..times.len).map(|t| [of(0, t), of(6, t), of(3, t)]).collect(),
+            c2: matrix("conv.block.6", D, D, 3)?,
+            up: matrix("mlp.fc1", D, 4 * D, 1)?,
+            down: matrix("mlp.fc2", 4 * D, D, 1)?,
+            ada,
         })
     }
 
-    fn run(&self, x: &mut Grid, step: usize, past: &mut [Past], ends: &mut [(Grid, Grid)], prompt: usize) {
+    pub fn run(&self, x: &mut Grid, step: usize, past: &mut [Past], ends: &mut [(Grid, Grid)], prompt: usize) {
         let ada = &self.ada[step];
         let with = |x: &mut Grid, a: &Ada, f: &mut dyn FnMut(Grid) -> Grid| {
             let mut y = x.clone();
@@ -232,7 +260,8 @@ fn times(steps: usize) -> Vec<f32> {
 }
 
 impl Flow {
-    pub fn load(g: &GgufFile, steps: usize, prompt: usize) -> Result<Self, EngineError> {
+    /// `int8`: the matrices of the layers in 8 bits.
+    pub fn load(g: &GgufFile, steps: usize, prompt: usize, int8: bool) -> Result<Self, EngineError> {
         if g.architecture() != Some("flow_matching") {
             return Err(bad("this is not the file of the flow matching"));
         }
@@ -254,7 +283,11 @@ impl Flow {
         let some = |j: usize, t: usize| (0..D).map(|c| last.row(j * D + c)[t]).collect::<Vec<f32>>();
         Ok(Self {
             entry: linear(g, "estimator.in_proj", 4 * MELS, D)?,
-            layers: (0..LAYERS).map(|i| Layer::load(g, i, &t)).collect::<Result<_, _>>()?,
+            layers: if int8 {
+                Layers::Int8((0..LAYERS).map(|i| flow8::Layer::load(g, i, &t)).collect::<Result<_, _>>()?)
+            } else {
+                Layers::Float((0..LAYERS).map(|i| Layer::load(g, i, &t)).collect::<Result<_, _>>()?)
+            },
             norms: (0..steps).map(|t| scaled(some(0, t), some(1, t))).collect(),
             out: linear(g, "estimator.final_layer.linear", D, MELS)?,
             times,
@@ -282,15 +315,24 @@ impl Flow {
                 }
             });
             let mut y = self.entry.run(&y, 0, 1);
-            for (i, l) in self.layers.iter().enumerate() {
-                let at = (step * LAYERS + i) * LANES;
-                l.run(
-                    &mut y,
-                    step,
-                    &mut s.past[at * HEADS..][..LANES * HEADS],
-                    &mut s.ends[at..][..LANES],
-                    self.prompt,
-                );
+            match &self.layers {
+                Layers::Float(layers) => {
+                    for (i, l) in layers.iter().enumerate() {
+                        let at = (step * LAYERS + i) * LANES;
+                        l.run(
+                            &mut y,
+                            step,
+                            &mut s.past[at * HEADS..][..LANES * HEADS],
+                            &mut s.ends[at..][..LANES],
+                            self.prompt,
+                        );
+                    }
+                }
+                Layers::Int8(layers) => {
+                    let mut x = super::ops::steps(&y);
+                    flow8::run(layers, &mut x, step, s, self.prompt);
+                    y = Grid::from_steps(&x, D);
+                }
             }
             self.norms[step].run(&mut y);
             let y = self.out.run(&y, 0, 1);

@@ -6,6 +6,8 @@
 
 mod encoder;
 mod flow;
+mod flow8;
+mod int8;
 pub mod listen;
 mod ops;
 pub mod speech;

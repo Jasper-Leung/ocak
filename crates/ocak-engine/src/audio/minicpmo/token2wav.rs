@@ -47,6 +47,11 @@ impl Token2Wav {
     /// From the folder with `encoder.gguf`, `flow_extra.gguf`, `flow_matching.gguf`, `causal_hift.gguf` and
     /// `prompt_cache.gguf` (the voice).
     pub fn load(dir: &Path) -> Result<Self, EngineError> {
+        Self::load_as(dir, false)
+    }
+
+    /// `int8`: the matrices of the flow matching in 8 bits, made from the same files. Faster, but not as exact.
+    pub fn load_as(dir: &Path, int8: bool) -> Result<Self, EngineError> {
         let g = open(dir, "prompt_cache.gguf")?;
         if g.architecture() != Some("t2w_prompt_cache") {
             return Err(bad("this is not the file of a voice"));
@@ -73,7 +78,7 @@ impl Token2Wav {
         let ends = Ends::load(&open(dir, "flow_extra.gguf")?)?;
         let vocoder = Vocoder::load(&open(dir, "causal_hift.gguf")?)?;
         let encoder = Encoder::load(&open(dir, "encoder.gguf")?, prompt, PIECE + AHEAD)?;
-        let flow = Flow::load(&open(dir, "flow_matching.gguf")?, steps, prompt)?;
+        let flow = Flow::load(&open(dir, "flow_matching.gguf")?, steps, prompt, int8)?;
         let voice = ends.voice(&read("spk_cb", flow::VOICE)?);
         let start = State {
             encoder: {
@@ -222,7 +227,9 @@ mod tests {
                     std::os::unix::fs::symlink(&from, &to).unwrap();
                 }
             }
-            Token2Wav::load(&tmp).err()
+            let error = Token2Wav::load(&tmp).err();
+            assert_eq!(Token2Wav::load_as(&tmp, true).is_err(), error.is_some());
+            error
         };
         let swap = |b: &mut Vec<u8>, a: &str, z: &str| {
             assert_eq!(a.len(), z.len());
@@ -281,9 +288,15 @@ mod tests {
         let f = GgufFile::open(var("OCAK_TEST_MINICPMO_T2W")).unwrap();
         let get = |n: &str| f.try_tensor_to_f32(f.tensor(n).unwrap()).unwrap();
         let t = Instant::now();
-        let mut m = Token2Wav::load(&Path::new(&var("OCAK_TEST_MINICPMO_SPEECH")).join("token2wav-gguf")).unwrap();
+        let int8 = std::env::var_os("OCAK_TEST_MINICPMO_INT8").is_some();
+        let dir = Path::new(&var("OCAK_TEST_MINICPMO_SPEECH")).join("token2wav-gguf");
+        let mut m = Token2Wav::load_as(&dir, int8).unwrap();
         println!("loaded in {:.2} s", t.elapsed().as_secs_f32());
-        m.noise.x = get("flow_noise");
+        // Other noise gives other audio that is just as good: how far apart the two are is a measure for other changes.
+        let own_noise = std::env::var_os("OCAK_TEST_MINICPMO_OWN_NOISE").is_some();
+        if !own_noise {
+            m.noise.x = get("flow_noise");
+        }
         let codes: Vec<u32> = f
             .tensor_data(f.tensor("codes").unwrap())
             .chunks_exact(4)
@@ -311,7 +324,7 @@ mod tests {
                 "piece {i}: outline max {:.1e} rel {:.1e}; mel max {:.1e} rel {:.1e}",
                 a.0, a.1, b.0, b.1
             );
-            assert!(a.1 < 1e-4 && b.1 < 1e-3);
+            assert!(a.1 < 1e-4 && (own_noise || b.1 < if int8 { 0.1 } else { 1e-3 }));
         }
 
         // Everything in a row, as a listener gets it.
@@ -326,9 +339,13 @@ mod tests {
         got.extend(stream.finish().unwrap());
         let (took, long) = (t.elapsed().as_secs_f32(), got.len() as f32 / 24000.0);
         let (max, rel) = compare(&got, &want);
+        if let Ok(p) = std::env::var("OCAK_TEST_MINICPMO_WAV") {
+            std::fs::write(format!("{p}.reference.wav"), crate::audio::tts::wav(&want)).unwrap();
+            std::fs::write(p, crate::audio::tts::wav(&got)).unwrap();
+        }
         println!("speech max {max:.1e} rel {rel:.1e} (SNR {:.0} dB)", -20.0 * rel.log10());
         println!("{long:.2} s of audio in {took:.2} s: {:.2} s per second of computing", long / took);
-        assert!(rel < 0.01);
+        assert!(rel < 0.01 || int8 || own_noise);
         assert!(stream.push(&[1]).is_err() && stream.finish().unwrap().is_empty());
     }
 }

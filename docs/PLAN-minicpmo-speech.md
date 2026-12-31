@@ -1,8 +1,9 @@
 # Speech output of MiniCPM-o 5.5
 
 State of 2026-12-31: the whole way from text tokens with hidden states to 24 kHz audio works on
-the CPU and matches the reference in numbers. It is not connected to the main model or the server. On the laptop it was
-measured on (Ryzen 5 5500U) it is **slower than real time**: 0.7 s of speech per second of computing. A desktop Ryzen 5 5600 makes 1.3 s, with the first audio after 1.0 s.
+the CPU and matches the reference in numbers. It is not connected to the main model or the server. On a laptop (Ryzen 5
+5500U) `SpeechOutput::load_fast` makes **1.5 s of speech per second of computing**, with the first audio after 0.75 s. It uses
+8-bit matrices, which are less exact. `SpeechOutput::load`, with the matrices of the files, makes 0.85 s.
 
 ## What works
 
@@ -13,6 +14,7 @@ measured on (Ryzen 5 5500U) it is **slower than real time**: 0.7 s of speech per
 | `vocoder.rs` | mel frames -> audio (causal HiFT) |
 | `token2wav.rs` | the last three as a stream: codes in, audio out |
 | `speech.rs` | the interface: `SpeechOutput::load(dir)`, `start(sampling)`, then `text(tokens, hidden, last)` and `next_audio()` |
+| `flow8.rs`, `int8.rs` | the layers of the flow matching with 8-bit matrices, and their products (`load_fast`) |
 | `ops.rs` | convolutions with a memory, attention over remembered keys and values |
 
 - Files: `token2wav-gguf/` and `tts/MiniCPM-o-5_5-tts-F16.gguf` of `openbmb/MiniCPM-o-5_5-gguf`. The separate projector file
@@ -56,26 +58,87 @@ OCAK_TEST_MINICPMO_SPEECH=<folder with tts/ and token2wav-gguf/> OCAK_TEST_MINIC
   cargo test --release -p ocak-engine --lib -- --include-ignored --nocapture --test-threads 1 minicpmo
 ```
 
+## 8-bit matrices
+
+`SpeechOutput::load_fast(dir)` changes two things. Without it nothing is in 8 bits, and the audio is bit for bit that of before.
+
+- **Flow matching**: made from `flow_matching.gguf` while loading, so no other file is needed.
+- **TTS model**: `tts/*-tts-Q8_0.gguf`, when it is there; otherwise the F16 file is used. llama.cpp's quantizer makes it as it is, in
+  2 s (838 -> 445 MB; tested with commit 15dd768):
+  `llama-quantize MiniCPM-o-5_5-tts-F16.gguf MiniCPM-o-5_5-tts-Q8_0.gguf Q8_0`
+
+| Against the reference | F16 | 8 bits |
+| :--- | ---: | ---: |
+| What the TTS model reads | 2.5e-8 | 5.4e-3 |
+| TTS hidden states / scores, worst of 78 steps | 3.9e-4 / 2.7e-4 | 6.7e-2 / 6.0e-2 |
+| The same best code | 78 of 78 | 73 of 78 |
+| Probabilities of the codes: largest difference | 7.0e-4 | 6.2e-2 |
+| Share of the codes that would be drawn differently, on average | 0.02% | 4.0% |
+| Mel frames, worst piece (zh / en) | 5e-7 / 4e-7 | 4.7e-3 / 4.5e-3 |
+| Spectrogram of the audio (zh / en), average distance | 0.007 / 0.013 dB | 1.16 / 1.16 dB |
+| The same for other random noise in the flow, which is just as good | 3.1 / 3.7 dB | |
+
+So the errors are clearly larger than those of the F16 path, which is why the fast way has to be asked for. The samples themselves
+cannot be compared any more (SNR below 0 dB): a pitch that is off by a tiny part shifts the wave against the reference's.
+
+Words: three texts of 40 to 46 words, 5 seeds each, hidden states of zeros, written down by Whisper base.en. Wrong words: F16 9 of
+655, 8 bits 6 of 655; the same kind of slips ("lift"/"list", "a"/"the"). Nobody has compared the two by ear yet.
+
+To repeat it, with `minicpmo_speech_check.py` from `scripts/`:
+
+```bash
+python minicpmo_speech_check.py tokens tokenizer.json texts.txt
+OCAK_TEST_MINICPMO_INT8=1 OCAK_TEST_MINICPMO_TTS_FILE=<Q8_0 file> OCAK_TEST_MINICPMO_TEXTS=texts.txt OCAK_TEST_MINICPMO_OUT=<folder> \
+  OCAK_TEST_MINICPMO_SPEECH=<folder> cargo test --release -p ocak-engine --lib -- --ignored --nocapture reads_longer_texts
+python minicpmo_speech_check.py words <folder>
+```
+
+`OCAK_TEST_MINICPMO_INT8=1` and `OCAK_TEST_MINICPMO_TTS_FILE` also switch the tests above to 8 bits.
+
 ## Speed
 
-Seconds of audio per second of computing, Ryzen 5 5500U (6 cores, 15 W), warm, runs of 3 to 6 s of audio. The laptop's clock
-moves the results by about 15%.
+Seconds of audio per second of computing, Ryzen 5 5500U (6 cores, 12 threads, 15 W, mains power), warm, 3 runs each of 3 to 6 s
+of audio. The laptop's clock moves the results by about 15%; the first column was measured on the same day.
 
-| | |
-| :--- | ---: |
-| Codes to audio | 1.3 to 1.4 |
-| TTS model, F16 (30 to 34 codes/s) | 1.2 to 1.35 |
-| Text to audio | 0.6 to 0.7 |
-| Text to audio, TTS layers and head as Q8_0 | 0.9 to 0.95 |
-| First audio after the text | 1.4 to 1.9 s (Q8_0: 1.3 s) |
+| | before | F16 now | 8 bits |
+| :--- | ---: | ---: | ---: |
+| Codes to audio | 0.96, 1.18, 1.31 | 1.37 to 1.42 | 2.21, 2.23, 2.37 |
+| TTS model | 1.30, 1.44, 1.45 | 2.3 | 4.35, 4.55, 4.69 |
+| Text to audio | 0.62, 0.70, 0.72 | 0.86 | 1.51, 1.51, 1.53 |
+| Text to audio, 160 s of speech in a row | | 0.78 | 1.48 |
+| First audio after the text | 1.5 to 1.7 s | 1.25 s | 0.73 to 0.76 s |
+| Loading, files in the disk cache | 0.8 s | 0.8 to 0.9 s | 0.7 s |
+| Peak memory, two speeches at once, with mapped files | | 2.1 GB | 1.8 GB |
 
-Peak memory of the test, with two speeches at the same time: 2.1 GB, including the mapped files.
+The 160 s were measured before the last 2 to 3% of the F16 path. A desktop Ryzen 5 5600 made 1.3 with the first audio after 1.0 s
+before these changes; it was not measured again.
 
-- The flow matching takes about three quarters of codes to audio. Keeping its keys and values in place, in the layout of the
-  kernel, instead of joining and copying them for every step: 1.1 -> 1.3.
-- No effect: glibc's `mmap` and `trim` thresholds, 6 instead of 12 threads.
-- The Q8_0 file was made for the measurement only. Whisper wrote down the same text for one seed; its numbers were not
-  compared with the reference.
+What helped:
+
+- **Text read in one batch** instead of token by token, and **one thread per core** for the TTS model, which mostly waits for the memory:
+  36 -> 58 codes/s with F16, the same bits. With Q8_0 109 to 117.
+- **Own 8-bit products** (`int8.rs`): weights in the order in which the kernel needs them, no sums across registers, four weights
+  added up in 16 bits. The layers (`flow8.rs`) keep the values of a step together and wait for all threads 6 times instead of
+  about 25 times: codes to audio 1.3 -> 2.2.
+- **The vocoder's residual blocks side by side**: 2 to 3%, the same bits.
+
+What did not help:
+
+- **Ocak's Q8_0 kernel for the flow matching**: with 100 steps at once it multiplies as fast as the float kernel (best of 200 runs 148
+  to 187 against 140 to 177 GMAC/s). This CPU has one unit for 8-bit products and two for floats; Q8_0 wins for single vectors, where the
+  memory is the limit.
+- Eight instead of four weights in a 16-bit sum: the same speed, and the largest error four times as large.
+- Tasks of 3, 6 or 9 steps instead of 5: within 3%. 6 threads for codes to audio: 10 to 15% slower.
+- `OCAK_CPU_SPIN=1` with 12 threads: the TTS model gets 20% slower. With 6 threads it is 14% faster, but it is a setting of the whole
+  program, and slow when other programs are busy.
+- Earlier: glibc's `mmap` and `trim` thresholds.
+
+What takes the time now: 8-bit products about 39% of codes to audio, float convolutions (vocoder and encoder) 15%, attention of the
+flow 15%. The 8-bit kernel would also fit the encoder's layers, about 35 ms per second of audio.
+
+A normal model on the CPU, whose code got one new function (`CpuExec::forward_embds`) and no other change: Qwen3 1.7B Q4_K_M, three
+pairs, decode 18.9, 19.4, 19.7 before and 20.1, 19.9, 20.0 tokens/s after; prefill 109 to 111 and 106 to 111 (without the very first,
+cold run).
 
 ## Choices to know about
 
@@ -94,6 +157,6 @@ Peak memory of the test, with two speeches at the same time: 2.1 GB, including t
 1. **The main model**: its text tokens and hidden states (2048 values, after the last norm), in pieces of about ten tokens.
    Real hidden states were never used, so how the speech sounds with them is open.
 2. **The server**: `/v1/audio/speech` or audio in chat replies, stopping in the middle, a limit on speeches at the same time.
-3. **Real time on a laptop**: a Q8_0 TTS file (check its numbers first), 8-bit matrices in the flow matching, or the GPU.
+3. **Listening**: whether 8 bits can be the usual way. Only a speech recognizer has judged the audio, and only in English.
 4. **Other voices**: needs the speaker model, the speech tokenizer and the state after a recording.
 5. Full-duplex conversation.
