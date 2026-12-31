@@ -185,4 +185,4 @@ the chats wrote the same text as alone. Forgetting the oldest part of a full con
    the default and 8 bits a choice (`"voice": "fast"`).
 2. **Other voices**: needs the speaker model, the speech tokenizer and the state after a recording.
 3. **More than one reply at a time**: a spoken reply's text runs alone (`needs_solo`), as slots do not give hidden states.
-4. **Live conversation**: pictures, tools, OpenAI's Realtime messages, a button on the web page.
+4. **Live conversation**: pictures, tools, OpenAI's Realtime messages.

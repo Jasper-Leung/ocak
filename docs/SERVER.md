@@ -209,6 +209,8 @@ MiniCPM-o 5.5 (the part for sound; started with `--disable-fc`):
 | server | `error` | `error`: `code`, `message`, `type`. The conversation is over. |
 | server | `session.closed` | `reason`. |
 
+- **Web page**: the sound-wave button below the input (models whose `ocak.modalities` has `live`). What the model said stays in the chat as
+  text, and can be played again until the page is closed. A page that does not run on the same computer needs https for the microphone.
 - **Model**: `?model=NAME`; an unknown name or none takes the loaded MiniCPM-o, else the first one in the models folders.
 - **API key**: the usual headers, or from a browser the subprotocols `["map.realtime", "map-api-key.KEY"]`. As for all routes, a web page
   that `ocakd` does not serve itself can only connect when `--host` is not a loopback address; set an API key then.
