@@ -1785,6 +1785,136 @@ mod tests {
     }
 
     #[test]
+    fn hip_qwen4_hc_ffn_combine_norm_matches_unfused() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(6131);
+        let (n, hc) = (2048usize, 4usize);
+        let res: Vec<f32> = (0..hc * n).map(|_| rng.f()).collect();
+        let routed: Vec<f32> = (0..n).map(|_| rng.f()).collect();
+        let shared: Vec<f32> = (0..n).map(|_| rng.f()).collect();
+        let sg: Vec<f32> = (0..1).map(|_| rng.f()).collect();
+        let inj: Vec<f32> = (0..hc).map(|_| rng.f()).collect();
+        let w: Vec<f32> = (0..hc * n).map(|_| rng.f()).collect();
+        let brouted = ctx.buffer_from_slice(&routed).unwrap();
+        let bshared = ctx.buffer_from_slice(&shared).unwrap();
+        let bsg = ctx.buffer_from_slice(&sg).unwrap();
+        let binj = ctx.buffer_from_slice(&inj).unwrap();
+        let bw = ctx.buffer_from_slice(&w).unwrap();
+        let br1 = ctx.alloc_buffer(hc * n * 4).unwrap();
+        br1.upload(bytemuck::cast_slice(&res)).unwrap();
+        let br2 = ctx.alloc_buffer(hc * n * 4).unwrap();
+        br2.upload(bytemuck::cast_slice(&res)).unwrap();
+        let by1 = ctx.alloc_buffer(hc * n * 4).unwrap();
+        let by2 = ctx.alloc_buffer(hc * n * 4).unwrap();
+        let bq1 = ctx.alloc_buffer(hc * n).unwrap();
+        let bq2 = ctx.alloc_buffer(hc * n).unwrap();
+        let bs1 = ctx.alloc_buffer(hc * n / 32 * 16).unwrap();
+        let bs2 = ctx.alloc_buffer(hc * n / 32 * 16).unwrap();
+        let eps = 1e-6f32;
+        // Unfused: hc_scaled_add_combine then rms_norm_strided_q8.
+        moe.hc_scaled_add_combine(&stream, &br1, &brouted, &bshared, &bsg, &binj, n as u32, hc as u32)
+            .unwrap();
+        moe.rms_norm_strided_q8(
+            &stream, &br1, 0, n as u32, &bw, n as u32, &by1, 0, n as u32, &bq1, &bs1, n as u32, hc as u32, eps,
+        )
+        .unwrap();
+        // Fused.
+        moe.hc_ffn_combine_norm_q8(
+            &stream, &br2, &brouted, &bshared, &bsg, &binj, &bw, &by2, &bq2, &bs2, n as u32, hc as u32, eps,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let (mut r1, mut r2) = (vec![0f32; hc * n], vec![0f32; hc * n]);
+        br1.download(bytemuck::cast_slice_mut(&mut r1)).unwrap();
+        br2.download(bytemuck::cast_slice_mut(&mut r2)).unwrap();
+        assert_eq!(r1, r2, "res differs");
+        let (mut o1, mut o2) = (vec![0f32; hc * n], vec![0f32; hc * n]);
+        by1.download(bytemuck::cast_slice_mut(&mut o1)).unwrap();
+        by2.download(bytemuck::cast_slice_mut(&mut o2)).unwrap();
+        assert_eq!(o1, o2, "norm output differs");
+        let (mut q1, mut q2) = (vec![0u8; hc * n], vec![0u8; hc * n]);
+        bq1.download(&mut q1).unwrap();
+        bq2.download(&mut q2).unwrap();
+        assert_eq!(q1, q2, "q8 data differs");
+        let (mut s1, mut s2) = (vec![0u8; hc * n / 32 * 16], vec![0u8; hc * n / 32 * 16]);
+        bs1.download(&mut s1).unwrap();
+        bs2.download(&mut s2).unwrap();
+        assert_eq!(s1, s2, "q8 scales differ");
+    }
+
+    #[test]
+    fn hip_qwen4_moe_topk_swiglu_q8_matches_unfused() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let ops = HipDenseOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(7723);
+        let (n_exp, n_used, n) = (256usize, 8usize, 512usize);
+        let logits: Vec<f32> = (0..n_exp).map(|_| rng.f()).collect();
+        let gate: Vec<f32> = (0..n).map(|_| rng.f()).collect();
+        let up: Vec<f32> = (0..n).map(|_| rng.f()).collect();
+        let blogits = ctx.buffer_from_slice(&logits).unwrap();
+        let bgate = ctx.buffer_from_slice(&gate).unwrap();
+        let bup = ctx.buffer_from_slice(&up).unwrap();
+        let ids1 = ctx.alloc_buffer(n_used * 4).unwrap();
+        let wts1 = ctx.alloc_buffer(n_used * 4).unwrap();
+        let ids2 = ctx.alloc_buffer(n_used * 4).unwrap();
+        let wts2 = ctx.alloc_buffer(n_used * 4).unwrap();
+        let out1 = ctx.alloc_buffer(n * 4).unwrap();
+        let out2 = ctx.alloc_buffer(n * 4).unwrap();
+        let bq1 = ctx.alloc_buffer(n).unwrap();
+        let bq2 = ctx.alloc_buffer(n).unwrap();
+        let bs1 = ctx.alloc_buffer(n / 32 * 16).unwrap();
+        let bs2 = ctx.alloc_buffer(n / 32 * 16).unwrap();
+        // Unfused: moe_topk_softmax (batch 1, no escale) then swiglu_q8.
+        moe.moe_topk_softmax(&stream, &blogits, &ids1, &wts1, n_exp as u32, n_used as u32, 1.0, None, 1)
+            .unwrap();
+        ops.swiglu_q8(&stream, &bgate, &bup, &out1, &bq1, &bs1, n as u32).unwrap();
+        // Fused.
+        moe.moe_topk_swiglu_q8(
+            &stream,
+            &blogits,
+            &ids2,
+            &wts2,
+            n_exp as u32,
+            n_used as u32,
+            1.0,
+            &bgate,
+            &bup,
+            &out2,
+            &bq2,
+            &bs2,
+            n as u32,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let (mut i1, mut i2) = (vec![0u32; n_used], vec![0u32; n_used]);
+        ids1.download(bytemuck::cast_slice_mut(&mut i1)).unwrap();
+        ids2.download(bytemuck::cast_slice_mut(&mut i2)).unwrap();
+        assert_eq!(i1, i2, "ids differ");
+        let (mut w1, mut w2) = (vec![0f32; n_used], vec![0f32; n_used]);
+        wts1.download(bytemuck::cast_slice_mut(&mut w1)).unwrap();
+        wts2.download(bytemuck::cast_slice_mut(&mut w2)).unwrap();
+        assert_eq!(w1, w2, "weights differ");
+        let (mut o1, mut o2) = (vec![0f32; n], vec![0f32; n]);
+        out1.download(bytemuck::cast_slice_mut(&mut o1)).unwrap();
+        out2.download(bytemuck::cast_slice_mut(&mut o2)).unwrap();
+        assert_eq!(o1, o2, "swiglu output differs");
+        let (mut q1, mut q2) = (vec![0u8; n], vec![0u8; n]);
+        bq1.download(&mut q1).unwrap();
+        bq2.download(&mut q2).unwrap();
+        assert_eq!(q1, q2, "q8 data differs");
+        let (mut s1, mut s2) = (vec![0u8; n / 32 * 16], vec![0u8; n / 32 * 16]);
+        bs1.download(&mut s1).unwrap();
+        bs2.download(&mut s2).unwrap();
+        assert_eq!(s1, s2, "q8 scales differ");
+    }
+
+    #[test]
     fn hip_qwen4_ffn_prep_matches_generic() {
         let Some((_g, ctx)) = try_ctx() else { return };
         let kernels = HipKernels::compile(&ctx).unwrap();

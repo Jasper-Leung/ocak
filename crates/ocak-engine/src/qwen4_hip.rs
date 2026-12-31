@@ -582,6 +582,14 @@ fn hip_profile_kernels_only() -> bool {
     std::env::var_os("OCAK_HIP_PROFILE").is_some() && std::env::var_os("OCAK_HIP_PROFILE_KERNELS").is_some()
 }
 
+/// True when adjacent decode kernels may be fused into one launch (`hc_ffn_combine_norm_q8` for the FFN
+/// epilogue+norm, `moe_topk_swiglu_q8` for top-k+shared SwiGLU). `OCAK_QWEN4_DECODE_FUSE=0` runs the exact
+/// unfused sequence instead.
+fn decode_fuse_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("OCAK_QWEN4_DECODE_FUSE").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
+}
+
 /// True when small-K Q8_0/Q6_K decode matvecs use the subwarp-specialized kernels (`OCAK_QWEN4_QMV_SW=0`
 /// falls back to the generic `qmv1_q8_0`).
 fn qmv_subwarp_enabled() -> bool {
@@ -3289,10 +3297,10 @@ impl Qwen4HipExec {
             &self.inject_dev,
             &self.cur_dev,
         )?;
-        if !self.ffn_dev_for(&m.layer.ffn, &self.cur_dev)? {
+        if !self.ffn_dev_for(&m.layer.ffn, &self.cur_dev, false)? {
             return Err(unsupported("MTP FFN fell back inside the draft graph"));
         }
-        self.hc_mix_dev(&m.head, false, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+        self.hc_mix_dev_after_ffn_combine(&m.head, false, &self.res_dev, &self.cur_dev)?;
         self.lm_head_dev(&self.cur_dev)?;
         self.ops
             .argmax(
@@ -4597,6 +4605,23 @@ impl Qwen4HipExec {
             self.eps,
         )
         .map_err(be)?;
+        self.hc_mix_dev_after_norm(hcw, with_inject, cur_dev, inject_dev)
+    }
+
+    /// Rest of `hc_mix_dev` once `self.xn` and the Q8 `self.xq`/`self.xsc` hold the stream RMSNorm:
+    /// down matvec, `hc_lo_q8`, up matvec, and the fused reduce + Q8 into `cur_dev`.
+    fn hc_mix_dev_after_norm(
+        &self,
+        hcw: &HipHc,
+        with_inject: bool,
+        cur_dev: &HipBuffer,
+        inject_dev: &HipBuffer,
+    ) -> Result<(), EngineError> {
+        let (n, hc) = (self.n_embd, self.hc);
+        let moe = self
+            .moe_ops
+            .as_ref()
+            .ok_or_else(|| unsupported("qwen4exp: res_dev needs the MoE kernels"))?;
         let down = match (hcw.down_inject.as_ref(), hcw.down.as_ref()) {
             (Some(di), _) => di,
             (None, Some(d)) => d,
@@ -4668,37 +4693,71 @@ impl Qwen4HipExec {
             self.eps,
         )
         .map_err(be)?;
-        let down = match (hcw.down_inject.as_ref(), hcw.down.as_ref()) {
-            (Some(di), _) => di,
-            (None, Some(d)) => d,
-            (None, None) => return Err(unsupported("qwen4exp: hyper-connection has no down projection")),
-        };
-        self.mv_from_dev(down, &self.xn, &self.lo)?;
-        let rows = down.m as usize;
-        self.kernels
-            .hc_lo_q8(
-                &self.stream,
-                &self.lo,
-                &self.x,
-                inject_dev,
-                &self.xq,
-                &self.xsc,
-                rows as u32,
-                hc as u32,
-                with_inject,
-            )
-            .map_err(be)?;
-        self.mv_from_dev(&hcw.up, &self.x, &self.gate)?;
-        // Reduce and Q8-quantize `cur_dev` in one launch; the sublayer matmul consumes xq/xsc directly.
-        moe.hc_reduce_q8(
+        self.hc_mix_dev_after_norm(hcw, with_inject, cur_dev, inject_dev)
+    }
+
+    /// `hc_mix_dev` whose leading norm is fused with the preceding FFN epilogue (`hc_scaled_add_combine`
+    /// of `ex.out` + `lo`*`sg`): updates `res_dev`, then RMSNorm + Q8 in one launch followed by the
+    /// rest of hc_mix. Bit-identical to `hc_scaled_add_combine` then `hc_mix_dev`.
+    fn hc_mix_dev_after_ffn_combine(
+        &self,
+        hcw: &HipHc,
+        with_inject: bool,
+        res_dev: &HipBuffer,
+        cur_dev: &HipBuffer,
+    ) -> Result<(), EngineError> {
+        let (n, hc) = (self.n_embd, self.hc);
+        if !decode_fuse_enabled() {
+            self.flush_ffn_combine()?;
+            return self.hc_mix_dev(hcw, with_inject, res_dev, cur_dev, &self.inject_dev);
+        }
+        let moe = self
+            .moe_ops
+            .as_ref()
+            .ok_or_else(|| unsupported("qwen4exp: res_dev needs the MoE kernels"))?;
+        let ex = self
+            .ex
+            .as_ref()
+            .ok_or_else(|| unsupported("qwen4exp: missing expert scratch for FFN epilogue"))?;
+        moe.hc_ffn_combine_norm_q8(
             &self.stream,
+            res_dev,
+            &ex.out,
+            &self.lo,
+            &self.sg_dev,
+            &self.inject_dev,
+            &hcw.norm_dev,
             &self.xn,
-            &self.gate,
-            cur_dev,
             &self.xq,
             &self.xsc,
             n as u32,
             hc as u32,
+            self.eps,
+        )
+        .map_err(be)?;
+        self.hc_mix_dev_after_norm(hcw, with_inject, cur_dev, &self.inject_dev)
+    }
+
+    /// Applies the pending FFN epilogue (`add_scaled_id` + `hc_scaled_add_combine`) into `res_dev`
+    /// without the following norm; used before a PLE layer reads `res_dev`.
+    fn flush_ffn_combine(&self) -> Result<(), EngineError> {
+        let moe = self
+            .moe_ops
+            .as_ref()
+            .ok_or_else(|| unsupported("qwen4exp: res_dev needs the MoE kernels"))?;
+        let ex = self
+            .ex
+            .as_ref()
+            .ok_or_else(|| unsupported("qwen4exp: missing expert scratch for FFN epilogue"))?;
+        moe.hc_scaled_add_combine(
+            &self.stream,
+            &self.res_dev,
+            &ex.out,
+            &self.lo,
+            &self.sg_dev,
+            &self.inject_dev,
+            self.n_embd as u32,
+            self.hc as u32,
         )
         .map_err(be)
     }
@@ -5585,10 +5644,16 @@ impl Qwen4HipExec {
             })
     }
 
-    /// One decoder layer on the device: HC mix -> sub-layer -> combine -> HC mix -> FFN -> combine.
+    /// One decoder layer on the device: HC mix -> sub-layer -> combine -> HC mix -> FFN.
+    /// `pending_ffn` means the previous layer left its FFN epilogue uncombined in `ex.out`/`lo`/`sg_dev`;
+    /// the leading HC mix then folds that epilogue into its RMSNorm (`hc_ffn_combine_norm_q8`).
     /// The same helper runs inside a captured graph and outside it.
-    fn layer_dev(&self, il: usize, pos: usize) -> Result<(), EngineError> {
-        self.hc_mix_dev(&self.layers[il].hc_attn, true, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+    fn layer_dev(&self, il: usize, pos: usize, pending_ffn: bool) -> Result<(), EngineError> {
+        if pending_ffn {
+            self.hc_mix_dev_after_ffn_combine(&self.layers[il].hc_attn, true, &self.res_dev, &self.cur_dev)?;
+        } else {
+            self.hc_mix_dev(&self.layers[il].hc_attn, true, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+        }
         let is_recr = self.layers[il].mixer.qkvz.is_some();
         if is_recr {
             self.linear_attn_dev(il, &self.cur_dev, &self.y_dev)?;
@@ -5604,11 +5669,11 @@ impl Qwen4HipExec {
             &self.inject_dev,
             &self.cur_dev,
         )?;
-        if !self.ffn_dev(il, &self.cur_dev)? {
+        if !self.ffn_dev(il, &self.cur_dev, false)? {
             return Err(unsupported("FFN fell back inside the graph region"));
         }
-        // ffn_dev folds the FFN epilogue (add_scaled_id + hc_combine) directly into res_dev; the next
-        // layer's hc_mix_dev then runs a plain rms_norm_strided_q8 on the already-updated res_dev.
+        // The FFN epilogue is left for the next layer's `hc_mix_dev_after_ffn_combine`; PLE layers and
+        // the final head mixer flush it explicitly first.
         Ok(())
     }
 
@@ -5620,16 +5685,28 @@ impl Qwen4HipExec {
             let exec = self
                 .stream
                 .capture_graph(|_s| {
+                    let mape = |e: EngineError| HipError::InvalidArg(e.to_string());
+                    let mut pending_ffn = false;
                     for il in 0..self.layers.len() {
                         if self.layers[il].ple_key.is_some() {
-                            self.ple_apply_dev_preuploaded(il)
-                                .map_err(|e| HipError::InvalidArg(e.to_string()))?;
+                            // PLE reads res_dev before the HC mix: flush the pending FFN epilogue first.
+                            if pending_ffn {
+                                self.flush_ffn_combine().map_err(mape)?;
+                                pending_ffn = false;
+                            }
+                            self.ple_apply_dev_preuploaded(il).map_err(mape)?;
                         }
-                        self.layer_dev(il, pos).map_err(|e| HipError::InvalidArg(e.to_string()))?;
+                        self.layer_dev(il, pos, pending_ffn).map_err(mape)?;
+                        pending_ffn = true;
                     }
-                    self.hc_mix_dev(&self.head, false, &self.res_dev, &self.cur_dev, &self.inject_dev)
-                        .map_err(|e| HipError::InvalidArg(e.to_string()))?;
-                    self.lm_head_dev(&self.cur_dev).map_err(|e| HipError::InvalidArg(e.to_string()))?;
+                    if pending_ffn {
+                        self.hc_mix_dev_after_ffn_combine(&self.head, false, &self.res_dev, &self.cur_dev)
+                            .map_err(mape)?;
+                    } else {
+                        self.hc_mix_dev(&self.head, false, &self.res_dev, &self.cur_dev, &self.inject_dev)
+                            .map_err(mape)?;
+                    }
+                    self.lm_head_dev(&self.cur_dev).map_err(mape)?;
                     Ok(())
                 })
                 .map_err(be)?;
@@ -5822,13 +5899,13 @@ impl Qwen4HipExec {
     }
 
     /// `ffn` with `x_dev` in and the shared+routed result left in `sc.out`. False when a layer has no device experts.
-    fn ffn_dev(&self, il: usize, x_dev: &HipBuffer) -> Result<bool, EngineError> {
-        self.ffn_dev_for(&self.layers[il].ffn, x_dev)
+    fn ffn_dev(&self, il: usize, x_dev: &HipBuffer, combine: bool) -> Result<bool, EngineError> {
+        self.ffn_dev_for(&self.layers[il].ffn, x_dev, combine)
     }
 
     /// `ffn_dev` for an explicit FFN block (main layers and the MTP draft block), folding the epilogue
     /// (`add_scaled_id` + `hc_combine`) into `self.res_dev` via `self.inject_dev`.
-    fn ffn_dev_for(&self, f: &HipFfn, x_dev: &HipBuffer) -> Result<bool, EngineError> {
+    fn ffn_dev_for(&self, f: &HipFfn, x_dev: &HipBuffer, combine: bool) -> Result<bool, EngineError> {
         let (Some(moe), Some(sc)) = (self.moe_ops.as_ref(), self.ex.as_ref()) else {
             return Ok(false);
         };
@@ -5871,38 +5948,53 @@ impl Qwen4HipExec {
             self.mv_from_dev(&f.gate_sh, x_dev, &self.lo)?;
             self.mv_from_dev(&f.up_sh, x_dev, &self.xn)?;
         }
-        moe.moe_topk_softmax(
-            &self.stream,
-            &self.gate,
-            &sc.ids,
-            &sc.wts,
-            self.n_expert as u32,
-            self.n_used as u32,
-            1.0,
-            None,
-            1,
-        )
-        .map_err(be)?;
+        let q8_shared = prep_fused && f.down_sh.ty == HipWType::Q8_0;
+        let shared_done = q8_shared && decode_fuse_enabled();
+        if shared_done {
+            moe.moe_topk_swiglu_q8(
+                &self.stream,
+                &self.gate,
+                &sc.ids,
+                &sc.wts,
+                self.n_expert as u32,
+                self.n_used as u32,
+                1.0,
+                &self.lo,
+                &self.xn,
+                &self.sh_x,
+                &self.sh_xq,
+                &self.sh_xsc,
+                self.n_ff_sh as u32,
+            )
+            .map_err(be)?;
+        } else {
+            moe.moe_topk_softmax(
+                &self.stream,
+                &self.gate,
+                &sc.ids,
+                &sc.wts,
+                self.n_expert as u32,
+                self.n_used as u32,
+                1.0,
+                None,
+                1,
+            )
+            .map_err(be)?;
+        }
         let overlap = self.routed_experts_gpu_launch_overlap_at(moe, sc, f, gb, ub, db, &self.x, 0, &self.xq, &self.xsc, 0, 0, || {
-            self.shared_ffn_dev(moe, f, x_dev, gin, &self.sh_x, &self.sh_xq, &self.sh_xsc)
+            self.shared_ffn_dev(moe, f, x_dev, gin, &self.sh_x, &self.sh_xq, &self.sh_xsc, shared_done)
         })?;
         if !overlap {
             self.routed_experts_gpu_launch(moe, sc, f, gb, ub, db, &[], &[], &[], true, true)?;
-            self.shared_ffn_dev(moe, f, x_dev, gin, &self.x, &self.xq, &self.xsc)?;
+            self.shared_ffn_dev(moe, f, x_dev, gin, &self.sh_x, &self.sh_xq, &self.sh_xsc, shared_done)?;
         }
-        // Fused add_scaled_id + hc_combine: val = fma(sg[0], lo, sc.out); res[s*n+d] += 2*sigmoid(inject[s])*val.
-        // Writes the updated residual directly into res_dev (the following layer runs a plain rms_norm).
-        moe.hc_scaled_add_combine(
-            &self.stream,
-            &self.res_dev,
-            &sc.out,
-            &self.lo,
-            &self.sg_dev,
-            &self.inject_dev,
-            self.n_embd as u32,
-            self.hc as u32,
-        )
-        .map_err(be)?;
+        if combine {
+            // Fused add_scaled_id + hc_combine: val = fma(sg[0], lo, sc.out); res[s*n+d] += 2*sigmoid(inject[s])*val.
+            // Writes the updated residual directly into res_dev (the following layer runs a plain rms_norm).
+            self.flush_ffn_combine()?;
+        }
+        // When `combine` is false the caller's next `hc_mix_dev_after_ffn_combine` consumes
+        // `sc.out`/`self.lo`/`self.sg_dev` directly in the fused combine+norm launch.
         Ok(true)
     }
 
@@ -5963,6 +6055,7 @@ impl Qwen4HipExec {
             }
         }
         let mut graphed = false;
+        let mut pending_ffn = false;
         for il in 0..self.layers.len() {
             if il == 0 && graph_ok {
                 self.run_graphed(pos)?;
@@ -5974,6 +6067,10 @@ impl Qwen4HipExec {
                 break;
             }
             if self.layers[il].ple_key.is_some() {
+                if pending_ffn {
+                    self.flush_ffn_combine()?;
+                    pending_ffn = false;
+                }
                 let pe = ple_emb.as_ref().unwrap();
                 if self.layers[il].ple_key_dev.is_some() {
                     self.ple_sync_host_to_dev()?;
@@ -5989,7 +6086,12 @@ impl Qwen4HipExec {
             }
             let is_recr = self.layers[il].mixer.qkvz.is_some();
             let host_mask = res_dev_host_mask();
-            self.hc_mix_dev(&self.layers[il].hc_attn, true, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+            if pending_ffn {
+                self.hc_mix_dev_after_ffn_combine(&self.layers[il].hc_attn, true, &self.res_dev, &self.cur_dev)?;
+                pending_ffn = false;
+            } else {
+                self.hc_mix_dev(&self.layers[il].hc_attn, true, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+            }
             if il
                 == std::env::var("OCAK_QWEN4_RES_DEBUG")
                     .ok()
@@ -6072,7 +6174,6 @@ impl Qwen4HipExec {
                 };
                 self.y_dev.upload(bytemuck::cast_slice(&block)).map_err(be)?;
             }
-            self.hc_combine_dev(&self.res_dev, &self.y_dev, &self.inject_dev)?;
             if std::env::var("OCAK_QWEN4_RES_DUMP").is_ok() {
                 self.sync()?;
                 self.res_dev.download(bytemuck::cast_slice_mut(&mut res)).map_err(be)?;
@@ -6105,7 +6206,7 @@ impl Qwen4HipExec {
             let done = if host_mask & 4 != 0 {
                 false
             } else {
-                self.ffn_dev(il, &self.cur_dev)?
+                self.ffn_dev(il, &self.cur_dev, false)?
             };
             if !done {
                 self.sync()?;
@@ -6114,8 +6215,11 @@ impl Qwen4HipExec {
                 self.y_dev.upload(bytemuck::cast_slice(&block)).map_err(be)?;
             }
             let ffn_out = if done { &self.ex.as_ref().unwrap().out } else { &self.y_dev };
-            // Fused FFN epilogue writes res_dev directly; only the host fallback needs the explicit combine.
-            if !done {
+            // The device FFN leaves its epilogue pending for the next layer's fused combine+norm
+            // (or the head mixer below); only the host fallback needs the explicit combine now.
+            if done {
+                pending_ffn = true;
+            } else {
                 self.hc_combine_dev(&self.res_dev, ffn_out, &self.inject_dev)?;
             }
             if !done && std::env::var("OCAK_QWEN4_RES_DUMP").is_ok() {
@@ -6140,7 +6244,11 @@ impl Qwen4HipExec {
             }
         }
         if !graphed {
-            self.hc_mix_dev(&self.head, false, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+            if pending_ffn {
+                self.hc_mix_dev_after_ffn_combine(&self.head, false, &self.res_dev, &self.cur_dev)?;
+            } else {
+                self.hc_mix_dev(&self.head, false, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+            }
         }
         if std::env::var("OCAK_QWEN4_RES_DEBUG").is_ok() {
             self.sync()?;
@@ -6797,10 +6905,13 @@ impl Qwen4HipExec {
         x: &HipBuffer,
         xq: &HipBuffer,
         xsc: &HipBuffer,
+        swiglu_done: bool,
     ) -> Result<(), EngineError> {
-        self.ops
-            .swiglu_q8(&self.stream, &self.lo, &self.xn, x, xq, xsc, self.n_ff_sh as u32)
-            .map_err(be)?;
+        if !swiglu_done {
+            self.ops
+                .swiglu_q8(&self.stream, &self.lo, &self.xn, x, xq, xsc, self.n_ff_sh as u32)
+                .map_err(be)?;
+        }
         let down_fused = f.down_sh.ty == HipWType::Q8_0
             && moe
                 .qwen4_sh_down_dotsig(
@@ -7016,10 +7127,7 @@ impl Qwen4HipExec {
                 .map_err(be)?;
             }
             self.ops
-                .swiglu(&self.stream, &sc.gate, &sc.up, &sc.act, count * rows_gu)
-                .map_err(be)?;
-            self.kernels
-                .quant_q8(&self.stream, &sc.act, &sc.qbuf, &sc.qsc, count * k_d / 32)
+                .swiglu_q8(&self.stream, &sc.gate, &sc.up, &sc.act, &sc.qbuf, &sc.qsc, count * rows_gu)
                 .map_err(be)?;
             self.stream.wait_event(&self.cache_ev_tok[2 * t + 1]).map_err(be)?;
             done = moe
@@ -7215,10 +7323,7 @@ impl Qwen4HipExec {
             .map_err(be)?;
         }
         self.ops
-            .swiglu(&self.stream, &sc.gate, &sc.up, &sc.act, count * rows_gu)
-            .map_err(be)?;
-        self.kernels
-            .quant_q8(&self.stream, &sc.act, &sc.qbuf, &sc.qsc, count * k_d / 32)
+            .swiglu_q8(&self.stream, &sc.gate, &sc.up, &sc.act, &sc.qbuf, &sc.qsc, count * rows_gu)
             .map_err(be)?;
         // The down weight copy overlaps the gate/up matvecs and routed activation.
         self.stream.wait_event(&self.cache_down).map_err(be)?;
@@ -7453,13 +7558,10 @@ impl Qwen4HipExec {
             )
             .map_err(be)?;
         }
-        self.ops
-            .swiglu(&self.stream, &sc.gate, &sc.up, &sc.act, count * rows_gu)
-            .map_err(be)?;
         let mut done = false;
         if ex_q8_type(ty_d) {
-            self.kernels
-                .quant_q8(&self.stream, &sc.act, &sc.qbuf, &sc.qsc, count * k_d / 32)
+            self.ops
+                .swiglu_q8(&self.stream, &sc.gate, &sc.up, &sc.act, &sc.qbuf, &sc.qsc, count * rows_gu)
                 .map_err(be)?;
             done = moe
                 .qmv_id_q8_batch(
@@ -7481,8 +7583,15 @@ impl Qwen4HipExec {
                 )
                 .map_err(be)?;
         }
+        if !ex_q8_type(ty_d) {
+            self.ops
+                .swiglu(&self.stream, &sc.gate, &sc.up, &sc.act, count * rows_gu)
+                .map_err(be)?;
+        }
         if !done {
-            audit::note_dispatch(format!("{ty_d:?}: qmv_id_q8_batch unavailable -> qmv_id_batch"));
+            if ex_q8_type(ty_d) {
+                audit::note_dispatch(format!("{ty_d:?}: qmv_id_q8_batch unavailable -> qmv_id_batch"));
+            }
             moe.qmv_id_batch(
                 &self.stream,
                 ty_d,
@@ -8480,13 +8589,10 @@ impl Qwen4HipExec {
             )
             .map_err(be)?;
         }
-        self.ops
-            .swiglu(&self.stream, &sc.gate, &sc.up, &sc.act, total_slots * rows_gu)
-            .map_err(be)?;
         let mut done = false;
         if ex_q8_type(ty_d) {
-            self.kernels
-                .quant_q8(&self.stream, &sc.act, &sc.qbuf, &sc.qsc, total_slots * k_d / 32)
+            self.ops
+                .swiglu_q8(&self.stream, &sc.gate, &sc.up, &sc.act, &sc.qbuf, &sc.qsc, total_slots * rows_gu)
                 .map_err(be)?;
             done = moe
                 .qmm_grouped_q8(
@@ -8508,8 +8614,15 @@ impl Qwen4HipExec {
                 )
                 .map_err(be)?;
         }
+        if !ex_q8_type(ty_d) {
+            self.ops
+                .swiglu(&self.stream, &sc.gate, &sc.up, &sc.act, total_slots * rows_gu)
+                .map_err(be)?;
+        }
         if !done {
-            audit::note_dispatch(format!("{ty_d:?}: qmm_grouped_q8 unavailable -> qmm_grouped"));
+            if ex_q8_type(ty_d) {
+                audit::note_dispatch(format!("{ty_d:?}: qmm_grouped_q8 unavailable -> qmm_grouped"));
+            }
             moe.qmm_grouped(
                 &self.stream,
                 ty_d,
@@ -9353,14 +9466,25 @@ impl Qwen4HipExec {
                         self.res_dev
                             .copy_from_at_async(0, &self.verify_res, i * hc_n * 4, hc_n * 4, &self.stream)
                             .map_err(maph)?;
+                        let mut pending_ffn = false;
                         for il in 0..self.layers.len() {
                             if self.layers[il].ple_key.is_some() {
+                                if pending_ffn {
+                                    self.flush_ffn_combine().map_err(mape)?;
+                                    pending_ffn = false;
+                                }
                                 self.ple_apply_dev_preuploaded(il).map_err(mape)?;
                             }
-                            self.layer_dev(il, pos0 + i).map_err(mape)?;
+                            self.layer_dev(il, pos0 + i, pending_ffn).map_err(mape)?;
+                            pending_ffn = true;
                         }
-                        self.hc_mix_dev(&self.head, false, &self.res_dev, &self.cur_dev, &self.inject_dev)
-                            .map_err(mape)?;
+                        if pending_ffn {
+                            self.hc_mix_dev_after_ffn_combine(&self.head, false, &self.res_dev, &self.cur_dev)
+                                .map_err(mape)?;
+                        } else {
+                            self.hc_mix_dev(&self.head, false, &self.res_dev, &self.cur_dev, &self.inject_dev)
+                                .map_err(mape)?;
+                        }
                         let logits_row = self
                             .verify_logits
                             .sub_buffer(i * n_vocab as usize * 4, n_vocab as usize * 4)
