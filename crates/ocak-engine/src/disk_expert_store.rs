@@ -2066,8 +2066,112 @@ impl Drop for TensorPrefillPrefetcher {
     }
 }
 
-/// Reads all experts of a 1..=3 tensor MoE layer sequentially from a `.ocak-exp` sidecar shard using
-/// 4K-aligned ~16 MiB chunks, scattering each tensor slice `k` into `dsts[k]`. Returns bytes read from disk.
+/// Reads experts `e_start..e_start + e_count` of a 1..=3 tensor MoE layer from a `.ocak-exp` sidecar shard,
+/// scattering each tensor slice `k` contiguously into `dsts[k]` (`>= e_count * slice_bytes[k]`).
+/// When `n_bands >= 2`, reads `actual_bands` contiguous expert bands in parallel using `WORKER_BOUNCE` (used
+/// under `#[cfg(unix)]` so lock-free `pread` saturates PCIe Gen4 `O_DIRECT` queue depth while parallelizing
+/// de-interleaving across cores); with `n_bands <= 1` (Windows / small ranges), streams sequentially through
+/// `bounce` in 16 MiB chunks. Returns total bytes read from disk.
+fn read_sidecar_range_deinterleaved_bands(
+    shard: &ShardFile,
+    desc: &LayerDiskDesc,
+    p: &PackedLayerDesc,
+    e_start: usize,
+    e_count: usize,
+    dsts: &mut [&mut [u8]],
+    bounce: &mut AlignedBuf,
+    n_bands: usize,
+) -> Result<u64, EngineError> {
+    debug_assert_eq!(dsts.len(), desc.n_tensors);
+    if e_count == 0 {
+        return Ok(0);
+    }
+    let stride = p.packed_stride;
+    let mut inner_offs = [0usize; 3];
+    let mut exp_bytes = 0usize;
+    for k in 0..desc.n_tensors {
+        inner_offs[k] = exp_bytes;
+        exp_bytes += desc.slice_bytes[k] as usize;
+    }
+
+    let read_band =
+        |b_start: usize, b_count: usize, slices: &mut [&mut [u8]], bbuf: &mut AlignedBuf, step_bytes: usize| -> Result<u64, EngineError> {
+            let chunk_exps = (step_bytes / stride.max(1)).max(1).min(b_count);
+            bbuf.ensure(chunk_exps * stride);
+            let mut e_rel = 0usize;
+            let mut band_read = 0u64;
+            while e_rel < b_count {
+                let n = (b_count - e_rel).min(chunk_exps);
+                let rbytes = n * stride;
+                let file_off = p.base_off + ((e_start + b_start + e_rel) as u64) * (stride as u64);
+                let raw = bbuf.slice_mut(rbytes);
+                read_shard_aligned_zero_copy(shard, file_off, raw, None)?;
+                band_read += rbytes as u64;
+                for j in 0..n {
+                    let rec = &raw[j * stride..j * stride + exp_bytes];
+                    let idx = e_rel + j;
+                    for k in 0..desc.n_tensors {
+                        let sl = desc.slice_bytes[k] as usize;
+                        let off = inner_offs[k];
+                        slices[k][idx * sl..(idx + 1) * sl].copy_from_slice(&rec[off..off + sl]);
+                    }
+                }
+                e_rel += n;
+            }
+            Ok(band_read)
+        };
+
+    if n_bands >= 2 && e_count >= 2 {
+        const BAND_STEP: usize = 4 << 20;
+        let band_exps = e_count.div_ceil(n_bands.min(e_count));
+        let actual_bands = e_count.div_ceil(band_exps);
+        let mut band_slices: Vec<Vec<&mut [u8]>> = (0..actual_bands).map(|_| Vec::with_capacity(desc.n_tensors)).collect();
+        for (k, dst_k) in dsts.iter_mut().enumerate() {
+            let sl = desc.slice_bytes[k] as usize;
+            let want = e_count * sl;
+            for (bi, chunk) in dst_k[..want].chunks_mut(band_exps * sl).enumerate() {
+                band_slices[bi].push(chunk);
+            }
+        }
+        let total = AtomicU64::new(0);
+        band_slices
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(bi, slices)| -> Result<(), EngineError> {
+                let b_start = bi * band_exps;
+                let b_count = (e_count - b_start).min(band_exps);
+                WORKER_BOUNCE.with(|cell| {
+                    let mut local_bounce = cell.borrow_mut();
+                    let n = read_band(b_start, b_count, slices, &mut local_bounce, BAND_STEP)?;
+                    total.fetch_add(n, Ordering::Relaxed);
+                    Ok(())
+                })
+            })?;
+        return Ok(total.load(Ordering::Relaxed));
+    }
+
+    read_band(0, e_count, dsts, bounce, 16 << 20)
+}
+
+/// Platform-tuned band count for [`read_sidecar_range_deinterleaved_bands`]: up to 4 parallel lock-free `pread`
+/// bands on Unix (matching `read_shard_chunked`) when the range is large enough (>= 16 MiB); single sequential
+/// stream on Windows.
+#[cfg(unix)]
+fn sidecar_prefill_bands(e_count: usize, packed_stride: usize) -> usize {
+    const MIN_PARALLEL_BYTES: usize = 16 << 20;
+    if e_count >= 4 && e_count.saturating_mul(packed_stride) >= MIN_PARALLEL_BYTES {
+        return l3_max_threads().min(4);
+    }
+    1
+}
+
+#[cfg(not(unix))]
+fn sidecar_prefill_bands(_e_count: usize, _packed_stride: usize) -> usize {
+    1
+}
+
+/// Reads all experts of a 1..=3 tensor MoE layer from a `.ocak-exp` sidecar shard, scattering each tensor
+/// slice `k` into `dsts[k]`. Returns bytes read from disk.
 fn read_sidecar_layer_deinterleaved(
     shard: &ShardFile,
     desc: &LayerDiskDesc,
@@ -2075,43 +2179,13 @@ fn read_sidecar_layer_deinterleaved(
     dsts: &mut [&mut [u8]],
     bounce: &mut AlignedBuf,
 ) -> Result<u64, EngineError> {
-    debug_assert_eq!(dsts.len(), desc.n_tensors);
-    let stride = p.packed_stride;
-    let n_exp = desc.n_expert;
-    let chunk_exps = ((16 << 20) / stride.max(1)).max(1).min(n_exp.max(1));
-    bounce.ensure(chunk_exps * stride);
-    let mut inner_offs = [0usize; 3];
-    let mut cur = 0usize;
-    for k in 0..desc.n_tensors {
-        inner_offs[k] = cur;
-        cur += desc.slice_bytes[k] as usize;
-    }
-    let mut e0 = 0usize;
-    let mut total_read = 0u64;
-    while e0 < n_exp {
-        let n = (n_exp - e0).min(chunk_exps);
-        let rbytes = n * stride;
-        let file_off = p.base_off + (e0 as u64) * (stride as u64);
-        let raw = bounce.slice_mut(rbytes);
-        read_shard_aligned_zero_copy(shard, file_off, raw, None)?;
-        total_read += rbytes as u64;
-        for j in 0..n {
-            let rec = &raw[j * stride..j * stride + cur];
-            let idx = e0 + j;
-            for k in 0..desc.n_tensors {
-                let sl = desc.slice_bytes[k] as usize;
-                let off = inner_offs[k];
-                dsts[k][idx * sl..(idx + 1) * sl].copy_from_slice(&rec[off..off + sl]);
-            }
-        }
-        e0 += n;
-    }
-    Ok(total_read)
+    let bands = sidecar_prefill_bands(desc.n_expert, p.packed_stride);
+    read_sidecar_range_deinterleaved_bands(shard, desc, p, 0, desc.n_expert, dsts, bounce, bands)
 }
 
-/// Reads experts `e_start..e_start + e_count` of a 2-tensor (`[up, down]`) MoE layer sequentially from a
-/// `.ocak-exp` sidecar shard using 4K-aligned ~14 MiB chunks, scattering `up` contiguously into `dst[0..]`
-/// and `down` contiguously into `dst[dn_off..]`. Returns total bytes read from disk.
+/// Reads experts `e_start..e_start + e_count` of a 2-tensor (`[up, down]`) MoE layer from a `.ocak-exp` sidecar
+/// shard, scattering `up` contiguously into `dst[0..]` and `down` contiguously into `dst[dn_off..]`.
+/// Returns total bytes read from disk.
 fn read_sidecar_half_deinterleaved(
     shard: &ShardFile,
     desc: &LayerDiskDesc,
@@ -2123,32 +2197,10 @@ fn read_sidecar_half_deinterleaved(
     bounce: &mut AlignedBuf,
 ) -> Result<u64, EngineError> {
     debug_assert_eq!(desc.n_tensors, 2);
-    let u_sl = desc.slice_bytes[0] as usize;
-    let d_sl = desc.slice_bytes[1] as usize;
-    let stride = p.packed_stride;
-    let chunk_exps = ((16 << 20) / stride.max(1)).max(1).min(e_count.max(1));
-    let chunk_bytes = chunk_exps * stride;
-    bounce.ensure(chunk_bytes);
-
     let (up_area, dn_area) = dst.split_at_mut(dn_off);
-    let mut e_rel = 0usize;
-    let mut total_read = 0u64;
-    while e_rel < e_count {
-        let n = (e_count - e_rel).min(chunk_exps);
-        let rbytes = n * stride;
-        let file_off = p.base_off + ((e_start + e_rel) as u64) * (stride as u64);
-        let raw = bounce.slice_mut(rbytes);
-        read_shard_aligned_zero_copy(shard, file_off, raw, None)?;
-        total_read += rbytes as u64;
-        for j in 0..n {
-            let src = &raw[j * stride..j * stride + u_sl + d_sl];
-            let idx = e_rel + j;
-            up_area[idx * u_sl..(idx + 1) * u_sl].copy_from_slice(&src[..u_sl]);
-            dn_area[idx * d_sl..(idx + 1) * d_sl].copy_from_slice(&src[u_sl..u_sl + d_sl]);
-        }
-        e_rel += n;
-    }
-    Ok(total_read)
+    let mut dsts: [&mut [u8]; 2] = [up_area, dn_area];
+    let bands = sidecar_prefill_bands(e_count, p.packed_stride);
+    read_sidecar_range_deinterleaved_bands(shard, desc, p, e_start, e_count, &mut dsts, bounce, bands)
 }
 
 /// Completed half-layer buffer returned by [`HalfLayerPrefillPrefetcher::take_half`].
@@ -5842,6 +5894,92 @@ mod tests {
             assert_eq!(rest.tensor_data(rti), expected_bytes[name].as_slice(), "mismatch on {name}");
         }
         drop(rest);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_deinterleave_parallel_bands_match_serial_for_2_and_3_tensors() {
+        let dir = std::env::temp_dir().join(format!("ocak-sidecar-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sc_path = dir.join("bands.ocak-exp");
+
+        // Test awkward non-4K-multiple slices and non-multiple-of-4 expert counts (5 for 2-tensor, 7 for 3-tensor).
+        let specs: &[(usize, &[usize])] = &[
+            (5, &[3000, 2500]),       // 5500 -> stride 8192, 5 experts across 4 bands -> [2, 2, 1]
+            (7, &[1900, 2100, 1700]), // 5700 -> stride 8192, 7 experts across 4 bands -> [2, 2, 2, 1]
+        ];
+        let mut raw_file = vec![0u8; ALIGN]; // header page
+        let mut metas = Vec::new();
+        for (li, &(n_exp, slices)) in specs.iter().enumerate() {
+            let exp_bytes: usize = slices.iter().sum();
+            let stride = exp_bytes.next_multiple_of(ALIGN);
+            let base_off = raw_file.len() as u64;
+            let mut expected: Vec<Vec<u8>> = slices.iter().map(|&sl| vec![0u8; n_exp * sl]).collect();
+            for e in 0..n_exp {
+                let mut rec = vec![0u8; stride];
+                let mut cur = 0usize;
+                for (k, &sl) in slices.iter().enumerate() {
+                    for i in 0..sl {
+                        let v = ((li * 53 + e * 37 + k * 19 + i * 7 + (i >> 5)) & 0xFF) as u8;
+                        rec[cur + i] = v;
+                        expected[k][e * sl + i] = v;
+                    }
+                    cur += sl;
+                }
+                raw_file.extend_from_slice(&rec);
+            }
+            let mut slice_bytes = [0u64; 3];
+            let mut total_bytes = [0u64; 3];
+            for (k, &sl) in slices.iter().enumerate() {
+                slice_bytes[k] = sl as u64;
+                total_bytes[k] = (n_exp * sl) as u64;
+            }
+            let desc = LayerDiskDesc {
+                n_tensors: slices.len(),
+                shard_idx: [0; 3],
+                base_off: [0; 3],
+                slice_bytes,
+                total_bytes,
+                n_expert: n_exp,
+            };
+            let p = PackedLayerDesc {
+                base_off,
+                expert_bytes: exp_bytes,
+                packed_stride: stride,
+            };
+            metas.push((desc, p, expected));
+        }
+        std::fs::write(&sc_path, &raw_file).unwrap();
+
+        for want_direct in [false, true] {
+            let shard = open_prefill_shard(&sc_path, want_direct).unwrap();
+            let mut bounce = AlignedBuf::new(64 * 1024);
+            for (desc, p, expected) in &metas {
+                for &(e_start, e_count) in &[(0usize, desc.n_expert), (1usize, desc.n_expert - 2)] {
+                    let mut serial: Vec<Vec<u8>> = (0..desc.n_tensors)
+                        .map(|k| vec![0u8; e_count * desc.slice_bytes[k] as usize])
+                        .collect();
+                    let mut parallel: Vec<Vec<u8>> = (0..desc.n_tensors)
+                        .map(|k| vec![0u8; e_count * desc.slice_bytes[k] as usize])
+                        .collect();
+                    let mut s_refs: Vec<&mut [u8]> = serial.iter_mut().map(Vec::as_mut_slice).collect();
+                    let mut p_refs: Vec<&mut [u8]> = parallel.iter_mut().map(Vec::as_mut_slice).collect();
+                    let n_ser =
+                        read_sidecar_range_deinterleaved_bands(&shard, desc, p, e_start, e_count, &mut s_refs, &mut bounce, 1).unwrap();
+                    let n_par =
+                        read_sidecar_range_deinterleaved_bands(&shard, desc, p, e_start, e_count, &mut p_refs, &mut bounce, 4).unwrap();
+                    assert_eq!(n_ser, (e_count * p.packed_stride) as u64);
+                    assert_eq!(n_par, n_ser);
+                    for k in 0..desc.n_tensors {
+                        let sl = desc.slice_bytes[k] as usize;
+                        let want = &expected[k][e_start * sl..(e_start + e_count) * sl];
+                        assert_eq!(serial[k], want, "serial mismatch direct={want_direct} k={k}");
+                        assert_eq!(parallel[k], want, "parallel mismatch direct={want_direct} k={k}");
+                    }
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
