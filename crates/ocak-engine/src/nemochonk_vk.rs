@@ -497,6 +497,138 @@ fn fold_hc3_read(r: [f32; 3], mix: [f32; 9]) -> [f32; 3] {
     ]
 }
 
+/// Opt-in Cache-Aware L3 Tail Pruning (`OCAK_EXPERT_L3_PRUNE_THRESH`, default `0` = off / bit-exact).
+/// Never prunes experts already resident in L1 VRAM, L2 RAM, or pending Lookahead; drops only low-weight
+/// L3 NVMe misses (lowest weight first) up to `max_drop` while keeping at least `min_keep` experts per layer.
+#[derive(Clone, Copy, Debug)]
+struct L3PruneCfg {
+    /// Drop an L3-only miss when `w_k / sum(w) < share_thresh` (`0.0` disables pruning).
+    share_thresh: f32,
+    max_drop: usize,
+    min_keep: usize,
+    renorm: bool,
+}
+
+impl L3PruneCfg {
+    fn from_env() -> Self {
+        let share_thresh = std::env::var("OCAK_EXPERT_L3_PRUNE_THRESH")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.0)
+            .max(0.0);
+        let max_drop = std::env::var("OCAK_EXPERT_L3_PRUNE_MAX_DROP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4);
+        let min_keep = std::env::var("OCAK_EXPERT_L3_PRUNE_MIN_KEEP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(5)
+            .max(1);
+        let renorm = !matches!(
+            std::env::var("OCAK_EXPERT_L3_PRUNE_RENORM").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        );
+        Self {
+            share_thresh,
+            max_drop,
+            min_keep,
+            renorm,
+        }
+    }
+
+    #[inline]
+    fn enabled(&self) -> bool {
+        self.share_thresh > 0.0 && self.max_drop > 0
+    }
+}
+
+#[derive(Default)]
+struct L3PruneStats {
+    layers: u64,
+    l3_candidates: u64,
+    l3_dropped: u64,
+    kept_total: u64,
+    dropped_share_sum: f64,
+    /// 8-bin histogram of L3-only miss relative weight shares:
+    /// `[<4%, 4-6%, 6-8%, 8-10%, 10-12%, 12-15%, 15-20%, >=20%]`.
+    share_hist: [u64; 8],
+}
+
+fn share_hist_bin(share: f32) -> usize {
+    if share < 0.04 {
+        0
+    } else if share < 0.06 {
+        1
+    } else if share < 0.08 {
+        2
+    } else if share < 0.10 {
+        3
+    } else if share < 0.12 {
+        4
+    } else if share < 0.15 {
+        5
+    } else if share < 0.20 {
+        6
+    } else {
+        7
+    }
+}
+
+/// Pure cache-aware L3 tail pruner: keeps all cached (`in_cache[k] == true`) experts unconditionally,
+/// drops lowest-weight uncached L3 misses meeting `cfg` thresholds up to `cfg.max_drop` while keeping
+/// at least `cfg.min_keep` experts, preserves original relative order, and optionally renormalizes weights.
+fn prune_l3_tail(ids: &[u32], weights: &[f32], in_cache: &[bool], cfg: &L3PruneCfg) -> (Vec<u32>, Vec<f32>, usize, f64) {
+    let nu = ids.len();
+    debug_assert_eq!(weights.len(), nu);
+    debug_assert_eq!(in_cache.len(), nu);
+    let sum_all: f32 = weights.iter().copied().sum();
+    if !cfg.enabled() || sum_all <= 1e-12 || nu <= cfg.min_keep {
+        return (ids.to_vec(), weights.to_vec(), 0, 0.0);
+    }
+
+    let mut cands: Vec<(usize, f32)> = Vec::with_capacity(nu);
+    for k in 0..nu {
+        if in_cache[k] {
+            continue;
+        }
+        let share = weights[k] / sum_all;
+        if share < cfg.share_thresh {
+            cands.push((k, share));
+        }
+    }
+    if cands.is_empty() {
+        return (ids.to_vec(), weights.to_vec(), 0, 0.0);
+    }
+    cands.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    let budget = cfg.max_drop.min(nu.saturating_sub(cfg.min_keep));
+    let n_drop = cands.len().min(budget);
+    let mut dropped = vec![false; nu];
+    let mut drop_share_sum = 0.0f64;
+    for &(k, sh) in &cands[..n_drop] {
+        dropped[k] = true;
+        drop_share_sum += sh as f64;
+    }
+
+    let mut kept_ids = Vec::with_capacity(nu - n_drop);
+    let mut kept_w = Vec::with_capacity(nu - n_drop);
+    let mut sum_kept = 0.0f32;
+    for k in 0..nu {
+        if !dropped[k] {
+            kept_ids.push(ids[k]);
+            kept_w.push(weights[k]);
+            sum_kept += weights[k];
+        }
+    }
+    if cfg.renorm && sum_kept > 1e-12 {
+        let scale = sum_all / sum_kept;
+        for w in &mut kept_w {
+            *w *= scale;
+        }
+    }
+    (kept_ids, kept_w, n_drop, drop_share_sum)
+}
+
 #[inline]
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -570,6 +702,9 @@ pub struct NemoChonkVkExec {
     lookahead_gate: Vec<(u32, u32, u32)>,
     pred_ids: Option<SharedBuffer>,
     pred_w: Option<SharedBuffer>,
+    /// Opt-in Cache-Aware L3 Tail Pruning config & running diagnostics.
+    prune_cfg: L3PruneCfg,
+    prune_stats: L3PruneStats,
     /// Reusable host bounce buffer for low-RAM `stream_layer_tensor` prefill fallback.
     stream_host_buf: Vec<u8>,
 }
@@ -1347,6 +1482,13 @@ impl NemoChonkVkExec {
             (None, None)
         };
         let lookahead_gate = vec![(0u32, 0u32, 0u32); cfg.n_layer];
+        let prune_cfg = L3PruneCfg::from_env();
+        if prune_cfg.enabled() && actual_disk_moe > 0 {
+            eprintln!(
+                "ocak: nemochonk L3 tail pruning: share<{:.3}, max_drop={}, min_keep={}, renorm={} (lossy, opt-in)",
+                prune_cfg.share_thresh, prune_cfg.max_drop, prune_cfg.min_keep, prune_cfg.renorm
+            );
+        }
         let mut exec = Self {
             g,
             ctx,
@@ -1378,6 +1520,8 @@ impl NemoChonkVkExec {
             lookahead_gate,
             pred_ids,
             pred_w,
+            prune_cfg,
+            prune_stats: L3PruneStats::default(),
             stream_host_buf: Vec::new(),
             cfg,
             max_ctx,
@@ -1528,6 +1672,8 @@ impl NemoChonkVkExec {
         } else {
             Vec::new()
         };
+        let want_top_w = bt == 1 && !self.ver_active && (n_used as usize) <= 32 && (self.prune_cfg.enabled() || self.prof.is_some());
+        let mut top_w_host: Vec<f32> = if want_top_w { vec![0.0f32; n_used as usize] } else { Vec::new() };
         let max_group_ids = ((bt * n_used) as usize).max(crate::expert_cache::MAX_IDS_LIMIT);
         let mut l1_miss_pairs: Vec<(usize, u32)> = Vec::with_capacity(max_group_ids);
         let mut l1_slot_ids = vec![0u32; max_group_ids];
@@ -1582,7 +1728,32 @@ impl NemoChonkVkExec {
                     let tp0 = std::time::Instant::now();
                     let top_bytes = (bt * n_used * 4) as u64;
                     let has_pending = self.disk_store.as_ref().is_some_and(|s| s.has_pending_l2_admits());
-                    if has_pending && rec.can_split() && rec.reads_fit(&[(&self.b.top_ids, 0, top_bytes)]) {
+                    if want_top_w {
+                        let read_descs = [(&self.b.top_ids, 0, top_bytes), (&self.b.top_w, 0, top_bytes)];
+                        if has_pending && rec.can_split() && rec.reads_fit(&read_descs) {
+                            rec.record_reads(&read_descs);
+                            rec.submit(None).map_err(|e| EngineError::Backend(e.to_string()))?;
+                            if let (Some(store), Some(ms)) = (self.disk_store.as_mut(), self.miss_stage.as_ref()) {
+                                store.flush_pending_l2_admits(ms.bytes());
+                            }
+                            rec.wait_and_read(&mut [
+                                bytemuck::cast_slice_mut(&mut top_ids_host),
+                                bytemuck::cast_slice_mut(&mut top_w_host),
+                            ])
+                            .map_err(|e| EngineError::Backend(e.to_string()))?;
+                        } else {
+                            if has_pending {
+                                if let (Some(store), Some(ms)) = (self.disk_store.as_mut(), self.miss_stage.as_ref()) {
+                                    store.flush_pending_l2_admits(ms.bytes());
+                                }
+                            }
+                            rec.finish_and_read(&mut [
+                                (&self.b.top_ids, 0, bytemuck::cast_slice_mut(&mut top_ids_host)),
+                                (&self.b.top_w, 0, bytemuck::cast_slice_mut(&mut top_w_host)),
+                            ])
+                            .map_err(|e| EngineError::Backend(e.to_string()))?;
+                        }
+                    } else if has_pending && rec.can_split() && rec.reads_fit(&[(&self.b.top_ids, 0, top_bytes)]) {
                         // Overlap previous MoE layer's L2 RAM admission (`miss_stage -> L2 OsChunks`, read-only on `miss_stage`)
                         // with the GPU compute/DMA window (`copy_buf_regions` + MoE + this layer's router, ~1.2 ms).
                         rec.record_reads(&[(&self.b.top_ids, 0, top_bytes)]);
@@ -2779,17 +2950,70 @@ impl NemoChonkVkExec {
                             // with GPU Mixer/Shared Expert, upload into VRAM L1 slots, and run `qmv_id_batch`.
                             let l1_slots = self.cpu_l1[li].as_ref().expect("CpuL1Cache for DiskCached layer").slots as u32;
                             let group_toks = (l1_slots / n_used).max(1);
+                            let mut eff_n_used = n_used;
                             let mut t0 = 0u32;
                             while t0 < bt {
                                 let gn = (bt - t0).min(group_toks);
-                                let count = (gn * n_used) as usize;
+                                let mut count = (gn * n_used) as usize;
                                 let id_off = (t0 * n_used) as usize;
                                 let tp1 = std::time::Instant::now();
-                                self.cpu_l1[li].as_mut().expect("CpuL1Cache for DiskCached layer").resolve(
-                                    &top_ids_host[id_off..id_off + count],
-                                    &mut l1_slot_ids[..count],
-                                    &mut l1_miss_pairs,
-                                );
+                                if want_top_w && bt == 1 {
+                                    let nu = n_used as usize;
+                                    let mut in_cache = [false; 32];
+                                    let sum_all: f32 = top_w_host[..nu].iter().copied().sum();
+                                    let l1_ro = self.cpu_l1[li].as_ref().expect("CpuL1Cache for DiskCached layer");
+                                    let ds_ro = self.disk_store.as_ref().expect("disk store");
+                                    let mut n_l3_cands = 0u64;
+                                    for k in 0..nu {
+                                        let e = (top_ids_host[k] as usize).min(self.cfg.n_expert.saturating_sub(1));
+                                        let cached = l1_ro.contains(e) || ds_ro.contains_l2(li, e) || ds_ro.is_lookahead_pending(li, e);
+                                        in_cache[k] = cached;
+                                        if !cached {
+                                            n_l3_cands += 1;
+                                            if sum_all > 1e-12 {
+                                                self.prune_stats.share_hist[share_hist_bin(top_w_host[k] / sum_all)] += 1;
+                                            }
+                                        }
+                                    }
+                                    self.prune_stats.layers += 1;
+                                    self.prune_stats.l3_candidates += n_l3_cands;
+                                    if self.prune_cfg.enabled() {
+                                        let (kept_ids, kept_w, dropped_n, drop_sh) =
+                                            prune_l3_tail(&top_ids_host[..nu], &top_w_host[..nu], &in_cache[..nu], &self.prune_cfg);
+                                        self.prune_stats.l3_dropped += dropped_n as u64;
+                                        self.prune_stats.kept_total += kept_ids.len() as u64;
+                                        self.prune_stats.dropped_share_sum += drop_sh;
+                                        if dropped_n > 0 {
+                                            count = kept_ids.len();
+                                            eff_n_used = count as u32;
+                                            self.cpu_l1[li].as_mut().expect("CpuL1Cache for DiskCached layer").resolve(
+                                                &kept_ids,
+                                                &mut l1_slot_ids[..count],
+                                                &mut l1_miss_pairs,
+                                            );
+                                            rec.update(&self.b.top_w, 0, bytemuck::cast_slice(&kept_w));
+                                        } else {
+                                            self.cpu_l1[li].as_mut().expect("CpuL1Cache for DiskCached layer").resolve(
+                                                &top_ids_host[id_off..id_off + count],
+                                                &mut l1_slot_ids[..count],
+                                                &mut l1_miss_pairs,
+                                            );
+                                        }
+                                    } else {
+                                        self.prune_stats.kept_total += nu as u64;
+                                        self.cpu_l1[li].as_mut().expect("CpuL1Cache for DiskCached layer").resolve(
+                                            &top_ids_host[id_off..id_off + count],
+                                            &mut l1_slot_ids[..count],
+                                            &mut l1_miss_pairs,
+                                        );
+                                    }
+                                } else {
+                                    self.cpu_l1[li].as_mut().expect("CpuL1Cache for DiskCached layer").resolve(
+                                        &top_ids_host[id_off..id_off + count],
+                                        &mut l1_slot_ids[..count],
+                                        &mut l1_miss_pairs,
+                                    );
+                                }
                                 let nm = l1_miss_pairs.len();
 
                                 rec.update(&self.b.cache_ids, (id_off * 4) as u64, bytemuck::cast_slice(&l1_slot_ids[..count]));
@@ -2862,26 +3086,26 @@ impl NemoChonkVkExec {
                                         *up_ty,
                                         &cache.bufs[0],
                                         &self.b.cache_ids,
-                                        t * n_used,
-                                        n_used,
+                                        t * eff_n_used,
+                                        eff_n_used,
                                         &self.b.lat_in,
                                         (t * ld) as u64,
                                         0,
                                         &self.b.e_up,
-                                        (t * n_used * *n_ff_exp) as u64,
+                                        (t * eff_n_used * *n_ff_exp) as u64,
                                         *up_k,
                                         *up_m,
                                         *u_slice,
                                     );
                                 }
                                 rec.barrier();
-                                let act_off = (t0 * n_used * *n_ff_exp) as u64;
+                                let act_off = (t0 * eff_n_used * *n_ff_exp) as u64;
                                 rec.relu2_clamp(
                                     &self.b.e_up,
                                     act_off,
                                     &self.b.e_up,
                                     act_off,
-                                    gn * n_used * *n_ff_exp,
+                                    gn * eff_n_used * *n_ff_exp,
                                     self.cfg.relu_clamp,
                                 );
                                 rec.barrier();
@@ -2890,13 +3114,13 @@ impl NemoChonkVkExec {
                                         *down_ty,
                                         &cache.bufs[1],
                                         &self.b.cache_ids,
-                                        t * n_used,
-                                        n_used,
+                                        t * eff_n_used,
+                                        eff_n_used,
                                         &self.b.e_up,
-                                        (t * n_used * *n_ff_exp) as u64,
+                                        (t * eff_n_used * *n_ff_exp) as u64,
                                         *n_ff_exp,
                                         &self.b.e_tmp,
-                                        (t * n_used * ld) as u64,
+                                        (t * eff_n_used * ld) as u64,
                                         *down_k,
                                         *down_m,
                                         *d_slice,
@@ -2912,7 +3136,7 @@ impl NemoChonkVkExec {
                                     rec.set_defer_barriers(true);
                                 }
                             }
-                            rec.add_scaled_id_tokens(&self.b.lat_out, 0, &self.b.e_tmp, 0, &self.b.top_w, ld, 0, n_used, true, bt);
+                            rec.add_scaled_id_tokens(&self.b.lat_out, 0, &self.b.e_tmp, 0, &self.b.top_w, ld, 0, eff_n_used, true, bt);
                             rec.barrier();
                         }
                         MoeStorage::Cpu { up_ti, down_ti } if bt >= STREAM_MIN_BT && self.stream.is_some() => {
@@ -3477,6 +3701,35 @@ impl NemoChonkVkExec {
                     ni,
                     active,
                     total
+                );
+            }
+            if self.prune_stats.layers > 0 {
+                let ps = &self.prune_stats;
+                let drop_pct = if ps.l3_candidates > 0 {
+                    ps.l3_dropped as f64 * 100.0 / ps.l3_candidates as f64
+                } else {
+                    0.0
+                };
+                let avg_kept = ps.kept_total as f64 / ps.layers as f64;
+                let avg_drop_w = ps.dropped_share_sum * 100.0 / ps.layers as f64;
+                let h = &ps.share_hist;
+                let htot = h.iter().sum::<u64>().max(1) as f64;
+                eprintln!(
+                    "nemochonk L3 prune: dropped {}/{} L3-misses ({:.1}%), avg_kept={:.2}/{}, avg_dropped_weight={:.2}%/layer | L3-miss weight hist: <4%={:.1}% 4-6%={:.1}% 6-8%={:.1}% 8-10%={:.1}% 10-12%={:.1}% 12-15%={:.1}% 15-20%={:.1}% >=20%={:.1}%",
+                    ps.l3_dropped,
+                    ps.l3_candidates,
+                    drop_pct,
+                    avg_kept,
+                    self.cfg.n_used,
+                    avg_drop_w,
+                    h[0] as f64 * 100.0 / htot,
+                    h[1] as f64 * 100.0 / htot,
+                    h[2] as f64 * 100.0 / htot,
+                    h[3] as f64 * 100.0 / htot,
+                    h[4] as f64 * 100.0 / htot,
+                    h[5] as f64 * 100.0 / htot,
+                    h[6] as f64 * 100.0 / htot,
+                    h[7] as f64 * 100.0 / htot,
                 );
             }
         }
@@ -4167,5 +4420,62 @@ mod tests {
                 eprintln!("round {round} rows {n}: {ms:.2} ms/step, {:.1} tok/s", n as f64 * 1e3 / ms);
             }
         }
+    }
+
+    #[test]
+    fn cache_aware_l3_prune_never_drops_cached_and_renorms_weights() {
+        let ids = [10u32, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+        // Shares sum to 2.0 (simulating exp_scale = 2.0); relative shares are 20%, 15%, 14%, 13%, 10%, 9%, 7%, 5%, 4%, 3%.
+        let weights = [0.40f32, 0.30, 0.28, 0.26, 0.20, 0.18, 0.14, 0.10, 0.08, 0.06];
+        // Mark the lowest-weight expert (index 9, 3%) as CACHED — it MUST NOT be pruned!
+        // Uncached misses are indices 5 (9%), 6 (7%), 7 (5%), 8 (4%).
+        let in_cache = [true, true, true, true, true, false, false, false, false, true];
+        let cfg = L3PruneCfg {
+            share_thresh: 0.08,
+            max_drop: 2,
+            min_keep: 5,
+            renorm: true,
+        };
+        let (k_ids, k_w, dropped, drop_sh) = prune_l3_tail(&ids, &weights, &in_cache, &cfg);
+        // Should drop ONLY the 2 lowest uncached misses < 8%: index 8 (4%) and index 7 (5%) -> keeps index 6 (7%) & cached index 9 (3%)!
+        assert_eq!(dropped, 2);
+        assert_eq!(k_ids, vec![10, 20, 30, 40, 50, 60, 70, 100]);
+        assert!((drop_sh - 0.09).abs() < 1e-5, "dropped share={drop_sh}");
+        let sum_w: f32 = k_w.iter().sum();
+        assert!((sum_w - 2.0).abs() < 1e-5, "renormalized sum={sum_w} must match 2.0");
+    }
+
+    #[test]
+    fn cache_aware_l3_prune_respects_min_keep_and_noop_when_disabled() {
+        let ids = [1u32, 2, 3, 4, 5, 6];
+        let weights = [0.50f32, 0.10, 0.10, 0.10, 0.10, 0.10];
+        let all_miss = [false; 6];
+
+        // Disabled (`share_thresh = 0.0`) must return exact unchanged inputs.
+        let off = L3PruneCfg {
+            share_thresh: 0.0,
+            max_drop: 4,
+            min_keep: 1,
+            renorm: true,
+        };
+        let (k_ids, k_w, dropped, drop_sh) = prune_l3_tail(&ids, &weights, &all_miss, &off);
+        assert_eq!(dropped, 0);
+        assert_eq!(drop_sh, 0.0);
+        assert_eq!(k_ids, ids);
+        assert_eq!(k_w, weights);
+
+        // Enabled with `min_keep = 5` can drop at most `6 - 5 = 1` expert even when `max_drop = 4`,
+        // and `renorm = false` leaves surviving weights unscaled.
+        let capped = L3PruneCfg {
+            share_thresh: 0.20,
+            max_drop: 4,
+            min_keep: 5,
+            renorm: false,
+        };
+        let (k_ids2, k_w2, dropped2, _) = prune_l3_tail(&ids, &weights, &all_miss, &capped);
+        assert_eq!(dropped2, 1);
+        assert_eq!(k_ids2.len(), 5);
+        let sum_unscaled: f32 = k_w2.iter().sum();
+        assert!((sum_unscaled - 0.90).abs() < 1e-5, "unscaled sum={sum_unscaled}");
     }
 }

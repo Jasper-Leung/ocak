@@ -1519,6 +1519,14 @@ impl DiskExpertStore {
         self.cache.index.contains_key(&(il as u16, expert as u16))
     }
 
+    /// Read-only Lookahead presence check: `true` if `expert` is already prefetched (in-flight or ready) for layer `il`.
+    #[inline]
+    pub fn is_lookahead_pending(&self, il: usize, expert: usize) -> bool {
+        self.lookahead
+            .as_ref()
+            .is_some_and(|la| la.in_flight && la.pending_il == il && la.pending_eids.contains(&expert))
+    }
+
     /// Discards any in-flight lookahead prefetch (e.g. if a layer had 0 L1 misses or at chunk end).
     pub fn discard_lookahead(&mut self) {
         if let Some(la) = self.lookahead.as_mut() {
