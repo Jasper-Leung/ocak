@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 /// Max rows per batched prefill pass (dense qmm scratch is sized for this).
 const BATCH_MAX: usize = 512;
+/// Sparse prefill attention tokens per block-split launch (scratch sized for this many tokens).
+const SPARSE_ATTN_SPLIT_TILE: usize = 64;
 /// Per-token stride of the expert-cache miss lists (>= (1 + 2 * MAX_IDS) * 4).
 const CACHE_MISS_STRIDE: usize = 512;
 /// Keep Split-K selection at the historical 256-token chunk's geometry so larger prefill chunks
@@ -580,7 +582,7 @@ fn hip_profile_kernels_only() -> bool {
     std::env::var_os("OCAK_HIP_PROFILE").is_some() && std::env::var_os("OCAK_HIP_PROFILE_KERNELS").is_some()
 }
 
-/// True when small-K Q8_0 decode matvecs use the subwarp-specialized kernels (`OCAK_QWEN4_QMV_SW=0`
+/// True when small-K Q8_0/Q6_K decode matvecs use the subwarp-specialized kernels (`OCAK_QWEN4_QMV_SW=0`
 /// falls back to the generic `qmv1_q8_0`).
 fn qmv_subwarp_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2185,7 +2187,9 @@ impl Qwen4HipExec {
         let attn_o = mk_f32(BATCH_MAX * n_head * head_dim)?;
         let attn_g = mk_f32(BATCH_MAX * n_head * head_dim)?;
         let attn_kv = mk_f32(BATCH_MAX * 2 * n_head_kv * head_dim)?;
-        let attn_split = mk_f32(4 * n_head * HipHybridOps::QWEN4_ATTN_MAX_SPLITS as usize * (head_dim + 2))?;
+        let split_slots =
+            (SPARSE_ATTN_SPLIT_TILE * HipMoeOps::QWEN4_SPARSE_SPLITS as usize).max(4 * HipHybridOps::QWEN4_ATTN_MAX_SPLITS as usize);
+        let attn_split = mk_f32(split_slots * n_head * (head_dim + 2))?;
         // res_dev pipeline buffers (allocated before the expert budget, like every other device buffer).
         let res_dev = mk_f32(hc * n_embd)?;
         let cur_dev = mk_f32(n_embd)?;
@@ -4100,39 +4104,55 @@ impl Qwen4HipExec {
         let ids = self.idx_ids.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer ids"))?;
         let cnt = self.idx_cnt.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer cnt"))?;
         // Lossless sparse split is fixed at 8 workgroups (the original kernel's 8 warp slices);
-        // the same on/off env switch as dense attention controls it.
-        let n_splits = if n_tokens <= 4 && Self::attn_split_count(n_tokens) > 1 {
+        // the same on/off env switch as dense attention controls it. Prefill tokens are tiled to the
+        // scratch capacity, each tile bit-identical to the single-block kernel.
+        let n_splits = if Self::attn_split_count(1) > 1 {
             HipMoeOps::QWEN4_SPARSE_SPLITS
         } else {
             1
         };
         if n_splits > 1 {
-            moe.qwen4_attn_sparse_split(
-                &self.stream,
-                &self.attn_q,
-                &ad.kvk,
-                &ad.kvv,
-                &self.attn_o,
-                ids,
-                cnt,
-                pos_buf,
-                nh,
-                nkv,
-                hd,
-                pos0,
-                n_tokens,
-                self.kpool as u32,
-                top_pool,
-                scale,
-                ad.q8,
-                &self.attn_split,
-                n_splits,
-            )
-            .map_err(be)?;
-            return self
-                .hops
-                .qwen4_attn_merge(&self.stream, &self.attn_split, &self.attn_o, nh, hd, n_tokens, n_splits)
-                .map_err(be);
+            let slots = (nh as usize) * (n_splits as usize) * (hd as usize + 2);
+            let tile = (self.attn_split.size() / (slots * 4)).clamp(1, SPARSE_ATTN_SPLIT_TILE) as u32;
+            let mut t0 = 0u32;
+            while t0 < n_tokens {
+                let nt = tile.min(n_tokens - t0);
+                moe.qwen4_attn_sparse_split(
+                    &self.stream,
+                    &self.attn_q,
+                    &ad.kvk,
+                    &ad.kvv,
+                    &self.attn_o,
+                    ids,
+                    cnt,
+                    pos_buf,
+                    nh,
+                    nkv,
+                    hd,
+                    pos0,
+                    nt,
+                    self.kpool as u32,
+                    top_pool,
+                    scale,
+                    ad.q8,
+                    &self.attn_split,
+                    n_splits,
+                    t0,
+                )
+                .map_err(be)?;
+                let o_tile = self
+                    .attn_o
+                    .sub_buffer(
+                        t0 as usize * nh as usize * hd as usize * 4,
+                        nt as usize * nh as usize * hd as usize * 4,
+                    )
+                    .map_err(be)?;
+                self.hops
+                    .qwen4_attn_merge(&self.stream, &self.attn_split, &o_tile, nh, hd, nt, n_splits)
+                    .map_err(be)?;
+                t0 += nt;
+            }
+            return Ok(());
         }
         moe.qwen4_attn_sparse(
             &self.stream,
@@ -4513,12 +4533,17 @@ impl Qwen4HipExec {
     /// Matvec of `w` against an activation held in explicit `x_dev` (f32) and `xq`/`xsc` (Q8).
     #[allow(clippy::too_many_arguments)]
     fn mv_from_dev_q8(&self, w: &HipMat, x_dev: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, y: &HipBuffer) -> Result<(), EngineError> {
-        if w.ty == HipWType::Q8_0 && qmv_subwarp_enabled() {
+        if matches!(w.ty, HipWType::Q8_0 | HipWType::Q6K) && qmv_subwarp_enabled() {
             if let Some(moe) = self.moe_ops.as_ref() {
-                if moe
-                    .qmv1_q8_0_subwarp(&self.stream, &w.buf, xq, xsc, y, w.k, w.m, w.ty.row_bytes(w.k))
-                    .map_err(be)?
-                {
+                let handled = match w.ty {
+                    HipWType::Q8_0 => moe
+                        .qmv1_q8_0_subwarp(&self.stream, &w.buf, xq, xsc, y, w.k, w.m, w.ty.row_bytes(w.k))
+                        .map_err(be)?,
+                    _ => moe
+                        .qmv1_q6_k_subwarp(&self.stream, &w.buf, xq, xsc, y, w.k, w.m, w.ty.row_bytes(w.k))
+                        .map_err(be)?,
+                };
+                if handled {
                     return Ok(());
                 }
             }

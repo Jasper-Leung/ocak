@@ -1220,6 +1220,45 @@ mod tests {
     }
 
     #[test]
+    fn hip_qmv_float_batch1_matches_reference_bitwise() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(0xf10a7);
+        for (gty, hty) in [
+            (GgmlType::F32, HipWType::F32),
+            (GgmlType::F16, HipWType::F16),
+            (GgmlType::BF16, HipWType::BF16),
+        ] {
+            for (k, m) in [(256usize, 8192usize), (2048, 64), (2048, 512), (8192, 256)] {
+                let w = rand_weights(gty, k, m, &mut rng);
+                let x: Vec<f32> = (0..k).map(|_| rng.f()).collect();
+                let bw = ctx.buffer_from_slice(&w).unwrap();
+                let bx = ctx.buffer_from_slice(&x).unwrap();
+                let ya = ctx.alloc_buffer(m * 4).unwrap();
+                let yb = ctx.alloc_buffer(m * 4).unwrap();
+                kernels.qmv(hty, &stream, &bw, &bx, &bx, &bx, &ya, k as u32, m as u32, 1).unwrap();
+                kernels
+                    .qmv_float_reference(hty, &stream, &bw, &bx, &yb, k as u32, m as u32, 1)
+                    .unwrap();
+                stream.synchronize().unwrap();
+                let (mut a, mut b) = (vec![0f32; m], vec![0f32; m]);
+                ya.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+                yb.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+                for i in 0..m {
+                    assert_eq!(
+                        a[i].to_bits(),
+                        b[i].to_bits(),
+                        "{hty:?} k={k} m={m} row {i}: unrolled {} vs reference {}",
+                        a[i],
+                        b[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hip_qmv1_q8_0_subwarp_matches_generic() {
         let Some((_g, ctx)) = try_ctx() else { return };
         let kernels = HipKernels::compile(&ctx).unwrap();
@@ -1261,6 +1300,426 @@ mod tests {
                     a[i].to_bits(),
                     b[i].to_bits(),
                     "k={k} m={m} row {i}: generic {} subwarp {}",
+                    a[i],
+                    b[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn hip_dense_qmv_bench() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let iq_kernels = HipIqKernels::compile(&ctx).unwrap();
+        let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).unwrap();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let shapes: &[(GgmlType, HipWType, &[(usize, usize)])] = &[
+            (
+                GgmlType::Q8_0,
+                HipWType::Q8_0,
+                &[
+                    (256, 8192),
+                    (512, 2048),
+                    (2048, 64),
+                    (2048, 512),
+                    (2048, 8192),
+                    (4096, 2048),
+                    (8192, 260),
+                ],
+            ),
+            (
+                GgmlType::Q6K,
+                HipWType::Q6K,
+                &[(256, 8192), (2048, 512), (4096, 2048), (2048, 248320)],
+            ),
+            (
+                GgmlType::Q5K,
+                HipWType::Q5K,
+                &[
+                    (256, 8192),
+                    (512, 2048),
+                    (2048, 512),
+                    (2048, 8192),
+                    (2048, 12288),
+                    (4096, 2048),
+                    (8192, 260),
+                ],
+            ),
+            (
+                GgmlType::Q4K,
+                HipWType::Q4K,
+                &[
+                    (256, 8192),
+                    (512, 2048),
+                    (2048, 512),
+                    (2048, 8192),
+                    (2048, 12288),
+                    (4096, 2048),
+                    (8192, 260),
+                ],
+            ),
+            (
+                GgmlType::BF16,
+                HipWType::BF16,
+                &[(256, 8192), (2048, 64), (2048, 512), (2048, 8192), (8192, 256)],
+            ),
+            (
+                GgmlType::IQ4XS,
+                HipWType::IQ4XS,
+                &[(512, 2048), (2048, 512), (2048, 8192), (2048, 12288), (4096, 2048)],
+            ),
+        ];
+        let mut rng = Lcg(0xd315e);
+        for &(gty, hty, list) in shapes {
+            for &(k, m) in list {
+                let w = rand_weights(gty, k, m, &mut rng);
+                let rb = gty.row_bytes(k).unwrap();
+                let slice_bytes = rb * m;
+                // Rotate through a >L3-sized pool so the measurement reflects DRAM/L3 mix of real decode,
+                // not one small matrix pinned in the 96 MiB Infinity Cache.
+                let copies = (256usize << 20).div_ceil(slice_bytes).clamp(1, 2048);
+                let bws: Vec<_> = (0..copies).map(|_| ctx.buffer_from_slice(&w).unwrap()).collect();
+                let idx = std::cell::Cell::new(0usize);
+                let next_w = || {
+                    let i = idx.get();
+                    idx.set((i + 1) % copies);
+                    &bws[i]
+                };
+                let x: Vec<f32> = (0..k).map(|_| rng.f()).collect();
+                let bx = ctx.buffer_from_slice(&x).unwrap();
+                let bxq = ctx.alloc_buffer(k).unwrap();
+                let bxsc = ctx.alloc_buffer((k / 32) * 16).unwrap();
+                kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (k / 32) as u32).unwrap();
+                let by = ctx.alloc_buffer(m * 4).unwrap();
+                let elems = k * m;
+                let iters = if m >= 100_000 {
+                    20
+                } else if elems >= 8_000_000 {
+                    50
+                } else {
+                    200
+                };
+                let warm = if m >= 100_000 { 3 } else { 10 };
+                let time = |run: &dyn Fn()| -> f32 {
+                    for _ in 0..warm {
+                        run();
+                    }
+                    stream.synchronize().unwrap();
+                    let mut samples = Vec::with_capacity(3);
+                    for _ in 0..3 {
+                        let ev0 = ctx.create_event(true).unwrap();
+                        let ev1 = ctx.create_event(true).unwrap();
+                        ev0.record(&stream).unwrap();
+                        for _ in 0..iters {
+                            run();
+                        }
+                        ev1.record(&stream).unwrap();
+                        ev1.synchronize().unwrap();
+                        samples.push(ev1.elapsed_ms(&ev0).unwrap() * 1000.0 / iters as f32);
+                    }
+                    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    samples[1]
+                };
+                let run = || {
+                    let bw = next_w();
+                    if hty.is_iq() {
+                        iq_kernels
+                            .qmv(hty, &stream, bw, &bxq, &bxsc, &by, &iq_tbl, k as u32, m as u32, 1)
+                            .unwrap();
+                    } else {
+                        kernels.qmv(hty, &stream, bw, &bx, &bxq, &bxsc, &by, k as u32, m as u32, 1).unwrap();
+                    }
+                };
+                let us = time(&run);
+                let gb_s = elems as f64 * rb as f64 / k as f64 / (us as f64 * 1e-6) / 1e9;
+                let mut note = format!(" copies={copies}");
+                if hty == HipWType::Q8_0 && (k == 256 || k == 512) {
+                    let sw = time(&|| {
+                        let bw = next_w();
+                        assert!(moe
+                            .qmv1_q8_0_subwarp(&stream, bw, &bxq, &bxsc, &by, k as u32, m as u32, rb as u32)
+                            .unwrap());
+                    });
+                    note += &format!(" sw={sw:.1}us");
+                }
+                if hty == HipWType::Q6K && (k == 256 || k == 512) {
+                    let sw = time(&|| {
+                        let bw = next_w();
+                        assert!(moe
+                            .qmv1_q6_k_subwarp(&stream, bw, &bxq, &bxsc, &by, k as u32, m as u32, rb as u32)
+                            .unwrap());
+                    });
+                    note += &format!(" sw={sw:.1}us");
+                }
+                let mut out = vec![0f32; m];
+                by.download(bytemuck::cast_slice_mut(&mut out)).unwrap();
+                let sum: f32 = out.iter().sum();
+                eprintln!("hip_dense_qmv_bench {hty:?} k={k} m={m}: {us:.1} us/call ({gb_s:.1} GB/s){note} sum={sum:.3}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn hip_qwen4_sparse_attn_bench() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let (nh, nkv, hd, kpool, top) = (16usize, 2usize, 256usize, 4usize, 512usize);
+        let rows = 2052usize;
+        let row_words = nkv * hd / 32 * 9;
+        let mut rng = Lcg(0x5a7);
+        let mut kv = vec![0u32; rows * row_words];
+        for w in kv.iter_mut() {
+            *w = rng.next();
+        }
+        for r in 0..rows {
+            for blk in 0..(nkv * hd / 32) {
+                kv[r * row_words + blk * 9 + 8] = 0x3c23d70a; // 0.01f scale word
+            }
+        }
+        let bkvk = ctx.buffer_from_slice(&kv).unwrap();
+        let bkvv = ctx.buffer_from_slice(&kv).unwrap();
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        for &nt in &[1usize, 16, 64, 128, 512] {
+            let qv: Vec<f32> = (0..nt * nh * hd).map(|_| rng.f()).collect();
+            let bq = ctx.buffer_from_slice(&qv).unwrap();
+            let ids: Vec<u32> = (0..nt).flat_map(|_| (0..top as u32).collect::<Vec<_>>()).collect();
+            let bids = ctx.buffer_from_slice(&ids).unwrap();
+            let cnts = vec![top as u32; nt];
+            let bcnt = ctx.buffer_from_slice(&cnts).unwrap();
+            let bout_s = ctx.alloc_buffer(nt * nh * hd * 4).unwrap();
+            let bout_p = ctx.alloc_buffer(nt * nh * hd * 4).unwrap();
+            let scratch = ctx.alloc_buffer(nt * nh * 8 * (hd + 2) * 4).unwrap();
+            let run_single = || {
+                moe.qwen4_attn_sparse(
+                    &stream,
+                    &bq,
+                    &bkvk,
+                    &bkvv,
+                    &bout_s,
+                    &bids,
+                    &bcnt,
+                    None,
+                    nh as u32,
+                    nkv as u32,
+                    hd as u32,
+                    0,
+                    nt as u32,
+                    kpool as u32,
+                    top as u32,
+                    scale,
+                    true,
+                )
+                .unwrap();
+            };
+            let run_split = || {
+                moe.qwen4_attn_sparse_split(
+                    &stream,
+                    &bq,
+                    &bkvk,
+                    &bkvv,
+                    &bout_p,
+                    &bids,
+                    &bcnt,
+                    None,
+                    nh as u32,
+                    nkv as u32,
+                    hd as u32,
+                    0,
+                    nt as u32,
+                    kpool as u32,
+                    top as u32,
+                    scale,
+                    true,
+                    &scratch,
+                    8,
+                    0,
+                )
+                .unwrap();
+                hops.qwen4_attn_merge(&stream, &scratch, &bout_p, nh as u32, hd as u32, nt as u32, 8)
+                    .unwrap();
+            };
+            run_single();
+            run_split();
+            stream.synchronize().unwrap();
+            let (mut a, mut b) = (vec![0f32; nt * nh * hd], vec![0f32; nt * nh * hd]);
+            bout_s.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+            bout_p.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+            assert!(
+                a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "sparse split differs at nt={nt}"
+            );
+            let reps = if nt >= 512 {
+                2
+            } else if nt >= 128 {
+                3
+            } else if nt >= 64 {
+                5
+            } else if nt >= 16 {
+                20
+            } else {
+                100
+            };
+            let time = |run: &dyn Fn()| -> f32 {
+                for _ in 0..2 {
+                    run();
+                }
+                stream.synchronize().unwrap();
+                let ev0 = ctx.create_event(true).unwrap();
+                let ev1 = ctx.create_event(true).unwrap();
+                ev0.record(&stream).unwrap();
+                for _ in 0..reps {
+                    run();
+                }
+                ev1.record(&stream).unwrap();
+                ev1.synchronize().unwrap();
+                ev1.elapsed_ms(&ev0).unwrap() * 1000.0 / reps as f32
+            };
+            let us_s = time(&run_single);
+            let us_p = time(&run_split);
+            eprintln!("hip_qwen4_sparse_attn_bench nt={nt}: single={us_s:.1}us split8={us_p:.1}us");
+        }
+    }
+
+    #[test]
+    fn hip_qwen4_sparse_attn_tiled_split_bitwise() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let (nh, nkv, hd, kpool, top, nt) = (16usize, 2usize, 256usize, 4usize, 8usize, 11usize);
+        let rows = 48usize;
+        let row_words = nkv * hd / 32 * 9;
+        let mut rng = Lcg(0x51a7);
+        let mut kv = vec![0u32; rows * row_words];
+        for w in kv.iter_mut() {
+            *w = rng.next();
+        }
+        for r in 0..rows {
+            for blk in 0..(nkv * hd / 32) {
+                kv[r * row_words + blk * 9 + 8] = 0x3c23d70a;
+            }
+        }
+        let bkvk = ctx.buffer_from_slice(&kv).unwrap();
+        let bkvv = ctx.buffer_from_slice(&kv).unwrap();
+        let qv: Vec<f32> = (0..nt * nh * hd).map(|_| rng.f()).collect();
+        let bq = ctx.buffer_from_slice(&qv).unwrap();
+        let ids: Vec<u32> = (0..nt).flat_map(|t| (0..top as u32).map(move |g| (g + t as u32) % 8)).collect();
+        let bids = ctx.buffer_from_slice(&ids).unwrap();
+        let cnts = vec![top as u32; nt];
+        let bcnt = ctx.buffer_from_slice(&cnts).unwrap();
+        let bpos = ctx.buffer_from_slice(&[0u32, 20, 0]).unwrap();
+        let bo_s = ctx.alloc_buffer(nt * nh * hd * 4).unwrap();
+        let bo_p = ctx.alloc_buffer(nt * nh * hd * 4).unwrap();
+        let tile = 4usize;
+        let scratch = ctx.alloc_buffer(tile * nh * 8 * (hd + 2) * 4).unwrap();
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        moe.qwen4_attn_sparse(
+            &stream,
+            &bq,
+            &bkvk,
+            &bkvv,
+            &bo_s,
+            &bids,
+            &bcnt,
+            Some(&bpos),
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            0,
+            nt as u32,
+            kpool as u32,
+            top as u32,
+            scale,
+            true,
+        )
+        .unwrap();
+        let mut t0 = 0usize;
+        while t0 < nt {
+            let tn = tile.min(nt - t0);
+            moe.qwen4_attn_sparse_split(
+                &stream,
+                &bq,
+                &bkvk,
+                &bkvv,
+                &bo_p,
+                &bids,
+                &bcnt,
+                Some(&bpos),
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                0,
+                tn as u32,
+                kpool as u32,
+                top as u32,
+                scale,
+                true,
+                &scratch,
+                8,
+                t0 as u32,
+            )
+            .unwrap();
+            let o_tile = bo_p.sub_buffer(t0 * nh * hd * 4, tn * nh * hd * 4).unwrap();
+            hops.qwen4_attn_merge(&stream, &scratch, &o_tile, nh as u32, hd as u32, tn as u32, 8)
+                .unwrap();
+            t0 += tn;
+        }
+        stream.synchronize().unwrap();
+        let (mut a, mut b) = (vec![0f32; nt * nh * hd], vec![0f32; nt * nh * hd]);
+        bo_s.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+        bo_p.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+        for i in 0..a.len() {
+            assert_eq!(a[i].to_bits(), b[i].to_bits(), "tiled sparse attention differs at {i}");
+        }
+    }
+
+    #[test]
+    fn hip_qmv1_q6_k_subwarp_matches_generic() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(0x6131);
+        for (k, m) in [(256usize, 8192usize), (512, 2048)] {
+            let w = rand_weights(GgmlType::Q6K, k, m, &mut rng);
+            let x: Vec<f32> = (0..k).map(|_| rng.f()).collect();
+            let bw = ctx.buffer_from_slice(&w).unwrap();
+            let bx = ctx.buffer_from_slice(&x).unwrap();
+            let bxq = ctx.alloc_buffer(k).unwrap();
+            let bxsc = ctx.alloc_buffer((k / 32) * 16).unwrap();
+            let y_ref = ctx.alloc_buffer(m * 4).unwrap();
+            let y_sw = ctx.alloc_buffer(m * 4).unwrap();
+            kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (k / 32) as u32).unwrap();
+            kernels
+                .qmv(HipWType::Q6K, &stream, &bw, &bx, &bxq, &bxsc, &y_ref, k as u32, m as u32, 1)
+                .unwrap();
+            assert!(moe
+                .qmv1_q6_k_subwarp(
+                    &stream,
+                    &bw,
+                    &bxq,
+                    &bxsc,
+                    &y_sw,
+                    k as u32,
+                    m as u32,
+                    HipWType::Q6K.row_bytes(k as u32),
+                )
+                .unwrap());
+            stream.synchronize().unwrap();
+            let (mut a, mut b) = (vec![0f32; m], vec![0f32; m]);
+            y_ref.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+            y_sw.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+            for i in 0..m {
+                assert_eq!(
+                    a[i].to_bits(),
+                    b[i].to_bits(),
+                    "Q6K k={k} m={m} row {i}: generic {} subwarp {}",
                     a[i],
                     b[i]
                 );
@@ -2160,6 +2619,181 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "benchmark"]
+    fn hip_deltanet_chunk_bench() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(0xde17a);
+        let (nkh, nvh, hd, batch) = (16usize, 32usize, 128usize, 512usize);
+        let conv_ch = 2 * nkh * hd + nvh * hd;
+        let qkv: Vec<f32> = (0..batch * conv_ch).map(|_| rng.f()).collect();
+        let alpha: Vec<f32> = (0..batch * nvh).map(|_| rng.f()).collect();
+        let beta: Vec<f32> = (0..batch * nvh).map(|_| rng.f()).collect();
+        let dt_bias: Vec<f32> = (0..nvh).map(|_| rng.f() * 0.1).collect();
+        let ssm_a: Vec<f32> = (0..nvh).map(|_| -rng.f().abs()).collect();
+        let st0: Vec<f32> = (0..nvh * hd * hd).map(|_| rng.f() * 0.1).collect();
+        let b_qkv = ctx.buffer_from_slice(&qkv).unwrap();
+        let b_al = ctx.buffer_from_slice(&alpha).unwrap();
+        let b_bt = ctx.buffer_from_slice(&beta).unwrap();
+        let b_dt = ctx.buffer_from_slice(&dt_bias).unwrap();
+        let b_sa = ctx.buffer_from_slice(&ssm_a).unwrap();
+        let b_st = ctx.buffer_from_slice(&st0).unwrap();
+        let b_o = ctx.alloc_buffer(batch * nvh * hd * 4).unwrap();
+        let run = || {
+            hops.deltanet_chunk(
+                &stream,
+                &b_qkv,
+                &b_al,
+                &b_bt,
+                &b_dt,
+                &b_sa,
+                &b_st,
+                &b_o,
+                nkh as u32,
+                nvh as u32,
+                hd as u32,
+                1e-6,
+                batch as u32,
+                nvh as u32,
+            )
+            .unwrap();
+        };
+        run();
+        stream.synchronize().unwrap();
+        let ev0 = ctx.create_event(true).unwrap();
+        let ev1 = ctx.create_event(true).unwrap();
+        ev0.record(&stream).unwrap();
+        for _ in 0..5 {
+            run();
+        }
+        ev1.record(&stream).unwrap();
+        ev1.synchronize().unwrap();
+        let us = ev1.elapsed_ms(&ev0).unwrap() * 1000.0 / 5.0;
+        let mut o = vec![0f32; batch * nvh * hd];
+        b_o.download(bytemuck::cast_slice_mut(&mut o)).unwrap();
+        let sum: f64 = o.iter().map(|&v| v as f64).sum();
+        eprintln!("hip_deltanet_chunk_bench batch={batch}: {us:.1} us/call sum={sum:.9}");
+    }
+
+    #[test]
+    fn hip_qwen4_attn_prefill_gqa_matches_reference() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(0x9a11);
+        let (nh, nkv, hd, ntok, npos) = (16usize, 2usize, 256usize, 16usize, 96usize);
+        let pos0 = npos - ntok;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let group = nh / nkv;
+        let q: Vec<f32> = (0..ntok * nh * hd).map(|_| rng.f()).collect();
+        let k: Vec<f32> = (0..npos * nkv * hd).map(|_| rng.f()).collect();
+        let v: Vec<f32> = (0..npos * nkv * hd).map(|_| rng.f()).collect();
+        let bq = ctx.buffer_from_slice(&q).unwrap();
+        let bk = ctx.buffer_from_slice(&k).unwrap();
+        let bv = ctx.buffer_from_slice(&v).unwrap();
+        let bo = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+        hops.qwen4_attn(
+            &stream,
+            &bq,
+            &bk,
+            &bv,
+            &bo,
+            None,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            pos0 as u32,
+            ntok as u32,
+            scale,
+            false,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let mut o = vec![0f32; ntok * nh * hd];
+        bo.download(bytemuck::cast_slice_mut(&mut o)).unwrap();
+        for t in 0..ntok {
+            let n_p = pos0 + t + 1;
+            for h in 0..nh {
+                let kvh = h / group;
+                let sc: Vec<f32> = (0..n_p)
+                    .map(|p| (0..hd).map(|d| q[(t * nh + h) * hd + d] * k[(p * nkv + kvh) * hd + d]).sum::<f32>() * scale)
+                    .collect();
+                let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let ex: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f32 = ex.iter().sum();
+                for d in 0..hd {
+                    let want: f32 = (0..n_p).map(|p| ex[p] / sum * v[(p * nkv + kvh) * hd + d]).sum();
+                    let got = o[(t * nh + h) * hd + d];
+                    assert!((got - want).abs() < 1e-3 * (1.0 + want.abs()), "t{t} h{h} d{d}: {got} vs {want}");
+                }
+            }
+        }
+        // Same positions through pos_buf (graph-replay path).
+        let bpos = ctx.buffer_from_slice(&[0u32, pos0 as u32, 0u32]).unwrap();
+        let bo_pos = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+        hops.qwen4_attn(
+            &stream,
+            &bq,
+            &bk,
+            &bv,
+            &bo_pos,
+            Some(&bpos),
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            0,
+            ntok as u32,
+            scale,
+            false,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let mut op = vec![0f32; ntok * nh * hd];
+        bo_pos.download(bytemuck::cast_slice_mut(&mut op)).unwrap();
+        for i in 0..o.len() {
+            assert_eq!(o[i].to_bits(), op[i].to_bits(), "pos_buf prefill differs at {i}");
+        }
+        // Q8 KV path on the same shapes against the f32 reference.
+        let row_vals = nkv * hd;
+        let row_words = (row_vals / 32) * 9;
+        let bkq8 = ctx.alloc_buffer(npos * row_words * 4).unwrap();
+        let bvq8 = ctx.alloc_buffer(npos * row_words * 4).unwrap();
+        let bpos0 = ctx.buffer_from_slice(&[0u32, 0u32, 0u32]).unwrap();
+        hops.kv_store_q8(&stream, &bkq8, &bk, &bpos0, row_vals as u32, npos as u32).unwrap();
+        hops.kv_store_q8(&stream, &bvq8, &bv, &bpos0, row_vals as u32, npos as u32).unwrap();
+        let boq8 = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+        hops.qwen4_attn(
+            &stream,
+            &bq,
+            &bkq8,
+            &bvq8,
+            &boq8,
+            None,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            pos0 as u32,
+            ntok as u32,
+            scale,
+            true,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let mut oq8 = vec![0f32; ntok * nh * hd];
+        boq8.download(bytemuck::cast_slice_mut(&mut oq8)).unwrap();
+        for i in 0..o.len() {
+            assert!(
+                (oq8[i] - o[i]).abs() < 2e-2 * (1.0 + o[i].abs()),
+                "q8 prefill {i}: {} vs f32 {}",
+                oq8[i],
+                o[i]
+            );
+        }
+    }
+
+    #[test]
     fn hip_qwen4_attn_split_matches_reference() {
         let Some((_g, ctx)) = try_ctx() else { return };
         ctx.synchronize().ok();
@@ -2806,7 +3440,16 @@ mod tests {
         let stream = ctx.create_stream().unwrap();
         let (nh, nkv, hd) = (16usize, 2usize, 256usize);
         let scale = 1.0 / (hd as f32).sqrt();
-        for &(npos, ntok) in &[(58usize, 1usize), (745, 1), (2048, 1), (4096, 1), (745, 3)] {
+        for &(npos, ntok) in &[
+            (58usize, 1usize),
+            (745, 1),
+            (2048, 1),
+            (4096, 1),
+            (745, 3),
+            (745, 64),
+            (4096, 64),
+            (512, 512),
+        ] {
             let pos0 = npos - ntok;
             let q: Vec<f32> = (0..ntok * nh * hd).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
             let k: Vec<f32> = (0..npos * nkv * hd).map(|i| ((i % 29) as f32 - 14.0) * 0.01).collect();
@@ -2858,7 +3501,7 @@ mod tests {
                 };
                 run();
                 stream.synchronize().unwrap();
-                let n = 50usize;
+                let n = if ntok >= 64 { 5usize } else { 50usize };
                 let e0 = ctx.create_event(true).unwrap();
                 let e1 = ctx.create_event(true).unwrap();
                 e0.record(&stream).unwrap();
@@ -3545,6 +4188,7 @@ mod tests {
                     false,
                     &scratch,
                     splits,
+                    0,
                 )
                 .unwrap();
                 hops.qwen4_attn_merge(&stream, &scratch, &bos, nh as u32, hd as u32, ntok as u32, splits)
@@ -3640,6 +4284,7 @@ mod tests {
                     true,
                     &scratch,
                     splits,
+                    0,
                 )
                 .unwrap();
                 hops.qwen4_attn_merge(&stream, &scratch, &bos, nh as u32, hd as u32, ntok as u32, splits)
@@ -3743,6 +4388,7 @@ mod tests {
                         q8,
                         &scratch,
                         splits,
+                        0,
                     )
                     .unwrap();
                     hops.qwen4_attn_merge(&stream, &scratch, &bo, nh as u32, hd as u32, ntok as u32, splits)
@@ -3768,6 +4414,7 @@ mod tests {
                         q8,
                         &scratch,
                         splits,
+                        0,
                     )
                     .unwrap();
                     hops.qwen4_attn_merge(&stream, &scratch, &bob, nh as u32, hd as u32, ntok as u32, splits)
@@ -3821,6 +4468,7 @@ mod tests {
                             q8,
                             &scratch,
                             splits,
+                            0,
                         )
                         .unwrap();
                         hops.qwen4_attn_merge(&stream, &scratch, &bot, nh as u32, hd as u32, 1, splits)

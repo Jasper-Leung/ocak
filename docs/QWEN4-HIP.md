@@ -692,3 +692,142 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
 - **Gates**: fmt / CI clippy / no-default check clean; `ocak-engine` qwen4 12 passed/9 ignored;
   `ocak-hip` 54 passed/6 ignored; parity OK on IQ3 and IQ4; IQ4 `qwen4_hip_stage_ab` n=64
   `STAGE_AB_MATCH`; MTP check variants OK (default / `OVERLAP=0` / `VERIFY_BATCH=0` / `MTP_CACHE=0`).
+
+
+## Dense decode qmv tuning (2026-12-30, `qwen4-hip` `a8d3d1c`)
+
+- **Q8_0 block decoder**: replaced the per-block alignment branch (`34`-byte blocks alternate
+  `0/2 mod 4`, so every warp diverged) with a branchless `__funnelshift_r` over the two aligned
+  words. Bit-identical (cross-checked against the old decoder in the Q8 subwarp bitwise test).
+- **Exact float matvecs**: `DEFINE_QMV_FLOAT_EXACT` now loads 16 independent values per lane
+  before the 8-way tail, preserving the original per-lane FMA order exactly. Added
+  `hip_qmv_float_batch1_matches_reference_bitwise` for F32/F16/BF16 across dense Qwen4 shapes.
+- **Reductions and loop ILP**: `qmv1_*` (NOMIN/MIN) and `qmv1_q6_k` use the existing DPP
+  `wave32_sum_f32_shfl_order` (same 16..1 tree); `qmv1_q6_k` unrolls 4 block iterations.
+- **Q6_K small-K subwarp**: added `qmv1_q6_k_sw8/sw16` (K=256/512, 8/16-lane row packing) in
+  `ocak-hip/src/moe_ops.rs`; `mv_from_dev_q8` selects it alongside the Q8_0 subwarp kernels
+  (`OCAK_QWEN4_QMV_SW=0` still disables both). Verified bitwise against generic `qmv1_q6_k` in
+  `hip_qmv1_q6_k_subwarp_matches_generic`.
+- **Microbench** (`hip_dense_qmv_bench`, ignored; rotates a >L3 weight pool, median of 3):
+  - Q6_K `k=256,m=8192`: 11.3 -> **8.3 us/call** with `sw8`.
+  - BF16 `k=2048,m=512`: 17.5 -> **14.2 us**; `k=2048,m=8192`: 131.6 -> **110.9 us**;
+    `k=8192,m=256`: 26.2 -> **24.3 us**; `k=2048,m=64`: 6.6 -> **5.5 us**.
+  - Q8_0 `k=8192,m=260`: 11.0 -> **9.9 us**; `k=2048,m=512`: 6.8 -> **6.4 us**.
+  - Output head Q6_K `k=2048,m=248320` remains ~1122 us / **372 GB/s** (near card peak);
+    large IQ4_XS/Q5_K/Q4_K shapes are ~230-308 GB/s and were not visibly improved.
+- **Kernel profile** (16/64 eager, `OCAK_HIP_PROFILE=1 OCAK_HIP_PROFILE_KERNELS=1`):
+  IQ4 total **2164.5 -> 2147.4 ms** (`qmv1_q6_k` 212.7 ms / 5135 calls -> 108.0 ms / 95 calls
+  for the head plus 89.8 ms / 5040 `qmv1_q6_k_sw8`; `qmv1_q8_0` 299.6 -> 294.3 ms). IQ3 total
+  **2015.3 -> 2002.2 ms** (`qmv1_bf16` 91.2 -> 82.7 ms; `qmv1_q8_0` 102.6 -> 98.1 ms).
+- **End-to-end 512/128** (6 runs each): IQ3 prefill 845.6-966.5 (median 923.5), decode
+  78.9-91.9 (median 87.6); IQ4 prefill 609.1-611.5 excluding one cold outlier (median 610.3),
+  decode 63.3-72.1 (median 66.6). These are within run-to-run noise (prior step medians
+  976/89.6 and 613.3/66.4); the profile shows the ~1% total kernel saving, bench variance is
+  larger than that.
+- **Gates**: fmt / clippy / no-default clean; engine qwen4 12 passed / 10 ignored; `ocak-hip`
+  56 passed / 7 ignored (2 new tests); IQ3+IQ4 parity `PARITY OK`; IQ3 `qwen4_hip_mtp_check`
+  rows/rollback `maxdiff 0.0000`, 40/60, `HIP MTP CHECK OK`.
+
+
+## Tiled sparse prefill attention (2026-12-30, `qwen4-hip` `1d8f3c6`)
+
+- **Sparse block-split attention for prefill**: `qwen4_attn_sparse_split_f32` gained a `token_off`
+  parameter (`tg = blockIdx.y + token_off`) and all call sites pass it; `qwen4_attn_sparse_dev`
+  now uses the 8-split kernel for every sparse prefill, tiling tokens in blocks of
+  `SPARSE_ATTN_SPLIT_TILE = 64` (bounded by the scratch capacity; `attn_split` grows from 64 to
+  512 slots × `n_head * (hd + 2)` floats, +7.4 MiB) and merging each tile into its `attn_o`
+  sub-buffer with the same `qwen4_attn_merge` 0..7 order. Each token keeps the exact single-block
+  online-softmax arithmetic and per-split reduction order, so results are bit-identical to the
+  single-block kernel.
+- **Tests/microbench** (`ocak-hip/src/lib.rs`): `hip_qwen4_sparse_attn_tiled_split_bitwise`
+  compares single vs split8+tile4 over 11 tokens (with `pos_buf`, Q8 KV) bit for bit;
+  `hip_qwen4_sparse_attn_bench` measures single vs split8: nt=1 617→152 us (extra split work at
+  1 token, but decode uses the same split as before), nt=16 652→437 us, nt=64 2590→1466 us
+  (1.8x), nt=128 4644→2775 us, nt=512 17292→10641 us (1.6x).
+- **End-to-end long context** (IQ3, `qwen4_long_ab`, `n=5200`, `max_ctx=6000`): prefill logits
+  `first64sum=99.833727` (unchanged from baseline); split vs `OCAK_QWEN4_ATTN_SPLIT=0` dumps
+  byte-identical (`cmp` OK), prefill 9.49 s → **8.68 s** (-8.6%); `AB_DECODE=1` dump also
+  byte-identical to the pre-step-5 baseline (`first64sum=105.211251`). Placement counts unchanged
+  (24/40 VRAM layers, 34 expert-cache slots, 48 MTP slots); `BATCH_MAX` and reserve floors untouched.
+- **DeltaNet / norm kernels investigated**: a 512-thread `DN_RPW=64` DeltaNet chunk variant was
+  measured slower (2318.8 → 2658.7 us in the temporary bench) and not bit-identical, so it was
+  reverted; existing fused norm/Q8 kernels (`rms_norm_strided_q8`, `hc_combine_norm_q8`,
+  `hc_reduce_q8`) were left unchanged because vectorizing them alters the per-lane reduction order.
+- **Gates**: fmt / CI clippy / no-default check clean; `ocak-hip` 57 passed / 8 ignored (2 new
+  tests: tiled bitwise + bench); engine qwen4 12 passed / 10 ignored; IQ3+IQ4 parity `PARITY OK`;
+  IQ3+IQ4 `qwen4_hip_mtp_check` `HIP MTP CHECK OK` with rows/rollback `maxdiff 0.0000` (40/60).
+  512/128 bench remains within noise (IQ4 603.3/63.3, 640.3/71.3, 609.5/68.7; IQ3 782-966 /
+  66-89).
+
+
+## Dense prefill GQA attention (2026-12-30, `qwen4-hip` `94a89ad`)
+
+- **Non-bitwise exception approved by user** ("relax bitwise, try non-bitwise defaults"): default
+  arithmetic-equivalent kernels may differ in rounding/reduction order; keep parity, tolerance tests
+  and an env opt-out for exact old paths.
+- **New `qwen4_attn_gqa_f32`** in `crates/ocak-hip/src/hybrid_ops.rs`: dense causal prefill
+  attention grouped as `(n_kv, n_tokens, 8-head group)` workgroups with 8 warps = 8 query heads
+  sharing one K/V row decode per position in LDS (f32 or Q8 KV). Used for `n_splits == 1 &&
+  n_tokens > 4` in `qwen4_attn_impl`; decode/verify split path unchanged. Disable with
+  `OCAK_QWEN4_DENSE_GQA=0` to restore the old 8-warp position-split kernel.
+- **Correctness/accuracy**: `hip_qwen4_attn_prefill_gqa_matches_reference` checks f32 GQA prefill
+  against the CPU reference (maxdiff ~1.9e-7 on 64×512), pos_buf vs pos0 bitwise, and Q8 KV vs
+  f32 within 2e-2. Gates: `PARITY OK` IQ3+IQ4, `qwen4_hip_mtp_check` `maxdiff 0.0000` and
+  `HIP MTP CHECK OK` (draft acceptance shifted 40/60 → 36/60 from prefill rounding sensitivity;
+  end-to-end 512/128 MTP remains 74/74).
+- **Measured**: kernel profile `qwen4_long_ab` n=5200 max_ctx=6000 IQ3: dense attention
+  604.3 ms / 40 calls → **257.1 ms** (2.35x), total kernel profile 5884.9 → 5550.7 ms (-5.7%);
+  wall-clock noisy (~7.0-7.7 s both). `hip_qwen4_attn_bench` prefill shapes: npos=4096 ntok=64
+  2898 us (GQA) vs 6445 us (old split path); npos=512 ntok=512 1289 us (GQA) vs 3709 us (old
+  split4). 512/128 bench remains noise-bound (IQ3 841/79, 847/82; IQ4 628/58, 636/76, MTP 74/74).
+- **Tried and reverted**: sparse split tile T=4/8 online softmax and per-position QI8/sdot4 query
+  quantization were both slower than the existing sparse split kernel (10.6 → 11.9/12.5 ms at
+  nt=512) and were dropped.
+
+
+## DeltaNet chunk fast exp / state update (2026-12-30, `qwen4-hip` `7239c04`)
+
+- `deltanet_chunk_f32` (`crates/ocak-hip/src/hybrid_ops.rs`): hoisted per-chunk exponentials
+  (`sgam[t] = exp(gamma_t)`, `sew[u] = exp(gamma_last - gamma_u) * ks_u`) into shared arrays and
+  switched inner-loop `expf` to `__expf`; state update now pre-scales `U` once per `(u, row)`
+  into `sP0`, scales `S` once per chunk, and runs `u` outer / `r` inner so each row's `su` load is
+  shared across the 16 unrolled state elements.
+- Non-bitwise (fast exp + reordered state accumulation), allowed by the relaxed policy; verified by
+  `hip_deltanet_chunk_matches_step` (tolerance) and model parity/MTP.
+- **Microbench** `hip_deltanet_chunk_bench` (batch=512, nkh=16, nvh=32, hd=128): **2318.8 →
+  1755.5 us/call (-24.3%)**, output sum unchanged (-5.138693598).
+- **Long profile** IQ3 `qwen4_long_ab` n=5200 max_ctx=6000: `deltanet_chunk_f32` 838.6 → 502.8 ms
+  (per-call 2329.6 → 1675.9 us), total kernel profile 5550.7 → 5364.0 ms (-3.4%); dense GQA
+  attention still 257 ms. `first64sum` moved 130.847 → 147.743 (non-bitwise, parity text OK).
+- **Tried/reverted**: replacing the triangular inversion with `(I-L)(I+L^2)(I+L^4)(I+L^8)`
+  matrix products was slower (1963 → 2031 us) and reverted to the row-by-row solve.
+- **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 58 passed / 9 ignored; engine qwen4
+  12 passed / 10 ignored; IQ3+IQ4 parity OK; MTP check OK `maxdiff 0.0000` (acceptance 36/60).
+
+
+## Latest status (2026-12-30, `qwen4-hip`)
+
+- Branch `qwen4-hip` is 4 commits ahead of `origin/master` (`7be3e93`), not pushed; local `master`
+  equals `origin/master`. Commits: `a8d3d1c` dense decode qmv, `1d8f3c6` tiled sparse prefill
+  attention, `94a89ad` grouped GQA dense prefill attention, `7239c04` DeltaNet chunk speedups.
+- **Policy**: default non-bitwise kernels allowed after user approval, with tolerance/parity
+  checks and exact old paths kept behind env switches where practical (`OCAK_QWEN4_DENSE_GQA=0`);
+  `BATCH_MAX`, VRAM reserve floors and placement changes still require explicit approval.
+- **Measured snapshot** (RX 6700 XT):
+  - 512/128: IQ3 ~841-847 prefill / 79-82 decode (MTP 74/74); IQ4 ~628-636 / 58-76 (74/74);
+    run-to-run host noise dominates.
+  - IQ3 long IQ3 n=5200 profile: total ~5364 ms; DeltaNet chunk 503 ms (was 839), dense GQA
+    attention 257 ms (was 604), sparse split attention 685 ms; sparse prefill split-vs-single
+    dumps byte-identical and prefill wall 9.49→8.68 s.
+  - 6.2k prompt profiles (after GQA, before DeltaNet): IQ3 7223 ms / 686.5 tok/s; IQ4 10367 ms /
+    584.5 tok/s with `qmmg_iq4_xs` 3279 ms + `qmmg_q4_k` 1862 ms (~50%, GTT/PCIe bound).
+  - Decode 16/64 profiles: IQ3 2011.5 ms, IQ4 2145.9 ms; qmv kernels + MoE cache fill + small
+    fused/norm/quant/swiglu/topk kernels dominate; tiny-kernel fusion is the next decode lever.
+- **Gates at `7239c04`**: fmt/CI clippy/no-default clean; `ocak-hip` 58 passed/9 ignored; engine
+  qwen4 12 passed/10 ignored; IQ3+IQ4 parity `PARITY OK`; IQ3+IQ4 MTP check `HIP MTP CHECK OK`
+  (`maxdiff 0.0000`, draft acceptance 36/60; 512/128 MTP 74/74). Non-bitwise long-context logits
+  shift is expected under the relaxed policy.
+- **Next**: (1) IQ4 grouped expert prefill is PCIe-bandwidth-bound; larger prefill chunks
+  (`BATCH_MAX>512`) is the big approval-gated lever; (2) sparse attention prefill ~955 ms at
+  6.2k; (3) decode tiny-kernel fusion (~500 ms of ~2 s); (4) DeltaNet inversion barriers; then
+  step 6 planner/cache rebalance and step 7 final validation.
