@@ -1108,6 +1108,22 @@ struct GrowState {
     place: Vec<Place>,
 }
 
+/// The layers that give up their whole expert cache so that at most `left` bytes of the caches stay (`held`: each layer's cache
+/// in bytes): the biggest caches first, the first layer among equals, so always the same layers and as few as possible.
+fn caches_to_empty(held: &[u64], left: u64) -> Vec<usize> {
+    let mut by_size: Vec<usize> = (0..held.len()).collect();
+    by_size.sort_by_key(|&il| std::cmp::Reverse(held[il]));
+    let mut kept: u64 = held.iter().sum();
+    by_size
+        .into_iter()
+        .take_while(|&il| {
+            let more = kept > left;
+            kept = kept.saturating_sub(held[il]);
+            more
+        })
+        .collect()
+}
+
 /// What the expert placement depends on besides the VRAM budget.
 struct PlanInputs {
     lbytes: Vec<u64>,
@@ -1976,7 +1992,8 @@ impl Qwen4VkExec {
     }
 
     /// A prompt of `n` tokens that needs fewer chunks at `pb_lend` borrows the bigger chunk's scratch from the expert
-    /// caches: they shrink (every layer keeps its kind, so no weights move) and the chunk-sized buffers are rebuilt;
+    /// caches: some layers give up theirs (`empty_caches`), or all of them shrink when experts are read from disk (every
+    /// layer keeps its kind, so no weights move), and the chunk-sized buffers are rebuilt;
     /// `unlend` reverses both at the first short call after the prompt. Long prompts then stream the host-resident experts over PCIe fewer
     /// times, without the bigger scratch costing decode its cache all the time. Returns whether it lent.
     fn lend_for(&mut self, n: usize) -> Result<bool, EngineError> {
@@ -2025,7 +2042,9 @@ impl Qwen4VkExec {
         let t0 = std::time::Instant::now();
         self.lent = extra;
         self.stage_lent = stage_extra;
-        let res = self.replan(budget).and_then(|()| self.rebuild_chunk_bufs(big)).and_then(|()| {
+        let emptied = self.empty_caches(&target);
+        let res = if emptied.is_some() { Ok(()) } else { self.replan(budget) };
+        let res = res.and_then(|()| self.rebuild_chunk_bufs(big)).and_then(|()| {
             if stage_extra > 0 {
                 let need = self.disk_stage_need;
                 let mk = |bytes: u64| self.ctx.create_device_buffer(bytes.max(16)).map_err(be);
@@ -2043,13 +2062,39 @@ impl Qwen4VkExec {
         }
         if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
             eprintln!(
-                "ocak: qwen4exp prefill chunk {} -> {big} tokens for {n} tokens ({} MiB from the expert caches, {:.0} ms)",
+                "ocak: qwen4exp prefill chunk {} -> {big} tokens for {n} tokens ({} MiB from the expert caches{}, {:.0} ms)",
                 self.pb_base,
                 total_extra >> 20,
+                emptied.map_or(String::new(), |k| format!(" of {k} layers")),
                 t0.elapsed().as_secs_f64() * 1e3
             );
         }
         Ok(true)
+    }
+
+    /// Makes the room `replan` would make by shrinking every host layer's expert cache to `target`, but by dropping some whole
+    /// caches: the others are neither reallocated nor emptied, and `unlend` only builds the missing ones. No chunk reads a
+    /// cache while the VRAM is lent (it has more than `pb_base` tokens). Returns the number of caches dropped; `None`, with
+    /// nothing changed, when layers read their experts from disk: they cannot do without a cache.
+    fn empty_caches(&mut self, target: &[Place]) -> Option<usize> {
+        if target.iter().any(|p| matches!(p, Place::DiskCached(_))) {
+            return None;
+        }
+        let bytes = |e: &GExp| e.cache.as_ref().map_or(0, |c| c.bufs.iter().map(|b| b.size()).sum::<u64>());
+        let held: Vec<u64> = self.layers.iter().map(|l| l.exp.as_ref().map_or(0, bytes)).collect();
+        let hosts = target.iter().enumerate().filter(|(_, p)| matches!(p, Place::Host(_)));
+        let left = hosts.map(|(il, &p)| self.held_vram(p, il)).sum();
+        let empty = caches_to_empty(&held, left);
+        for (il, &size) in held.iter().enumerate() {
+            // A cache that could not be allocated earlier counts as given up too: `unlend` tries it again.
+            if matches!(self.gs.place[il], Place::Host(_)) && (size == 0 || empty.contains(&il)) {
+                if let Some(e) = self.layers[il].exp.as_mut() {
+                    e.cache = None;
+                }
+                self.gs.place[il] = Place::Host(0);
+            }
+        }
+        Some(empty.len())
     }
 
     /// Gives the lent VRAM back: the normal chunk scratch (and on-demand `DiskCached` stage when `!keep_stage`),
@@ -2257,11 +2302,11 @@ impl Qwen4VkExec {
             let freed = if disk_mode {
                 // DiskCached layers can shrink down to `min_slots` in VRAM without spilling to GTT/CPU.
                 let min_vram = self.gs.pi.lbytes.len() as u64 * self.gs.pi.min_slots as u64 * self.gs.pi.max_all_expert_bytes;
-                held.saturating_sub(min_vram)
+                held.saturating_sub(min_vram) as i64
             } else {
                 self.replan_gain(self.plan_budget(new_cap))
             };
-            let free = free_now + freed;
+            let free = free_now.saturating_add_signed(freed);
             if free < delta + (96 << 20) {
                 return Err(EngineError::Backend(format!(
                     "a {new_cap}-token context needs {} MiB more VRAM than is free ({} MiB, with every expert cache given up)",
@@ -2713,10 +2758,13 @@ impl Qwen4VkExec {
         );
     }
 
-    fn replan_gain(&self, budget: u64) -> u64 {
+    /// VRAM a `replan` to `budget` releases. While the caches lend, what the layers `empty_caches` emptied get back counts
+    /// against it, so it can be negative.
+    fn replan_gain(&self, budget: u64) -> i64 {
         let target = self.gs.pi.plan(budget).0;
+        let least = if self.lent > 0 { i64::MIN } else { 0 };
         (0..target.len())
-            .map(|il| self.held_vram(self.gs.place[il], il).saturating_sub(self.held_vram(target[il], il)))
+            .map(|il| (self.held_vram(self.gs.place[il], il) as i64 - self.held_vram(target[il], il) as i64).max(least))
             .sum()
     }
 
@@ -6307,6 +6355,48 @@ mod tests {
         let (place_off, slots_off) = pi_off.plan(vram_budget);
         assert!(slots_off.is_none());
         assert!(place_off.contains(&Place::Cpu));
+    }
+
+    /// Whatever the layer sizes, the budget and the size of the loan, dropping whole caches leaves no more VRAM in use than
+    /// shrinking all of them did, with no layer dropped for nothing.
+    #[test]
+    fn lending_drops_the_fewest_whole_caches() {
+        assert_eq!(caches_to_empty(&[10, 30, 0, 30, 20], 90), [0usize; 0]);
+        assert_eq!(caches_to_empty(&[10, 30, 0, 30, 20], 89), [1]);
+        assert_eq!(caches_to_empty(&[10, 30, 0, 30, 20], 59), [1, 3]);
+        assert_eq!(caches_to_empty(&[10, 30, 0, 30, 20], 0), [1, 3, 4, 0]);
+
+        let mib = 1u64 << 20;
+        let same = vec![336 * mib; 40];
+        let mixed: Vec<u64> = (0..40).map(|il| (280 + il * 37 % 136) * mib).collect();
+        let mut lends = 0;
+        for lbytes in [same, mixed] {
+            for gtt in [14_000, 10_800, 6_000] {
+                let pi = PlanInputs::new_with_mode(lbytes.clone(), 256, gtt * mib, DiskCacheMode::Off, false);
+                let caches = |place: &[Place]| -> Vec<u64> {
+                    let bytes = |(p, lb): (&Place, &u64)| if let Place::Host(s) = *p { s as u64 * lb / 256 } else { 0 };
+                    place.iter().zip(&lbytes).map(bytes).collect()
+                };
+                for (budget, extra) in (600..12_000).step_by(100).flat_map(|b| [104, 416, 832, 1248].map(|e| (b, e))) {
+                    let (now, slots) = pi.plan(budget * mib);
+                    let (target, fewer) = pi.plan(budget.saturating_sub(extra) * mib);
+                    if slots.is_none() || fewer.is_none() {
+                        continue; // `lend_for` lends only from caches that all stay
+                    }
+                    let (held, left) = (caches(&now), caches(&target).iter().sum::<u64>());
+                    let empty = caches_to_empty(&held, left);
+                    let kept = held.iter().sum::<u64>() - empty.iter().map(|&il| held[il]).sum::<u64>();
+                    assert!(kept <= left, "budget {budget}, loan {extra}: {kept} bytes kept, {left} before");
+                    assert!(
+                        empty.last().is_none_or(|&il| kept + held[il] > left),
+                        "budget {budget}, loan {extra}: a layer too many"
+                    );
+                    assert!(empty.iter().all(|&il| held[il] > 0));
+                    lends += usize::from(!empty.is_empty());
+                }
+            }
+        }
+        assert!(lends > 100, "only {lends} loans tried");
     }
 
     #[test]
