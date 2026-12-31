@@ -308,7 +308,7 @@ impl GgufFile {
     }
 
     /// `open` without the per-architecture views of fused tensors: the tensors exactly as the file has them.
-    pub(crate) fn open_as_stored(path: impl AsRef<Path>) -> R<Self> {
+    pub fn open_as_stored(path: impl AsRef<Path>) -> R<Self> {
         let path = path.as_ref().to_path_buf();
         let first = read_one(&path)?;
         let files = model_files(&path);
@@ -456,7 +456,7 @@ impl GgufFile {
 }
 
 /// A file's metadata as stored: each key with its value's bytes, type tag included.
-pub(crate) fn raw_metadata(path: &Path) -> R<Vec<(String, Vec<u8>)>> {
+pub fn raw_metadata(path: &Path) -> R<Vec<(String, Vec<u8>)>> {
     let mmap = unsafe { Mmap::map(&File::open(path)?)? };
     let mut c = Cur { b: &mmap, p: 16 }; // after magic, version and tensor count, which `open` has checked
     (0..c.u64()?)
