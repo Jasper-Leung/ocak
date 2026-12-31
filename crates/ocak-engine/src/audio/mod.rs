@@ -11,6 +11,7 @@ pub mod gemma;
 pub mod gemma_vk;
 pub mod kokoro;
 pub(crate) mod mel;
+pub mod minicpmo;
 pub mod parakeet;
 pub mod qwen3;
 mod resample;

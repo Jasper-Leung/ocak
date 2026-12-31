@@ -679,13 +679,13 @@ fn istft(spec: &Grid) -> Vec<f32> {
 }
 
 /// Normally distributed numbers.
-struct Noise {
+pub(crate) struct Noise {
     state: u64,
     spare: Option<f32>,
 }
 
 impl Noise {
-    fn new(seed: u64) -> Self {
+    pub fn new(seed: u64) -> Self {
         Self { state: seed, spare: None }
     }
 
@@ -698,7 +698,7 @@ impl Noise {
         (((z ^ (z >> 31)) >> 40) + 1) as f32 / (1u64 << 24) as f32
     }
 
-    fn next(&mut self) -> f32 {
+    pub fn next(&mut self) -> f32 {
         if let Some(v) = self.spare.take() {
             return v;
         }
