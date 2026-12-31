@@ -370,6 +370,8 @@ struct ShardFile {
     file: File,
     path: PathBuf,
     direct: bool,
+    #[cfg(windows)]
+    overlapped: bool,
 }
 
 const SIDECAR_MAGIC: &[u8; 8] = b"OCAKEXP1";
@@ -806,6 +808,10 @@ impl StrippedTensorMeta {
     pub fn slice_bytes(&self) -> u64 {
         self.n_bytes / self.n_expert() as u64
     }
+
+    pub fn row_bytes(&self) -> usize {
+        self.ty.row_bytes(self.ne[0] as usize).unwrap_or(0)
+    }
 }
 
 /// Parsed split-backbone manifest embedded in a stripped `backbone.gguf`'s KV metadata.
@@ -920,6 +926,10 @@ impl StrippedExpertManifest {
         self.by_name.get(name).map(|&i| &self.entries[i])
     }
 
+    pub fn total_expert_bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.n_bytes).sum()
+    }
+
     /// Reconstructs per-layer `LayerDiskDesc` entries (using original `base_off` & `slice_bytes` so
     /// `layer_layout_hash` matches existing `.ocak-exp` sidecars verbatim!).
     pub fn layer_disk_descs(&self, n_layer: usize) -> Vec<Option<LayerDiskDesc>> {
@@ -1031,7 +1041,7 @@ pub fn verify_split_pair(backbone_path: &Path) -> Result<usize, EngineError> {
         }
         for &e in &[0usize, desc.n_expert.saturating_sub(1)] {
             let off = p.base_off + (e as u64) * (p.packed_stride as u64);
-            read_exact_at(&sc.shard.file, off, &mut probe[..p.expert_bytes])
+            read_shard_exact_at(&sc.shard, off, &mut probe[..p.expert_bytes])
                 .map_err(|err| EngineError::Backend(format!("verify sidecar layer {il} expert {e} read failed: {err}")))?;
         }
         verified_layers += 1;
@@ -1044,7 +1054,7 @@ pub fn verify_split_pair(backbone_path: &Path) -> Result<usize, EngineError> {
 
 /// Whether `ocak` can run a model of this architecture from a backbone and its sidecar.
 pub fn runs_split(arch: &str) -> bool {
-    arch == "nemochonk"
+    crate::config::runs_split_arch(arch)
 }
 
 /// Compares every tensor and all metadata of `src` with the backbone and sidecar made from it, byte for byte. The
@@ -1145,7 +1155,7 @@ pub fn split_gguf_experts(
     let arch = g.get_str("general.architecture").unwrap_or_default();
     if delete_source && !runs_split(arch) {
         return Err(EngineError::Backend(format!(
-            "only NemoChonk models run from a split file so far, not {arch}: without --delete-source the original stays usable"
+            "only NemoChonk and gpt-oss models run from a split file so far, not {arch}: without --delete-source the original stays usable"
         )));
     }
 
@@ -1540,7 +1550,7 @@ pub fn restore_split_gguf(backbone: &Path, out_gguf: &Path) -> Result<u64, Engin
             }
             for e in 0..desc.n_expert {
                 let file_off = p_layer.base_off + (e as u64) * (p_layer.packed_stride as u64) + inner_off as u64;
-                read_exact_at(&sc.shard.file, file_off, &mut rec_buf[..sl])
+                read_shard_exact_at(&sc.shard, file_off, &mut rec_buf[..sl])
                     .map_err(|err| EngineError::Backend(format!("restore read {} exp {e}: {err}", m.name)))?;
                 out.write_all(&rec_buf[..sl])
                     .map_err(|err| EngineError::Backend(format!("restore write {} exp {e}: {err}", m.name)))?;
@@ -1635,6 +1645,114 @@ fn l3_max_threads() -> usize {
         .map_or(6, |n| n.clamp(1, 16))
 }
 
+/// Lock-free concurrent positional reads on Windows via `FILE_FLAG_OVERLAPPED` + a reusable thread-local
+/// manual-reset event (`CreateEventW`). Synchronous Windows handles (`FileExt::seek_read` without
+/// `FILE_FLAG_OVERLAPPED`) serialize concurrent `ReadFile` calls from multiple threads on the kernel
+/// `FILE_OBJECT` lock (`QD=1`); overlapped I/O lets worker threads keep multiple NVMe reads in flight at once.
+#[cfg(windows)]
+mod win_io {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+
+    pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const ERROR_HANDLE_EOF: u32 = 38;
+    const ERROR_IO_PENDING: u32 = 997;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+
+    extern "system" {
+        fn CreateEventW(attrs: *const c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> *mut c_void;
+        fn ResetEvent(h_event: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn ReadFile(file: *mut c_void, buf: *mut c_void, len: u32, read: *mut u32, overlapped: *mut Overlapped) -> i32;
+        fn GetOverlappedResult(file: *mut c_void, overlapped: *mut Overlapped, transferred: *mut u32, wait: i32) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    struct ThreadEvent(*mut c_void);
+
+    impl ThreadEvent {
+        fn new() -> io::Result<Self> {
+            // SAFETY: null security attributes and name create an unnamed manual-reset event.
+            let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if h.is_null() {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(Self(h))
+            }
+        }
+    }
+
+    impl Drop for ThreadEvent {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned event handle returned by `CreateEventW`.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    thread_local! {
+        static IO_EVENT: RefCell<Option<ThreadEvent>> = const { RefCell::new(None) };
+    }
+
+    pub fn read_once(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let len = dst.len().min(u32::MAX as usize) as u32;
+        let h_event = IO_EVENT.with(|cell| -> io::Result<*mut c_void> {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(ThreadEvent::new()?);
+            }
+            Ok(slot.as_ref().unwrap().0)
+        })?;
+        // SAFETY: `h_event` is a valid manual-reset event owned by this thread; `ov` and `dst` stay alive
+        // on the stack until `ReadFile` completes synchronously or `GetOverlappedResult(..., wait=1)` finishes.
+        unsafe {
+            ResetEvent(h_event);
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: offset as u32,
+                offset_high: (offset >> 32) as u32,
+                h_event,
+            };
+            let mut got = 0u32;
+            let raw_handle = file.as_raw_handle();
+            if ReadFile(raw_handle, dst.as_mut_ptr().cast(), len, &mut got, &mut ov) != 0 {
+                return Ok(got as usize);
+            }
+            let err = GetLastError();
+            if err == ERROR_HANDLE_EOF {
+                return Ok(0);
+            }
+            if err == ERROR_IO_PENDING {
+                if GetOverlappedResult(raw_handle, &mut ov, &mut got, 1) != 0 {
+                    return Ok(got as usize);
+                }
+                let werr = GetLastError();
+                if werr == ERROR_HANDLE_EOF {
+                    return Ok(0);
+                }
+                return Err(io::Error::from_raw_os_error(werr as i32));
+            }
+            Err(io::Error::from_raw_os_error(err as i32))
+        }
+    }
+}
+
 fn open_prefill_shard(path: &Path, want_direct: bool) -> Result<ShardFile, EngineError> {
     if want_direct {
         #[cfg(windows)]
@@ -1651,6 +1769,7 @@ fn open_prefill_shard(path: &Path, want_direct: bool) -> Result<ShardFile, Engin
                     file,
                     path: path.to_path_buf(),
                     direct: true,
+                    overlapped: false,
                 });
             }
         }
@@ -1679,6 +1798,7 @@ fn open_prefill_shard(path: &Path, want_direct: bool) -> Result<ShardFile, Engin
             file,
             path: path.to_path_buf(),
             direct: false,
+            overlapped: false,
         })
     }
     #[cfg(not(windows))]
@@ -1701,13 +1821,14 @@ fn open_shard(path: &Path, want_direct: bool) -> Result<ShardFile, EngineError> 
             const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
             if let Ok(file) = OpenOptions::new()
                 .read(true)
-                .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS)
+                .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS | win_io::FILE_FLAG_OVERLAPPED)
                 .open(path)
             {
                 return Ok(ShardFile {
                     file,
                     path: path.to_path_buf(),
                     direct: true,
+                    overlapped: true,
                 });
             }
         }
@@ -1729,13 +1850,14 @@ fn open_shard(path: &Path, want_direct: bool) -> Result<ShardFile, EngineError> 
         const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
         let file = OpenOptions::new()
             .read(true)
-            .custom_flags(FILE_FLAG_RANDOM_ACCESS)
+            .custom_flags(FILE_FLAG_RANDOM_ACCESS | win_io::FILE_FLAG_OVERLAPPED)
             .open(path)
             .map_err(|e| EngineError::Backend(format!("open {}: {e}", path.display())))?;
         Ok(ShardFile {
             file,
             path: path.to_path_buf(),
             direct: false,
+            overlapped: true,
         })
     }
     #[cfg(not(windows))]
@@ -1747,6 +1869,35 @@ fn open_shard(path: &Path, want_direct: bool) -> Result<ShardFile, EngineError> 
             direct: false,
         })
     }
+}
+
+fn shard_read_once(shard: &ShardFile, offset: u64, dst: &mut [u8]) -> std::io::Result<usize> {
+    #[cfg(windows)]
+    {
+        if shard.overlapped {
+            return win_io::read_once(&shard.file, offset, dst);
+        }
+        std::os::windows::fs::FileExt::seek_read(&shard.file, dst, offset)
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(&shard.file, dst, offset)
+    }
+}
+
+fn read_shard_exact_at(shard: &ShardFile, mut offset: u64, mut dst: &mut [u8]) -> std::io::Result<()> {
+    while !dst.is_empty() {
+        let n = shard_read_once(shard, offset, dst)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading expert slice",
+            ));
+        }
+        offset += n as u64;
+        dst = &mut dst[n..];
+    }
+    Ok(())
 }
 
 fn read_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8]) -> std::io::Result<()> {
@@ -1786,7 +1937,7 @@ fn read_shard_slice_timed(
     if !shard.direct {
         let ts = seek_ns.map(|_| Instant::now());
         let r =
-            read_exact_at(&shard.file, offset, dst).map_err(|e| EngineError::Backend(format!("disk expert read failed at {offset}: {e}")));
+            read_shard_exact_at(shard, offset, dst).map_err(|e| EngineError::Backend(format!("disk expert read failed at {offset}: {e}")));
         if let (Some(a), Some(t)) = (seek_ns, ts) {
             a.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -1812,10 +1963,7 @@ fn read_shard_slice_timed(
                 .map_err(|e| EngineError::Backend(format!("buffered fallback read failed at {}: {e}", aligned_off + got as u64)))?;
             break;
         }
-        #[cfg(windows)]
-        let r = std::os::windows::fs::FileExt::seek_read(&shard.file, &mut buf[got..], aligned_off + got as u64);
-        #[cfg(unix)]
-        let r = std::os::unix::fs::FileExt::read_at(&shard.file, &mut buf[got..], aligned_off + got as u64);
+        let r = shard_read_once(shard, aligned_off + got as u64, &mut buf[got..]);
         let n = r.map_err(|e| EngineError::Backend(format!("direct disk expert read failed at {aligned_off}: {e}")))?;
         if n == 0 {
             return Err(EngineError::Backend(format!(
@@ -1850,7 +1998,7 @@ fn read_shard_aligned_zero_copy(
     }
     let ts = seek_ns.map(|_| Instant::now());
     if !shard.direct {
-        let r = read_exact_at(&shard.file, aligned_off, dst_aligned)
+        let r = read_shard_exact_at(shard, aligned_off, dst_aligned)
             .map_err(|e| EngineError::Backend(format!("sidecar expert read failed at {aligned_off}: {e}")));
         if let (Some(a), Some(t)) = (seek_ns, ts) {
             a.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1867,10 +2015,7 @@ fn read_shard_aligned_zero_copy(
                 .map_err(|e| EngineError::Backend(format!("buffered fallback read failed at {}: {e}", aligned_off + got as u64)))?;
             break;
         }
-        #[cfg(windows)]
-        let r = std::os::windows::fs::FileExt::seek_read(&shard.file, &mut dst_aligned[got..], aligned_off + got as u64);
-        #[cfg(unix)]
-        let r = std::os::unix::fs::FileExt::read_at(&shard.file, &mut dst_aligned[got..], aligned_off + got as u64);
+        let r = shard_read_once(shard, aligned_off + got as u64, &mut dst_aligned[got..]);
         let n = r.map_err(|e| EngineError::Backend(format!("direct sidecar expert read failed at {aligned_off}: {e}")))?;
         if n == 0 {
             return Err(EngineError::Backend(format!(
@@ -2058,9 +2203,126 @@ impl Drop for TensorPrefillPrefetcher {
     }
 }
 
-/// Reads experts `e_start..e_start + e_count` of a 2-tensor (`[up, down]`) MoE layer sequentially from a
-/// `.ocak-exp` sidecar shard using 4K-aligned ~14 MiB chunks, scattering `up` contiguously into `dst[0..]`
-/// and `down` contiguously into `dst[dn_off..]`. Returns total bytes read from disk.
+/// Reads experts `e_start..e_start + e_count` of a 1..=3 tensor MoE layer from a `.ocak-exp` sidecar shard,
+/// scattering each tensor slice `k` contiguously into `dsts[k]` (`>= e_count * slice_bytes[k]`).
+/// When `n_bands >= 2`, reads `actual_bands` contiguous expert bands in parallel using `WORKER_BOUNCE` (used
+/// under `#[cfg(unix)]` so lock-free `pread` saturates PCIe Gen4 `O_DIRECT` queue depth while parallelizing
+/// de-interleaving across cores); with `n_bands <= 1` (Windows / small ranges), streams sequentially through
+/// `bounce` in 16 MiB chunks. Returns total bytes read from disk.
+fn read_sidecar_range_deinterleaved_bands(
+    shard: &ShardFile,
+    desc: &LayerDiskDesc,
+    p: &PackedLayerDesc,
+    e_start: usize,
+    e_count: usize,
+    dsts: &mut [&mut [u8]],
+    bounce: &mut AlignedBuf,
+    n_bands: usize,
+) -> Result<u64, EngineError> {
+    debug_assert_eq!(dsts.len(), desc.n_tensors);
+    if e_count == 0 {
+        return Ok(0);
+    }
+    let stride = p.packed_stride;
+    let mut inner_offs = [0usize; 3];
+    let mut exp_bytes = 0usize;
+    for k in 0..desc.n_tensors {
+        inner_offs[k] = exp_bytes;
+        exp_bytes += desc.slice_bytes[k] as usize;
+    }
+
+    let read_band =
+        |b_start: usize, b_count: usize, slices: &mut [&mut [u8]], bbuf: &mut AlignedBuf, step_bytes: usize| -> Result<u64, EngineError> {
+            let chunk_exps = (step_bytes / stride.max(1)).max(1).min(b_count);
+            bbuf.ensure(chunk_exps * stride);
+            let mut e_rel = 0usize;
+            let mut band_read = 0u64;
+            while e_rel < b_count {
+                let n = (b_count - e_rel).min(chunk_exps);
+                let rbytes = n * stride;
+                let file_off = p.base_off + ((e_start + b_start + e_rel) as u64) * (stride as u64);
+                let raw = bbuf.slice_mut(rbytes);
+                read_shard_aligned_zero_copy(shard, file_off, raw, None)?;
+                band_read += rbytes as u64;
+                for j in 0..n {
+                    let rec = &raw[j * stride..j * stride + exp_bytes];
+                    let idx = e_rel + j;
+                    for k in 0..desc.n_tensors {
+                        let sl = desc.slice_bytes[k] as usize;
+                        let off = inner_offs[k];
+                        slices[k][idx * sl..(idx + 1) * sl].copy_from_slice(&rec[off..off + sl]);
+                    }
+                }
+                e_rel += n;
+            }
+            Ok(band_read)
+        };
+
+    if n_bands >= 2 && e_count >= 2 {
+        const BAND_STEP: usize = 4 << 20;
+        let band_exps = e_count.div_ceil(n_bands.min(e_count));
+        let actual_bands = e_count.div_ceil(band_exps);
+        let mut band_slices: Vec<Vec<&mut [u8]>> = (0..actual_bands).map(|_| Vec::with_capacity(desc.n_tensors)).collect();
+        for (k, dst_k) in dsts.iter_mut().enumerate() {
+            let sl = desc.slice_bytes[k] as usize;
+            let want = e_count * sl;
+            for (bi, chunk) in dst_k[..want].chunks_mut(band_exps * sl).enumerate() {
+                band_slices[bi].push(chunk);
+            }
+        }
+        let total = AtomicU64::new(0);
+        band_slices
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(bi, slices)| -> Result<(), EngineError> {
+                let b_start = bi * band_exps;
+                let b_count = (e_count - b_start).min(band_exps);
+                WORKER_BOUNCE.with(|cell| {
+                    let mut local_bounce = cell.borrow_mut();
+                    let n = read_band(b_start, b_count, slices, &mut local_bounce, BAND_STEP)?;
+                    total.fetch_add(n, Ordering::Relaxed);
+                    Ok(())
+                })
+            })?;
+        return Ok(total.load(Ordering::Relaxed));
+    }
+
+    read_band(0, e_count, dsts, bounce, 16 << 20)
+}
+
+/// Platform-tuned band count for [`read_sidecar_range_deinterleaved_bands`]: up to 4 parallel lock-free `pread`
+/// bands on Unix (matching `read_shard_chunked`) when the range is large enough (>= 16 MiB); single sequential
+/// stream on Windows.
+#[cfg(unix)]
+fn sidecar_prefill_bands(e_count: usize, packed_stride: usize) -> usize {
+    const MIN_PARALLEL_BYTES: usize = 16 << 20;
+    if e_count >= 4 && e_count.saturating_mul(packed_stride) >= MIN_PARALLEL_BYTES {
+        return l3_max_threads().min(4);
+    }
+    1
+}
+
+#[cfg(not(unix))]
+fn sidecar_prefill_bands(_e_count: usize, _packed_stride: usize) -> usize {
+    1
+}
+
+/// Reads all experts of a 1..=3 tensor MoE layer from a `.ocak-exp` sidecar shard, scattering each tensor
+/// slice `k` into `dsts[k]`. Returns bytes read from disk.
+fn read_sidecar_layer_deinterleaved(
+    shard: &ShardFile,
+    desc: &LayerDiskDesc,
+    p: &PackedLayerDesc,
+    dsts: &mut [&mut [u8]],
+    bounce: &mut AlignedBuf,
+) -> Result<u64, EngineError> {
+    let bands = sidecar_prefill_bands(desc.n_expert, p.packed_stride);
+    read_sidecar_range_deinterleaved_bands(shard, desc, p, 0, desc.n_expert, dsts, bounce, bands)
+}
+
+/// Reads experts `e_start..e_start + e_count` of a 2-tensor (`[up, down]`) MoE layer from a `.ocak-exp` sidecar
+/// shard, scattering `up` contiguously into `dst[0..]` and `down` contiguously into `dst[dn_off..]`.
+/// Returns total bytes read from disk.
 fn read_sidecar_half_deinterleaved(
     shard: &ShardFile,
     desc: &LayerDiskDesc,
@@ -2072,32 +2334,10 @@ fn read_sidecar_half_deinterleaved(
     bounce: &mut AlignedBuf,
 ) -> Result<u64, EngineError> {
     debug_assert_eq!(desc.n_tensors, 2);
-    let u_sl = desc.slice_bytes[0] as usize;
-    let d_sl = desc.slice_bytes[1] as usize;
-    let stride = p.packed_stride;
-    let chunk_exps = ((16 << 20) / stride.max(1)).max(1).min(e_count.max(1));
-    let chunk_bytes = chunk_exps * stride;
-    bounce.ensure(chunk_bytes);
-
     let (up_area, dn_area) = dst.split_at_mut(dn_off);
-    let mut e_rel = 0usize;
-    let mut total_read = 0u64;
-    while e_rel < e_count {
-        let n = (e_count - e_rel).min(chunk_exps);
-        let rbytes = n * stride;
-        let file_off = p.base_off + ((e_start + e_rel) as u64) * (stride as u64);
-        let raw = bounce.slice_mut(rbytes);
-        read_shard_aligned_zero_copy(shard, file_off, raw, None)?;
-        total_read += rbytes as u64;
-        for j in 0..n {
-            let src = &raw[j * stride..j * stride + u_sl + d_sl];
-            let idx = e_rel + j;
-            up_area[idx * u_sl..(idx + 1) * u_sl].copy_from_slice(&src[..u_sl]);
-            dn_area[idx * d_sl..(idx + 1) * d_sl].copy_from_slice(&src[u_sl..u_sl + d_sl]);
-        }
-        e_rel += n;
-    }
-    Ok(total_read)
+    let mut dsts: [&mut [u8]; 2] = [up_area, dn_area];
+    let bands = sidecar_prefill_bands(e_count, p.packed_stride);
+    read_sidecar_range_deinterleaved_bands(shard, desc, p, e_start, e_count, &mut dsts, bounce, bands)
 }
 
 /// Completed half-layer buffer returned by [`HalfLayerPrefillPrefetcher::take_half`].
@@ -3144,6 +3384,31 @@ impl DiskExpertStore {
         Ok(out)
     }
 
+    /// Reads all de-interleaved expert tensors of layer `il` (`2` or `3` tensors) in one single sequential pass
+    /// from the verified `.ocak-exp` sidecar (used when loading VRAM/GTT-resident layers of a split backbone).
+    pub fn read_sidecar_layer_tensors(&self, il: usize) -> Result<Vec<Vec<u8>>, EngineError> {
+        let sc = self
+            .sidecar
+            .as_ref()
+            .ok_or_else(|| EngineError::Backend("read_sidecar_layer_tensors requires a loaded sidecar".into()))?;
+        let desc = self
+            .layers
+            .get(il)
+            .and_then(|d| d.as_ref())
+            .ok_or_else(|| EngineError::Backend(format!("layer {il} missing in DiskExpertStore")))?;
+        let p = sc
+            .layers
+            .get(il)
+            .and_then(|x| x.as_ref())
+            .ok_or_else(|| EngineError::Backend(format!("layer {il} missing in sidecar")))?;
+        let pf_shard = open_prefill_shard(&sc.shard.path, self.prefill_direct_io)?;
+        let mut out: Vec<Vec<u8>> = (0..desc.n_tensors).map(|k| vec![0u8; desc.total_bytes[k] as usize]).collect();
+        let mut slices: Vec<&mut [u8]> = out.iter_mut().map(|v| v.as_mut_slice()).collect();
+        let mut bounce = AlignedBuf::new((16 << 20) + 2 * ALIGN);
+        read_sidecar_layer_deinterleaved(&pf_shard, desc, p, &mut slices, &mut bounce)?;
+        Ok(out)
+    }
+
     /// Launches a half-layer (`0..n_expert/2`, `n_expert/2..n_expert`) ping-pong NVMe prefetcher reading straight
     /// from the verified `.ocak-exp` sidecar. Returns `None` if no sidecar is loaded or buffers do not fit in RAM.
     pub fn start_prefill_prefetch_halves(&self, ctx: &Arc<VkContext>, layers_to_fetch: Vec<usize>) -> Option<HalfLayerPrefillPrefetcher> {
@@ -3350,6 +3615,13 @@ impl DiskExpertStore {
         if bufs.is_empty() {
             return None;
         }
+        let split_sidecar = if self.is_split_backbone() {
+            let sc = self.sidecar.clone()?;
+            let pf_shard = open_prefill_shard(&sc.shard.path, self.prefill_direct_io).ok()?;
+            Some((sc, pf_shard))
+        } else {
+            None
+        };
         let n_bufs = bufs.len();
         let (work_tx, work_rx) = mpsc::channel::<(SharedBuffer, usize)>();
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -3372,10 +3644,31 @@ impl DiskExpertStore {
                         cur = (cur + lens[k]).next_multiple_of(256);
                     }
                     let dst = sb.bytes_mut();
-                    for k in 0..desc.n_tensors {
-                        let start = offs[k] as usize;
-                        let end = start + lens[k] as usize;
-                        read_shard_chunked(&shards[desc.shard_idx[k]], desc.base_off[k], &mut dst[start..end], &mut bounce)?;
+                    if let Some((sc, pf_shard)) = &split_sidecar {
+                        let p = sc
+                            .layers
+                            .get(il)
+                            .and_then(|x| x.as_ref())
+                            .ok_or_else(|| EngineError::Backend(format!("layer {il} missing in sidecar")))?;
+                        let mut out_slices: Vec<&mut [u8]> = Vec::with_capacity(desc.n_tensors);
+                        let mut rem = dst;
+                        let mut consumed = 0usize;
+                        for k in 0..desc.n_tensors {
+                            let skip = offs[k] as usize - consumed;
+                            let (_, after_skip) = rem.split_at_mut(skip);
+                            let len = lens[k] as usize;
+                            let (part, tail) = after_skip.split_at_mut(len);
+                            out_slices.push(part);
+                            rem = tail;
+                            consumed = offs[k] as usize + len;
+                        }
+                        read_sidecar_layer_deinterleaved(pf_shard, desc, p, &mut out_slices, &mut bounce)?;
+                    } else {
+                        for k in 0..desc.n_tensors {
+                            let start = offs[k] as usize;
+                            let end = start + lens[k] as usize;
+                            read_shard_chunked(&shards[desc.shard_idx[k]], desc.base_off[k], &mut dst[start..end], &mut bounce)?;
+                        }
                     }
                     Ok((sb, il, offs, lens, t0.elapsed().as_secs_f64()))
                 })();
@@ -5483,5 +5776,391 @@ mod tests {
         }
         drop(rest);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpt_oss_split_backbone_config_memory_fit_and_single_pass_load() {
+        assert!(runs_split("nemochonk"));
+        assert!(runs_split("gpt-oss"));
+        assert!(!runs_split("qwen3moe"));
+
+        let dir = std::env::temp_dir().join(format!("ocak-split-gptoss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("gpt-oss-tiny.gguf");
+        let bb_path = dir.join("gpt-oss-tiny-backbone.gguf");
+        let restored_path = dir.join("gpt-oss-tiny-restored.gguf");
+
+        let n_layer = 2usize;
+        let n_embd = 64u64;
+        let n_ff = 64u64;
+        let n_exp = 4u64;
+        let n_vocab = 16u64;
+        let mut tensors_spec: Vec<(String, u32, [u64; 4], usize)> = vec![
+            (
+                "token_embd.weight".into(),
+                2,
+                [n_embd, n_vocab, 1, 1],
+                (n_embd * n_vocab * 4) as usize,
+            ),
+            ("output_norm.weight".into(), 1, [n_embd, 1, 1, 1], (n_embd * 4) as usize),
+            ("output.weight".into(), 2, [n_embd, n_vocab, 1, 1], (n_embd * n_vocab * 4) as usize),
+        ];
+        for i in 0..n_layer {
+            tensors_spec.extend([
+                (format!("blk.{i}.attn_norm.weight"), 1, [n_embd, 1, 1, 1], (n_embd * 4) as usize),
+                (format!("blk.{i}.ffn_norm.weight"), 1, [n_embd, 1, 1, 1], (n_embd * 4) as usize),
+                (
+                    format!("blk.{i}.attn_q.weight"),
+                    2,
+                    [n_embd, n_embd, 1, 1],
+                    (n_embd * n_embd * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.attn_k.weight"),
+                    2,
+                    [n_embd, n_embd, 1, 1],
+                    (n_embd * n_embd * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.attn_v.weight"),
+                    2,
+                    [n_embd, n_embd, 1, 1],
+                    (n_embd * n_embd * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.attn_output.weight"),
+                    2,
+                    [n_embd, n_embd, 1, 1],
+                    (n_embd * n_embd * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.ffn_gate_inp.weight"),
+                    2,
+                    [n_embd, n_exp, 1, 1],
+                    (n_embd * n_exp * 4) as usize,
+                ),
+                (format!("blk.{i}.ffn_gate_inp.bias"), 1, [n_exp, 1, 1, 1], (n_exp * 4) as usize),
+                (
+                    format!("blk.{i}.ffn_gate_exps.weight"),
+                    3,
+                    [n_embd, n_ff, n_exp, 1],
+                    (n_embd * n_ff * n_exp * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.ffn_up_exps.weight"),
+                    3,
+                    [n_embd, n_ff, n_exp, 1],
+                    (n_embd * n_ff * n_exp * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.ffn_down_exps.weight"),
+                    3,
+                    [n_ff, n_embd, n_exp, 1],
+                    (n_ff * n_embd * n_exp * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.ffn_gate_exps.bias"),
+                    2,
+                    [n_ff, n_exp, 1, 1],
+                    (n_ff * n_exp * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.ffn_up_exps.bias"),
+                    2,
+                    [n_ff, n_exp, 1, 1],
+                    (n_ff * n_exp * 4) as usize,
+                ),
+                (
+                    format!("blk.{i}.ffn_down_exps.bias"),
+                    2,
+                    [n_embd, n_exp, 1, 1],
+                    (n_embd * n_exp * 4) as usize,
+                ),
+            ]);
+        }
+
+        let u32_kvs: &[(&str, u32)] = &[
+            ("gpt-oss.block_count", n_layer as u32),
+            ("gpt-oss.embedding_length", n_embd as u32),
+            ("gpt-oss.feed_forward_length", n_ff as u32),
+            ("gpt-oss.expert_feed_forward_length", n_ff as u32),
+            ("gpt-oss.attention.head_count", 2),
+            ("gpt-oss.attention.head_count_kv", 2),
+            ("gpt-oss.attention.key_length", 32),
+            ("gpt-oss.attention.value_length", 32),
+            ("gpt-oss.attention.sliding_window", 128),
+            ("gpt-oss.context_length", 2048),
+            ("gpt-oss.expert_count", n_exp as u32),
+            ("gpt-oss.expert_used_count", 2),
+        ];
+        let mut expected_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut gbuf = Vec::new();
+        gbuf.extend_from_slice(b"GGUF");
+        gbuf.extend_from_slice(&3u32.to_le_bytes());
+        gbuf.extend_from_slice(&(tensors_spec.len() as u64).to_le_bytes());
+        gbuf.extend_from_slice(&((1 + u32_kvs.len()) as u64).to_le_bytes());
+        gguf_put_str(&mut gbuf, "general.architecture");
+        gbuf.extend_from_slice(&8u32.to_le_bytes());
+        gguf_put_str(&mut gbuf, "gpt-oss");
+        for &(k, v) in u32_kvs {
+            gguf_put_str(&mut gbuf, k);
+            gbuf.extend_from_slice(&4u32.to_le_bytes()); // U32
+            gbuf.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut off = 0u64;
+        for (name, nd, ne, nb) in &tensors_spec {
+            gguf_put_str(&mut gbuf, name);
+            gbuf.extend_from_slice(&nd.to_le_bytes());
+            for d in &ne[..*nd as usize] {
+                gbuf.extend_from_slice(&d.to_le_bytes());
+            }
+            gbuf.extend_from_slice(&0u32.to_le_bytes()); // F32
+            gbuf.extend_from_slice(&off.to_le_bytes());
+            off = (off + *nb as u64).div_ceil(32) * 32;
+        }
+        gbuf.resize(gbuf.len().div_ceil(32) * 32, 0);
+        for (t_idx, (name, _, _, nb)) in tensors_spec.iter().enumerate() {
+            let mut data = vec![0u8; *nb];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = ((t_idx * 43 + i * 17 + (i >> 6) * 19) & 0xFF) as u8;
+            }
+            expected_bytes.insert(name.clone(), data.clone());
+            gbuf.extend_from_slice(&data);
+            let pad = nb.div_ceil(32) * 32 - nb;
+            gbuf.extend(std::iter::repeat_n(0u8, pad));
+        }
+        std::fs::write(&src_path, &gbuf).unwrap();
+
+        // Reference config, memory plan & fit assessment on the whole GGUF.
+        let orig = GgufFile::open_as_stored(&src_path).unwrap();
+        let orig_cfg = crate::ModelConfig::from_gguf(&orig).unwrap();
+        let orig_mem = crate::engine::plan_memory(
+            &orig,
+            &orig_cfg,
+            crate::BackendKind::Vulkan,
+            2048,
+            0,
+            Some(8u64 << 30),
+            Some((8u64 << 30, true)),
+            false,
+        )
+        .unwrap();
+        let orig_fit = crate::fit::assess(
+            &orig,
+            crate::BackendKind::Vulkan,
+            2048,
+            crate::fit::FreeMem {
+                vram: Some(8u64 << 30),
+                vram_total: Some(8u64 << 30),
+                host: Some(16u64 << 30),
+                host_total: Some(16u64 << 30),
+                gtt: Some(8u64 << 30),
+                shared: false,
+                uma: false,
+            },
+        )
+        .unwrap();
+        drop(orig);
+
+        // Split with full byte-for-byte verification + source deletion (now enabled for `gpt-oss`!).
+        let rep = split_gguf_experts(&src_path, &bb_path, None, true).unwrap();
+        assert_eq!(rep.n_moe_layers, n_layer);
+        assert_eq!(rep.deleted_sources, vec![src_path.clone()]);
+        assert!(!src_path.exists());
+
+        // Split backbone must produce identical ModelConfig, MemPlan, and FitReport!
+        let bb = GgufFile::open_as_stored(&bb_path).unwrap();
+        assert!(bb.tensor("blk.0.ffn_gate_exps.weight").is_none());
+        assert!(bb.tensor("blk.0.ffn_gate_exps.bias").is_some());
+        let bb_cfg = crate::ModelConfig::from_gguf(&bb).unwrap();
+        assert_eq!(
+            bb_cfg.moe.map(|m| (m.n_expert, m.n_used, m.n_ff_exp, m.leading_dense)),
+            orig_cfg.moe.map(|m| (m.n_expert, m.n_used, m.n_ff_exp, m.leading_dense))
+        );
+        let bb_mem = crate::engine::plan_memory(
+            &bb,
+            &bb_cfg,
+            crate::BackendKind::Vulkan,
+            2048,
+            0,
+            Some(8u64 << 30),
+            Some((8u64 << 30, true)),
+            false,
+        )
+        .unwrap();
+        assert_eq!(bb_mem.n_cpu_moe, orig_mem.n_cpu_moe);
+        assert_eq!(bb_mem.max_ctx, orig_mem.max_ctx);
+        assert_eq!(bb_mem.n_pages, orig_mem.n_pages);
+        let bb_fit = crate::fit::assess(
+            &bb,
+            crate::BackendKind::Vulkan,
+            2048,
+            crate::fit::FreeMem {
+                vram: Some(8u64 << 30),
+                vram_total: Some(8u64 << 30),
+                host: Some(16u64 << 30),
+                host_total: Some(16u64 << 30),
+                gtt: Some(8u64 << 30),
+                shared: false,
+                uma: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(bb_fit.verdict, orig_fit.verdict);
+
+        // Verify single-pass 3-tensor sidecar load (`read_sidecar_layer_tensors`) matches exact bytes.
+        let manifest = StrippedExpertManifest::from_gguf(&bb).unwrap();
+        let store = DiskExpertStore::from_split_sidecar(&manifest, &[true, true], &[false, true], RamBudgetPolicy::fixed(0)).unwrap();
+        for il in 0..n_layer {
+            let ts = store.read_sidecar_layer_tensors(il).unwrap();
+            assert_eq!(ts.len(), 3);
+            assert_eq!(ts[0], expected_bytes[&format!("blk.{il}.ffn_gate_exps.weight")]);
+            assert_eq!(ts[1], expected_bytes[&format!("blk.{il}.ffn_up_exps.weight")]);
+            assert_eq!(ts[2], expected_bytes[&format!("blk.{il}.ffn_down_exps.weight")]);
+        }
+        drop(store);
+        drop(bb);
+
+        // Restore must recreate every tensor bit-exact.
+        restore_split_gguf(&bb_path, &restored_path).unwrap();
+        let rest = GgufFile::open_as_stored(&restored_path).unwrap();
+        assert_eq!(rest.tensors.len(), tensors_spec.len());
+        for (name, _, _, _) in &tensors_spec {
+            let rti = rest.tensor(name).expect("restored tensor");
+            assert_eq!(rest.tensor_data(rti), expected_bytes[name].as_slice(), "mismatch on {name}");
+        }
+        drop(rest);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_deinterleave_parallel_bands_match_serial_for_2_and_3_tensors() {
+        let dir = std::env::temp_dir().join(format!("ocak-sidecar-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sc_path = dir.join("bands.ocak-exp");
+
+        // Test awkward non-4K-multiple slices and non-multiple-of-4 expert counts (5 for 2-tensor, 7 for 3-tensor).
+        let specs: &[(usize, &[usize])] = &[
+            (5, &[3000, 2500]),       // 5500 -> stride 8192, 5 experts across 4 bands -> [2, 2, 1]
+            (7, &[1900, 2100, 1700]), // 5700 -> stride 8192, 7 experts across 4 bands -> [2, 2, 2, 1]
+        ];
+        let mut raw_file = vec![0u8; ALIGN]; // header page
+        let mut metas = Vec::new();
+        for (li, &(n_exp, slices)) in specs.iter().enumerate() {
+            let exp_bytes: usize = slices.iter().sum();
+            let stride = exp_bytes.next_multiple_of(ALIGN);
+            let base_off = raw_file.len() as u64;
+            let mut expected: Vec<Vec<u8>> = slices.iter().map(|&sl| vec![0u8; n_exp * sl]).collect();
+            for e in 0..n_exp {
+                let mut rec = vec![0u8; stride];
+                let mut cur = 0usize;
+                for (k, &sl) in slices.iter().enumerate() {
+                    for i in 0..sl {
+                        let v = ((li * 53 + e * 37 + k * 19 + i * 7 + (i >> 5)) & 0xFF) as u8;
+                        rec[cur + i] = v;
+                        expected[k][e * sl + i] = v;
+                    }
+                    cur += sl;
+                }
+                raw_file.extend_from_slice(&rec);
+            }
+            let mut slice_bytes = [0u64; 3];
+            let mut total_bytes = [0u64; 3];
+            for (k, &sl) in slices.iter().enumerate() {
+                slice_bytes[k] = sl as u64;
+                total_bytes[k] = (n_exp * sl) as u64;
+            }
+            let desc = LayerDiskDesc {
+                n_tensors: slices.len(),
+                shard_idx: [0; 3],
+                base_off: [0; 3],
+                slice_bytes,
+                total_bytes,
+                n_expert: n_exp,
+            };
+            let p = PackedLayerDesc {
+                base_off,
+                expert_bytes: exp_bytes,
+                packed_stride: stride,
+            };
+            metas.push((desc, p, expected));
+        }
+        std::fs::write(&sc_path, &raw_file).unwrap();
+
+        for want_direct in [false, true] {
+            let shard = open_prefill_shard(&sc_path, want_direct).unwrap();
+            let mut bounce = AlignedBuf::new(64 * 1024);
+            for (desc, p, expected) in &metas {
+                for &(e_start, e_count) in &[(0usize, desc.n_expert), (1usize, desc.n_expert - 2)] {
+                    let mut serial: Vec<Vec<u8>> = (0..desc.n_tensors)
+                        .map(|k| vec![0u8; e_count * desc.slice_bytes[k] as usize])
+                        .collect();
+                    let mut parallel: Vec<Vec<u8>> = (0..desc.n_tensors)
+                        .map(|k| vec![0u8; e_count * desc.slice_bytes[k] as usize])
+                        .collect();
+                    let mut s_refs: Vec<&mut [u8]> = serial.iter_mut().map(Vec::as_mut_slice).collect();
+                    let mut p_refs: Vec<&mut [u8]> = parallel.iter_mut().map(Vec::as_mut_slice).collect();
+                    let n_ser =
+                        read_sidecar_range_deinterleaved_bands(&shard, desc, p, e_start, e_count, &mut s_refs, &mut bounce, 1).unwrap();
+                    let n_par =
+                        read_sidecar_range_deinterleaved_bands(&shard, desc, p, e_start, e_count, &mut p_refs, &mut bounce, 4).unwrap();
+                    assert_eq!(n_ser, (e_count * p.packed_stride) as u64);
+                    assert_eq!(n_par, n_ser);
+                    for k in 0..desc.n_tensors {
+                        let sl = desc.slice_bytes[k] as usize;
+                        let want = &expected[k][e_start * sl..(e_start + e_count) * sl];
+                        assert_eq!(serial[k], want, "serial mismatch direct={want_direct} k={k}");
+                        assert_eq!(parallel[k], want, "parallel mismatch direct={want_direct} k={k}");
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_overlapped_shard_reads_match_exact_bytes_and_eof() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("ocak_overlapped_test_{}.bin", std::process::id()));
+        // Non-4K-aligned length to exercise EOF-adjacent tail reads on both buffered and direct handles.
+        let file_len = 256 * 1024 + 137;
+        let data: Vec<u8> = (0..file_len).map(|i| ((i * 29 + (i >> 8) * 13) & 0xFF) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+
+        for want_direct in [false, true] {
+            let shard = open_shard(&path, want_direct).unwrap();
+            // 64 parallel random + unaligned + EOF-tail reads on the same shared ShardFile handle.
+            let queries: Vec<(usize, usize)> = (0..64)
+                .map(|i| match i {
+                    0 => (file_len - 137, 137),
+                    1 => (file_len - 4096 - 137, 4096 + 137),
+                    _ => {
+                        let off = (i * 3989) % (file_len - 9000);
+                        let len = 512 + (i * 127) % 8192;
+                        (off, len)
+                    }
+                })
+                .collect();
+            queries.par_iter().for_each(|&(off, len)| {
+                let mut got = vec![0u8; len];
+                let mut bounce = AlignedBuf::new(ALIGN * 4);
+                read_shard_slice(&shard, off as u64, &mut got, &mut bounce).unwrap();
+                assert_eq!(got, &data[off..off + len], "direct={want_direct} off={off} len={len}");
+            });
+            // Parallel 4K-aligned zero-copy reads on the same handle.
+            (0usize..32).into_par_iter().for_each(|i| {
+                let off = (i * 4096) % (256 * 1024 - 8192);
+                let mut dst = AlignedBuf::new(8192);
+                let slice = dst.slice_mut(8192);
+                read_shard_aligned_zero_copy(&shard, off as u64, slice, None).unwrap();
+                assert_eq!(slice, &data[off..off + 8192], "zc direct={want_direct} off={off}");
+            });
+            // Past-EOF read must return an error cleanly (not hang or return garbage).
+            let mut tail = [0u8; 64];
+            assert!(read_shard_exact_at(&shard, file_len as u64, &mut tail).is_err());
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -60,7 +60,7 @@ def main():
     a = p.parse_args()
 
     headers = {"Authorization": f"Bearer {a.api_key}"} if a.api_key else {}
-    spoken, speaker = [], None
+    spoken, speaker, fresh = [], None, True
     if not a.file:
         import sounddevice as sd
 
@@ -91,8 +91,12 @@ def main():
                 sound = base64.b64decode(m["audio"])
                 spoken.append(sound)
                 if speaker:
+                    # The next piece comes in a second: a short first one waits for it, or there would be a gap.
+                    if fresh:
+                        to_play.put(bytes(4 * int(SPEAKS * max(0, 1.2 - len(sound) / 4 / SPEAKS))))
                     to_play.put(sound)
-                if m["end_of_turn"]:
+                fresh = m["end_of_turn"]
+                if fresh:
                     print()
     if a.file and spoken:
         with wave.open("answer.wav", "wb") as w:

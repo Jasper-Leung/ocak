@@ -235,9 +235,12 @@ pub(crate) fn not_an_embedding_model(entry: &CatalogEntry) -> Option<String> {
 }
 
 /// See `AppState::live_model`.
+#[derive(Clone)]
 pub(crate) struct LiveModel {
     pub(crate) entry: CatalogEntry,
     pub(crate) audio: std::path::PathBuf,
+    /// The image encoder.
+    pub(crate) sight: Option<std::path::PathBuf>,
     pub(crate) voice: Option<std::path::PathBuf>,
 }
 
@@ -267,16 +270,23 @@ impl AppState {
         p.path.is_some() || p.audio.is_some()
     }
 
+    /// The audio encoder of a model that can hold a live conversation, which the CPU is too slow for.
+    fn live_audio(&self, p: Projector) -> Option<std::path::PathBuf> {
+        p.audio.filter(|_| p.minicpm && self.cfg.backend != BackendKind::CpuAvx2)
+    }
+
     /// The model for a live conversation, with its audio encoder and its voice: the one called `name`, else (clients send names
     /// of their own) the loaded one, else the first there is.
     pub(crate) fn live_model(&self, name: Option<&str>) -> Result<LiveModel, String> {
         let live = |e: CatalogEntry| {
             let p = self.projector(&e);
-            let audio = p.audio.filter(|_| p.minicpm)?;
+            let (voice, sight) = (p.voice.clone(), p.path.clone());
+            let audio = self.live_audio(p)?;
             Some(LiveModel {
                 entry: e,
                 audio,
-                voice: p.voice,
+                sight,
+                voice,
             })
         };
         if let Some(e) = name.and_then(|n| self.find_model_exact(n)) {
@@ -445,7 +455,8 @@ impl AppState {
     }
 
     /// What a chat model accepts: text, plus images when it has a vision projector and audio when that projector
-    /// carries an audio encoder (Gemma 4 E2B / E4B / 12B) or has one beside it (MiniCPM-o). `voice`: it can speak its replies.
+    /// carries an audio encoder (Gemma 4 E2B / E4B / 12B) or has one beside it (MiniCPM-o). `voice`: it can speak its replies, `live`:
+    /// it can hold a live conversation.
     pub(crate) fn modalities(&self, e: &CatalogEntry) -> Vec<&'static str> {
         if e.is_mmproj {
             return Vec::new();
@@ -479,6 +490,9 @@ impl AppState {
         if projector.voice.is_some() {
             out.push("voice");
         }
+        if self.live_audio(projector).is_some() {
+            out.push("live");
+        }
         out
     }
 
@@ -495,7 +509,7 @@ impl AppState {
         }
     }
 
-    async fn ensure_vision(
+    pub(crate) async fn ensure_vision(
         &self,
         entry: &CatalogEntry,
         mmproj: &std::path::Path,

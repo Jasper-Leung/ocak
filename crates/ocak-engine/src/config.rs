@@ -4,6 +4,11 @@ use crate::exec::EngineError;
 use ocak_gguf::GgufFile;
 use std::collections::{HashMap, HashSet};
 
+/// Whether `ocak` can run a model of this architecture from a split `backbone.gguf` + `.ocak-exp` sidecar.
+pub(crate) fn runs_split_arch(arch: &str) -> bool {
+    matches!(arch, "nemochonk" | "gpt-oss")
+}
+
 /// PrismML online blockwise Walsh-Hadamard rotation metadata (`prism.hadamard.*`).
 #[derive(Debug, Clone)]
 pub struct PrismHadamardConfig {
@@ -1028,14 +1033,26 @@ impl ModelConfig {
             } else {
                 "ffn_gate_exps.weight"
             };
+            #[cfg(feature = "vulkan")]
+            let split_manifest = crate::disk_expert_store::StrippedExpertManifest::from_gguf(g);
+            let has_exp = |name: &str| {
+                if g.tensor(name).is_some() {
+                    return true;
+                }
+                #[cfg(feature = "vulkan")]
+                if split_manifest.as_ref().is_some_and(|m| m.tensor(name).is_some()) {
+                    return true;
+                }
+                false
+            };
             if leading_dense < n_layer
-                && (g.tensor(&format!("blk.{leading_dense}.{gate_name}")).is_none()
+                && (!has_exp(&format!("blk.{leading_dense}.{gate_name}"))
                     || g.tensor(&format!("blk.{leading_dense}.ffn_gate_inp.weight")).is_none())
             {
                 return Err(EngineError::Unsupported(format!("{arch} without stacked expert tensors")));
             }
             // A dense layer among the routed ones (mlp_only_layers after leading_dense) is not handled.
-            if (leading_dense..n_layer).any(|i| g.tensor(&format!("blk.{i}.{gate_name}")).is_none()) {
+            if (leading_dense..n_layer).any(|i| !has_exp(&format!("blk.{i}.{gate_name}"))) {
                 return Err(EngineError::Unsupported(format!("{arch} with dense layers")));
             }
             Some(MoeConfig {

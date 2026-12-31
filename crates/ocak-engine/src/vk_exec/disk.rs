@@ -10,7 +10,7 @@
 //! (`Recorder::flush`): the first part runs to the end before the second one is recorded.
 
 use super::*;
-use crate::disk_expert_store::{DiskExpertStore, PrefillPrefetcher, RamBudgetPolicy};
+use crate::disk_expert_store::{DiskExpertStore, PrefillPrefetcher, RamBudgetPolicy, StrippedExpertManifest};
 use crate::expert_cache::{ExpertCache, MAX_IDS, MAX_SLOTS};
 use ocak_vk::SharedBuffer;
 use std::collections::VecDeque;
@@ -62,6 +62,18 @@ pub(super) fn plan(n_layers: usize, resident_now: usize, n_expert: usize, n_used
     (slots >= n_used && n_used <= MAX_IDS).then_some((resident, slots.min(MAX_SLOTS)))
 }
 
+/// Largest prompt batch of a MoE model with `in_host` bytes of experts outside VRAM. Known before loading, for the
+/// sliding-window rings, which must hold a whole batch; where disk mode then turns out impossible they are only larger.
+pub(crate) fn largest_batch(in_host: u64) -> usize {
+    let ram = ocak_sysfs::amdgpu::host_memory();
+    let free = ram.available_bytes.saturating_sub(crate::gpu_mem::host_reserve(1536));
+    if in_host > 0 && DiskMode::from_env().wants(in_host, free, ram.total_bytes) {
+        PREFILL_BATCH_DISK
+    } else {
+        PREFILL_BATCH_MOE
+    }
+}
+
 pub(super) struct DiskIo {
     store: DiskExpertStore,
     /// The layers read from the file, in order.
@@ -81,55 +93,104 @@ pub(super) struct DiskIo {
 
 impl DiskIo {
     /// `tensors`: the names of a layer's expert tensors (two or three), `layers`: the layers to read from the file.
+    /// When `split` is `Some`, reads experts exclusively from the verified companion `.ocak-exp` sidecar (activating
+    /// all MoE layers in `all_layers` so VRAM-resident layers can also be loaded straight from the sidecar while only
+    /// counting `layers` toward the direct-I/O RAM budget).
     pub(super) fn new(
         ctx: &Arc<VkContext>,
         g: &GgufFile,
         cfg: &ModelConfig,
         tensors: &[&str],
         layers: Range<usize>,
+        all_layers: Range<usize>,
+        split: Option<&StrippedExpertManifest>,
     ) -> Result<Self, EngineError> {
         let m = cfg.moe.as_ref().expect("disk mode without MoE");
-        let named = |i: usize, n: &str| g.tensor(&format!("blk.{i}.{n}"));
-        let layers: Vec<usize> = layers.filter(|&i| named(i, tensors[0]).is_some()).collect();
         let mut policy = DiskExpertStore::configured_policy();
         if std::env::var_os("OCAK_EXPERT_RAM_MAX_MB").is_none() {
             policy = with_free_ram(policy, ocak_sysfs::amdgpu::host_memory().available_bytes);
         }
         let mut stride = 0;
-        let mut threes = vec![None; cfg.n_layer];
-        let mut pairs = vec![None; cfg.n_layer];
-        for &i in &layers {
-            let ts = tensors
-                .iter()
-                .map(|n| named(i, n).ok_or_else(|| EngineError::Unsupported(format!("missing blk.{i}.{n}"))))
-                .collect::<Result<Vec<_>, _>>()?;
-            stride = stride.max(ts.iter().map(|t| t.n_bytes as usize / m.n_expert).sum::<usize>());
-            match ts[..] {
-                [a, b, c] => threes[i] = Some([a, b, c]),
-                [a, b] => pairs[i] = Some([a, b]),
-                _ => unreachable!("two or three expert tensors"),
+        let (store, disk_layers) = if let Some(manifest) = split {
+            let mut active = vec![false; cfg.n_layer];
+            let mut on_disk = vec![false; cfg.n_layer];
+            let mut disk_layers = Vec::new();
+            for i in all_layers {
+                let first_name = format!("blk.{i}.{}", tensors[0]);
+                if manifest.tensor(&first_name).is_none() {
+                    continue;
+                }
+                active[i] = true;
+                if layers.contains(&i) {
+                    on_disk[i] = true;
+                    disk_layers.push(i);
+                    let sum: usize = tensors
+                        .iter()
+                        .map(|n| {
+                            manifest
+                                .tensor(&format!("blk.{i}.{n}"))
+                                .ok_or_else(|| EngineError::Unsupported(format!("missing blk.{i}.{n} in split manifest")))
+                                .map(|tm| tm.slice_bytes() as usize)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                        .into_iter()
+                        .sum();
+                    stride = stride.max(sum);
+                }
             }
-        }
-        let store = if tensors.len() == 3 {
-            DiskExpertStore::from_gguf_with_policy(g, &threes, policy)?
+            let store = DiskExpertStore::from_split_sidecar(manifest, &active, &on_disk, policy)?;
+            (store, disk_layers)
         } else {
-            DiskExpertStore::from_gguf_pairs_with_policy(g, &pairs, policy)?
+            let named = |i: usize, n: &str| g.tensor(&format!("blk.{i}.{n}"));
+            let disk_layers: Vec<usize> = layers.filter(|&i| named(i, tensors[0]).is_some()).collect();
+            let mut threes = vec![None; cfg.n_layer];
+            let mut pairs = vec![None; cfg.n_layer];
+            for &i in &disk_layers {
+                let ts = tensors
+                    .iter()
+                    .map(|n| named(i, n).ok_or_else(|| EngineError::Unsupported(format!("missing blk.{i}.{n}"))))
+                    .collect::<Result<Vec<_>, _>>()?;
+                stride = stride.max(ts.iter().map(|t| t.n_bytes as usize / m.n_expert).sum::<usize>());
+                match ts[..] {
+                    [a, b, c] => threes[i] = Some([a, b, c]),
+                    [a, b] => pairs[i] = Some([a, b]),
+                    _ => unreachable!("two or three expert tensors"),
+                }
+            }
+            let store = if tensors.len() == 3 {
+                DiskExpertStore::from_gguf_with_policy(g, &threes, policy)?
+            } else {
+                DiskExpertStore::from_gguf_pairs_with_policy(g, &pairs, policy)?
+            };
+            (store, disk_layers)
         };
+        let raw_stride = stride;
+        // Align each staging slot to 4 KiB when a 4K-aligned `.ocak-exp` sidecar is active so
+        // `DiskExpertStore::fetch_experts_batch` hits the zero-copy direct-I/O DMA path even on
+        // architectures whose raw expert record is not a multiple of 4 KiB (such as gpt-oss MXFP4).
+        if store.has_sidecar() && stride > 0 {
+            stride = stride.next_multiple_of(4096);
+        }
         let cap = (2 * m.n_used).clamp(8, MAX_IDS);
         let shared = |bytes: usize| {
             ctx.create_shared_buffer(bytes as u64)
                 .map_err(|e| EngineError::Backend(e.to_string()))
         };
-        let keep = policy.max_bytes as usize / stride.max(1) / layers.len().max(1);
+        let keep = policy.max_bytes as usize / raw_stride.max(1) / disk_layers.len().max(1);
         eprintln!(
-            "ocak: expert disk mode: {} layers read from the model file, up to {} MiB of RAM for recently used experts ({})",
-            layers.len(),
+            "ocak: expert disk mode: {} layers read from {}, up to {} MiB of RAM for recently used experts ({})",
+            disk_layers.len(),
+            if store.is_split_backbone() {
+                "the expert sidecar"
+            } else {
+                "the model file"
+            },
             policy.max_bytes >> 20,
             if store.is_direct_io() { "direct reads" } else { "page cache" },
         );
         Ok(Self {
             store,
-            layers,
+            layers: disk_layers,
             stage: shared(cap * stride)?,
             cap,
             stride,
@@ -138,6 +199,10 @@ impl DiskIo {
             due: VecDeque::new(),
             keep,
         })
+    }
+
+    pub(super) fn read_sidecar_layer_tensors(&self, il: usize) -> Result<Vec<Vec<u8>>, EngineError> {
+        self.store.read_sidecar_layer_tensors(il)
     }
 
     pub(super) fn adapt_memory(&mut self) {

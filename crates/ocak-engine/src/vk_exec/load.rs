@@ -337,31 +337,80 @@ impl Place {
     }
 }
 
+/// Metadata of a stacked expert tensor, whether resident inside `GgufFile` or stripped into `.ocak-exp`.
+struct ExpertMeta {
+    ty: ocak_gguf::GgmlType,
+    ne: [u64; 4],
+    n_bytes: u64,
+    row_bytes: usize,
+}
+
+fn expert_meta(g: &GgufFile, split: Option<&crate::disk_expert_store::StrippedExpertManifest>, name: &str) -> Option<ExpertMeta> {
+    if let Some(ti) = g.tensor(name) {
+        return Some(ExpertMeta {
+            ty: ti.ty,
+            ne: ti.ne,
+            n_bytes: ti.n_bytes,
+            row_bytes: ti.row_bytes(),
+        });
+    }
+    split.and_then(|m| m.tensor(name)).map(|tm| ExpertMeta {
+        ty: tm.ty,
+        ne: tm.ne,
+        n_bytes: tm.n_bytes,
+        row_bytes: tm.row_bytes(),
+    })
+}
+
+fn req_expert_meta(
+    g: &GgufFile,
+    split: Option<&crate::disk_expert_store::StrippedExpertManifest>,
+    name: &str,
+) -> Result<ExpertMeta, EngineError> {
+    expert_meta(g, split, name).ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))
+}
+
 /// Uploads a stacked expert tensor (`[k, m, n_expert]`): `m` is the per-expert row count. In host-visible
 /// memory when `place` says so, or when the device allocation fails; an empty stand-in for `Place::File`.
-fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, place: Place) -> Result<(WeightBuf, u64, bool), EngineError> {
-    let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
-    let host = || ctx.create_gtt_buffer_from_slice(g.tensor_data(ti));
+/// `sidecar_bytes` supplies the raw bytes when loading VRAM/GTT-resident layers of a split backbone.
+fn upload_experts(
+    ctx: &Arc<VkContext>,
+    g: &GgufFile,
+    meta: &ExpertMeta,
+    name: &str,
+    sidecar_bytes: Option<&[u8]>,
+    place: Place,
+) -> Result<(WeightBuf, u64, bool), EngineError> {
+    let ty = WType::from_ggml(meta.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
+    let raw_bytes = || -> Result<&[u8], EngineError> {
+        if let Some(b) = sidecar_bytes {
+            return Ok(b);
+        }
+        Ok(g.tensor_data(req_tensor(g, name)?))
+    };
     let (buf, in_gtt) = match place {
         Place::File => (ctx.create_device_buffer(16), true),
-        Place::Host => (host(), true),
-        Place::Vram => match ctx.create_device_buffer_from_slice(g.tensor_data(ti)) {
-            Ok(b) => (Ok(b), false),
-            Err(_) => (host(), true),
-        },
+        Place::Host => (ctx.create_gtt_buffer_from_slice(raw_bytes()?), true),
+        Place::Vram => {
+            let data = raw_bytes()?;
+            match ctx.create_device_buffer_from_slice(data) {
+                Ok(b) => (Ok(b), false),
+                Err(_) => (ctx.create_gtt_buffer_from_slice(data), true),
+            }
+        }
     };
     let buf = buf.map_err(|e| EngineError::Backend(e.to_string()))?;
-    let m = ti.ne[1] as u32;
+    let m = meta.ne[1] as u32;
     Ok((
         WeightBuf {
             buf: Arc::new(buf),
             ty,
-            k: ti.ne[0] as u32,
+            k: meta.ne[0] as u32,
             m,
             hadamard: false,
             gdn_v_perm: false,
         },
-        (ti.row_bytes() * m as usize) as u64,
+        (meta.row_bytes * m as usize) as u64,
         in_gtt,
     ))
 }
@@ -418,18 +467,25 @@ impl VkExec {
         };
         let (first, last) = (span.start == 0, span.end == cfg.n_layer);
         let whole = first && last;
+        let split_manifest = crate::disk_expert_store::StrippedExpertManifest::from_gguf(&g);
+        let split_ref = split_manifest.as_ref();
         // The bytes of the file that this card holds.
         let own_bytes = if whole {
-            g.file_len()
+            crate::engine::model_weight_file_bytes(&g)
         } else {
-            g.tensors
+            let dense_own: u64 = g
+                .tensors
                 .iter()
                 .filter(|t| match t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
                     Some((i, _)) => i.parse().is_ok_and(|i| span.contains(&i)),
                     None => crate::fit::table_on_card(&cfg, &t.name, &span),
                 })
                 .map(|t| t.n_bytes)
-                .sum()
+                .sum();
+            let split_own: u64 = split_ref
+                .map(|m| m.entries.iter().filter(|e| span.contains(&e.layer)).map(|e| e.n_bytes).sum())
+                .unwrap_or(0);
+            dense_own + split_own
         };
         let moe_fits_512 = cfg.moe.is_some() && moe_gtt_layers == 0 && own_bytes.saturating_add(2048 << 20) <= ctx.vram_bytes();
         let mk = |elems: usize| -> Result<Buffer, EngineError> {
@@ -451,7 +507,13 @@ impl VkExec {
         let (resident_layers, cache_slots) = match (&cfg.moe, g4_moe) {
             // A canvas is too many tokens for the cache.
             (Some(m), _) if moe_gtt_layers > 0 && !uma && cfg.canvas.is_none() => {
-                let bytes = |i: usize, n: &str| g.tensor(&format!("blk.{i}.{n}")).map_or(0, |t| t.n_bytes);
+                let bytes = |i: usize, n: &str| {
+                    if n.is_empty() {
+                        0
+                    } else {
+                        expert_meta(&g, split_ref, &format!("blk.{i}.{n}")).map_or(0, |t| t.n_bytes)
+                    }
+                };
                 let layer_bytes: Vec<u64> = span.clone().map(|i| stage_names.iter().map(|n| bytes(i, n)).sum()).collect();
                 // The draft head's block follows the last layer.
                 let head = whole && cfg.spec().supports_mtp_drafter && std::env::var_os("OCAK_DISABLE_MTP").is_none();
@@ -476,13 +538,13 @@ impl VkExec {
                 }
                 let plan = wanted
                     .then(|| {
-                        let batch = ((PREFILL_BATCH_MOE - PREFILL_BATCH) * batch_row_floats(&cfg, 0, 0, 0) * 4) as u64;
+                        let batch = ((PREFILL_BATCH_DISK - PREFILL_BATCH) * batch_row_floats(&cfg, 0, 0, 0) * 4) as u64;
                         let expert = layer_bytes.iter().max().map_or(1, |b| b / m.n_expert as u64).max(1);
                         disk::plan(span.len(), in_vram, m.n_expert, m.n_used, batch.div_ceil(expert) as usize)
                     })
                     .flatten();
                 let grouped = |n: &&str| {
-                    let t = g.tensor(&format!("blk.{}.{n}", cfg.n_layer - 1));
+                    let t = expert_meta(&g, split_ref, &format!("blk.{}.{n}", cfg.n_layer - 1));
                     t.is_some_and(|t| t.ne[0].is_multiple_of(32) && (t.n_bytes / m.n_expert as u64).is_multiple_of(16))
                 };
                 let can =
@@ -513,8 +575,11 @@ impl VkExec {
         let moe_gtt_layers = span.end - resident_layers;
         let moe_stage: Option<[Buffer; 3]> = if moe_gtt_layers > 0 && cfg.moe.is_some() && !uma {
             let mx = |name: &str| {
+                if name.is_empty() {
+                    return 4;
+                }
                 span.clone()
-                    .filter_map(|i| g.tensor(&format!("blk.{i}.{name}")))
+                    .filter_map(|i| expert_meta(&g, split_ref, &format!("blk.{i}.{name}")))
                     .map(|t| t.n_bytes)
                     .max()
                     .unwrap_or(0)
@@ -535,9 +600,40 @@ impl VkExec {
                 ));
             }
             let names: Vec<&str> = stage_names.into_iter().filter(|n| !n.is_empty()).collect();
-            Some(disk::DiskIo::new(&ctx, &g, &cfg, &names, resident_layers..span.end)?)
+            Some(disk::DiskIo::new(
+                &ctx,
+                &g,
+                &cfg,
+                &names,
+                resident_layers..span.end,
+                span.clone(),
+                split_ref,
+            )?)
         } else {
             g.prefetch_background();
+            None
+        };
+        // Load-only sidecar handle when a split backbone runs without disk mode (all layers loaded into VRAM/GTT).
+        let split_loader = if disk_io.is_none() {
+            if let Some(manifest) = split_ref {
+                let mut active = vec![false; cfg.n_layer];
+                let first_name = stage_names[0];
+                for i in span.clone() {
+                    if manifest.tensor(&format!("blk.{i}.{first_name}")).is_some() {
+                        active[i] = true;
+                    }
+                }
+                let no_disk = vec![false; cfg.n_layer];
+                Some(crate::disk_expert_store::DiskExpertStore::from_split_sidecar(
+                    manifest,
+                    &active,
+                    &no_disk,
+                    crate::disk_expert_store::RamBudgetPolicy::fixed(0),
+                )?)
+            } else {
+                None
+            }
+        } else {
             None
         };
         let mut layers: Vec<VkLayer> = Vec::with_capacity(cfg.n_layer);
@@ -967,8 +1063,35 @@ impl VkExec {
                 // Gemma 4 MoE: dense MLP weights as usual, experts (fused gate|up, down) possibly in host memory.
                 let gtt = i >= resident_layers;
                 let place = if gtt && on_disk { Place::File } else { Place::memory(gtt) };
-                let (exp_gu, gu_slice, gu_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_gate_up_exps.weight"))?, place)?;
-                let (exp_down, d_slice, d_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_down_exps.weight"))?, place)?;
+                let sc_layer = if split_ref.is_some() && place != Place::File {
+                    if let Some(io) = disk_io.as_ref() {
+                        Some(io.read_sidecar_layer_tensors(i)?)
+                    } else if let Some(loader) = split_loader.as_ref() {
+                        Some(loader.read_sidecar_layer_tensors(i)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let gu_name = p("ffn_gate_up_exps.weight");
+                let dn_name = p("ffn_down_exps.weight");
+                let (exp_gu, gu_slice, gu_gtt) = upload_experts(
+                    &ctx,
+                    &g,
+                    &req_expert_meta(&g, split_ref, &gu_name)?,
+                    &gu_name,
+                    sc_layer.as_deref().and_then(|v| v.first()).map(Vec::as_slice),
+                    place,
+                )?;
+                let (exp_down, d_slice, d_gtt) = upload_experts(
+                    &ctx,
+                    &g,
+                    &req_expert_meta(&g, split_ref, &dn_name)?,
+                    &dn_name,
+                    sc_layer.as_deref().and_then(|v| v.get(1)).map(Vec::as_slice),
+                    place,
+                )?;
                 let rs = g.tensor_to_f32(req_tensor(&g, &p("ffn_gate_inp.scale"))?);
                 let inv = 1.0 / (cfg.n_embd as f32).sqrt();
                 let router_w: Vec<f32> = rs.iter().map(|v| v * inv).collect();
@@ -1021,9 +1144,44 @@ impl VkExec {
                 // The last `moe_gtt_layers` layers keep their experts in host-visible memory.
                 let gtt = i >= resident_layers;
                 let place = if gtt && on_disk { Place::File } else { Place::memory(gtt) };
-                let (gate, g_slice, g_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_gate_exps.weight"))?, place)?;
-                let (up, u_slice, u_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_up_exps.weight"))?, place)?;
-                let (down, d_slice, d_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_down_exps.weight"))?, place)?;
+                let sc_layer = if split_ref.is_some() && place != Place::File {
+                    if let Some(io) = disk_io.as_ref() {
+                        Some(io.read_sidecar_layer_tensors(i)?)
+                    } else if let Some(loader) = split_loader.as_ref() {
+                        Some(loader.read_sidecar_layer_tensors(i)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let g_name = p("ffn_gate_exps.weight");
+                let u_name = p("ffn_up_exps.weight");
+                let d_name = p("ffn_down_exps.weight");
+                let (gate, g_slice, g_gtt) = upload_experts(
+                    &ctx,
+                    &g,
+                    &req_expert_meta(&g, split_ref, &g_name)?,
+                    &g_name,
+                    sc_layer.as_deref().and_then(|v| v.first()).map(Vec::as_slice),
+                    place,
+                )?;
+                let (up, u_slice, u_gtt) = upload_experts(
+                    &ctx,
+                    &g,
+                    &req_expert_meta(&g, split_ref, &u_name)?,
+                    &u_name,
+                    sc_layer.as_deref().and_then(|v| v.get(1)).map(Vec::as_slice),
+                    place,
+                )?;
+                let (down, d_slice, d_gtt) = upload_experts(
+                    &ctx,
+                    &g,
+                    &req_expert_meta(&g, split_ref, &d_name)?,
+                    &d_name,
+                    sc_layer.as_deref().and_then(|v| v.get(2)).map(Vec::as_slice),
+                    place,
+                )?;
                 let router = upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?;
                 let exp_probs_b = if let Some(name) = crate::config::router_bias_name(&g, i).filter(|_| m.sigmoid) {
                     Some(upload_f32(&ctx, &g, &name)?)
@@ -1262,7 +1420,9 @@ impl VkExec {
         let pb = match crate::gpu_mem::free_vram(&ctx) {
             Some(free) if cfg.moe.is_some() || cfg.both_ways != BothWays::No => {
                 let row_floats = batch_row_floats(&cfg, max_conv_ch, max_v_dim, max_v_heads);
-                let most = if cfg.both_ways == BothWays::No {
+                let most = if on_disk {
+                    PREFILL_BATCH_DISK
+                } else if cfg.both_ways == BothWays::No {
                     PREFILL_BATCH_MOE
                 } else {
                     PREFILL_BATCH_BOTH_WAYS
@@ -1372,7 +1532,7 @@ impl VkExec {
             cache_slot_ids,
             cache_misses,
             prefill_chunk,
-            pacer: crate::submit_pace::SubmitPacer::for_device(LAYERS_PER_SUBMIT, ctx.is_amd_apu()),
+            pacer: crate::submit_pace::SubmitPacer::for_device(LAYERS_PER_SUBMIT, ctx.is_amd_apu()).whole_batches(on_disk),
             prefill_max: pb,
             hidden_tail: None,
             tap_layers: Vec::new(),

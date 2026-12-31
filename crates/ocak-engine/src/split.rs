@@ -440,6 +440,13 @@ pub(crate) fn plan(
         std::env::var("OCAK_GPU_SPLIT").unwrap_or_default()
     };
     let given = shares(&given, cards.len()).map_err(EngineError::Backend)?;
+    if g.get_str("ocak.experts_sidecar").is_some() {
+        eprintln!(
+            "ocak: {} runs on one card, {}: split backbone files run on one card",
+            cfg.arch, cards[0].name
+        );
+        return Ok(None);
+    }
     if let Some(why) = one_card_only(cfg) {
         eprintln!("ocak: {} runs on one card, {}: {why}", cfg.arch, cards[0].name);
         return Ok(None);
@@ -1655,7 +1662,7 @@ mod tests {
         if is_qwen4(&cfg) {
             return; // see `split_matches_qwen4_bitwise`
         }
-        let swa = crate::swa_pool::SwaPlan::for_model(&cfg, 4096, true);
+        let swa = crate::swa_pool::SwaPlan::for_model(&cfg, 4096, Some(2048));
         let (n, n_pages) = (cfg.n_layer, 256);
         let toks: Vec<u32> = (0..3000u32).map(|i| 1000 + (i * 7919) % 20000).collect();
         let pt: Vec<u32> = (0..n_pages as u32).rev().collect();
