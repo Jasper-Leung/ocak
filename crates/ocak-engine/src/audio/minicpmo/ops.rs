@@ -53,12 +53,26 @@ pub(super) fn steps(x: &Grid) -> Vec<f32> {
 pub(super) struct Memory {
     all: Vec<Grid>,
     at: usize,
+    /// Of parts that run side by side.
+    children: Vec<Memory>,
+    child: usize,
 }
 
 impl Memory {
     /// Before each piece.
     pub fn rewind(&mut self) {
         self.at = 0;
+        self.child = 0;
+        self.children.iter_mut().for_each(Memory::rewind);
+    }
+
+    /// Memories of the next `n` parts that run side by side.
+    pub fn children(&mut self, n: usize) -> &mut [Memory] {
+        if self.child == self.children.len() {
+            self.children.extend(vec![Memory::default(); n]);
+        }
+        self.child += n;
+        &mut self.children[self.child - n..self.child]
     }
 
     /// The next one; `len` zero steps when it is new.

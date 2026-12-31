@@ -60,7 +60,11 @@ if what == "words":
     name = "openai/whisper-base.en"
     prepare = WhisperProcessor.from_pretrained(name)
     model = WhisperForConditionalGeneration.from_pretrained(name)
-    plain = lambda s: re.sub(r"[^a-z0-9 ]", "", s.lower().replace("-", " ")).split()
+    digits = {"3": "three", "5": "five", "6": "six", "9": "nine"}
+
+    def plain(s):
+        return [digits.get(w, w) for w in re.sub(r"[^a-z0-9 ]", "", s.lower().replace("-", " ")).split()]
+
     for folder in args:
         wrong = total = right = files = 0
         for path in sorted(pathlib.Path(folder).glob("*.wav")):

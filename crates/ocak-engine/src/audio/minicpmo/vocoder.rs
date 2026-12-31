@@ -139,11 +139,17 @@ impl Up {
         let all = join(waiting, spectra);
         let s = self.source.run_strided(&all, self.stride, 0);
         *waiting = part(&all, s.len * self.stride, all.len);
-        y.add(&self.source_block.run(s, m));
+        let own = m.children(1 + self.blocks.len());
+        y.add(&self.source_block.run(s, &mut own[0]));
+        // Side by side: each has many short steps that cannot keep all threads busy.
+        let some: Vec<Grid> = self
+            .blocks
+            .par_iter()
+            .zip(&mut own[1..])
+            .map(|(b, m)| b.run(y.clone(), m))
+            .collect();
         let mut sum = Grid::new(y.ch, y.len);
-        for b in &self.blocks {
-            sum.add(&b.run(y.clone(), m));
-        }
+        some.iter().for_each(|b| sum.add(b));
         sum.scale(1.0 / self.blocks.len() as f32);
         sum
     }

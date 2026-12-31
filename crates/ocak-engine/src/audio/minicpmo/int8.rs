@@ -1,6 +1,7 @@
 //! Products of 8-bit matrices with 8-bit vectors, many steps at once. The weights are ordered so that no sums across a
-//! register are needed, and scaled so that four products in a row fit 16 bits: a CPU with AVX2 but without VNNI then
-//! multiplies five times for 128 weights, instead of eight times as with Q8_0 blocks.
+//! register are needed, and scaled so that the products of four weights fit 16 bits together: a CPU with AVX2 but without
+//! VNNI then multiplies three times for 64 weights, instead of four times as with Q8_0 blocks. Eight weights together were
+//! not faster in practice, and the scales that they need made the largest error four times as large.
 
 use crate::audio::encoder::has_avx2;
 use rayon::prelude::*;
@@ -13,7 +14,7 @@ const STEPS: usize = 6;
 /// Inputs side by side of each output, registers of weights in a block, and registers whose products are added in 16 bits.
 const PAIRS: usize = 4;
 const REGS: usize = BLOCK / PAIRS;
-const RUN: usize = 4;
+const RUN: usize = 2;
 /// Inputs are stored as `value + 128`, 1 to 255.
 const ZERO: i32 = 128;
 /// Largest sum of the positive, or of the negative weights that meet in a 16-bit number.

@@ -290,7 +290,11 @@ mod tests {
         let dir = Path::new(&var("OCAK_TEST_MINICPMO_SPEECH")).join("token2wav-gguf");
         let mut m = Token2Wav::load_as(&dir, int8).unwrap();
         println!("loaded in {:.2} s", t.elapsed().as_secs_f32());
-        m.noise.x = get("flow_noise");
+        // Other noise gives other audio that is just as good: how far apart the two are is a measure for other changes.
+        let own_noise = std::env::var_os("OCAK_TEST_MINICPMO_OWN_NOISE").is_some();
+        if !own_noise {
+            m.noise.x = get("flow_noise");
+        }
         let codes: Vec<u32> = f
             .tensor_data(f.tensor("codes").unwrap())
             .chunks_exact(4)
@@ -318,7 +322,7 @@ mod tests {
                 "piece {i}: outline max {:.1e} rel {:.1e}; mel max {:.1e} rel {:.1e}",
                 a.0, a.1, b.0, b.1
             );
-            assert!(a.1 < 1e-4 && b.1 < if int8 { 0.1 } else { 1e-3 });
+            assert!(a.1 < 1e-4 && (own_noise || b.1 < if int8 { 0.1 } else { 1e-3 }));
         }
 
         // Everything in a row, as a listener gets it.
@@ -339,7 +343,7 @@ mod tests {
         }
         println!("speech max {max:.1e} rel {rel:.1e} (SNR {:.0} dB)", -20.0 * rel.log10());
         println!("{long:.2} s of audio in {took:.2} s: {:.2} s per second of computing", long / took);
-        assert!(rel < 0.01 || int8);
+        assert!(rel < 0.01 || int8 || own_noise);
         assert!(stream.push(&[1]).is_err() && stream.finish().unwrap().is_empty());
     }
 }
