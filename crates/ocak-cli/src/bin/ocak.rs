@@ -324,7 +324,6 @@ enum Cmd {
     },
     /// Make a 3-bit (Q3_K) copy of a dense model that is a little too large for the GPU: smaller and, once it fits,
     /// much faster, for some loss of quality. The original stays as it is
-    /// Shrink a dense model to a 3-bit copy (Q3_K_S) so it fits in VRAM
     Shrink {
         /// Model file, or the id (or a unique part of it) of a model in the models folder
         model: String,

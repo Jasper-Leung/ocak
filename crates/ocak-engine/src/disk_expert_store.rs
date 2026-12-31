@@ -524,7 +524,11 @@ fn try_open_sidecar_at(
     let sc_src_hash = u64::from_le_bytes(prefix[24..32].try_into().unwrap());
     let hdr_bytes = u64::from_le_bytes(prefix[32..40].try_into().unwrap()) as usize;
     let total_bytes = u64::from_le_bytes(prefix[40..48].try_into().unwrap());
-    if total_bytes != file_len || hdr_bytes < SIDECAR_HDR_PREFIX + sc_n_layers * SIDECAR_ENTRY_BYTES || !hdr_bytes.is_multiple_of(ALIGN) {
+    if total_bytes != file_len
+        || hdr_bytes as u64 > file_len
+        || hdr_bytes < SIDECAR_HDR_PREFIX + sc_n_layers * SIDECAR_ENTRY_BYTES
+        || !hdr_bytes.is_multiple_of(ALIGN)
+    {
         return Err(format!(
             "size/header mismatch (file={file_len}, expected={total_bytes}, hdr={hdr_bytes})"
         ));
@@ -532,8 +536,10 @@ fn try_open_sidecar_at(
     if sc_src_size != expected_src_size || sc_src_hash != expected_src_hash {
         return Err("source GGUF size/hash changed".into());
     }
-    if sc_n_layers < layers.len() {
-        return Err(format!("layer count {sc_n_layers} < {}", layers.len()));
+    // `split-experts` writes entries up to the last MoE layer; layers without experts may follow it.
+    let need_layers = layers.iter().rposition(|d| d.is_some()).map_or(0, |il| il + 1);
+    if sc_n_layers < need_layers {
+        return Err(format!("layer count {sc_n_layers} < {need_layers}"));
     }
     let mut entries = vec![0u8; sc_n_layers * SIDECAR_ENTRY_BYTES];
     read_exact_at(&meta_file, SIDECAR_HDR_PREFIX as u64, &mut entries).map_err(|e| format!("read layer table: {e}"))?;
@@ -597,6 +603,16 @@ fn build_sidecar_at(
     layers: &[Option<LayerDiskDesc>],
     want_direct: bool,
 ) -> Result<PackedSidecar, EngineError> {
+    if sc_path.exists() {
+        let mut magic = [0u8; 8];
+        let is_sidecar = File::open(sc_path).is_ok_and(|f| read_exact_at(&f, 0, &mut magic).is_ok()) && &magic == SIDECAR_MAGIC;
+        if !is_sidecar {
+            return Err(EngineError::Backend(format!(
+                "{} exists and is not an expert sidecar; not replacing it",
+                sc_path.display()
+            )));
+        }
+    }
     let mut tmp_os = sc_path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp_path = PathBuf::from(tmp_os);
@@ -762,6 +778,8 @@ fn build_sidecar_at(
     })
 }
 
+/// Most layers a manifest may name.
+const MAX_MANIFEST_LAYERS: usize = 4096;
 const KV_EXPERTS_SIDECAR: &str = "ocak.experts_sidecar";
 const KV_EXPERTS_SRC_SIZE: &str = "ocak.experts_src_size";
 const KV_EXPERTS_SRC_HASH: &str = "ocak.experts_src_hash";
@@ -805,6 +823,10 @@ impl StrippedExpertManifest {
     /// Parses split-backbone metadata from `g`, returning `None` for ordinary full GGUF files.
     pub fn from_gguf(g: &GgufFile) -> Option<Self> {
         let sidecar_name = g.get_str(KV_EXPERTS_SIDECAR)?.to_string();
+        // The sidecar lies next to the backbone: a downloaded file must not point anywhere else.
+        if Path::new(&sidecar_name).file_name() != Some(std::ffi::OsStr::new(&sidecar_name)) || sidecar_name.contains(['/', '\\', ':']) {
+            return None;
+        }
         let src_size = g.get_u64(KV_EXPERTS_SRC_SIZE)?;
         let src_hash = g.get_u64(KV_EXPERTS_SRC_HASH)?;
         let raw = g.get_str(KV_EXPERTS_MANIFEST)?;
@@ -831,6 +853,27 @@ impl StrippedExpertManifest {
             let ty = GgmlType::from_u32(ty_id);
             let n_bytes: u64 = parts[6].parse().ok()?;
             let base_off: u64 = parts[7].parse().ok()?;
+            // Same limits as for a tensor of the GGUF itself: what follows sizes buffers and offsets with these.
+            let (block, block_bytes) = ty.block()?;
+            let elems = dims.iter().try_fold(1u64, |n, &d| n.checked_mul(d))?;
+            let expect = (elems / block as u64).checked_mul(block_bytes as u64)?;
+            let n_expert = dims[2];
+            if layer >= MAX_MANIFEST_LAYERS
+                || slot >= 3
+                || !(1..=4).contains(&n_dims)
+                || elems == 0
+                || !dims[0].is_multiple_of(block as u64)
+                || n_bytes != expect
+                || !n_bytes.is_multiple_of(n_expert)
+                || base_off.checked_add(n_bytes).is_none()
+            {
+                return None;
+            }
+            let same_layer = || entries.iter().filter(|e: &&StrippedTensorMeta| e.layer == layer);
+            // Slots of a layer come in order, and all its tensors have the same number of experts.
+            if same_layer().count() != slot || same_layer().any(|e| e.ne[2] != n_expert) || by_name.contains_key(&name) {
+                return None;
+            }
             let idx = entries.len();
             by_name.insert(name.clone(), idx);
             entries.push(StrippedTensorMeta {
@@ -999,6 +1042,78 @@ pub fn verify_split_pair(backbone_path: &Path) -> Result<usize, EngineError> {
     Ok(verified_layers)
 }
 
+/// Whether `ocak` can run a model of this architecture from a backbone and its sidecar.
+pub fn runs_split(arch: &str) -> bool {
+    arch == "nemochonk"
+}
+
+/// Compares every tensor and all metadata of `src` with the backbone and sidecar made from it, byte for byte. The
+/// sidecar is read past the page cache where the system allows it, so this checks what is on the disk.
+fn compare_split_with_source(src: &GgufFile, backbone_path: &Path) -> Result<(), EngineError> {
+    let differs = |what: &str| EngineError::Backend(format!("{what} differs from the source; source files kept untouched"));
+    let bb = GgufFile::open_as_stored(backbone_path)
+        .map_err(|e| EngineError::Backend(format!("compare backbone {}: {e}", backbone_path.display())))?;
+    let manifest = StrippedExpertManifest::from_gguf(&bb).ok_or_else(|| differs("the expert manifest"))?;
+    let meta = |g: &GgufFile| {
+        ocak_gguf::gguf::raw_metadata(&g.path).map_err(|e| EngineError::Backend(format!("raw_metadata {}: {e}", g.path.display())))
+    };
+    let bb_meta: HashMap<String, Vec<u8>> = meta(&bb)?.into_iter().collect();
+    for (k, v) in meta(src)?.iter().filter(|(k, _)| !k.starts_with("split.")) {
+        if bb_meta.get(k) != Some(v) {
+            return Err(differs(&format!("metadata {k}")));
+        }
+    }
+    if src.tensors.len() != bb.tensors.len() + manifest.entries.len() {
+        return Err(differs("the number of tensors"));
+    }
+    let layers = manifest.layer_disk_descs(0);
+    let sc = try_open_sidecar_at(&manifest.sidecar_path, manifest.src_size, manifest.src_hash, &layers, false)
+        .map_err(|e| EngineError::Backend(format!("compare sidecar {}: {e}", manifest.sidecar_path.display())))?
+        .ok_or_else(|| differs("the sidecar"))?;
+    let shard = open_prefill_shard(&manifest.sidecar_path, true)?;
+    for ti in &src.tensors {
+        if let Some(t) = bb.tensor(&ti.name) {
+            if (t.ty, t.ne) != (ti.ty, ti.ne) || bb.tensor_data(t) != src.tensor_data(ti) {
+                return Err(differs(&ti.name));
+            }
+        } else if manifest
+            .tensor(&ti.name)
+            .is_none_or(|m| (m.ty, m.ne, m.n_bytes) != (ti.ty, ti.ne, ti.n_bytes))
+        {
+            return Err(differs(&ti.name));
+        }
+    }
+    let (mut buf, mut bounce) = (Vec::new(), AlignedBuf::new(ALIGN));
+    for (il, p) in sc.layers.iter().enumerate() {
+        let (Some(p), Some(desc)) = (p, &layers[il]) else { continue };
+        let mut parts: Vec<&StrippedTensorMeta> = manifest.entries.iter().filter(|m| m.layer == il).collect();
+        parts.sort_by_key(|m| m.slot);
+        let parts: Vec<&[u8]> = parts
+            .iter()
+            .map(|m| src.tensor(&m.name).map(|ti| src.tensor_data(ti)).ok_or_else(|| differs(&m.name)))
+            .collect::<Result<_, _>>()?;
+        let step = ((64 << 20) / p.packed_stride).clamp(1, desc.n_expert);
+        for e0 in (0..desc.n_expert).step_by(step) {
+            let n = step.min(desc.n_expert - e0);
+            buf.resize(n * p.packed_stride, 0);
+            read_shard_chunked(&shard, p.base_off + (e0 * p.packed_stride) as u64, &mut buf, &mut bounce)?;
+            let same = buf.par_chunks(p.packed_stride).enumerate().all(|(i, rec)| {
+                let mut off = 0;
+                parts.iter().zip(&desc.slice_bytes).all(|(t, &sl)| {
+                    let sl = sl as usize;
+                    let e = e0 + i;
+                    off += sl;
+                    rec[off - sl..off] == t[e * sl..(e + 1) * sl]
+                })
+            });
+            if !same {
+                return Err(differs(&format!("the sidecar's layer {il}")));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Zero-duplication split: extracts routed MoE expert tensors into a verified 4K-aligned `.ocak-exp` sidecar
 /// (reusing an existing verified sidecar immediately without rewriting it!) and writes a minimal `backbone.gguf`
 /// (~4.1 GiB on NemoChonk IQ3_S) containing all metadata, dense tensors, companion scales/biases, and a compact
@@ -1009,8 +1124,8 @@ pub fn verify_split_pair(backbone_path: &Path) -> Result<usize, EngineError> {
 /// - 2-tensor fused gate+up (`ffn_gate_up_exps`, `ffn_down_exps`, e.g. gpt-oss, Gemma 4 MoE, ZAYA1),
 /// - 2-tensor (`ffn_up_exps`, `ffn_down_exps`, e.g. NemoChonk, Nemotron-H).
 ///
-/// The original GGUF file(s) are NEVER modified or deleted unless `delete_source == true`, and only after
-/// [`verify_split_pair`] succeeds on the finished `backbone.gguf` and `.ocak-exp`.
+/// The original GGUF file(s) are NEVER modified or deleted unless `delete_source == true`, and only after every byte of
+/// the finished `backbone.gguf` and `.ocak-exp` was compared with them.
 pub fn split_gguf_experts(
     src: &Path,
     backbone_dst: &Path,
@@ -1026,6 +1141,12 @@ pub fn split_gguf_experts(
     let g = GgufFile::open_as_stored(src).map_err(|e| EngineError::Backend(format!("open {}: {e}", src.display())))?;
     if StrippedExpertManifest::from_gguf(&g).is_some() {
         return Err(EngineError::Backend(format!("{} is already a split backbone GGUF", src.display())));
+    }
+    let arch = g.get_str("general.architecture").unwrap_or_default();
+    if delete_source && !runs_split(arch) {
+        return Err(EngineError::Backend(format!(
+            "only NemoChonk models run from a split file so far, not {arch}: without --delete-source the original stays usable"
+        )));
     }
 
     // Discover per-layer MoE expert tensor sets:
@@ -1272,6 +1393,19 @@ pub fn split_gguf_experts(
             return Err(e);
         }
     };
+
+    if delete_source {
+        if let Err(e) = compare_split_with_source(&g, backbone_dst) {
+            // Out of the way for another try; a sidecar that was there before is the user's to remove.
+            let _ = std::fs::remove_file(backbone_dst);
+            return Err(match e {
+                EngineError::Backend(why) => {
+                    EngineError::Backend(format!("{why}. Delete {} and try again to have it built anew", sc_path.display()))
+                }
+                e => e,
+            });
+        }
+    }
 
     // Release all file handles on `src` before post-check & optional deletion (required on Windows).
     let src_files = ocak_gguf::model_files(src);
@@ -2839,10 +2973,12 @@ impl DiskExpertStore {
     }
 
     /// Builds a store backed exclusively by a verified `.ocak-exp` sidecar referenced by a split `backbone.gguf`
-    /// (`0 GiB` duplicated expert tensors on disk).
+    /// (`0 GiB` duplicated expert tensors on disk). `on_disk`: the layers whose experts are read while the model runs;
+    /// the other active ones are only read once, to load them.
     pub fn from_split_sidecar(
         manifest: &StrippedExpertManifest,
         active_layers: &[bool],
+        on_disk: &[bool],
         policy: RamBudgetPolicy,
     ) -> Result<Self, EngineError> {
         let all_descs = manifest.layer_disk_descs(active_layers.len());
@@ -2858,7 +2994,9 @@ impl DiskExpertStore {
                 .get(il)
                 .and_then(|d| *d)
                 .ok_or_else(|| EngineError::Backend(format!("split manifest missing MoE layer {il}")))?;
-            total_expert_bytes += (0..desc.n_tensors).map(|k| desc.total_bytes[k]).sum::<u64>();
+            if on_disk.get(il).copied().unwrap_or(false) {
+                total_expert_bytes += (0..desc.n_tensors).map(|k| desc.total_bytes[k]).sum::<u64>();
+            }
             max_expert_bytes = max_expert_bytes.max(desc.expert_bytes());
             for k in 0..desc.n_tensors {
                 max_slice_bytes = max_slice_bytes.max(desc.slice_bytes[k] as usize);
@@ -3271,7 +3409,8 @@ impl DiskExpertStore {
         layers_to_fetch: Vec<usize>,
         min_bufs: usize,
     ) -> Option<TensorPrefillPrefetcher> {
-        if !prefill_async_enabled() || layers_to_fetch.is_empty() {
+        // A split backbone has no GGUF tensors to read: `stream_layer_tensor` takes them from the sidecar.
+        if !prefill_async_enabled() || layers_to_fetch.is_empty() || self.is_split_backbone() {
             return None;
         }
         let min_bufs = min_bufs.clamp(1, 3);
@@ -4170,6 +4309,47 @@ impl DiskExpertStore {
         Ok((la_hits, la_issued))
     }
 
+    /// `stream_layer_tensor` for a split backbone: whole experts of tensor `which`, picked out of the sidecar's records.
+    fn stream_sidecar_tensor(
+        &mut self,
+        il: usize,
+        which: usize,
+        chunk_bytes: usize,
+        buf: &mut Vec<u8>,
+        mut on_chunk: impl FnMut(u64, &[u8]) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let missing = || EngineError::Backend(format!("layer {il} is not in the sidecar"));
+        let desc = self.layers.get(il).copied().flatten().ok_or_else(missing)?;
+        let sc = self.sidecar.clone().ok_or_else(missing)?;
+        let p = sc.layers.get(il).copied().flatten().ok_or_else(missing)?;
+        let sl = desc.slice_bytes[which] as usize;
+        let inner = desc.slice_bytes[..which].iter().sum::<u64>() as usize;
+        let per = (chunk_bytes / sl.max(1)).clamp(1, desc.n_expert.max(1));
+        // Few records at a time: this path runs when host memory is short.
+        let step = ((16 << 20) / p.packed_stride.max(1)).clamp(1, per);
+        if buf.len() < per * sl {
+            buf.resize(per * sl, 0);
+        }
+        self.bounce.ensure(step * p.packed_stride);
+        let t0 = Instant::now();
+        for e0 in (0..desc.n_expert).step_by(per) {
+            let n = per.min(desc.n_expert - e0);
+            for r0 in (0..n).step_by(step) {
+                let rn = step.min(n - r0);
+                let raw = self.bounce.slice_mut(rn * p.packed_stride);
+                let off = p.base_off + ((e0 + r0) * p.packed_stride) as u64;
+                read_shard_aligned_zero_copy(&sc.shard, off, raw, None)?;
+                for (j, rec) in raw.chunks_exact(p.packed_stride).enumerate() {
+                    buf[(r0 + j) * sl..(r0 + j + 1) * sl].copy_from_slice(&rec[inner..inner + sl]);
+                }
+            }
+            on_chunk((e0 * sl) as u64, &buf[..n * sl])?;
+        }
+        self.stats.prefill_bytes += (desc.n_expert * p.packed_stride) as u64;
+        self.stats.prefill_time_s += t0.elapsed().as_secs_f64();
+        Ok(())
+    }
+
     /// Streams one full expert tensor (`which`: 0=gate, 1=up, 2=down) of layer `il` from disk in chunks
     /// of up to `chunk_bytes`, invoking `on_chunk(tensor_byte_offset, bytes)` for each chunk.
     /// Used for long prefill chunks (`bt >= 64`) without allocating GTT or faulting `mmap`.
@@ -4184,6 +4364,9 @@ impl DiskExpertStore {
         let desc = self.layers[il].ok_or_else(|| EngineError::Backend(format!("layer {il} is not DiskCached")))?;
         debug_assert!(which < desc.n_tensors);
         let total = desc.total_bytes[which];
+        if self.is_split_backbone() {
+            return self.stream_sidecar_tensor(il, which, chunk_bytes, buf, on_chunk);
+        }
         let base = desc.base_off[which];
         let shard = &self.prefill_shards[desc.shard_idx[which]];
         let step = chunk_bytes.max(ALIGN).next_multiple_of(ALIGN);
@@ -5057,7 +5240,9 @@ mod tests {
         let manifest = StrippedExpertManifest::from_gguf(&bb).expect("manifest present");
         assert_eq!(manifest.entries.len(), 4);
 
-        let mut store = DiskExpertStore::from_split_sidecar(&manifest, &[true, true], RamBudgetPolicy::fixed(0)).unwrap();
+        // The model has a layer without experts after its last MoE layer, which the sidecar does not list.
+        let mut store =
+            DiskExpertStore::from_split_sidecar(&manifest, &[true, true, false], &[true, true, false], RamBudgetPolicy::fixed(0)).unwrap();
         assert!(store.is_split_backbone());
         assert!(store.has_sidecar());
         let u_sl = (k_dim * m_dim * 4) as usize;
@@ -5073,6 +5258,18 @@ mod tests {
             let rec = &dst[slot * stride..slot * stride + exp_bytes];
             assert_eq!(&rec[..u_sl], &orig_u1[e * u_sl..(e + 1) * u_sl]);
             assert_eq!(&rec[u_sl..exp_bytes], &orig_d1[e * d_sl..(e + 1) * d_sl]);
+        }
+        // Prefill without the prefetcher streams the tensors out of the sidecar, here three experts at a time.
+        for (k, (want, sl)) in [(orig_u1, u_sl), (orig_d1, d_sl)].into_iter().enumerate() {
+            let (mut buf, mut got) = (Vec::new(), Vec::new());
+            store
+                .stream_layer_tensor(1, k, 3 * sl, &mut buf, |off, b| {
+                    assert_eq!(off as usize, got.len());
+                    got.extend_from_slice(b);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(got, want);
         }
         // Verify full sidecar tensor read & half-layer de-interleave!
         assert_eq!(store.read_sidecar_tensor(1, 0).unwrap(), orig_u1);
@@ -5104,6 +5301,58 @@ mod tests {
         }
         drop(rest);
         drop(orig);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A backbone is a file people download: a damaged or hostile manifest is refused, without a panic or a huge buffer.
+    #[test]
+    fn hostile_split_manifests_are_refused() {
+        let dir = std::env::temp_dir().join(format!("ocak-split-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad-backbone.gguf");
+        let parse = |sidecar: &str, manifest: &str| {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"GGUF");
+            b.extend_from_slice(&3u32.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b.extend_from_slice(&5u64.to_le_bytes());
+            for (k, v) in [
+                ("general.architecture", "nemochonk"),
+                (KV_EXPERTS_SIDECAR, sidecar),
+                (KV_EXPERTS_MANIFEST, manifest),
+            ] {
+                gguf_put_str(&mut b, k);
+                b.extend_from_slice(&8u32.to_le_bytes());
+                gguf_put_str(&mut b, v);
+            }
+            for k in [KV_EXPERTS_SRC_SIZE, KV_EXPERTS_SRC_HASH] {
+                gguf_put_str(&mut b, k);
+                b.extend_from_slice(&10u32.to_le_bytes());
+                b.extend_from_slice(&1u64.to_le_bytes());
+            }
+            b.resize(b.len().next_multiple_of(32), 0);
+            std::fs::write(&path, &b).unwrap();
+            StrippedExpertManifest::from_gguf(&GgufFile::open_as_stored(&path).unwrap())
+        };
+        let up = "blk.0.ffn_up_exps.weight|0|0|3|64,32,4,1|0|32768|0";
+        assert!(parse("m.ocak-exp", up).is_some());
+        for name in ["../m.ocak-exp", "/etc/passwd", "a/b", "a\\b", "C:x", "..", ""] {
+            assert!(parse(name, up).is_none(), "{name:?}");
+        }
+        for line in [
+            "a|18446744073709551615|0|3|64,32,4,1|0|32768|0",           // layer
+            "a|0|3|3|64,32,4,1|0|32768|0",                              // slot
+            "a|0|1|3|64,32,4,1|0|32768|0",                              // slot 0 missing
+            "a|0|0|9|64,32,4,1|0|32768|0",                              // dimensions
+            "a|0|0|3|64,32,0,1|0|0|0",                                  // no experts
+            "a|0|0|3|4294967296,4294967296,4,1|0|32768|0",              // overflow
+            "a|0|0|3|64,32,4,1|0|99999|0",                              // size
+            "a|0|0|3|64,32,4,1|0|32768|18446744073709551615",           // offset
+            "a|0|0|3|64,32,4,1|0|32768|0\na|0|1|3|64,32,4,1|0|32768|0", // same name twice
+            "a|0|0|3|64,32,4,1|0|32768|0\nb|0|1|3|64,32,2,1|0|16384|0", // expert counts differ
+        ] {
+            assert!(parse("m.ocak-exp", line).is_none(), "{line}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5144,7 +5393,7 @@ mod tests {
         gbuf.extend_from_slice(&1u64.to_le_bytes());
         gguf_put_str(&mut gbuf, "general.architecture");
         gbuf.extend_from_slice(&8u32.to_le_bytes());
-        gguf_put_str(&mut gbuf, "gpt-oss");
+        gguf_put_str(&mut gbuf, "nemochonk");
         let mut off = 0u64;
         for (name, nd, ne, nb) in &tensors_spec {
             gguf_put_str(&mut gbuf, name);
@@ -5169,6 +5418,23 @@ mod tests {
         }
         std::fs::write(&src_path, &gbuf).unwrap();
 
+        // A sidecar with one wrong byte in the middle of an expert passes the header checks, but not the comparison.
+        let sc_path = sidecar_path_for(&src_path);
+        split_gguf_experts(&src_path, &bb_path, None, false).unwrap();
+        std::fs::remove_file(&bb_path).unwrap();
+        let good = std::fs::read(&sc_path).unwrap();
+        let mut bad = good.clone();
+        let at = ALIGN + (k * m * 2 * 4) as usize + 5; // layer 0, expert 0, `down`
+        bad[at] ^= 1;
+        std::fs::write(&sc_path, &bad).unwrap();
+        let err = split_gguf_experts(&src_path, &bb_path, None, true).unwrap_err().to_string();
+        assert!(err.contains("layer 0 differs"), "{err}");
+        assert!(src_path.exists() && !bb_path.exists());
+        std::fs::write(&sc_path, &good).unwrap();
+        // The model itself given as the sidecar must not be replaced.
+        assert!(split_gguf_experts(&src_path, &bb_path, Some(&src_path), true).is_err());
+        assert_eq!(std::fs::read(&src_path).unwrap(), gbuf);
+
         // Split with explicit `delete_source = true`: must verify both outputs and delete source only afterward.
         let rep = split_gguf_experts(&src_path, &bb_path, None, true).unwrap();
         assert_eq!(rep.n_moe_layers, 2);
@@ -5186,7 +5452,7 @@ mod tests {
         assert!(bb.tensor("blk.0.ffn_gate_up_exps.weight").is_none());
         assert!(bb.tensor("blk.1.ffn_gate_exps.weight").is_none());
         let manifest = StrippedExpertManifest::from_gguf(&bb).unwrap();
-        let store = DiskExpertStore::from_split_sidecar(&manifest, &[true, true], RamBudgetPolicy::fixed(0)).unwrap();
+        let store = DiskExpertStore::from_split_sidecar(&manifest, &[true, true], &[true, true], RamBudgetPolicy::fixed(0)).unwrap();
         assert_eq!(
             store.read_sidecar_tensor(0, 0).unwrap(),
             expected_bytes["blk.0.ffn_gate_up_exps.weight"]

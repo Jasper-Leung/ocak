@@ -406,9 +406,23 @@ impl NativeEngine {
             gf.select_longrope();
         }
         let g = Arc::new(gf);
+        let split_file = g.get_str("ocak.experts_sidecar").is_some();
+        let split_unsupported = || {
+            EngineError::Unsupported(
+                "this file holds a model without its experts (made by `ocak split-experts`), which runs for NemoChonk on Vulkan \
+                 only; `ocak split-experts --restore` puts the whole model back together"
+                    .into(),
+            )
+        };
+        if split_file && g.get_str("general.architecture") != Some("nemochonk") {
+            return Err(split_unsupported());
+        }
         let cfg = ModelConfig::from_gguf(&g)?;
         let mut opts = opts;
         opts.backend = effective_backend(&g, &cfg, opts.backend, true);
+        if split_file && opts.backend != BackendKind::Vulkan {
+            return Err(split_unsupported());
+        }
         let _readers = (opts.backend == BackendKind::Vulkan).then(ocak_gguf::coldread::keep_readers);
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
         // Draft model for speculative decoding: loaded first so it gets its VRAM before the target

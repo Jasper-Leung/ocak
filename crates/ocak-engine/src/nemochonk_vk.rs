@@ -771,6 +771,25 @@ impl NemoChonkVkExec {
             }
         }
         let split_manifest = StrippedExpertManifest::from_gguf(&g);
+        if split_manifest.is_none() && g.get_str("ocak.experts_sidecar").is_some() {
+            return Err(EngineError::Unsupported(
+                "nemochonk: the list of split experts in this file is damaged".into(),
+            ));
+        }
+        if let Some(m) = &split_manifest {
+            for &il in &moe_layer_indices {
+                for (slot, t) in ["ffn_up_exps.weight", "ffn_down_exps.weight"].iter().enumerate() {
+                    let fits = m
+                        .tensor(&format!("blk.{il}.{t}"))
+                        .is_some_and(|e| (e.layer, e.slot, e.n_expert()) == (il, slot, cfg.n_expert));
+                    if !fits {
+                        return Err(EngineError::Unsupported(format!(
+                            "nemochonk: the split file has no usable blk.{il}.{t}"
+                        )));
+                    }
+                }
+            }
+        }
         let exp_meta = |name: &str| -> Option<(GgmlType, [u64; 4], u64)> {
             if let Some(t) = g.tensor(name) {
                 Some((t.ty, t.ne, t.n_bytes))
@@ -1067,6 +1086,13 @@ impl NemoChonkVkExec {
 
         let count = |t: u8| tier.iter().filter(|&&x| x == t).count();
         let (gtt_moe, cpu_moe, disk_moe) = (count(1), count(2), count(3));
+        if split_manifest.is_some() && cpu_moe > 0 {
+            return Err(EngineError::Unsupported(
+                "nemochonk: not enough free VRAM to run a split model; free some, use a smaller context, or restore the whole \
+                 model with `ocak split-experts --restore`"
+                    .into(),
+            ));
+        }
         // CPU layers stream a chunk in one go, through buffers that hold `MAX_MOE_BT` tokens.
         let pb = if cpu_moe > 0 { pb.min(MAX_MOE_BT) } else { pb };
         if disk_moe == 0 {
@@ -1134,10 +1160,12 @@ impl NemoChonkVkExec {
             let policy = DiskExpertStore::configured_policy();
             let ds = if let Some(manifest) = split_manifest.as_ref() {
                 let mut active = vec![false; cfg.n_layer];
-                for &il in &moe_layer_indices {
+                let mut on_disk = active.clone();
+                for (j, &il) in moe_layer_indices.iter().enumerate() {
                     active[il] = true;
+                    on_disk[il] = tier[j] == 3;
                 }
-                DiskExpertStore::from_split_sidecar(manifest, &active, policy)?
+                DiskExpertStore::from_split_sidecar(manifest, &active, &on_disk, policy)?
             } else {
                 let mut disk_layer_tensors: Vec<Option<[&TensorInfo; 2]>> = vec![None; cfg.n_layer];
                 for (j, &il) in moe_layer_indices.iter().enumerate() {
