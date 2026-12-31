@@ -805,11 +805,32 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   12 passed / 10 ignored; IQ3+IQ4 parity OK; MTP check OK `maxdiff 0.0000` (acceptance 36/60).
 
 
-## Latest status (2026-12-30, `qwen4-hip`)
+## Latest status (2026-12-31, `qwen4-hip`)
 
-- Branch `qwen4-hip` is 4 commits ahead of `origin/master` (`7be3e93`), not pushed; local `master`
-  equals `origin/master`. Commits: `a8d3d1c` dense decode qmv, `1d8f3c6` tiled sparse prefill
-  attention, `94a89ad` grouped GQA dense prefill attention, `7239c04` DeltaNet chunk speedups.
+- **PR #147 merged** as `5a8ea5d` on `fork/master`; local `qwen4-hip` synced to `5a8ea5d`
+  (includes upstream merges `d163a29`, `48c5917`, `daf2507`, `3660364`). Local `master` still
+  equals `origin/master` (`7be3e93`). PR commits: `a8d3d1c` dense decode qmv, `1d8f3c6` tiled
+  sparse prefill attention, `94a89ad` grouped GQA dense prefill attention, `7239c04` DeltaNet
+  chunk speedups. All status numbers below were measured during PR #147 development.
+- **Post-merge checks at `5a8ea5d` (2026-12-31)**: CI clippy / `check -p ocak-hip
+  --no-default-features` clean; `ocak-hip` 58 passed/9 ignored; `ocak-engine qwen4` 14 passed/
+  10 ignored (2 more than pre-merge); IQ3+IQ4 parity `PARITY OK (text match)`; IQ3+IQ4 MTP check
+  `HIP MTP CHECK OK` (`maxdiff 0.0000`, draft acceptance 36/60); 512/128 bench (one warm run each)
+  IQ3 891.8 prefill / 87.6 decode tok/s, IQ4 600.8 / 63.1, both MTP 74/74 — within prior noise.
+- **Decode tiny-kernel fusion (2026-12-31, uncommitted)**: fused adjacent decode chains:
+  routed `swiglu_f32`+`quant_q8` replaced by the bit-identical `swiglu_q8` (all routed launch paths);
+  FFN epilogue `hc_scaled_add_combine` + next layer `rms_norm_strided_q8` fused into
+  `hc_ffn_combine_norm_q8` (also `hc_mix_dev_after_norm` tail shared with `hc_mix_dev` /
+  `hc_mix_dev_after_combine`); single-token `moe_topk_softmax` + shared `swiglu_q8` fused into
+  `moe_topk_swiglu_q8`. Also removed a duplicate `hc_combine_dev` on the non-graph step path (it was
+  immediately followed by `hc_mix_dev_after_combine`, which combines the same `y_dev`). Kernel profile
+  (16/64 eager): IQ3 1997.0 → 1887.9 ms (-109.1 ms, -5.5%); IQ4 2143.3 → 2045.6 ms (-97.7 ms,
+  -4.6%). Gates: fmt/CI clippy clean; `ocak-hip` 58 passed/9 ignored; `ocak-engine qwen4` 14 passed/
+  10 ignored; IQ3+IQ4 parity `PARITY OK`; IQ3+IQ4 MTP `HIP MTP CHECK OK` (36/60); 512/128 bench
+  noisy on this session (IQ3 ~801-1051 prefill / 76-92 decode, IQ4 494-670 / 56-76; MTP 74/74),
+  use kernel profiles for the comparison. Remaining tiny kernels: `hc_reduce_q8` 79 ms, `hc_lo_q8`
+  66 ms, `qwen4_ffn_prep` 69 ms, `qwen4_sh_down_dotsig` 52 ms, `hc_combine_norm_q8` 49 ms,
+  `add_scaled_id` 37 ms (IQ3 profile).
 - **Policy**: default non-bitwise kernels allowed after user approval, with tolerance/parity
   checks and exact old paths kept behind env switches where practical (`OCAK_QWEN4_DENSE_GQA=0`);
   `BATCH_MAX`, VRAM reserve floors and placement changes still require explicit approval.

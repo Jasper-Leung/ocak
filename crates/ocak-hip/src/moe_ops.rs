@@ -235,6 +235,118 @@ void moe_topk_softmax_f32(
     }
 }
 
+// Fused single-token MoE top-k softmax + shared-expert SwiGLU + Q8. Block 0 runs the
+// `moe_topk_softmax_f32` selection (batch 1, no expert scale) while all blocks run the
+// `swiglu_q8_f32` work in parallel; grid (swiglu_blocks,1,1), block (256,1,1).
+extern "C" __global__ __launch_bounds__(256)
+void moe_topk_swiglu_q8_f32(
+    const float* __restrict__ logits,
+    u32* __restrict__ ids,
+    float* __restrict__ weights,
+    u32 n_exp,
+    u32 n_used,
+    float scale,
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n
+) {
+    u32 lid = threadIdx.x;
+    u32 ws = (u32)warpSize;
+    u32 warp = lid / ws;
+    u32 lane = lid & (ws - 1u);
+    if (blockIdx.x == 0u) {
+        __shared__ float sl[256];
+        __shared__ float wv[8];
+        __shared__ u32   wi[8];
+        __shared__ u32   wk[8];
+        __shared__ u32   best_idx;
+        __shared__ u32   sel_id[256];
+        __shared__ float sel_lg[256];
+        u32 e = lid;
+        u32 nwarps = 256u / ws;
+        bool alive = e < n_exp;
+        float v = 0.0f;
+        if (alive) {
+            v = logits[e];
+            sl[e] = v;
+        }
+        for (u32 k = 0u; k < n_used; k++) {
+            unsigned long long any_alive = __ballot(alive);
+            u32 widx = 0xFFFFFFFFu;
+            float smax = 0.0f;
+            u32 wkind = 0u;
+            if (any_alive != 0ULL) {
+                bool is_num = alive && !is_nan_f32(v);
+                unsigned long long any_num = __ballot(is_num);
+                if (any_num != 0ULL) {
+                    u32 first_lane = (u32)(__ffsll((unsigned long long int)any_num) - 1);
+                    float fallback = __shfl(v, (int)first_lane, (int)ws);
+                    float cur = is_num ? v : fallback;
+                    smax = cur;
+                    for (int off = (int)(ws >> 1); off > 0; off >>= 1) {
+                        smax = fmaxf(smax, __shfl_xor(smax, off, (int)ws));
+                    }
+                    unsigned long long eq = __ballot(is_num && cur == smax);
+                    widx = warp * ws + (u32)(__ffsll((unsigned long long int)eq) - 1);
+                    wkind = 2u;
+                } else {
+                    widx = warp * ws + (u32)(__ffsll((unsigned long long int)any_alive) - 1);
+                    wkind = 1u;
+                }
+            }
+            if (lane == 0u) {
+                wv[warp] = smax;
+                wi[warp] = widx;
+                wk[warp] = wkind;
+            }
+            lds_barrier();
+            if (e == 0u) {
+                float mv = 0.0f;
+                u32 mi = 0xFFFFFFFFu;
+                u32 mk = 0u;
+                for (u32 w = 0u; w < nwarps; w++) {
+                    u32 ck = wk[w];
+                    if (ck == 0u) continue;
+                    u32 ci = wi[w];
+                    float cv = wv[w];
+                    bool better = (ck > mk)
+                        || (ck == mk && ((ck == 2u) ? ((cv > mv) || (cv == mv && ci < mi)) : (ci < mi)));
+                    if (better) {
+                        mk = ck;
+                        mv = cv;
+                        mi = ci;
+                    }
+                }
+                best_idx = mi;
+                ids[k] = mi;
+                sel_id[k] = mi;
+                sel_lg[k] = sl[mi];
+            }
+            lds_barrier();
+            if (e == best_idx) alive = false;
+        }
+        if (e < n_used) {
+            float mx = sel_lg[0];
+            float wsum = 0.0f;
+            for (u32 k = 0u; k < n_used; k++) wsum += expf(sel_lg[k] - mx);
+            weights[e] = expf(sel_lg[e] - mx) / wsum * scale;
+        }
+    }
+    u32 blk = blockIdx.x * 8u + warp;
+    if (blk >= ((n + 31u) >> 5)) return;
+    u32 idx = blk * 32u + lane;
+    float vv = 0.0f;
+    if (idx < n) {
+        float g = gate[idx];
+        vv = (g / (1.0f + __expf(-g))) * up[idx];
+        out[idx] = vv;
+    }
+    warp_quant_q8_block(vv, lane, blk, xq, xsc);
+}
+
 // Gated GELU over fused gate|up rows: row r holds ff gate values followed by ff up values.
 extern "C" __global__ __launch_bounds__(256)
 void geglu_split_f32(
@@ -602,6 +714,57 @@ void hc_combine_norm_q8_f32(
     float ss = 0.0f;
     for (u32 i = lid; i < n; i += 256u) {
         float v = __fmaf_rn(gw, y[i], rr[i]);
+        rr[i] = v;
+        ss = __fmaf_rn(v, v, ss);
+    }
+    ss = wave32_sum_f32(ss);
+    if ((lid & 31u) == 0u) smem[lid >> 5] = ss;
+    lds_barrier();
+    if (lid < 8u) {
+        float v = smem[lid];
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_xor(v, off, 8);
+        smem[lid] = v;
+    }
+    lds_barrier();
+    float scale = rsqrtf(smem[0] / (float)n + eps);
+    for (u32 i = lid; i < n; i += 256u) {
+        float v = rr[i] * scale * wr[i];
+        yr[i] = v;
+        warp_quant_q8_block(v, lid & 31u, (s * n + i) >> 5, xq, xsc);
+    }
+}
+
+// Combined FFN epilogue + rms_norm_strided_q8: `hc_scaled_add_combine_f32` (routed + shared +
+// scalar gate, residual update) followed by the per-stream RMSNorm + Q8 write. Bit-identical to
+// `hc_scaled_add_combine_f32` then `rms_norm_strided_q8_f32`. Grid: (hc,1,1), Block: (256,1,1).
+extern "C" __global__ __launch_bounds__(256)
+void hc_ffn_combine_norm_q8_f32(
+    float* __restrict__ res,
+    const float* __restrict__ routed,
+    const float* __restrict__ shared,
+    const float* __restrict__ sg,
+    const float* __restrict__ inject,
+    const float* __restrict__ norm_w,
+    float* __restrict__ out,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n,
+    u32 hc,
+    float eps
+) {
+    __shared__ float smem[8];
+    u32 s = blockIdx.x;
+    u32 lid = threadIdx.x;
+    if (s >= hc) return;
+    float* rr = res + (u64)s * n;
+    const float* wr = norm_w + (u64)s * n;
+    float* yr = out + (u64)s * n;
+    float gw = 2.0f / (1.0f + __expf(-inject[s]));
+    float sgv = sg[0];
+    float ss = 0.0f;
+    for (u32 i = lid; i < n; i += 256u) {
+        float val = __fmaf_rn(sgv, shared[i], routed[i]);
+        float v = __fmaf_rn(gw, val, rr[i]);
         rr[i] = v;
         ss = __fmaf_rn(v, v, ss);
     }
@@ -4943,6 +5106,7 @@ pub struct HipMoeOps {
     _module: Arc<HipModule>,
     moe_topk_f32: HipFunction,
     moe_topk_softmax_f32: HipFunction,
+    moe_topk_swiglu_q8_f32: HipFunction,
     geglu_split_f32: HipFunction,
     moe_group_u32: HipFunction,
     moe_cache_resolve: HipFunction,
@@ -4953,6 +5117,7 @@ pub struct HipMoeOps {
     add_scaled_exp_id_f32: HipFunction,
     rms_norm_strided_f32: HipFunction,
     hc_combine_norm_q8_f32: HipFunction,
+    hc_ffn_combine_norm_q8_f32: HipFunction,
     rms_norm_strided_q8_f32: HipFunction,
     rms_norm_hc_batch_q8_f32: HipFunction,
     hc_reduce_q8_f32: HipFunction,
@@ -5051,6 +5216,7 @@ impl HipMoeOps {
         Ok(Self {
             moe_topk_f32: module.function("moe_topk_f32")?,
             moe_topk_softmax_f32: module.function("moe_topk_softmax_f32")?,
+            moe_topk_swiglu_q8_f32: module.function("moe_topk_swiglu_q8_f32")?,
             geglu_split_f32: module.function("geglu_split_f32")?,
             moe_group_u32: module.function("moe_group_u32")?,
             moe_cache_resolve: module.function("moe_cache_resolve")?,
@@ -5061,6 +5227,7 @@ impl HipMoeOps {
             add_scaled_exp_id_f32: module.function("add_scaled_exp_id_f32")?,
             rms_norm_strided_f32: module.function("rms_norm_strided_f32")?,
             hc_combine_norm_q8_f32: module.function("hc_combine_norm_q8_f32")?,
+            hc_ffn_combine_norm_q8_f32: module.function("hc_ffn_combine_norm_q8_f32")?,
             rms_norm_strided_q8_f32: module.function("rms_norm_strided_q8_f32")?,
             rms_norm_hc_batch_q8_f32: module.function("rms_norm_hc_batch_q8_f32")?,
             hc_reduce_q8_f32: module.function("hc_reduce_q8_f32")?,
@@ -5375,6 +5542,63 @@ impl HipMoeOps {
             &mut nc as *mut _ as *mut c_void,
         ];
         unsafe { self.moe_cache_fill.launch(stream, (n_used, CHUNKS, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Single-token MoE top-k softmax + shared-expert SwiGLU+Q8 fused into one launch. Bit-identical
+    /// to `moe_topk_softmax_f32` (batch 1, no escale) followed by `swiglu_q8_f32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_swiglu_q8(
+        &self,
+        stream: &HipStream,
+        logits: &HipBuffer,
+        ids: &HipBuffer,
+        weights: &HipBuffer,
+        n_exp: u32,
+        n_used: u32,
+        scale: f32,
+        gate: &HipBuffer,
+        up: &HipBuffer,
+        out: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n: u32,
+    ) -> Result<(), HipError> {
+        if n_exp == 0 || n_exp > 256 || n_used > n_exp {
+            return Err(HipError::InvalidArg(format!(
+                "moe_topk_swiglu_q8 invalid n_exp={n_exp}, n_used={n_used} (max 256)"
+            )));
+        }
+        let mut lp = logits.as_device_ptr();
+        let mut ip = ids.as_device_ptr();
+        let mut wp = weights.as_device_ptr();
+        let mut ne = n_exp;
+        let mut nu = n_used;
+        let mut sc = scale;
+        let mut gp = gate.as_device_ptr();
+        let mut upp = up.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut nm = n;
+        let mut params: [*mut c_void; 12] = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut ne as *mut _ as *mut c_void,
+            &mut nu as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut upp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut nm as *mut _ as *mut c_void,
+        ];
+        let blocks = ((n + 31) >> 5).div_ceil(8).max(1);
+        unsafe {
+            self.moe_topk_swiglu_q8_f32
+                .launch(stream, (blocks, 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn add_scaled(
@@ -5737,6 +5961,60 @@ impl HipMoeOps {
 
     /// Hyper-connection reduce that also writes the Q8 form of `mixed` (bit-identical to `hc_reduce_f32`
     /// followed by `quant_q8`), so sublayer matmuls can consume it without a separate quantization launch.
+    /// `hc_scaled_add_combine_f32` + `rms_norm_strided_q8_f32` fused: routed/shared/scalar-gate epilogue
+    /// into `res`, then per-stream RMSNorm + Q8 into `out`/`xq`/`xsc`. Bit-identical to the two kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_ffn_combine_norm_q8(
+        &self,
+        stream: &HipStream,
+        res: &HipBuffer,
+        routed: &HipBuffer,
+        shared: &HipBuffer,
+        sg: &HipBuffer,
+        inject: &HipBuffer,
+        norm_w: &HipBuffer,
+        out: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n: u32,
+        hc: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        if n == 0 || hc == 0 {
+            return Err(HipError::InvalidArg("hc_ffn_combine_norm_q8: n and hc must be >0".into()));
+        }
+        let mut rp = res.as_device_ptr();
+        let mut rtp = routed.as_device_ptr();
+        let mut shp = shared.as_device_ptr();
+        let mut sgp = sg.as_device_ptr();
+        let mut ijp = inject.as_device_ptr();
+        let mut nwp = norm_w.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut nm = n;
+        let mut hcw = hc;
+        let mut ep = eps;
+        let mut params: [*mut c_void; 12] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut rtp as *mut _ as *mut c_void,
+            &mut shp as *mut _ as *mut c_void,
+            &mut sgp as *mut _ as *mut c_void,
+            &mut ijp as *mut _ as *mut c_void,
+            &mut nwp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut nm as *mut _ as *mut c_void,
+            &mut hcw as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.hc_ffn_combine_norm_q8_f32
+                .launch(stream, (hc, 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
     pub fn hc_reduce_q8(
         &self,
         stream: &HipStream,
