@@ -370,6 +370,8 @@ struct ShardFile {
     file: File,
     path: PathBuf,
     direct: bool,
+    #[cfg(windows)]
+    overlapped: bool,
 }
 
 const SIDECAR_MAGIC: &[u8; 8] = b"OCAKEXP1";
@@ -1039,7 +1041,7 @@ pub fn verify_split_pair(backbone_path: &Path) -> Result<usize, EngineError> {
         }
         for &e in &[0usize, desc.n_expert.saturating_sub(1)] {
             let off = p.base_off + (e as u64) * (p.packed_stride as u64);
-            read_exact_at(&sc.shard.file, off, &mut probe[..p.expert_bytes])
+            read_shard_exact_at(&sc.shard, off, &mut probe[..p.expert_bytes])
                 .map_err(|err| EngineError::Backend(format!("verify sidecar layer {il} expert {e} read failed: {err}")))?;
         }
         verified_layers += 1;
@@ -1548,7 +1550,7 @@ pub fn restore_split_gguf(backbone: &Path, out_gguf: &Path) -> Result<u64, Engin
             }
             for e in 0..desc.n_expert {
                 let file_off = p_layer.base_off + (e as u64) * (p_layer.packed_stride as u64) + inner_off as u64;
-                read_exact_at(&sc.shard.file, file_off, &mut rec_buf[..sl])
+                read_shard_exact_at(&sc.shard, file_off, &mut rec_buf[..sl])
                     .map_err(|err| EngineError::Backend(format!("restore read {} exp {e}: {err}", m.name)))?;
                 out.write_all(&rec_buf[..sl])
                     .map_err(|err| EngineError::Backend(format!("restore write {} exp {e}: {err}", m.name)))?;
@@ -1643,6 +1645,114 @@ fn l3_max_threads() -> usize {
         .map_or(6, |n| n.clamp(1, 16))
 }
 
+/// Lock-free concurrent positional reads on Windows via `FILE_FLAG_OVERLAPPED` + a reusable thread-local
+/// manual-reset event (`CreateEventW`). Synchronous Windows handles (`FileExt::seek_read` without
+/// `FILE_FLAG_OVERLAPPED`) serialize concurrent `ReadFile` calls from multiple threads on the kernel
+/// `FILE_OBJECT` lock (`QD=1`); overlapped I/O lets worker threads keep multiple NVMe reads in flight at once.
+#[cfg(windows)]
+mod win_io {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+
+    pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const ERROR_HANDLE_EOF: u32 = 38;
+    const ERROR_IO_PENDING: u32 = 997;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+
+    extern "system" {
+        fn CreateEventW(attrs: *const c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> *mut c_void;
+        fn ResetEvent(h_event: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn ReadFile(file: *mut c_void, buf: *mut c_void, len: u32, read: *mut u32, overlapped: *mut Overlapped) -> i32;
+        fn GetOverlappedResult(file: *mut c_void, overlapped: *mut Overlapped, transferred: *mut u32, wait: i32) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    struct ThreadEvent(*mut c_void);
+
+    impl ThreadEvent {
+        fn new() -> io::Result<Self> {
+            // SAFETY: null security attributes and name create an unnamed manual-reset event.
+            let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if h.is_null() {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(Self(h))
+            }
+        }
+    }
+
+    impl Drop for ThreadEvent {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned event handle returned by `CreateEventW`.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    thread_local! {
+        static IO_EVENT: RefCell<Option<ThreadEvent>> = const { RefCell::new(None) };
+    }
+
+    pub fn read_once(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let len = dst.len().min(u32::MAX as usize) as u32;
+        let h_event = IO_EVENT.with(|cell| -> io::Result<*mut c_void> {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(ThreadEvent::new()?);
+            }
+            Ok(slot.as_ref().unwrap().0)
+        })?;
+        // SAFETY: `h_event` is a valid manual-reset event owned by this thread; `ov` and `dst` stay alive
+        // on the stack until `ReadFile` completes synchronously or `GetOverlappedResult(..., wait=1)` finishes.
+        unsafe {
+            ResetEvent(h_event);
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: offset as u32,
+                offset_high: (offset >> 32) as u32,
+                h_event,
+            };
+            let mut got = 0u32;
+            let raw_handle = file.as_raw_handle();
+            if ReadFile(raw_handle, dst.as_mut_ptr().cast(), len, &mut got, &mut ov) != 0 {
+                return Ok(got as usize);
+            }
+            let err = GetLastError();
+            if err == ERROR_HANDLE_EOF {
+                return Ok(0);
+            }
+            if err == ERROR_IO_PENDING {
+                if GetOverlappedResult(raw_handle, &mut ov, &mut got, 1) != 0 {
+                    return Ok(got as usize);
+                }
+                let werr = GetLastError();
+                if werr == ERROR_HANDLE_EOF {
+                    return Ok(0);
+                }
+                return Err(io::Error::from_raw_os_error(werr as i32));
+            }
+            Err(io::Error::from_raw_os_error(err as i32))
+        }
+    }
+}
+
 fn open_prefill_shard(path: &Path, want_direct: bool) -> Result<ShardFile, EngineError> {
     if want_direct {
         #[cfg(windows)]
@@ -1659,6 +1769,7 @@ fn open_prefill_shard(path: &Path, want_direct: bool) -> Result<ShardFile, Engin
                     file,
                     path: path.to_path_buf(),
                     direct: true,
+                    overlapped: false,
                 });
             }
         }
@@ -1687,6 +1798,7 @@ fn open_prefill_shard(path: &Path, want_direct: bool) -> Result<ShardFile, Engin
             file,
             path: path.to_path_buf(),
             direct: false,
+            overlapped: false,
         })
     }
     #[cfg(not(windows))]
@@ -1709,13 +1821,14 @@ fn open_shard(path: &Path, want_direct: bool) -> Result<ShardFile, EngineError> 
             const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
             if let Ok(file) = OpenOptions::new()
                 .read(true)
-                .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS)
+                .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS | win_io::FILE_FLAG_OVERLAPPED)
                 .open(path)
             {
                 return Ok(ShardFile {
                     file,
                     path: path.to_path_buf(),
                     direct: true,
+                    overlapped: true,
                 });
             }
         }
@@ -1737,13 +1850,14 @@ fn open_shard(path: &Path, want_direct: bool) -> Result<ShardFile, EngineError> 
         const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
         let file = OpenOptions::new()
             .read(true)
-            .custom_flags(FILE_FLAG_RANDOM_ACCESS)
+            .custom_flags(FILE_FLAG_RANDOM_ACCESS | win_io::FILE_FLAG_OVERLAPPED)
             .open(path)
             .map_err(|e| EngineError::Backend(format!("open {}: {e}", path.display())))?;
         Ok(ShardFile {
             file,
             path: path.to_path_buf(),
             direct: false,
+            overlapped: true,
         })
     }
     #[cfg(not(windows))]
@@ -1755,6 +1869,35 @@ fn open_shard(path: &Path, want_direct: bool) -> Result<ShardFile, EngineError> 
             direct: false,
         })
     }
+}
+
+fn shard_read_once(shard: &ShardFile, offset: u64, dst: &mut [u8]) -> std::io::Result<usize> {
+    #[cfg(windows)]
+    {
+        if shard.overlapped {
+            return win_io::read_once(&shard.file, offset, dst);
+        }
+        std::os::windows::fs::FileExt::seek_read(&shard.file, dst, offset)
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(&shard.file, dst, offset)
+    }
+}
+
+fn read_shard_exact_at(shard: &ShardFile, mut offset: u64, mut dst: &mut [u8]) -> std::io::Result<()> {
+    while !dst.is_empty() {
+        let n = shard_read_once(shard, offset, dst)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading expert slice",
+            ));
+        }
+        offset += n as u64;
+        dst = &mut dst[n..];
+    }
+    Ok(())
 }
 
 fn read_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8]) -> std::io::Result<()> {
@@ -1794,7 +1937,7 @@ fn read_shard_slice_timed(
     if !shard.direct {
         let ts = seek_ns.map(|_| Instant::now());
         let r =
-            read_exact_at(&shard.file, offset, dst).map_err(|e| EngineError::Backend(format!("disk expert read failed at {offset}: {e}")));
+            read_shard_exact_at(shard, offset, dst).map_err(|e| EngineError::Backend(format!("disk expert read failed at {offset}: {e}")));
         if let (Some(a), Some(t)) = (seek_ns, ts) {
             a.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -1820,10 +1963,7 @@ fn read_shard_slice_timed(
                 .map_err(|e| EngineError::Backend(format!("buffered fallback read failed at {}: {e}", aligned_off + got as u64)))?;
             break;
         }
-        #[cfg(windows)]
-        let r = std::os::windows::fs::FileExt::seek_read(&shard.file, &mut buf[got..], aligned_off + got as u64);
-        #[cfg(unix)]
-        let r = std::os::unix::fs::FileExt::read_at(&shard.file, &mut buf[got..], aligned_off + got as u64);
+        let r = shard_read_once(shard, aligned_off + got as u64, &mut buf[got..]);
         let n = r.map_err(|e| EngineError::Backend(format!("direct disk expert read failed at {aligned_off}: {e}")))?;
         if n == 0 {
             return Err(EngineError::Backend(format!(
@@ -1858,7 +1998,7 @@ fn read_shard_aligned_zero_copy(
     }
     let ts = seek_ns.map(|_| Instant::now());
     if !shard.direct {
-        let r = read_exact_at(&shard.file, aligned_off, dst_aligned)
+        let r = read_shard_exact_at(shard, aligned_off, dst_aligned)
             .map_err(|e| EngineError::Backend(format!("sidecar expert read failed at {aligned_off}: {e}")));
         if let (Some(a), Some(t)) = (seek_ns, ts) {
             a.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1875,10 +2015,7 @@ fn read_shard_aligned_zero_copy(
                 .map_err(|e| EngineError::Backend(format!("buffered fallback read failed at {}: {e}", aligned_off + got as u64)))?;
             break;
         }
-        #[cfg(windows)]
-        let r = std::os::windows::fs::FileExt::seek_read(&shard.file, &mut dst_aligned[got..], aligned_off + got as u64);
-        #[cfg(unix)]
-        let r = std::os::unix::fs::FileExt::read_at(&shard.file, &mut dst_aligned[got..], aligned_off + got as u64);
+        let r = shard_read_once(shard, aligned_off + got as u64, &mut dst_aligned[got..]);
         let n = r.map_err(|e| EngineError::Backend(format!("direct sidecar expert read failed at {aligned_off}: {e}")))?;
         if n == 0 {
             return Err(EngineError::Backend(format!(
@@ -5843,5 +5980,49 @@ mod tests {
         }
         drop(rest);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_overlapped_shard_reads_match_exact_bytes_and_eof() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("ocak_overlapped_test_{}.bin", std::process::id()));
+        // Non-4K-aligned length to exercise EOF-adjacent tail reads on both buffered and direct handles.
+        let file_len = 256 * 1024 + 137;
+        let data: Vec<u8> = (0..file_len).map(|i| ((i * 29 + (i >> 8) * 13) & 0xFF) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+
+        for want_direct in [false, true] {
+            let shard = open_shard(&path, want_direct).unwrap();
+            // 64 parallel random + unaligned + EOF-tail reads on the same shared ShardFile handle.
+            let queries: Vec<(usize, usize)> = (0..64)
+                .map(|i| match i {
+                    0 => (file_len - 137, 137),
+                    1 => (file_len - 4096 - 137, 4096 + 137),
+                    _ => {
+                        let off = (i * 3989) % (file_len - 9000);
+                        let len = 512 + (i * 127) % 8192;
+                        (off, len)
+                    }
+                })
+                .collect();
+            queries.par_iter().for_each(|&(off, len)| {
+                let mut got = vec![0u8; len];
+                let mut bounce = AlignedBuf::new(ALIGN * 4);
+                read_shard_slice(&shard, off as u64, &mut got, &mut bounce).unwrap();
+                assert_eq!(got, &data[off..off + len], "direct={want_direct} off={off} len={len}");
+            });
+            // Parallel 4K-aligned zero-copy reads on the same handle.
+            (0usize..32).into_par_iter().for_each(|i| {
+                let off = (i * 4096) % (256 * 1024 - 8192);
+                let mut dst = AlignedBuf::new(8192);
+                let slice = dst.slice_mut(8192);
+                read_shard_aligned_zero_copy(&shard, off as u64, slice, None).unwrap();
+                assert_eq!(slice, &data[off..off + 8192], "zc direct={want_direct} off={off}");
+            });
+            // Past-EOF read must return an error cleanly (not hang or return garbage).
+            let mut tail = [0u8; 64];
+            assert!(read_shard_exact_at(&shard, file_len as u64, &mut tail).is_err());
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
