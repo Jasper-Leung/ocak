@@ -29,6 +29,7 @@ fn draft_slot() -> super::ActiveSlot {
         swa_lease: None,
         swa_written: 0,
         park_snap: None,
+        park_yields: false,
         marks: super::LinearSnaps::new(0),
         lp_k: None,
         logprobs: vec![],
@@ -1947,6 +1948,134 @@ fn linear_snaps_follow_a_conversation_that_is_parked() {
     assert_eq!(turn(&mut e, &s, &change(&next, 2500)), 2000);
     // A parked conversation that changes in the middle is read from its start.
     assert_eq!(turn(&mut e, &s, &change(&other, 4200)), 0);
+    drop(e);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A Qwen4 turn that began in a slot is parked when it ends, and the next turn resumes from it. A shorter request beside
+/// it does not take its place.
+#[test]
+fn qwen4_turn_that_began_in_a_slot_is_resumed() {
+    use super::{park_max, ActiveSlot, BackendKind, EngineOptions, GenRequest, NativeEngine, SamplerParams};
+    use std::collections::HashMap;
+
+    /// Its state is the list of tokens that led to it.
+    #[derive(Default)]
+    struct Fake {
+        live: Vec<u32>,
+        slots: HashMap<usize, Vec<u32>>,
+        parked: HashMap<usize, Vec<u32>>,
+    }
+    impl Executor for Fake {
+        fn name(&self) -> String {
+            "fake".into()
+        }
+        fn forward(&mut self, token: u32, pos: usize, _: &[u32], _: Out) -> Result<(), EngineError> {
+            assert_eq!(pos, self.live.len(), "evaluated on top of another state");
+            self.live.push(token);
+            Ok(())
+        }
+        fn logits(&self) -> &[f32] {
+            &[0.0; 8]
+        }
+        fn hidden(&self) -> &[f32] {
+            &[]
+        }
+        fn supports_hybrid_slots(&self) -> bool {
+            true
+        }
+        fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+            self.live.clear();
+            Ok(())
+        }
+        fn slot_state_alloc(&mut self, id: usize) -> Result<bool, EngineError> {
+            self.slots.insert(id, Vec::new());
+            Ok(true)
+        }
+        fn slot_state_save(&mut self, id: usize) -> Result<(), EngineError> {
+            std::mem::swap(&mut self.live, self.slots.get_mut(&id).unwrap());
+            Ok(())
+        }
+        fn slot_state_load(&mut self, id: usize) -> Result<(), EngineError> {
+            self.slot_state_save(id)
+        }
+        fn slot_state_free(&mut self, id: usize) {
+            self.slots.remove(&id);
+        }
+        fn park_sequence(&mut self, id: usize, len: usize) -> Result<bool, EngineError> {
+            assert_eq!(len, self.live.len());
+            self.parked.insert(id, self.live.clone());
+            Ok(true)
+        }
+        fn unpark_sequence(&mut self, id: usize) -> Result<bool, EngineError> {
+            self.live = self.parked.remove(&id).unwrap();
+            Ok(true)
+        }
+        fn drop_parked(&mut self, id: usize) {
+            self.parked.remove(&id);
+        }
+    }
+    fn open(e: &mut NativeEngine, prompt: &str) -> ActiveSlot {
+        e.open_slot(GenRequest {
+            prompt: prompt.into(),
+            parse_special: false,
+            max_tokens: 8,
+            sampler: SamplerParams::default(),
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            forced_call: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+            hiddens: None,
+        })
+        .unwrap()
+    }
+    fn close(e: &mut NativeEngine, mut slot: ActiveSlot) {
+        slot.done = true;
+        e.close_slot(slot);
+    }
+
+    #[cfg(feature = "vulkan")]
+    if !crate::gpu_mem::host_has_room(0) {
+        return; // short of RAM, the engine drops what is parked
+    }
+    let path = std::env::temp_dir().join(format!("ocak-slot-turn-{}.gguf", std::process::id()));
+    std::fs::write(&path, tiny_model(&[])).unwrap();
+    let opts = EngineOptions {
+        backend: BackendKind::CpuAvx2,
+        max_ctx: 64,
+        kv_pages: 1024,
+    };
+    let mut e = NativeEngine::load(&path, opts).unwrap();
+    e.max_ctx = 4096;
+    e.exec = Box::new(Fake::default());
+    e.cfg.arch = "qwen4exp".into();
+    e.cfg.is_hybrid = true;
+    e.rec_ok = false;
+
+    let chat = "ab".repeat(300);
+    let title = "cd".repeat(200);
+    let turn = open(&mut e, &chat);
+    let side = open(&mut e, &title);
+    let n = turn.prompt_len;
+    assert_eq!((turn.cache_n, side.cache_n), (0, 0));
+    close(&mut e, turn);
+    close(&mut e, side);
+    let next = open(&mut e, &(chat + "c"));
+    assert_eq!(next.cache_n, n, "the next turn resumes from the whole previous one");
+    close(&mut e, next);
+
+    // Longer sequences in every place: a new one takes the oldest, the short request takes none.
+    for i in 0..=park_max() {
+        let long = open(&mut e, &("d".repeat(i + 1) + &"e".repeat(700)));
+        close(&mut e, long);
+    }
+    let side = open(&mut e, &title);
+    close(&mut e, side);
+    assert_eq!(e.parked.len(), park_max());
+    assert!(e.parked.iter().all(|p| p.len >= 700));
     drop(e);
     let _ = std::fs::remove_file(&path);
 }

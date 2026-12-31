@@ -1702,6 +1702,7 @@ impl NativeEngine {
                 mtp_accepted,
                 mtp_seq: None,
                 park_snap,
+                park_yields: false,
                 marks,
             })));
         }

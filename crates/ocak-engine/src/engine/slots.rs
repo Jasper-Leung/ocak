@@ -92,9 +92,12 @@ pub struct ActiveSlot {
     pub(super) swa_lease: Option<usize>,
     /// Ring positions written so far when that may be past `tokens` (rejected drafts before a hand-over), else 0.
     pub(super) swa_written: usize,
-    /// Handed over from the single-request path of an executor that keeps whole sequences (Qwen4): the end of the slot
-    /// parks it for that path's next turn, with this turn-start snapshot.
+    /// On an executor that keeps whole sequences (Qwen4): the end of the slot parks it for the next turn, with this
+    /// turn-start snapshot.
     pub(super) park_snap: Option<Option<(Vec<u32>, Vec<u8>)>>,
+    /// A Qwen4 request that began in a slot, maybe a title or a summary beside a chat: parking it does not evict a longer
+    /// sequence (the place it takes can still make a later parking evict one).
+    pub(super) park_yields: bool,
     /// With `park_snap`: the sequence's states from further back (`NativeEngine::linear_snaps`).
     pub(super) marks: LinearSnaps,
     pub(super) lp_k: Option<usize>,
@@ -338,19 +341,19 @@ impl NativeEngine {
             }
         } else if cache_n < prompt_len {
             let bounds = self.slot_bounds(&prep);
+            let win_start = prompt_len.saturating_sub(256);
             let mut seg_start = cache_n;
             for &seg_end in &bounds {
                 let is_last = seg_end == prompt_len;
-                let mut r = if is_last && want_mtp {
-                    // Collect the last 256 residual hidden rows for the slot's MTP drafter warm-up.
+                let mut r = if seg_end > win_start && want_mtp {
+                    // Collect the last 256 residual hidden rows of the prompt for the slot's MTP drafter warm-up.
+                    let need = seg_end - seg_start.max(win_start);
                     match self
                         .exec
-                        .forward_batch_collect_hiddens_tail(&prep.tokens[seg_start..seg_end], seg_start, &prep.pages, 256)
+                        .forward_batch_collect_hiddens_tail(&prep.tokens[seg_start..seg_end], seg_start, &prep.pages, need)
                     {
                         Ok(rows) => {
-                            let len = rows.len();
-                            let keep = len.min(256);
-                            mtp_rows = rows.into_iter().skip(len - keep).collect();
+                            mtp_rows.extend(rows.into_iter().skip(seg_end - seg_start - need));
                             Ok(())
                         }
                         Err(e) => Err(e),
@@ -622,6 +625,7 @@ impl NativeEngine {
             swa_lease,
             swa_written: 0,
             park_snap: (rec_slot.is_some() && slot_turn_snap(&self.cfg.arch)).then_some(turn_snap),
+            park_yields: self.cfg.arch == "qwen4exp" && !slot_prefix_enabled(),
             marks: LinearSnaps::new(0),
             lp_k: req.logprobs,
             logprobs: Vec::new(),
@@ -855,7 +859,7 @@ impl NativeEngine {
                 self.slot_parking_enabled()
             };
             if slot.pager_epoch == self.pager_epoch && slot.done && park {
-                if let Err(e) = self.park_slot_state(id, &keys, slot.eval_len, solo, slot.marks.take()) {
+                if let Err(e) = self.park_slot_state(id, &keys, slot.eval_len, solo, slot.marks.take(), slot.park_yields) {
                     eprintln!("ocak: could not park slot sequence for prefix reuse: {e}");
                 }
             }
@@ -1029,8 +1033,11 @@ impl NativeEngine {
             }
             Ok(())
         })();
-        let save = self.exec.slot_state_save(id);
-        outcome.and(save)
+        let r = outcome.and(self.exec.slot_state_save(id));
+        if r.is_err() {
+            s.eval_len = 0; // the state may be past the kept tokens: `close_slot` must not park it
+        }
+        r
     }
 
     /// Emits the drafts of a slot that its verified rows confirm and leaves the slot ready for its next token. `hs`: the

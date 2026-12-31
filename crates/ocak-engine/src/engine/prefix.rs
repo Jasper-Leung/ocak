@@ -86,7 +86,13 @@ pub(super) fn vacant_park_id(parked: &[ParkedSeq]) -> usize {
 
 /// Least recently used parked entry, shared by solo and slot snapshots under `OCAK_PARK_SEQS`.
 pub(super) fn parked_lru_index(parked: &[ParkedSeq]) -> Option<usize> {
-    parked.iter().enumerate().min_by_key(|(_, p)| p.used).map(|(i, _)| i)
+    parked_lru_up_to(parked, usize::MAX)
+}
+
+/// Least recently used parked entry of at most `longest` tokens.
+pub(super) fn parked_lru_up_to(parked: &[ParkedSeq], longest: usize) -> Option<usize> {
+    let entries = parked.iter().enumerate().filter(|(_, p)| p.len <= longest);
+    entries.min_by_key(|(_, p)| p.used).map(|(i, _)| i)
 }
 
 /// Tokens of `prompt` a sequence can resume from: its whole live sequence when the prompt extends it, else its turn-start
@@ -133,9 +139,11 @@ fn turn_marker(arch: &str) -> &'static str {
 }
 
 /// Models whose slots keep their sequence for the next turn as the single-request path does (parked in host memory with
-/// its turn-start or end-of-prompt snapshot). Qwen4 does so only for a request that came from there: see `slot_prefix_enabled`.
+/// its turn-start or end-of-prompt snapshot). With `OCAK_QWEN4_SLOT_PREFIX=1` Qwen4 keeps them for other slots instead,
+/// and with `OCAK_PARK_SEQS=0` it takes no snapshot.
 pub(super) fn slot_turn_snap(arch: &str) -> bool {
-    crate::nemotron_h_exec::is_nemotron_h(arch)
+    (arch == "qwen4exp" && !slot_prefix_enabled() && park_max() > 0)
+        || crate::nemotron_h_exec::is_nemotron_h(arch)
         || matches!(arch, "nemochonk" | "dory2" | "zaya1" | "inkling2_loop")
         || crate::delta_mla_exec::is_delta_mla(arch)
 }
@@ -485,7 +493,7 @@ impl NativeEngine {
             p.marks = marks;
             return Ok(());
         }
-        self.evict_parked();
+        self.evict_parked(usize::MAX);
         let id = self.park_next;
         self.park_next += 1;
         if self.exec.park_sequence(id, len)? {
@@ -523,10 +531,10 @@ impl NativeEngine {
         }
     }
 
-    /// Drops the least recently used parked snapshot. Solo and slot snapshots share one budget.
-    fn evict_parked(&mut self) {
+    /// Drops the least recently used parked snapshot of at most `longest` tokens. Solo and slot snapshots share one budget.
+    fn evict_parked(&mut self, longest: usize) {
         while self.parked.len() >= park_max() {
-            let Some(i) = parked_lru_index(&self.parked) else { break };
+            let Some(i) = parked_lru_up_to(&self.parked, longest) else { break };
             let old = self.parked.remove(i);
             self.exec.drop_parked(old.id);
         }
@@ -569,7 +577,8 @@ impl NativeEngine {
     }
 
     /// Saves a finished slot's evaluated sequence into the shared host/GTT parked LRU: for the slot path, or with `solo`
-    /// (see `ActiveSlot::park_snap`) for the single-request one.
+    /// (see `ActiveSlot::park_snap`) for the single-request one. One that `yields` (see `ActiveSlot::park_yields`) takes a
+    /// free place or that of a sequence no longer than itself, else it is not kept.
     pub(super) fn park_slot_state(
         &mut self,
         id: usize,
@@ -577,6 +586,7 @@ impl NativeEngine {
         eval_len: usize,
         solo: Option<Option<(Vec<u32>, Vec<u8>)>>,
         marks: LinearSnaps,
+        yields: bool,
     ) -> Result<(), EngineError> {
         let slot = solo.is_none();
         let snap = solo.flatten();
@@ -593,11 +603,15 @@ impl NativeEngine {
             }
             return Ok(());
         }
+        let longest = if yields { len } else { usize::MAX };
+        if self.parked.len() >= park_max() && parked_lru_up_to(&self.parked, longest).is_none() {
+            return Ok(());
+        }
         // Recycle vacant executor indices rather than growing its sparse vector on every slot close.
         let park_id = vacant_park_id(&self.parked);
         self.park_next = self.park_next.max(park_id + 1);
         if copy_slot_to_host(self.exec.as_mut(), id, park_id, len)? {
-            self.evict_parked();
+            self.evict_parked(longest);
             self.parked.push(ParkedSeq {
                 id: park_id,
                 len,

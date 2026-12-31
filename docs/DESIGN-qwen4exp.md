@@ -157,7 +157,11 @@ went from 65 to 100 tok/s, a story stayed at 65 (few drafts accepted), and four 
 stops for the rest of a request once another one is batched with it.
 
 Limits: the slot path has no prompt lookup, so a lone request still runs solo by default (see `OCAK_HYBRID_SOLO`).
-With `OCAK_QWEN4_SLOT_PREFIX=1`, a finished slot's evaluated history and sequence state join the shared host/GTT
+A finished slot is parked in host memory with its turn-start snapshot, as a solo conversation is, and the next turn resumes
+from it on either path. A request that began in a slot can be a title or a summary beside a chat: it takes a free place or
+that of a sequence no longer than itself, else it is not kept. So parking it does not evict a longer chat, but the place it
+takes can make the next parking evict one.
+With `OCAK_QWEN4_SLOT_PREFIX=1` instead, a finished slot's evaluated history and sequence state join the shared host/GTT
 parked LRU (`OCAK_PARK_SEQS`). A sampled but unevaluated final token is excluded. Saving temporarily swaps in the
 slot, then restores the working set even if copying fails. A later slot can consume the entry only if its prompt
 strictly extends that entire history, not just a common system prefix. A new copy can temporarily use one extra
