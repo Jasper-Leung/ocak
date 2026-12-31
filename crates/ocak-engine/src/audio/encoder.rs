@@ -287,7 +287,7 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], n: usize, d: usize, n_head: usize,
         || vec![0f32; np * W],
         |sc, (t, row)| {
             // The keys this row sees.
-            let n = if chunk == 0 { n } else { ((t / chunk + 1) * chunk).min(n) };
+            let n = t.checked_div(chunk).map_or(n, |c| ((c + 1) * chunk).min(n));
             for (h, (kp, vp)) in packed.iter().enumerate() {
                 let qh = &q[t * d + h * hd..t * d + (h + 1) * hd];
                 for (p, o) in sc[..n.div_ceil(W) * W].chunks_exact_mut(W).enumerate() {
@@ -510,7 +510,7 @@ mod tests {
             let (q, k, v) = (rand(n * d), rand(n * d), rand(n * d));
             let got = attention(&q, &k, &v, n, d, heads, chunk);
             for t in 0..n {
-                let n = if chunk == 0 { n } else { ((t / chunk + 1) * chunk).min(n) };
+                let n = t.checked_div(chunk).map_or(n, |c| ((c + 1) * chunk).min(n));
                 for h in 0..heads {
                     let c = h * hd..(h + 1) * hd;
                     let mut w: Vec<f32> = (0..n)

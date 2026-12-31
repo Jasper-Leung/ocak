@@ -63,7 +63,7 @@ pub struct AppState {
     pub kv_radix_hits_total: AtomicU64,
     pub prompt_tokens_total: AtomicU64,
     pub requests_total: AtomicU64,
-    /// Memoized `vision_mmproj` results per model id (probing opens GGUFs; cleared by `rescan`).
+    /// Memoized `projector` results per model id (probing opens GGUFs; cleared by `rescan`).
     vision_mmproj_cache: std::sync::Mutex<std::collections::HashMap<String, Projector>>,
     telemetry_cache: std::sync::Mutex<Option<(Instant, Option<GpuTelemetry>, HostMemory, CpuInfo)>>,
     /// Last engine status read while the engine was idle, served while a generation holds it.
@@ -239,14 +239,6 @@ const DEFAULT_SLEEP_SECS: u64 = 120;
 const BATTERY_SLEEP_SECS: u64 = 30;
 
 impl AppState {
-    /// The vision projector of a decoder that the native engine serves with image input (`native_vision` on, a
-    /// projector of the model's family, see `probe_vision_mmproj`: `qwen2.5vl_merger` for Qwen2.5-VL, `qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` /
-    /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer[-1.5]` for Muse Glimmer, `inkling2v` for
-    /// Inkling-2 / Neutrino-2, `minicpmo5_5` / `minicpmo5` / `minicpmv4_7` for MiniCPM; not the ASR model).
-    pub(crate) fn vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
-        self.projector(e).path
-    }
-
     /// Whether chat messages for `e` may carry pictures or audio clips.
     pub(crate) fn takes_media(&self, e: &CatalogEntry) -> bool {
         let p = self.projector(e);
@@ -268,6 +260,10 @@ impl AppState {
             .unwrap_or_else(|| crate::routes::IMAGE_UNSUPPORTED.to_string())
     }
 
+    /// The encoder files of a decoder that the native engine serves with image input (`native_vision` on, a
+    /// projector of the model's family, see `probe_vision_mmproj`: `qwen2.5vl_merger` for Qwen2.5-VL, `qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` /
+    /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer[-1.5]` for Muse Glimmer, `inkling2v` for
+    /// Inkling-2 / Neutrino-2, `minicpmo5_5` / `minicpmo5` / `minicpmv4_7` for MiniCPM; not the ASR model).
     fn projector(&self, e: &CatalogEntry) -> Projector {
         if !self.cfg.native_vision
             || !matches!(e.arch.as_str(), "qwen2vl" | "qwen3vl" | "qwen4exp" | "qwen35" | "qwen35moe" | "gemma3" | "gemma4" | "muse-glimmer" | "inkling2_loop")

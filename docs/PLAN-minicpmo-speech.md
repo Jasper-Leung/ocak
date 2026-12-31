@@ -1,8 +1,8 @@
 # Speech output of MiniCPM-o 5.5
 
-State of 2026-12-31, branch `feat/minicpmo-speech`: the whole way from text tokens with hidden states to 24 kHz audio works on
+State of 2026-12-31: the whole way from text tokens with hidden states to 24 kHz audio works on
 the CPU and matches the reference in numbers. It is not connected to the main model or the server. On the laptop it was
-measured on (Ryzen 5 5500U) it is **slower than real time**: 0.7 s of speech per second of computing.
+measured on (Ryzen 5 5500U) it is **slower than real time**: 0.7 s of speech per second of computing. A desktop Ryzen 5 5600 makes 1.3 s, with the first audio after 1.0 s.
 
 ## What works
 
@@ -45,7 +45,8 @@ of the source signal. It cannot be heard.
 
 The numbers of the TTS model come from random hidden states. With those the model often stops before the last sentence, and
 the reference's own codes do that too. With hidden states of zeros, Whisper base.en wrote down the whole text ("Hello, this
-is a short test of the speech output. The weather is nice today.") for 5 of 5 seeds. Nobody has listened to the audio yet.
+is a short test of the speech output. The weather is nice today.") for 5 of 5 seeds. MiniCPM-o 5.5 itself,
+with its audio input, writes down a longer text without a mistake too. Nobody has listened to the audio yet.
 
 To repeat it: `scripts/minicpmo_token2wav_reference.py` and `scripts/minicpmo_tts_reference.py` write the fixtures, then
 
