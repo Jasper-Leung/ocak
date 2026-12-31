@@ -352,10 +352,20 @@ fn moe_layers(g: &GgufFile, arch: &str) -> usize {
     if arch == "inkling2_loop" {
         return g.arch_u64("block_count").unwrap_or(0) as usize;
     }
+    #[cfg(feature = "vulkan")]
+    let split_manifest = crate::disk_expert_store::StrippedExpertManifest::from_gguf(g);
+    let has = |name: &str| {
+        if g.tensor(name).is_some() {
+            return true;
+        }
+        #[cfg(feature = "vulkan")]
+        if split_manifest.as_ref().is_some_and(|m| m.tensor(name).is_some()) {
+            return true;
+        }
+        false
+    };
     (0..512)
-        .filter(|i| {
-            g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some() || g.tensor(&format!("blk.{i}.ffn_gate_up_exps.weight")).is_some()
-        })
+        .filter(|i| has(&format!("blk.{i}.ffn_gate_exps.weight")) || has(&format!("blk.{i}.ffn_gate_up_exps.weight")))
         .count()
 }
 
@@ -395,7 +405,7 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     let vram_info = free.vram_total.or(free.vram).map(|t| (t, !free.shared));
     let plan = plan_memory(g, &cfg, backend, req_ctx, 0, free_vram, vram_info, false)?;
     let widest = plan_memory(g, &cfg, backend, cfg.n_ctx_train.max(req_ctx), 0, free_vram, vram_info, false)?;
-    let file = g.file_len();
+    let file = crate::engine::model_weight_file_bytes(g);
     let host = free.host;
     let moe = moe_layers(g, &cfg.arch);
     let mut notes = Vec::new();

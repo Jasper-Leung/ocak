@@ -440,6 +440,13 @@ pub(crate) fn plan(
         std::env::var("OCAK_GPU_SPLIT").unwrap_or_default()
     };
     let given = shares(&given, cards.len()).map_err(EngineError::Backend)?;
+    if g.get_str("ocak.experts_sidecar").is_some() {
+        eprintln!(
+            "ocak: {} runs on one card, {}: split backbone files run on one card",
+            cfg.arch, cards[0].name
+        );
+        return Ok(None);
+    }
     if let Some(why) = one_card_only(cfg) {
         eprintln!("ocak: {} runs on one card, {}: {why}", cfg.arch, cards[0].name);
         return Ok(None);
