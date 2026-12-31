@@ -929,6 +929,12 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   test `hip_deltanet_chunk_matches_step` passes (<1e-2 rel), parity `PARITY OK` for IQ3+IQ4, MTP
   check 36/60 unchanged; 4096-token logits: argmax unchanged, top-20 overlap 18/20, and HIP step is
   closer to Vulkan than HIP chunk was (rel maxdiff 0.049 vs 0.072).
+- **DeltaNet step HD128 specialization (2026-12-31)**: new `deltanet_step_hd128_f32` (same arithmetic
+  and launch geometry as `deltanet_step_f32`, head_dim fixed at 128 so the per-element `i < head_dim`
+  bounds checks are gone, matching Vulkan's `-DHD128` build) is selected for `head_dim == 128` and
+  is bitwise identical (4096-token logits `cmp`-identical). IQ3 6.2k bm1024: `deltanet`
+  290.2→251.2 ms (-13.4%), kernel profile total 5469→5317 ms, wall 5.96→5.62 s (1051→1114 tok/s).
+  Still ~1.3× behind Vulkan's 195 ms.
 - **Policy**: default non-bitwise kernels allowed after user approval, with tolerance/parity
   checks and exact old paths kept behind env switches where practical (`OCAK_QWEN4_DENSE_GQA=0`);
   `BATCH_MAX`, VRAM reserve floors and placement changes still require explicit approval.
