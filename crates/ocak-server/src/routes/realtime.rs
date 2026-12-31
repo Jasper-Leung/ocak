@@ -1,6 +1,6 @@
 //! `/v1/realtime`: live conversation over a WebSocket, with the messages of OpenBMB's server for MiniCPM-o (their demo page
 //! and apps speak them). The client sends the microphone's sound as it comes, `input.append`; for every second the model
-//! listens (`response.output.delta`, kind `listen`) or speaks (kinds `text` and `audio`), also while the user talks.
+//! hears (and sees, with pictures of a camera in the message) and listens (`response.output.delta`, kind `listen`) or speaks (kinds `text` and `audio`), also while the user talks.
 use crate::batch::Conversation;
 use crate::state::LiveModel;
 use crate::voice::Voice;
@@ -13,6 +13,7 @@ use futures::{SinkExt, StreamExt};
 use ocak_engine::audio::input::ChatAudioEncoder;
 use ocak_engine::audio::minicpmo::tts::Sampling;
 use ocak_engine::engine::live::{Live, LiveStep, ROWS_PER_SECOND};
+use ocak_engine::vision::VisionEncoder;
 use ocak_engine::EngineError;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -28,6 +29,10 @@ const VOICE_RATE: usize = 24_000;
 const HEARD: usize = 8 * RATE;
 /// Sound that may wait for the model. More means that it cannot keep up.
 const MOST_WAITING: usize = 60 * RATE;
+/// With this much sound waiting, pictures are left out until the model has caught up.
+const LATE: usize = 2 * RATE;
+/// Pictures of a second that the model gets to see.
+const MOST_PICTURES: usize = 4;
 const MOST_MESSAGE: usize = 16 << 20;
 /// A client has to say what it wants within this time.
 const START_WAIT: Duration = Duration::from_secs(30);
@@ -146,11 +151,28 @@ fn wish(payload: &Value) -> Result<Wish, String> {
     })
 }
 
+/// The pictures in an `input.append`: PNG or JPEG files as base64 or `data:` URLs.
+fn pictures(input: &Value) -> Result<Vec<Vec<u8>>, String> {
+    let list = match &input["video_frames"] {
+        Value::Null => return Ok(Vec::new()),
+        v => v.as_array().ok_or("`input.video_frames` is not a list")?,
+    };
+    if list.len() > MOST_PICTURES {
+        return Err(format!("`input.video_frames` has {} pictures; {MOST_PICTURES} at most", list.len()));
+    }
+    let one = |v: &Value| {
+        let s = v.as_str().ok_or("`input.video_frames` holds something that is no text")?;
+        match s.starts_with("data:") {
+            true => crate::vision::data_url_bytes(s),
+            false => crate::vision::base64_bytes(s),
+        }
+    };
+    let list: Result<_, String> = list.iter().map(one).collect();
+    list.map_err(|e| format!("`input.video_frames`: {e}"))
+}
+
 /// The sound in an `input.append`: a WAV file, or 32-bit float samples at 16 kHz.
 fn sound(input: &Value) -> Result<Vec<f32>, String> {
-    if input["video_frames"].as_array().is_some_and(|v| !v.is_empty()) {
-        return Err("pictures are not supported in live conversations yet: use `mode=audio`".into());
-    }
     let b64 = input["audio"].as_str().or(input["audio_base64"].as_str());
     let b64 = b64.ok_or("`input.audio` is missing: base64 of 16 kHz mono sound, 32-bit float samples or a WAV file")?;
     let bytes = base64::engine::general_purpose::STANDARD
@@ -172,9 +194,10 @@ fn sound(input: &Value) -> Result<Vec<f32>, String> {
     }
 }
 
-/// A piece of the user's sound.
+/// A piece of the user's sound, and what the camera saw.
 struct Heard {
     samples: Vec<f32>,
+    pictures: Vec<Vec<u8>>,
     id: Value,
     /// The model has to listen.
     hold: bool,
@@ -187,9 +210,12 @@ async fn converse(
     out: &Out,
     id: &str,
 ) -> Result<&'static str, Refusal> {
-    if q.mode.as_deref().is_some_and(|m| !matches!(m, "audio" | "full_duplex")) {
-        return Err(Refusal("input_mode_error", "only `mode=audio` is supported so far".into()));
-    }
+    let (sees, needs_sight) = match q.mode.as_deref() {
+        None | Some("full_duplex") => (true, false),
+        Some("omni") => (true, true),
+        Some("audio") => (false, false),
+        Some(m) => return Err(Refusal("input_mode_error", format!("`mode` is `audio` or `omni`, not `{m}`"))),
+    };
     // One at a time: two would not keep up on the machines this is for.
     let _seat = Arc::clone(&st.live_seat)
         .try_acquire_owned()
@@ -211,6 +237,9 @@ async fn converse(
     };
     let model = st.live_model(q.model.as_deref()).map_err(Refusal::wrong)?;
     let mut talk = Talk::start(st, &model, &wish, out).await?;
+    if needs_sight {
+        talk.open_eye().await?;
+    }
     let config = json!({"generate_audio": wish.speak, "sample_rate": VOICE_RATE, "input_sample_rate": RATE, "unit_sec": 1.0});
     let _ = out.send(json!({
         "type": "session.created",
@@ -238,6 +267,10 @@ async fn converse(
                 };
                 let piece = match m["type"].as_str() {
                     Some("input.append") => sound(&m["input"]).map_err(Refusal::wrong).and_then(|samples| {
+                        let pictures = pictures(&m["input"]).map_err(Refusal::wrong)?;
+                        if !(sees || pictures.is_empty()) {
+                            return Err(Refusal("input_mode_error", "`mode=audio` takes no pictures".into()));
+                        }
                         let n = samples.len();
                         if waiting.fetch_add(n, Ordering::AcqRel) + n > MOST_WAITING {
                             return Err(Refusal(
@@ -247,6 +280,7 @@ async fn converse(
                         }
                         Ok(Heard {
                             samples,
+                            pictures,
                             id: m["input"]["input_id"].clone(),
                             hold: m["input"]["force_listen"] == true,
                         })
@@ -263,6 +297,7 @@ async fn converse(
     });
     let r = async {
         let mut ear: Vec<f32> = Vec::new();
+        let mut seen: Vec<Vec<u8>> = Vec::new(); // the latest pictures, not shown to the model yet
         let mut new = 0; // samples at the end of `ear` that the model has not heard
         loop {
             let piece = tokio::select! {
@@ -275,7 +310,15 @@ async fn converse(
                 }
             };
             let Some(piece) = piece else { return Ok("client_closed") };
-            let Heard { samples, id, hold } = piece?;
+            let Heard {
+                samples,
+                pictures,
+                id,
+                hold,
+            } = piece?;
+            if !pictures.is_empty() {
+                seen = pictures;
+            }
             new += samples.len();
             ear.extend(samples);
             while new >= RATE {
@@ -283,7 +326,11 @@ async fn converse(
                     return Ok("server_closing");
                 }
                 let end = ear.len() - new + RATE;
-                talk.step(&ear[end.saturating_sub(HEARD)..end], &id, hold).await?;
+                let mut pictures = std::mem::take(&mut seen);
+                if waiting.load(Ordering::Acquire) >= LATE + RATE {
+                    pictures.clear();
+                }
+                talk.step(pictures, &ear[end.saturating_sub(HEARD)..end], &id, hold).await?;
                 new -= RATE;
                 waiting.fetch_sub(RATE, Ordering::AcqRel);
                 // Whole seconds go, so that the encoder's frames stay where they are.
@@ -306,8 +353,10 @@ enum Say {
 /// A conversation that goes on.
 struct Talk {
     st: Arc<AppState>,
-    model: String,
+    model: LiveModel,
     ear: Arc<ChatAudioEncoder>,
+    /// Loaded with the first picture.
+    eye: Option<Arc<VisionEncoder>>,
     live: Option<Live>,
     unit: usize,
     say: std::sync::mpsc::Sender<Say>,
@@ -325,7 +374,7 @@ impl Drop for Talk {
                 e.live_close(live);
                 Ok(())
             };
-            self.st.batcher.submit_step(&self.st, &self.model, Box::new(close));
+            self.st.batcher.submit_step(&self.st, &self.model.entry.id, Box::new(close));
         }
     }
 }
@@ -371,8 +420,9 @@ impl Talk {
         });
         Ok(Self {
             st: Arc::clone(st),
-            model: entry.id.clone(),
+            model: model.clone(),
             ear,
+            eye: None,
             live: Some(live),
             unit: 0,
             say,
@@ -382,21 +432,45 @@ impl Talk {
         })
     }
 
+    async fn open_eye(&mut self) -> Result<Arc<VisionEncoder>, Refusal> {
+        if let Some(e) = &self.eye {
+            return Ok(Arc::clone(e));
+        }
+        let path = self.model.sight.as_ref();
+        let path = path.ok_or_else(|| Refusal::wrong("pictures need MiniCPM-o-5_5-vision-F16.gguf next to the model"))?;
+        let eye = self.st.ensure_vision(&self.model.entry, path).await.map_err(Refusal::failed)?;
+        self.eye = Some(Arc::clone(&eye));
+        Ok(eye)
+    }
+
     /// One second: `sound` ends with it, and starts with what was heard before.
-    async fn step(&mut self, sound: &[f32], input: &Value, hold: bool) -> Result<(), Refusal> {
+    async fn step(&mut self, pictures: Vec<Vec<u8>>, sound: &[f32], input: &Value, hold: bool) -> Result<(), Refusal> {
         if self.failed.load(Ordering::Acquire) {
             return Err(Refusal::failed("the voice failed; see the log of ocakd"));
         }
-        let t0 = Instant::now();
+        let mut t0 = Instant::now();
+        let mut sight = None;
+        if !pictures.is_empty() {
+            let eye = self.open_eye().await?;
+            t0 = Instant::now();
+            let look = move || {
+                let frames = pictures.iter().map(|p| crate::vision::decode_rgb(p).map(crate::video::shrink));
+                let frames = frames.collect::<Result<Vec<_>, String>>().map_err(Refusal::wrong)?;
+                let times: Vec<f64> = (0..frames.len()).map(|i| i as f64).collect();
+                eye.encode_video(&frames, &times, None).map_err(Refusal::failed)
+            };
+            sight = Some(Arc::new(tokio::task::spawn_blocking(look).await.map_err(Refusal::failed)??));
+        }
+        let looked = t0.elapsed();
         let (ear, sound) = (Arc::clone(&self.ear), sound.to_vec());
         let rows = tokio::task::spawn_blocking(move || ear.encode(&sound)).await;
         let mut rows = rows.map_err(Refusal::failed)?.map_err(Refusal::failed)?.main;
         let rows = rows.split_off(rows.len().saturating_sub(ROWS_PER_SECOND));
-        let encoded = t0.elapsed();
+        let encoded = t0.elapsed() - looked;
         let mut live = self.live.take().ok_or_else(|| Refusal::failed("the conversation is over"))?;
         // The conversation comes back also after an error, for its place in the context.
-        let done = on_engine(&self.st, &self.model, move |e| {
-            let r = e.live_step(&mut live, &rows, hold);
+        let done = on_engine(&self.st, &self.model.entry.id, move |e| {
+            let r = e.live_step(&mut live, sight, &rows, hold);
             let lost = r.as_ref().is_err_and(|e| e.is_device_lost());
             match (r, lost) {
                 (Err(e), true) => Err(e),
@@ -421,6 +495,7 @@ impl Talk {
             "metrics": {
                 "wall_clock_ms": ms(t0.elapsed()),
                 "audio_encode_ms": ms(encoded),
+                "vision_encode_ms": ms(looked),
                 "p_speak": step.p_speak,
                 "kv_cache_length": positions,
             },
@@ -543,9 +618,22 @@ mod tests {
             json!({"audio": "?"}),
             json!({"audio": b64(&floats[..5])}),
             json!({"audio": b64(&f32::NAN.to_le_bytes())}),
-            json!({"audio": b64(&floats), "video_frames": ["x"]}),
         ] {
             assert!(sound(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pictures_come_as_base64_or_data_urls() {
+        let of = |v: Value| pictures(&json!({"video_frames": v}));
+        assert_eq!(pictures(&json!({})), Ok(vec![]));
+        assert_eq!(of(json!([])), Ok(vec![]));
+        assert_eq!(
+            of(json!(["QUI=", "data:image/png;base64,QUI="])),
+            Ok(vec![b"AB".to_vec(), b"AB".to_vec()])
+        );
+        for bad in [json!("QUI="), json!([1]), json!(["?"]), json!(vec!["QUI="; 5])] {
+            assert!(of(bad.clone()).is_err(), "{bad}");
         }
     }
 }

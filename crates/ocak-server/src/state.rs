@@ -235,9 +235,12 @@ pub(crate) fn not_an_embedding_model(entry: &CatalogEntry) -> Option<String> {
 }
 
 /// See `AppState::live_model`.
+#[derive(Clone)]
 pub(crate) struct LiveModel {
     pub(crate) entry: CatalogEntry,
     pub(crate) audio: std::path::PathBuf,
+    /// The image encoder.
+    pub(crate) sight: Option<std::path::PathBuf>,
     pub(crate) voice: Option<std::path::PathBuf>,
 }
 
@@ -277,9 +280,14 @@ impl AppState {
     pub(crate) fn live_model(&self, name: Option<&str>) -> Result<LiveModel, String> {
         let live = |e: CatalogEntry| {
             let p = self.projector(&e);
-            let voice = p.voice.clone();
+            let (voice, sight) = (p.voice.clone(), p.path.clone());
             let audio = self.live_audio(p)?;
-            Some(LiveModel { entry: e, audio, voice })
+            Some(LiveModel {
+                entry: e,
+                audio,
+                sight,
+                voice,
+            })
         };
         if let Some(e) = name.and_then(|n| self.find_model_exact(n)) {
             let id = e.id.clone();
@@ -501,7 +509,7 @@ impl AppState {
         }
     }
 
-    async fn ensure_vision(
+    pub(crate) async fn ensure_vision(
         &self,
         entry: &CatalogEntry,
         mmproj: &std::path::Path,

@@ -260,6 +260,8 @@
   #liveBar .orb { width:12px; height:12px; flex:none; border-radius:50%; background:var(--faint); transform:scale(calc(1 + var(--level,0))); transition:transform .1s; }
   #liveBar[data-state="listen"] .orb { background:var(--ok); }
   #liveBar[data-state="speak"] .orb { background:var(--acc); }
+  #liveCam { height:44px; max-width:80px; border-radius:7px; background:var(--code); object-fit:cover; }
+  #liveEye[aria-pressed="true"] { color:var(--acc); background:var(--acc-soft); }
   #liveBar .time { font-family:var(--mono); font-size:12px; color:var(--mut); }
   #liveBar .tip { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; color:var(--mut); }
   #micBtn.rec::before { content:""; width:8px; height:8px; border-radius:50%; background:var(--err); animation:pulse 1.2s infinite; }
@@ -452,6 +454,8 @@
           <div id="liveBar" hidden>
             <span class="orb"></span><span class="what" id="liveWhat" role="status"></span><span class="time" id="liveTime"></span>
             <span class="tip">Interrupt it whenever you like. Headphones work best.</span>
+            <video id="liveCam" muted playsinline hidden></video>
+            <button id="liveEye" type="button" aria-pressed="false" title="Show the model what the camera sees, a picture per second">Camera</button>
             <button id="liveMute" type="button" aria-pressed="false">Mute</button>
             <button id="liveEnd" type="button">End</button>
           </div>
@@ -2416,7 +2420,7 @@ async function startLive() {
   setBusy(true);
   $('input').disabled = true; $('micBtn').disabled = $('liveBtn').disabled = true; $('status').textContent = '';
   $('liveMute').textContent = 'Mute'; $('liveMute').setAttribute('aria-pressed', 'false'); $('liveTime').textContent = '';
-  $('liveBar').hidden = false;
+  $('liveBar').hidden = false; $('liveEye').hidden = !imageOk();
   liveState('wait', 'Waiting for the microphone…');
   try { l.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
   catch (e) { return endLive('Microphone unavailable: ' + (e.message || e.name)); }
@@ -2431,7 +2435,7 @@ async function startLive() {
   chats = [c, ...chats.filter(x => x.id !== c.id)];
   renderList(); renderThread(); scrollBottom();
   liveState('wait', 'Loading ' + settings.model + '…');
-  l.out = player(l.reply, null, 0.2);
+  l.out = player(l.reply, null, true);
   l.ctx = new AudioContext();
   l.proc = l.ctx.createScriptProcessor(2048, 1, 1);
   // Seconds of sound at the microphone's rate, each with a little of its neighbours for the resampler.
@@ -2443,7 +2447,8 @@ async function startLive() {
     const s = off.createBufferSource(); s.buffer = b; s.connect(off.destination); s.start();
     const at = Math.round(edge * RATE / rate), x = (await off.startRendering()).getChannelData(0).slice(at, at + RATE);
     if (l.ended || l.ws.readyState !== 1) return;
-    l.ws.send(JSON.stringify({ type: 'input.append', input: { audio: b64(new Uint8Array(x.buffer)) } }));
+    const shot = cameraShot(l);
+    l.ws.send(JSON.stringify({ type: 'input.append', input: { audio: b64(new Uint8Array(x.buffer)), ...(shot ? { video_frames: [shot] } : {}) } }));
   };
   l.proc.onaudioprocess = e => {
     if (!l.ready || l.ended) return;
@@ -2463,7 +2468,7 @@ async function startLive() {
   l.ctx.createMediaStreamSource(l.stream).connect(l.proc); l.proc.connect(l.ctx.destination);
   const key = apiKey();
   try {
-    l.ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/v1/realtime?mode=audio&model=' + encodeURIComponent(settings.model),
+    l.ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/v1/realtime?model=' + encodeURIComponent(settings.model),
       key ? ['map.realtime', 'map-api-key.' + key] : ['map.realtime']);
   } catch (e) { return endLive(key ? 'A browser cannot send this API key here: it may only have letters, digits and - _ . ~' : e.message); }
   l.ws.onopen = () => l.ws.send(JSON.stringify({ type: 'session.init', payload: {
@@ -2472,6 +2477,34 @@ async function startLive() {
   } }));
   l.ws.onmessage = e => { if (live === l) onLive(l, JSON.parse(e.data)); };
   l.ws.onclose = () => endLive(l.why || (l.ready ? 'The live conversation was cut off' : 'No live conversation: the server refused the connection'));
+}
+// What the camera shows now, small enough for the model's view of 448x448 pixels.
+function cameraShot(l) {
+  const v = $('liveCam');
+  if (!l.cam || !v.videoWidth) return null;
+  const k = Math.min(1, 640 / Math.max(v.videoWidth, v.videoHeight)), c = document.createElement('canvas');
+  c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k);
+  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.85);
+}
+async function toggleCamera() {
+  const l = live; if (!l) return;
+  if (l.cam) { closeCamera(l); return; }
+  let cam;
+  $('liveEye').disabled = true;
+  try { cam = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, facingMode: 'environment' } }); }
+  catch (e) { $('status').textContent = 'Camera unavailable: ' + (e.message || e.name); return; }
+  finally { $('liveEye').disabled = false; }
+  if (l.ended) { cam.getTracks().forEach(t => t.stop()); return; }
+  l.cam = cam; $('status').textContent = '';
+  $('liveCam').srcObject = cam; $('liveCam').hidden = false; $('liveCam').play().catch(() => {});
+  $('liveEye').setAttribute('aria-pressed', 'true');
+}
+function closeCamera(l) {
+  if (l.cam) l.cam.getTracks().forEach(t => t.stop());
+  l.cam = null;
+  $('liveCam').srcObject = null; $('liveCam').hidden = true;
+  $('liveEye').setAttribute('aria-pressed', 'false');
 }
 function onLive(l, m) {
   if (m.type === 'session.created') {
@@ -2497,7 +2530,7 @@ function onLive(l, m) {
     const bytes = new Uint8Array(pcm.buffer);
     l.sound.push(bytes); l.out.push(bytes);
   }
-  if (m.end_of_turn) l.newTurn = true;
+  if (m.end_of_turn) l.newTurn = l.out.fresh = true;
 }
 function endLive(why = '') {
   const l = live; if (!l) return;
@@ -2506,6 +2539,7 @@ function endLive(why = '') {
   if (l.ws) { l.ws.onclose = null; if (l.ws.readyState === 1) l.ws.send('{"type":"session.close"}'); l.ws.close(); }
   if (l.proc) l.proc.disconnect();
   if (l.stream) l.stream.getTracks().forEach(t => t.stop());
+  closeCamera(l);
   if (l.ctx) l.ctx.close().catch(() => {});
   if (l.out) l.out.ctx.close().catch(() => {});
   $('liveBar').hidden = true;
@@ -2525,6 +2559,7 @@ function endLive(why = '') {
   saveChats(); renderList(); renderThread(); scrollBottom();
 }
 $('liveBtn').onclick = startLive;
+$('liveEye').onclick = toggleCamera;
 $('liveEnd').onclick = () => endLive();
 $('liveMute').onclick = () => {
   if (!live) return;
@@ -2945,8 +2980,9 @@ let speech = null;
 // What a model said with its own voice, by message, for as long as the page is open.
 const sounds = new WeakMap();
 function speakTitle(m) { return sounds.has(m) ? 'Play again' : 'Read aloud (English)'; }
-function player(m, btn, lead = 0.05) {
-  const s = { m, btn, abort: new AbortController(), ctx: new AudioContext({ sampleRate: 24000 }) };
+// `steady`: pieces of up to a second come once a second, so a short first one waits until the next is near.
+function player(m, btn, steady = false) {
+  const s = { m, btn, abort: new AbortController(), ctx: new AudioContext({ sampleRate: 24000 }), fresh: true };
   let odd = new Uint8Array(0), at = 0;
   s.push = value => {
     const all = new Uint8Array(odd.length + value.length);
@@ -2958,7 +2994,8 @@ function player(m, btn, lead = 0.05) {
     for (let i = 0; i < n; i++) out[i] = view.getInt16(2 * i, true) / 32768;
     const src = s.ctx.createBufferSource();
     src.buffer = buf; src.connect(s.ctx.destination);
-    at = Math.max(at, s.ctx.currentTime + lead);
+    at = Math.max(at, s.ctx.currentTime + (steady && s.fresh ? Math.max(0.1, 1.2 - buf.duration) : 0.05));
+    s.fresh = false;
     src.start(at); at += buf.duration;
   };
   s.left = () => Math.max(0, at - s.ctx.currentTime);

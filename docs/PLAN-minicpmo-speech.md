@@ -172,6 +172,8 @@ recurrent state.
 - The model speaks when it finds that at least 30 % likely, as in the reference. Sampling as there: temperature 0.7, top-k 100, top-p 0.8,
   and the end of a second's words is drawn before all that.
 - The encoder gets the last 8 s of sound for each new second. With 28 s the answers were the same and a step took a quarter longer.
+- A picture comes before the sound in a slot of its own, without slices, with the positions of a picture in a chat (`Canvas`). It takes about
+  70 tokens. When the context is full, pictures older than 8 s go first.
 - 26 speech codes per second, one more than a second needs, so that the sound does not run out.
 
 Measured with questions as recordings, sent in real time (RX 6700 XT, Ryzen 5 5600): steps 0.2 s on average and 0.29 s at most, also after 15 minutes;
@@ -179,10 +181,13 @@ gaps between pieces of sound up to 0.36 s, most of them near the start of an ans
 interruption ("Stop, stop! What is two plus three?") ended a story. With one or two chats next to it a step took 0.32 s at most, and
 the chats wrote the same text as alone. Forgetting the oldest part of a full context (16384 tokens) took 2.5 s.
 
+With a picture per second a step took 0.66 s (0.17 s for the picture). The model described each new scene, and after "Please tell me when the
+picture changes" it was silent until the picture changed. After 5 minutes and a full context it still did.
+
 ## What is missing
 
 1. **A faster normal voice** for slower CPUs: by ear, both forms are easy to understand, but the normal one sounds clearly better, so it is
    the default and 8 bits a choice (`"voice": "fast"`).
 2. **Other voices**: needs the speaker model, the speech tokenizer and the state after a recording.
 3. **More than one reply at a time**: a spoken reply's text runs alone (`needs_solo`), as slots do not give hidden states.
-4. **Live conversation**: pictures, tools, OpenAI's Realtime messages.
+4. **Live conversation**: tools, OpenAI's Realtime messages.

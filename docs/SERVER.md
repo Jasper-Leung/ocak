@@ -192,35 +192,40 @@ curl http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/jso
 
 <a id="live-conversation"></a>
 **Live conversation (MiniCPM-o 5.5; native).** Over a WebSocket at `/v1/realtime` the model hears the microphone all the time and
-decides every second whether it listens or speaks. It waits until a question is finished, and stops when it is interrupted.
+decides every second whether it listens or speaks. With a camera it also sees a picture per second. It waits until a question is finished, and stops when it is interrupted.
 [`examples/live_conversation.py`](../examples/live_conversation.py) is a complete client for microphone and speakers.
 
 It needs the files for audio input and for spoken replies (above). The messages are JSON text, the ones of OpenBMB's own server for
-MiniCPM-o 5.5 (the part for sound; started with `--disable-fc`):
+MiniCPM-o 5.5 (without tools; started with `--disable-fc`):
 
 | From | Message | |
 | :--- | :--- | :--- |
 | server | `session.queue_done` | Ready. |
 | client | `session.init` | `payload`: `system_prompt` (default `Streaming Omni Conversation.`, as in training), `generate_audio` (default true; false: text only, no voice files needed), `voice` (`normal` or `fast`). |
 | server | `session.created` | `model`, `session_config` with the sample rates. Loading the model comes before it. |
-| client | `input.append` | `input`: `audio` (base64 of 32-bit float samples, 16 kHz, one channel; or a WAV file), `input_id` (comes back in the answers), `force_listen` (true: do not start to speak). Send sound all the time, also silence, best a second at a time. |
-| server | `response.output.delta` | What the model did in a second. `kind` `listen`; `text` with `text`; or `audio` with `audio` (base64 of 32-bit float samples, 24 kHz). `end_of_turn` is true with the last sound of what it had to say (with the last text without a voice). `metrics`: `wall_clock_ms`, `audio_encode_ms`, `p_speak`, `kv_cache_length`. |
+| client | `input.append` | `input`: `audio` (base64 of 32-bit float samples, 16 kHz, one channel; or a WAV file), `input_id` (comes back in the answers), `video_frames` (what the camera sees: up to 4 PNG or JPEG pictures as base64 or `data:` URLs, one is usual), `force_listen` (true: do not start to speak). Send sound all the time, also silence, best a second at a time. |
+| server | `response.output.delta` | What the model did in a second. `kind` `listen`; `text` with `text`; or `audio` with `audio` (base64 of 32-bit float samples, 24 kHz). `end_of_turn` is true with the last sound of what it had to say (with the last text without a voice). `metrics`: `wall_clock_ms`, `audio_encode_ms`, `vision_encode_ms`, `p_speak`, `kv_cache_length`. |
 | client | `session.close` | |
 | server | `error` | `error`: `code`, `message`, `type`. The conversation is over. |
 | server | `session.closed` | `reason`. |
 
 - **Web page**: the sound-wave button below the input (models whose `ocak.modalities` has `live`). What the model said stays in the chat as
-  text, and can be played again until the page is closed. A page that does not run on the same computer needs https for the microphone.
+  text, and can be played again until the page is closed. "Camera" shows the model what the camera sees. A page that does not run on the same computer needs https for the microphone and the camera.
+- **Camera**: needs `MiniCPM-o-5_5-vision-F16.gguf`. `?mode=omni` loads it at the start, without `mode` it is loaded with the first picture,
+  and `?mode=audio` takes no pictures. A picture is seen at about 448x448 pixels, too few for small text. Of several `input.append` in a
+  second only the last pictures count, and they are left out while more than two seconds of sound are waiting.
+- **Playing the sound**: pieces of up to a second come once a second, and the first one of an answer can be much shorter. Start it so that it
+  ends about 1.2 s after it came; otherwise there is a gap after it.
 - **Model**: `?model=NAME`; an unknown name or none takes the loaded MiniCPM-o, else the first one in the models folders.
 - **API key**: the usual headers, or from a browser the subprotocols `["map.realtime", "map-api-key.KEY"]`. As for all routes, a web page
   that `ocakd` does not serve itself can only connect when `--host` is not a loopback address; set an API key then.
 - **Speed**: on an RX 6700 XT with a Ryzen 5 5600 a second of conversation takes 0.2 to 0.3 s, and the first sound comes about 1.7 s after the
-  model decided to speak. The voice runs on the CPU (0.65 s for a second of sound, `fast` 0.4 s). With the audio encoder on the CPU it does
+  model decided to speak. The voice runs on the CPU (0.65 s for a second of sound, `fast` 0.4 s). With a picture a second takes 0.5 to 0.7 s. With the audio encoder on the CPU it does
   not keep up. When more than a minute of sound is waiting, the conversation ends with `too_slow`.
-- **Memory**: up to 16384 tokens of context, about 15 minutes; then the oldest part is forgotten, which takes up to 2.5 s.
+- **Memory**: up to 16384 tokens of context, about 15 minutes, or 4 with the camera; then the oldest part is forgotten, which takes up to 3 s.
 - **Together with other requests**: chats with the same model go on at the same time. A request for another model ends the conversation
   (`model_unloaded`).
-- **Limits**: one conversation at a time; no pictures (`mode=omni`), no tools; only on the Vulkan backend. Use headphones, or a
+- **Limits**: one conversation at a time; no tools; only on the Vulkan backend. Use headphones, or a
   client that removes the echo: otherwise the model hears itself.
 
 **Video (MiniCPM-o 5.5; native).** A video is one picture per second, each followed by its second of sound. Send either

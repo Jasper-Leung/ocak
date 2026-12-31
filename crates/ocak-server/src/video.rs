@@ -111,7 +111,7 @@ impl VideoSource {
 }
 
 /// Brings a big frame down to `MAX_SIDE`, so that all of them fit in memory.
-fn shrink((rgb, w, h): (Vec<u8>, usize, usize)) -> (Vec<u8>, usize, usize) {
+pub(crate) fn shrink((rgb, w, h): (Vec<u8>, usize, usize)) -> (Vec<u8>, usize, usize) {
     let long = w.max(h);
     if long <= MAX_SIDE {
         return (rgb, w, h);

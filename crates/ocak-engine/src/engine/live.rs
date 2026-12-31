@@ -3,11 +3,14 @@
 //!
 //! `<unit><user_audio_slot>` sound `</user_audio_slot><ai_spoken_slot>` then `<|listen|>`, or `<|speak|>`, a few words and
 //! `<|chunk_eos|>`, then `</ai_spoken_slot></unit>`. `<|turn_eos|>` ends what the model has to say.
+//! What a camera sees comes before the sound: `<user_video_slot>` pictures `</user_video_slot>`.
 use super::{ensure_page, EngineError, NativeEngine, Out};
 use crate::sampler::{splitmix64, Sampler, SamplerParams};
+use crate::vision::VisionEmbeds;
 use ocak_gguf::{GgmlType, GgufFile};
 use ocak_tok::{IncrementalDetokenizer, Tokenizer};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Embeddings that a second of sound has.
 pub const ROWS_PER_SECOND: usize = 10;
@@ -17,6 +20,8 @@ const MOST_TOKENS: usize = 20;
 const MOST_POSITIONS: usize = 16384;
 /// What stays when the positions are used up, at most: reading it again takes the time of a few steps.
 const KEPT_POSITIONS: usize = 4096;
+/// Of what is read again, only the latest steps keep their pictures: a picture takes as much room as five seconds of sound.
+const KEPT_PICTURES: usize = 8;
 /// The model speaks when it finds that at least this likely. As in the reference: it was trained on far more seconds of
 /// listening than of speaking.
 const SPEAK_FROM: f32 = 0.3;
@@ -25,6 +30,8 @@ const SPEAK_FROM: f32 = 0.3;
 struct Words {
     unit: u32,
     unit_end: u32,
+    sight: u32,
+    sight_end: u32,
     sound: u32,
     sound_end: u32,
     spoken: u32,
@@ -48,6 +55,8 @@ impl Words {
         Some(Self {
             unit: t.token_id("<unit>")?,
             unit_end: t.token_id("</unit>")?,
+            sight: slot("<user_video_slot>", 1)?,
+            sight_end: slot("</user_video_slot>", 2)?,
             sound: slot("<user_audio_slot>", 3)?,
             sound_end: slot("</user_audio_slot>", 4)?,
             spoken: slot("<ai_spoken_slot>", 16)?,
@@ -67,6 +76,20 @@ enum Item {
     Token(u32),
     /// An embedding.
     Row(Vec<f32>),
+    Sight(Arc<VisionEmbeds>),
+}
+
+impl Item {
+    fn len(&self) -> usize {
+        match self {
+            Self::Sight(v) => v.main.len(),
+            _ => 1,
+        }
+    }
+}
+
+fn length(items: &[Item]) -> usize {
+    items.iter().map(Item::len).sum()
 }
 
 /// The token embeddings, straight from the file: a step goes to the model as one batch of embeddings.
@@ -119,6 +142,8 @@ pub struct Live {
     rec_slot: Option<usize>,
     pager_epoch: u64,
     pos: usize,
+    /// How far the positions of the rotary embedding are ahead of `pos` (behind it, after pictures).
+    ahead: i64,
     window: usize,
     system: Vec<Item>,
     /// What was read and said since, by step.
@@ -227,6 +252,7 @@ impl NativeEngine {
             rec_slot,
             pager_epoch: self.pager_epoch,
             pos: 0,
+            ahead: 0,
             window,
             system: tokens.into_iter().map(Item::Token).collect(),
             past: VecDeque::new(),
@@ -265,8 +291,14 @@ impl NativeEngine {
     }
 
     /// The model hears a second of sound (`ROWS_PER_SECOND` embeddings of the audio encoder) and says what it wants to say in
-    /// that second. `hold`: it has to listen, unless it is speaking already. After an error the conversation is over.
-    pub fn live_step(&mut self, live: &mut Live, sound: &[Vec<f32>], hold: bool) -> Result<LiveStep, EngineError> {
+    /// that second. `sight`: what a camera saw in it. `hold`: it has to listen, unless it is speaking already. After an error the conversation is over.
+    pub fn live_step(
+        &mut self,
+        live: &mut Live,
+        sight: Option<Arc<VisionEmbeds>>,
+        sound: &[Vec<f32>],
+        hold: bool,
+    ) -> Result<LiveStep, EngineError> {
         if live.pager_epoch != self.pager_epoch {
             return Err(EngineError::Backend(
                 "the model was unloaded or its context cleared: this conversation is over".into(),
@@ -275,14 +307,33 @@ impl NativeEngine {
         if sound.is_empty() || sound.iter().any(|r| r.len() != self.cfg.n_embd) {
             return Err(EngineError::Backend("sound of another model".into()));
         }
-        self.live_with(live, |e, live| e.live_unit(live, sound, hold))
+        if let Some(v) = &sight {
+            let fits = |r: &Vec<f32>| r.len() == self.cfg.n_embd;
+            if v.main.is_empty() || !v.main.iter().all(fits) || v.deepstack.len() != self.cfg.n_deepstack {
+                return Err(EngineError::Backend("a picture for another model".into()));
+            }
+            if length(&live.system) + v.main.len() > live.window / 2 {
+                return Err(EngineError::Context("the picture does not fit into the context".into()));
+            }
+        }
+        self.live_with(live, |e, live| e.live_unit(live, sight, sound, hold))
     }
 
-    fn live_unit(&mut self, live: &mut Live, sound: &[Vec<f32>], hold: bool) -> Result<LiveStep, EngineError> {
+    fn live_unit(
+        &mut self,
+        live: &mut Live,
+        sight: Option<Arc<VisionEmbeds>>,
+        sound: &[Vec<f32>],
+        hold: bool,
+    ) -> Result<LiveStep, EngineError> {
         let w = live.words;
         let mut step = LiveStep::default();
         let mut now = std::mem::take(&mut live.unread);
-        now.extend([w.unit, w.sound].map(Item::Token));
+        now.push(Item::Token(w.unit));
+        if let Some(v) = sight {
+            now.extend([Item::Token(w.sight), Item::Sight(v), Item::Token(w.sight_end)]);
+        }
+        now.push(Item::Token(w.sound));
         now.extend(sound.iter().cloned().map(Item::Row));
         now.extend([w.sound_end, w.spoken].map(Item::Token));
         // Forgetting takes the time of a few steps: better while the model listens than in the middle of a sentence.
@@ -291,8 +342,8 @@ impl NativeEngine {
         } else {
             live.window - live.window / 8
         };
-        if live.pos + now.len() + MOST_TOKENS + 4 > last_call {
-            self.live_forget(live, now.len())?;
+        if live.pos + length(&now) + MOST_TOKENS + 4 > last_call {
+            self.live_forget(live, length(&now))?;
             step.forgot = true;
         }
         self.live_read(live, &now, true)?;
@@ -357,7 +408,7 @@ impl NativeEngine {
 
     fn live_say(&mut self, live: &mut Live, token: u32) -> Result<(), EngineError> {
         ensure_page(&mut self.pager, &mut live.pages, live.pos)?;
-        self.exec.set_rope_delta(0)?;
+        self.exec.set_rope_delta(live.ahead)?;
         let out = Out {
             logits: true,
             hidden: true,
@@ -373,34 +424,51 @@ impl NativeEngine {
             return Ok(());
         }
         let (d, pos) = (self.cfg.n_embd, live.pos);
-        let rows: Vec<std::borrow::Cow<[f32]>> = items
-            .iter()
-            .map(|i| match i {
-                Item::Token(t) => live.table.row(*t, d).map(Into::into),
-                Item::Row(r) => Ok(r.into()),
-            })
-            .collect::<Result<_, _>>()?;
-        ensure_page(&mut self.pager, &mut live.pages, pos + items.len() - 1)?;
-        let rows: Vec<&[f32]> = rows.iter().map(|r| &r[..]).collect();
         let zeros = vec![0f32; d];
-        let ds = vec![vec![zeros.as_slice(); self.cfg.n_deepstack]; rows.len()];
-        let rope: Vec<[i32; 3]> = (pos..pos + rows.len()).map(|p| [p as i32; 3]).collect();
+        let mut rows: Vec<std::borrow::Cow<[f32]>> = Vec::new();
+        let (mut deep, mut rope) = (Vec::new(), Vec::new());
+        let mut at = pos as i64 + live.ahead;
+        for i in items {
+            if let Item::Sight(v) = i {
+                rows.extend(v.main.iter().map(|r| r.as_slice().into()));
+                deep.extend((0..v.main.len()).map(|i| v.deepstack.iter().map(|t| t[i].as_slice()).collect::<Vec<_>>()));
+                rope.extend((0..v.main.len()).map(|i| v.rope_at(at, i)));
+                at += v.advance();
+                continue;
+            }
+            rows.push(match i {
+                Item::Token(t) => live.table.row(*t, d)?.into(),
+                Item::Row(r) => r.into(),
+                Item::Sight(_) => unreachable!("handled above"),
+            });
+            deep.push(vec![zeros.as_slice(); self.cfg.n_deepstack]);
+            rope.push([at as i32; 3]);
+            at += 1;
+        }
+        ensure_page(&mut self.pager, &mut live.pages, pos + rows.len() - 1)?;
+        let rows: Vec<&[f32]> = rows.iter().map(|r| &r[..]).collect();
         let out = Out { logits, hidden: false };
         self.exec.set_rope_delta(0)?;
         self.exec.set_media_audio(true);
-        let r = self.exec.forward_image_batch(&rows, &ds, pos, &rope, &live.pages, out);
+        let r = self.exec.forward_image_batch(&rows, &deep, pos, &rope, &live.pages, out);
         self.exec.set_media_audio(false);
         r?;
-        live.pos += items.len();
+        live.pos += rows.len();
+        live.ahead = at - live.pos as i64;
         Ok(())
     }
 
     /// Starts over with the system prompt and the latest steps, so that `next` more positions fit.
     fn live_forget(&mut self, live: &mut Live, next: usize) -> Result<(), EngineError> {
-        let room = KEPT_POSITIONS.min(live.window / 2).saturating_sub(live.system.len() + next);
+        let room = KEPT_POSITIONS.min(live.window / 2).saturating_sub(length(&live.system) + next);
+        let old = live.past.len().saturating_sub(KEPT_PICTURES);
+        for step in live.past.iter_mut().take(old) {
+            let w = live.words;
+            step.retain(|i| !matches!(i, Item::Sight(_)) && !matches!(i, Item::Token(t) if *t == w.sight || *t == w.sight_end));
+        }
         let mut kept = 0;
         let n = live.past.iter().rev().take_while(|s| {
-            kept += s.len();
+            kept += length(s);
             kept <= room
         });
         let n = n.count();
@@ -417,7 +485,7 @@ impl NativeEngine {
         };
         self.pager.release(&live.pages);
         live.pages.clear();
-        live.pos = 0;
+        (live.pos, live.ahead) = (0, 0);
         if live.rec_slot.is_some() {
             self.exec.reset_recurrent()?;
         }
@@ -449,6 +517,9 @@ mod tests {
         logits: Vec<f32>,
         /// Tokens fed one at a time.
         said: Vec<u32>,
+        /// Rotary positions of everything fed.
+        ropes: Vec<[i32; 3]>,
+        delta: i64,
     }
 
     impl Stage {
@@ -474,6 +545,8 @@ mod tests {
             assert_eq!(s.state, pos);
             assert!(pages.len() * 16 > pos);
             s.state += 1;
+            let at = (pos as i64 + s.delta) as i32;
+            s.ropes.push([at; 3]);
             s.said.push(token);
             s.next();
             self.logits = s.logits.clone();
@@ -490,7 +563,11 @@ mod tests {
         ) -> Result<(), EngineError> {
             let mut s = self.stage.lock().unwrap();
             assert_eq!(s.state, pos);
-            assert_eq!((rope.len(), rope[0]), (rows.len(), [pos as i32; 3]));
+            assert_eq!(rope.len(), rows.len());
+            if pos == 0 {
+                s.ropes.clear();
+            }
+            s.ropes.extend(rope);
             assert!(pages.len() * 16 >= pos + rows.len());
             s.state += rows.len();
             if out.logits {
@@ -504,6 +581,10 @@ mod tests {
         }
         fn hidden(&self) -> &[f32] {
             &[0.5; 8]
+        }
+        fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
+            self.stage.lock().unwrap().delta = delta;
+            Ok(())
         }
         fn supports_hybrid_slots(&self) -> bool {
             true
@@ -606,7 +687,7 @@ mod tests {
             }
             // Somebody else's prompt is half read: its state has to be back afterwards.
             e.hybrid_pending = true;
-            let r = e.live_step(live, &sound, hold).unwrap();
+            let r = e.live_step(live, None, &sound, hold).unwrap();
             let s = stage.lock().unwrap();
             assert_eq!((s.state, s.script.len()), (555, 0));
             (r, s.said.clone())
@@ -639,6 +720,51 @@ mod tests {
     }
 
     #[test]
+    fn pictures_keep_the_positions_right() {
+        let words = protocol();
+        let (mut e, stage, _file) = engine("sight", &words.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut live = e.live_open("a", 1).unwrap();
+        let before = live.positions() as i32;
+        let sound = vec![vec![1.0; 8]; ROWS_PER_SECOND];
+        // Four rows on a canvas that moves the text by two.
+        let canvas = crate::vision::Canvas {
+            at: vec![[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1]],
+            advance: 2,
+        };
+        let sight = Arc::new(VisionEmbeds::new_canvas((2, 2), vec![vec![2.0; 8]; 4], canvas));
+        stage.lock().unwrap().script = [SPEAK, 3, CHUNK_EOS].into();
+        e.live_step(&mut live, Some(Arc::clone(&sight)), &sound, false).unwrap();
+        let ropes = stage.lock().unwrap().ropes.split_off(before as usize);
+        let b = before;
+        // <unit> <user_video_slot>, the picture, and everything after it two positions behind its place.
+        assert_eq!(ropes[..2], [[b; 3], [b + 1; 3]]);
+        assert_eq!(
+            ropes[2..6],
+            [[b + 2; 3], [b + 2, b + 2, b + 3], [b + 2, b + 3, b + 2], [b + 2, b + 3, b + 3]]
+        );
+        assert_eq!(ropes.len(), 6 + 1 + 1 + ROWS_PER_SECOND + 2 + 2);
+        assert!(ropes[6..].iter().zip(b + 4..).all(|(r, want)| *r == [want; 3]), "{ropes:?}");
+
+        // With a full window, old pictures go first and the positions still follow each other.
+        let mut forgot = 0;
+        for _ in 0..12 {
+            stage.lock().unwrap().script = [LISTEN].into();
+            forgot += usize::from(e.live_step(&mut live, Some(Arc::clone(&sight)), &sound, false).unwrap().forgot);
+            assert!(live.positions() <= 64);
+            assert_eq!(stage.lock().unwrap().state, live.positions());
+        }
+        assert!(forgot > 2, "{forgot}");
+        let wide = Arc::new(VisionEmbeds::new((1, 40), vec![vec![2.0; 8]; 40], Vec::new()));
+        assert!(
+            e.live_step(&mut live, Some(wide), &sound, false).is_err(),
+            "too big for this context"
+        );
+        let other = Arc::new(VisionEmbeds::new((1, 1), vec![vec![2.0; 9]], Vec::new()));
+        assert!(e.live_step(&mut live, Some(other), &sound, false).is_err());
+        e.live_close(live);
+    }
+
+    #[test]
     fn a_conversation_that_outlives_its_engine_or_context() {
         let words = protocol();
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -648,7 +774,7 @@ mod tests {
         let mut old = a.live_open("a", 1).unwrap();
         let other = b.live_open("a", 1).unwrap();
         let free = free_pages(&mut b);
-        assert!(b.live_step(&mut old, &sound, false).is_err());
+        assert!(b.live_step(&mut old, None, &sound, false).is_err());
         b.live_close(old);
         assert_eq!((free_pages(&mut b), stage_b.lock().unwrap().slots.len()), (free, 1));
         b.live_close(other);
@@ -657,7 +783,7 @@ mod tests {
         let free = free_pages(&mut c);
         let mut live = c.live_open("a", 1).unwrap();
         c.clear_kv();
-        assert!(c.live_step(&mut live, &sound, false).is_err());
+        assert!(c.live_step(&mut live, None, &sound, false).is_err());
         c.live_close(live);
         assert_eq!((free_pages(&mut c), stage.lock().unwrap().slots.len()), (free, 0));
 
