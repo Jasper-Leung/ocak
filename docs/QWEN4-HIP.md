@@ -888,6 +888,12 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   - **Verdict**: best IQ4 opt-in combo is 1024+staging; defaults left unchanged (512, IQ4 staging off)
     pending approval, since flipping `BATCH_MAX` default or IQ4 staging default is a tuning/placement
     decision.
+  - **IQ3 extended to X2 (2026-12-31)**: `qmmg_iq3_s_x2`, `qmmg_iq3_xxs_x2`, `qmmg_iq2_xxs_x2`,
+    `qmmg_iq2_s_x2` added (same `OCAK_HIP_QMMG_X2` switch, bitwise test covers all six types). IQ3
+    6.2k at `BATCH_MAX=1024`: `qmmg_iq3_s` 931.5→849.0 ms (-8.9%), `qmmg_iq2_s` 275.8→269.9,
+    `qmmg_iq2_xxs` 128.6→125.0, `qmmg_iq3_xxs` 126.0→121.4; kernel total 5742→5692 ms (-0.9%),
+    wall 6.27→5.83 s (1000→1075 tok/s); 512/128 prefill 1094→1107 tok/s. 4096-token logits
+    bitwise unchanged.
 - **Dense float prefill tiled kernels (2026-12-31, commit `02d5f52`)**: the legacy `qmm_f32`/`qmm_f16`/
   `qmm_bf16` were 32×32-tile 16×16-thread scalar kernels and ran 4.2× (BF16) / 2.7× (f32) slower
   than Vulkan's `qmmt_bf16`/`qmmt_f32` (IQ3 6.2k: HIP 461 / 169 ms vs VK 109 / 62 ms). Added

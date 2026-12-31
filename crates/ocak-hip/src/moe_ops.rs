@@ -2254,6 +2254,8 @@ DEFINE_QMMG_MIN(qmmg_q4_k, dqi8_moe_q4_k)
 DEFINE_QMMG_MIN(qmmg_q5_k, dqi8_moe_q5_k)
 DEFINE_QMMG_NOMIN_X2(qmmg_iq4_xs_x2, dqi8_moe_iq4_xs)
 DEFINE_QMMG_MIN_X2(qmmg_q4_k_x2, dqi8_moe_q4_k)
+DEFINE_QMMG_NOMIN_X2(qmmg_iq3_s_x2, dqi8_moe_iq3_s)
+DEFINE_QMMG_NOMIN_X2(qmmg_iq3_xxs_x2, dqi8_moe_iq3_xxs)
 
 // Fast sdot4 indexed expert matvec (x_stride_blk == 0 -> broadcast Q8 x; x_stride_blk == k/32 -> per-slot Q8 x).
 #define DEFINE_QMVID_Q8_NOMIN(NAME, UNPACK) \
@@ -3230,6 +3232,8 @@ DEFINE_QMMG_NOMIN(qmmg_iq2_xxs, dqi8_moe_iq2_xxs)
 DEFINE_QMMG_S16(qmmg_iq2_xs, dqi8_moe_iq2_xs)
 DEFINE_QMMG_S16(qmmg_iq2_s, dqi8_moe_iq2_s)
 DEFINE_QMMG_S16(qmmg_iq1_m, dqi8_moe_iq1_m)
+DEFINE_QMMG_NOMIN_X2(qmmg_iq2_xxs_x2, dqi8_moe_iq2_xxs)
+DEFINE_QMMG_S16X2(qmmg_iq2_s_x2, dqi8_moe_iq2_s)
 
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_nvfp4, dqi8_moe_nvfp4)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq3_xxs, dqi8_moe_iq3_xxs)
@@ -5358,6 +5362,10 @@ pub struct HipMoeOps {
     qmmg_iq3_s: HipFunction,
     qmmg_iq4_xs: HipFunction,
     qmmg_iq4_xs_x2: HipFunction,
+    qmmg_iq3_s_x2: HipFunction,
+    qmmg_iq3_xxs_x2: HipFunction,
+    qmmg_iq2_xxs_x2: HipFunction,
+    qmmg_iq2_s_x2: HipFunction,
     qmmg_iq2_xxs: HipFunction,
     qmmg_iq2_xs: HipFunction,
     qmmg_iq2_s: HipFunction,
@@ -5470,6 +5478,10 @@ impl HipMoeOps {
             qmmg_iq3_s: module.function("qmmg_iq3_s")?,
             qmmg_iq4_xs: module.function("qmmg_iq4_xs")?,
             qmmg_iq4_xs_x2: module.function("qmmg_iq4_xs_x2")?,
+            qmmg_iq3_s_x2: module.function("qmmg_iq3_s_x2")?,
+            qmmg_iq3_xxs_x2: module.function("qmmg_iq3_xxs_x2")?,
+            qmmg_iq2_xxs_x2: module.function("qmmg_iq2_xxs_x2")?,
+            qmmg_iq2_s_x2: module.function("qmmg_iq2_s_x2")?,
             qmmg_iq2_xxs: module.function("qmmg_iq2_xxs")?,
             qmmg_iq2_xs: module.function("qmmg_iq2_xs")?,
             qmmg_iq2_s: module.function("qmmg_iq2_s")?,
@@ -7309,12 +7321,16 @@ impl HipMoeOps {
         let func = match ty {
             HipWType::NVFP4 if (k / 32).is_multiple_of(2) && std::env::var_os("OCAK_HIP_QMMG_X1").is_none() => &self.qmmg_nvfp4_x2,
             HipWType::NVFP4 => &self.qmmg_nvfp4,
+            HipWType::IQ3XXS if x2 => &self.qmmg_iq3_xxs_x2,
             HipWType::IQ3XXS => &self.qmmg_iq3_xxs,
+            HipWType::IQ3S if x2 => &self.qmmg_iq3_s_x2,
             HipWType::IQ3S => &self.qmmg_iq3_s,
             HipWType::IQ4XS if x2 => &self.qmmg_iq4_xs_x2,
             HipWType::IQ4XS => &self.qmmg_iq4_xs,
+            HipWType::IQ2XXS if x2 => &self.qmmg_iq2_xxs_x2,
             HipWType::IQ2XXS => &self.qmmg_iq2_xxs,
             HipWType::IQ2XS => &self.qmmg_iq2_xs,
+            HipWType::IQ2S if x2 => &self.qmmg_iq2_s_x2,
             HipWType::IQ2S => &self.qmmg_iq2_s,
             HipWType::IQ1M => &self.qmmg_iq1_m,
             HipWType::Q8_0 => &self.qmmg_q8_0,

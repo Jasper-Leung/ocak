@@ -5940,7 +5940,10 @@ mod tests {
                 for (i, (a, b)) in outs[0].iter().zip(&outs[1]).enumerate() {
                     assert_eq!(a.to_bits(), b.to_bits(), "{hty:?} x_div={x_div} gate mismatch at {i}: {a} vs {b}");
                 }
-                if matches!(hty, HipWType::IQ4XS | HipWType::Q4K) {
+                if matches!(
+                    hty,
+                    HipWType::IQ4XS | HipWType::Q4K | HipWType::IQ3S | HipWType::IQ3XXS | HipWType::IQ2XXS | HipWType::IQ2S
+                ) {
                     // The double-buffered x2 kernel must be bitwise identical to the single-block one.
                     let mut outs2 = Vec::new();
                     for x2 in [false, true] {
