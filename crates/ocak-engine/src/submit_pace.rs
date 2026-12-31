@@ -11,6 +11,8 @@ const TARGET_NS_IGPU: f64 = 150e6;
 /// A single layer may take this long before the batch itself is cut. Kept high because another batch size can change
 /// the rounding of the results.
 const LAYER_MAX_NS: f64 = 1000e6;
+/// The same where cutting a batch costs seconds of disk reads: just enough for a first batch of 4096 rows at `START_NS`.
+const LAYER_MAX_NS_DISK: f64 = 1100e6;
 /// Lower per-layer cap on AMD APUs so a single heavy prefill layer does not stall the desktop.
 const LAYER_MAX_NS_IGPU: f64 = 250e6;
 /// Work of a row besides attention, in keys. On the low side: too low only makes the submissions at larger depths
@@ -44,6 +46,14 @@ impl SubmitPacer {
             target_ns: if amd_apu { TARGET_NS_IGPU } else { TARGET_NS },
             layer_max_ns: if amd_apu { LAYER_MAX_NS_IGPU } else { LAYER_MAX_NS },
         }
+    }
+
+    /// `on_disk`: every batch reads its experts from disk.
+    pub(crate) fn whole_batches(mut self, on_disk: bool) -> Self {
+        if on_disk {
+            self.layer_max_ns = self.layer_max_ns.max(LAYER_MAX_NS_DISK);
+        }
+        self
     }
 
     fn layer_ns(&self, rows: usize, keys: usize) -> f64 {
@@ -87,6 +97,16 @@ impl SubmitPacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_batch_from_disk_is_whole() {
+        assert_eq!(SubmitPacer::new(8).rows(4096, 0), 2048);
+        assert_eq!(SubmitPacer::new(8).whole_batches(false).rows(4096, 0), 2048);
+        let p = SubmitPacer::new(8).whole_batches(true);
+        assert_eq!(p.rows(4096, 0), 4096);
+        // Still cut before the driver's limit.
+        assert_eq!(p.rows(4096, 4096), 2048);
+    }
 
     /// A prompt of `n` tokens on a GPU that needs `ns` per key and `base` keys' worth of other work.
     fn longest_submit(n: usize, start: usize, ns: f64, base: usize) -> f64 {

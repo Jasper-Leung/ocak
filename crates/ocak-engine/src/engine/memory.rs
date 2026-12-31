@@ -120,7 +120,8 @@ fn plan_memory_with(
 ) -> Result<MemPlan, EngineError> {
     let spec = cfg.spec();
     let mut max_ctx = req_ctx.min(cfg.n_ctx_train.max(2048));
-    let mut weight_bytes = model_weight_file_bytes(g).saturating_sub(offloaded_expert_bytes(g, &cfg.arch, n_cpu_moe));
+    let in_host = offloaded_expert_bytes(g, &cfg.arch, n_cpu_moe);
+    let mut weight_bytes = model_weight_file_bytes(g).saturating_sub(in_host);
     // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
     let generic = !spec.custom_exec;
     let (total_vram, discrete) = vram_info.map_or((None, false), |(t, d)| (Some(t), d));
@@ -160,7 +161,7 @@ fn plan_memory_with(
     let kv_gtt = q8_kv && std::env::var("OCAK_KV_GTT").is_ok();
     // Sliding-window layers keep a small ring per sequence instead of a page per logical page.
     let mut swa_plan = if matches!(backend, BackendKind::Vulkan | BackendKind::Hip) && generic && !kv_gtt {
-        crate::swa_pool::SwaPlan::for_model(cfg, max_ctx, matches!(backend, BackendKind::Vulkan))
+        crate::swa_pool::SwaPlan::for_model(cfg, max_ctx, vk_moe_batch(backend, in_host))
     } else {
         None
     };
@@ -570,6 +571,17 @@ pub(super) fn kv_page_bytes(cfg: &ModelConfig, q8: bool, pair_words: u64, per_la
             }
         })
         .sum()
+}
+
+/// The largest batch in which `VkExec` prefills a MoE model with `in_host` bytes of experts outside VRAM.
+#[cfg(feature = "vulkan")]
+fn vk_moe_batch(backend: BackendKind, in_host: u64) -> Option<usize> {
+    matches!(backend, BackendKind::Vulkan).then(|| crate::vk_exec::disk::largest_batch(in_host))
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn vk_moe_batch(_: BackendKind, _: u64) -> Option<usize> {
+    None
 }
 
 /// Expert tensors placed in GTT/host memory do not consume VRAM, so subtract them from the

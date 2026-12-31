@@ -1662,7 +1662,7 @@ mod tests {
         if is_qwen4(&cfg) {
             return; // see `split_matches_qwen4_bitwise`
         }
-        let swa = crate::swa_pool::SwaPlan::for_model(&cfg, 4096, true);
+        let swa = crate::swa_pool::SwaPlan::for_model(&cfg, 4096, Some(2048));
         let (n, n_pages) = (cfg.n_layer, 256);
         let toks: Vec<u32> = (0..3000u32).map(|i| 1000 + (i * 7919) % 20000).collect();
         let pt: Vec<u32> = (0..n_pages as u32).rev().collect();

@@ -62,6 +62,18 @@ pub(super) fn plan(n_layers: usize, resident_now: usize, n_expert: usize, n_used
     (slots >= n_used && n_used <= MAX_IDS).then_some((resident, slots.min(MAX_SLOTS)))
 }
 
+/// Largest prompt batch of a MoE model with `in_host` bytes of experts outside VRAM. Known before loading, for the
+/// sliding-window rings, which must hold a whole batch; where disk mode then turns out impossible they are only larger.
+pub(crate) fn largest_batch(in_host: u64) -> usize {
+    let ram = ocak_sysfs::amdgpu::host_memory();
+    let free = ram.available_bytes.saturating_sub(crate::gpu_mem::host_reserve(1536));
+    if in_host > 0 && DiskMode::from_env().wants(in_host, free, ram.total_bytes) {
+        PREFILL_BATCH_DISK
+    } else {
+        PREFILL_BATCH_MOE
+    }
+}
+
 pub(super) struct DiskIo {
     store: DiskExpertStore,
     /// The layers read from the file, in order.

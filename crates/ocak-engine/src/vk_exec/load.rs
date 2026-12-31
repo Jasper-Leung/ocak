@@ -538,7 +538,7 @@ impl VkExec {
                 }
                 let plan = wanted
                     .then(|| {
-                        let batch = ((PREFILL_BATCH_MOE - PREFILL_BATCH) * batch_row_floats(&cfg, 0, 0, 0) * 4) as u64;
+                        let batch = ((PREFILL_BATCH_DISK - PREFILL_BATCH) * batch_row_floats(&cfg, 0, 0, 0) * 4) as u64;
                         let expert = layer_bytes.iter().max().map_or(1, |b| b / m.n_expert as u64).max(1);
                         disk::plan(span.len(), in_vram, m.n_expert, m.n_used, batch.div_ceil(expert) as usize)
                     })
@@ -1420,7 +1420,9 @@ impl VkExec {
         let pb = match crate::gpu_mem::free_vram(&ctx) {
             Some(free) if cfg.moe.is_some() || cfg.both_ways != BothWays::No => {
                 let row_floats = batch_row_floats(&cfg, max_conv_ch, max_v_dim, max_v_heads);
-                let most = if cfg.both_ways == BothWays::No {
+                let most = if on_disk {
+                    PREFILL_BATCH_DISK
+                } else if cfg.both_ways == BothWays::No {
                     PREFILL_BATCH_MOE
                 } else {
                     PREFILL_BATCH_BOTH_WAYS
@@ -1530,7 +1532,7 @@ impl VkExec {
             cache_slot_ids,
             cache_misses,
             prefill_chunk,
-            pacer: crate::submit_pace::SubmitPacer::for_device(LAYERS_PER_SUBMIT, ctx.is_amd_apu()),
+            pacer: crate::submit_pace::SubmitPacer::for_device(LAYERS_PER_SUBMIT, ctx.is_amd_apu()).whole_batches(on_disk),
             prefill_max: pb,
             hidden_tail: None,
             tap_layers: Vec::new(),
