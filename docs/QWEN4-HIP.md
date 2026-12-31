@@ -783,3 +783,23 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
 - **Tried and reverted**: sparse split tile T=4/8 online softmax and per-position QI8/sdot4 query
   quantization were both slower than the existing sparse split kernel (10.6 → 11.9/12.5 ms at
   nt=512) and were dropped.
+
+
+## DeltaNet chunk fast exp / state update (2026-12-30)
+
+- `deltanet_chunk_f32` (`crates/ocak-hip/src/hybrid_ops.rs`): hoisted per-chunk exponentials
+  (`sgam[t] = exp(gamma_t)`, `sew[u] = exp(gamma_last - gamma_u) * ks_u`) into shared arrays and
+  switched inner-loop `expf` to `__expf`; state update now pre-scales `U` once per `(u, row)`
+  into `sP0`, scales `S` once per chunk, and runs `u` outer / `r` inner so each row's `su` load is
+  shared across the 16 unrolled state elements.
+- Non-bitwise (fast exp + reordered state accumulation), allowed by the relaxed policy; verified by
+  `hip_deltanet_chunk_matches_step` (tolerance) and model parity/MTP.
+- **Microbench** `hip_deltanet_chunk_bench` (batch=512, nkh=16, nvh=32, hd=128): **2318.8 →
+  1755.5 us/call (-24.3%)**, output sum unchanged (-5.138693598).
+- **Long profile** IQ3 `qwen4_long_ab` n=5200 max_ctx=6000: `deltanet_chunk_f32` 838.6 → 502.8 ms
+  (per-call 2329.6 → 1675.9 us), total kernel profile 5550.7 → 5364.0 ms (-3.4%); dense GQA
+  attention still 257 ms. `first64sum` moved 130.847 → 147.743 (non-bitwise, parity text OK).
+- **Tried/reverted**: replacing the triangular inversion with `(I-L)(I+L^2)(I+L^4)(I+L^8)`
+  matrix products was slower (1963 → 2031 us) and reverted to the row-by-row solve.
+- **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 58 passed / 9 ignored; engine qwen4
+  12 passed / 10 ignored; IQ3+IQ4 parity OK; MTP check OK `maxdiff 0.0000` (acceptance 36/60).

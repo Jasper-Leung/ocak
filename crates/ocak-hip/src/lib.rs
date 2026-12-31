@@ -2619,6 +2619,64 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "benchmark"]
+    fn hip_deltanet_chunk_bench() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(0xde17a);
+        let (nkh, nvh, hd, batch) = (16usize, 32usize, 128usize, 512usize);
+        let conv_ch = 2 * nkh * hd + nvh * hd;
+        let qkv: Vec<f32> = (0..batch * conv_ch).map(|_| rng.f()).collect();
+        let alpha: Vec<f32> = (0..batch * nvh).map(|_| rng.f()).collect();
+        let beta: Vec<f32> = (0..batch * nvh).map(|_| rng.f()).collect();
+        let dt_bias: Vec<f32> = (0..nvh).map(|_| rng.f() * 0.1).collect();
+        let ssm_a: Vec<f32> = (0..nvh).map(|_| -rng.f().abs()).collect();
+        let st0: Vec<f32> = (0..nvh * hd * hd).map(|_| rng.f() * 0.1).collect();
+        let b_qkv = ctx.buffer_from_slice(&qkv).unwrap();
+        let b_al = ctx.buffer_from_slice(&alpha).unwrap();
+        let b_bt = ctx.buffer_from_slice(&beta).unwrap();
+        let b_dt = ctx.buffer_from_slice(&dt_bias).unwrap();
+        let b_sa = ctx.buffer_from_slice(&ssm_a).unwrap();
+        let b_st = ctx.buffer_from_slice(&st0).unwrap();
+        let b_o = ctx.alloc_buffer(batch * nvh * hd * 4).unwrap();
+        let run = || {
+            hops.deltanet_chunk(
+                &stream,
+                &b_qkv,
+                &b_al,
+                &b_bt,
+                &b_dt,
+                &b_sa,
+                &b_st,
+                &b_o,
+                nkh as u32,
+                nvh as u32,
+                hd as u32,
+                1e-6,
+                batch as u32,
+                nvh as u32,
+            )
+            .unwrap();
+        };
+        run();
+        stream.synchronize().unwrap();
+        let ev0 = ctx.create_event(true).unwrap();
+        let ev1 = ctx.create_event(true).unwrap();
+        ev0.record(&stream).unwrap();
+        for _ in 0..5 {
+            run();
+        }
+        ev1.record(&stream).unwrap();
+        ev1.synchronize().unwrap();
+        let us = ev1.elapsed_ms(&ev0).unwrap() * 1000.0 / 5.0;
+        let mut o = vec![0f32; batch * nvh * hd];
+        b_o.download(bytemuck::cast_slice_mut(&mut o)).unwrap();
+        let sum: f64 = o.iter().map(|&v| v as f64).sum();
+        eprintln!("hip_deltanet_chunk_bench batch={batch}: {us:.1} us/call sum={sum:.9}");
+    }
+
+    #[test]
     fn hip_qwen4_attn_prefill_gqa_matches_reference() {
         let Some((_g, ctx)) = try_ctx() else { return };
         ctx.synchronize().ok();

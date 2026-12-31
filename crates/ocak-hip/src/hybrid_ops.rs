@@ -871,6 +871,8 @@ void deltanet_chunk_f32(
     __shared__ float sP0[DN_CH * DN_RPW];
     __shared__ float sQ0[DN_CH * DN_RPW];
     __shared__ float sU[DN_CH * DN_RPW];
+    __shared__ float sgam[DN_CH];
+    __shared__ float sew[DN_CH];
 
     u32 tid = threadIdx.x;
     u32 lane = tid & 7u;
@@ -910,10 +912,10 @@ void deltanet_chunk_f32(
         if (tid < nt) {
             u32 t = t0 + tid;
             float ab = alpha[(u64)t * ab_stride + h] + dt_b;
-            float sp = (ab > 20.0f) ? ab : logf(1.0f + expf(ab));
+            float sp = (ab > 20.0f) ? ab : logf(1.0f + __expf(ab));
             // Keep log decay: a 16-token product of decays underflows to zero on real layers,
             // and the WY ratios must not turn into 0/0 NaNs.
-            sgb[tid] = { sp * sa_h, 1.0f / (1.0f + expf(-beta[(u64)t * ab_stride + h])) };
+            sgb[tid] = { sp * sa_h, 1.0f / (1.0f + __expf(-beta[(u64)t * ab_stride + h])) };
         }
         lds_barrier();
         if (tid == 0u) {
@@ -952,8 +954,11 @@ void deltanet_chunk_f32(
         }
         lds_barrier();
         if (tid < nt) {
-            sks[tid] = rsqrtf(gKK[tid * DN_CH + tid] + eps);
+            float ks_ = rsqrtf(gKK[tid * DN_CH + tid] + eps);
+            sks[tid] = ks_;
             sqs[tid] = rsqrtf(sqn_[tid] + eps) * inv_sqrt_hd;
+            sgam[tid] = __expf(sgl[tid]);
+            sew[tid] = __expf(sgl[nt - 1u] - sgl[tid]) * ks_;
         }
         lds_barrier();
         // B in place over gKQ; L into sT.
@@ -962,7 +967,7 @@ void deltanet_chunk_f32(
             u32 u = tid % DN_CH;
             if (t < nt && u < nt) {
                 if (u <= t) {
-                    float ratio = expf(sgl[t] - sgl[u]);
+                    float ratio = __expf(sgl[t] - sgl[u]);
                     gKQ[t * DN_CH + u] *= ratio * sks[u];
                     sT[t * DN_CH + u] = (u < t) ? sgb[t].y * ratio * gKK[t * DN_CH + u] * sks[t] * sks[u] : 0.0f;
                 } else {
@@ -1000,28 +1005,34 @@ void deltanet_chunk_f32(
         for (u32 t = 0u; t < nt; t++) {
             float acc = 0.0f;
             for (u32 u = lane; u <= t; u += DN_CL) {
-                float rhs = sgb[u].y * (sv[u * DN_RPW + c] - expf(sgl[u]) * sks[u] * sP0[u * DN_RPW + c]);
+                float rhs = sgb[u].y * (sv[u * DN_RPW + c] - sgam[u] * sks[u] * sP0[u * DN_RPW + c]);
                 acc += sTinv[t * DN_CH + u] * rhs;
             }
             acc += __shfl_xor(acc, 4, 8); acc += __shfl_xor(acc, 2, 8); acc += __shfl_xor(acc, 1, 8);
             if (lane == 0u) sU[t * DN_RPW + c] = acc;
         }
         lds_barrier();
+        // Pre-scale U by exp(gl - sgl[u]) * ks_u once per (u, row) for the state update.
+        for (u32 idx = tid; idx < nt * DN_RPW; idx += 256u) sP0[idx] = sU[idx] * sew[idx >> 5u];
         // outputs: out(t,c) = qs_t * (Gamma_t * S0Q(t,c) + sum_{u<=t} B[t][u] * U(u,c)).
         for (u32 t = 0u; t < nt; t++) {
             float acc = 0.0f;
             for (u32 u = lane; u <= t; u += DN_CL) acc += gKQ[t * DN_CH + u] * sU[u * DN_RPW + c];
             acc += __shfl_xor(acc, 4, 8); acc += __shfl_xor(acc, 2, 8); acc += __shfl_xor(acc, 1, 8);
-            if (lane == 0u) o[(u64)(t0 + t) * v_total + (u64)h * hd + j] = sqs[t] * (expf(sgl[t]) * sQ0[t * DN_RPW + c] + acc);
+            if (lane == 0u) o[(u64)(t0 + t) * v_total + (u64)h * hd + j] = sqs[t] * (sgam[t] * sQ0[t * DN_RPW + c] + acc);
         }
+        lds_barrier();
         // state: S = Gamma_last * S0 + sum_u (Gamma_last/Gamma_u) * U(u,c) * ks_u * k_u.
-        float gl = sgl[nt - 1u];
+        float glast = sgam[nt - 1u];
         #pragma unroll
-        for (u32 r = 0u; r < DN_MAXR; r++) {
-            u32 i = lane + DN_CL * r;
-            float acc = expf(gl) * s[r];
-            for (u32 u = 0u; u < nt; u++) acc += expf(gl - sgl[u]) * sU[u * DN_RPW + c] * sks[u] * sk[u * 128u + i];
-            s[r] = acc;
+        for (u32 r = 0u; r < DN_MAXR; r++) s[r] *= glast;
+        for (u32 u = 0u; u < nt; u++) {
+            float su = sP0[u * DN_RPW + c];
+            #pragma unroll
+            for (u32 r = 0u; r < DN_MAXR; r++) {
+                u32 i = lane + DN_CL * r;
+                s[r] = __fmaf_rn(su, sk[u * 128u + i], s[r]);
+            }
         }
         lds_barrier();
     }
