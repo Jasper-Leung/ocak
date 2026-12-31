@@ -2622,6 +2622,111 @@ void qmm_bf16(
     }
 }
 
+__device__ __forceinline__ void ld8_f32_t(const float* p, float* v) {
+    f32x4 a = *(const f32x4*)p;
+    f32x4 b = *(const f32x4*)(p + 4u);
+    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+    v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+}
+
+__device__ __forceinline__ void ld8_bf16_t(const u16* p, float* v) {
+    u32x4 t = *(const u32x4*)p;
+    v[0] = __uint_as_float(t.x << 16u); v[1] = __uint_as_float(t.x & 0xFFFF0000u);
+    v[2] = __uint_as_float(t.y << 16u); v[3] = __uint_as_float(t.y & 0xFFFF0000u);
+    v[4] = __uint_as_float(t.z << 16u); v[5] = __uint_as_float(t.z & 0xFFFF0000u);
+    v[6] = __uint_as_float(t.w << 16u); v[7] = __uint_as_float(t.w & 0xFFFF0000u);
+}
+
+__device__ __forceinline__ void ld8_f16_t(const u16* p, float* v) {
+    u32x4 t = *(const u32x4*)p;
+    v[0] = f16_bits_to_f32((u16)(t.x & 0xFFFFu)); v[1] = f16_bits_to_f32((u16)(t.x >> 16u));
+    v[2] = f16_bits_to_f32((u16)(t.y & 0xFFFFu)); v[3] = f16_bits_to_f32((u16)(t.y >> 16u));
+    v[4] = f16_bits_to_f32((u16)(t.z & 0xFFFFu)); v[5] = f16_bits_to_f32((u16)(t.z >> 16u));
+    v[6] = f16_bits_to_f32((u16)(t.w & 0xFFFFu)); v[7] = f16_bits_to_f32((u16)(t.w >> 16u));
+}
+
+// Tiled dense float matmul: BM=64 weight rows, BN=128 tokens, BK=32; 256 threads (16x16), each
+// thread accumulates TM=4 rows x TN=8 tokens. Weights and activations are each read once per
+// 64/128-row tile per 32-k block, and each product is an explicit __fmaf_rn in k-ascending order
+// like qmm_f32/qmm_f16/qmm_bf16, so the result is bitwise identical. Requires k % 32 == 0.
+#define DEFINE_QMM_FLOAT_TILED(NAME, WT, LOAD8) \
+extern "C" __global__ __launch_bounds__(256, 2) \
+void NAME( \
+    const WT* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, \
+    u32 k, u32 m, u32 batch \
+) { \
+    __shared__ __align__(16) float ws[32][68]; \
+    __shared__ __align__(16) float xs[32][132]; \
+    u32 lid = threadIdx.x; \
+    u32 tx = lid & 15u, ty = lid >> 4; \
+    u32 row0 = blockIdx.x * 64u, tok0 = blockIdx.y * 128u; \
+    float acc[8][4]; \
+    _Pragma("unroll") \
+    for (u32 j = 0u; j < 8u; j++) for (u32 i = 0u; i < 4u; i++) acc[j][i] = 0.0f; \
+    u32 ld_row = lid >> 2; u32 ld_seg = (lid & 3u) * 8u; \
+    u32 wrow = row0 + ld_row; \
+    bool w_ok = wrow < m; \
+    const WT* wp = w + (u64)(w_ok ? wrow : 0u) * k; \
+    u32 x_row = lid >> 1; u32 x_seg = (lid & 1u) * 16u; \
+    u32 tok = tok0 + x_row; \
+    bool x_ok = tok < batch; \
+    const float* xp = x + (u64)(x_ok ? tok : 0u) * k; \
+    for (u32 k0 = 0u; k0 < k; k0 += 32u) { \
+        float wv[8]; \
+        if (w_ok) { \
+            LOAD8(wp + k0 + ld_seg, wv); \
+        } else { \
+            _Pragma("unroll") \
+            for (u32 i = 0u; i < 8u; i++) wv[i] = 0.0f; \
+        } \
+        _Pragma("unroll") \
+        for (u32 i = 0u; i < 8u; i++) ws[ld_seg + i][ld_row] = wv[i]; \
+        float xv[16]; \
+        if (x_ok) { \
+            _Pragma("unroll") \
+            for (u32 i = 0u; i < 4u; i++) { \
+                f32x4 t = *(const f32x4*)(xp + k0 + x_seg + i * 4u); \
+                xv[i * 4u + 0u] = t.x; xv[i * 4u + 1u] = t.y; xv[i * 4u + 2u] = t.z; xv[i * 4u + 3u] = t.w; \
+            } \
+        } else { \
+            _Pragma("unroll") \
+            for (u32 i = 0u; i < 16u; i++) xv[i] = 0.0f; \
+        } \
+        _Pragma("unroll") \
+        for (u32 i = 0u; i < 16u; i++) xs[x_seg + i][x_row] = xv[i]; \
+        lds_barrier(); \
+        _Pragma("unroll") \
+        for (u32 kk = 0u; kk < 32u; kk++) { \
+            f32x4 wq = *(const f32x4*)&ws[kk][tx * 4u]; \
+            float wr[4] = { wq.x, wq.y, wq.z, wq.w }; \
+            f32x4 xa = *(const f32x4*)&xs[kk][ty * 8u]; \
+            f32x4 xb = *(const f32x4*)&xs[kk][ty * 8u + 4u]; \
+            float xr[8] = { xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w }; \
+            _Pragma("unroll") \
+            for (u32 j = 0u; j < 8u; j++) { \
+                _Pragma("unroll") \
+                for (u32 i = 0u; i < 4u; i++) acc[j][i] = __fmaf_rn(wr[i], xr[j], acc[j][i]); \
+            } \
+        } \
+        lds_barrier(); \
+    } \
+    _Pragma("unroll") \
+    for (u32 j = 0u; j < 8u; j++) { \
+        u32 c = tok0 + ty * 8u + j; \
+        if (c < batch) { \
+            _Pragma("unroll") \
+            for (u32 i = 0u; i < 4u; i++) { \
+                u32 r = row0 + tx * 4u + i; \
+                if (r < m) y[(u64)c * m + r] = acc[j][i]; \
+            } \
+        } \
+    } \
+}
+
+DEFINE_QMM_FLOAT_TILED(qmm_f32_tiled, float, ld8_f32_t)
+DEFINE_QMM_FLOAT_TILED(qmm_bf16_tiled, u16, ld8_bf16_t)
+DEFINE_QMM_FLOAT_TILED(qmm_f16_tiled, u16, ld8_f16_t)
+
 // Q2_0: 18 bytes / 64 (f16 d + 16 bytes of 2-bit codes, low bits first, weight = code - 1). Last in the module: the
 // code layout of the other kernels stays as it was.
 // Four 2-bit codes in the low byte of `b` to four signed bytes, code - 1.
@@ -2676,6 +2781,13 @@ fn bf16_wg_enabled() -> bool {
 /// Compiled matvec/matmul/quant/norm kernel bundle for `HipContext`.
 /// Largest batch (above the 8-row matvec limit) that `qmm_with_split` runs as groups of matvecs.
 /// `OCAK_HIP_SMALL_BATCH` overrides it (0 disables).
+/// True when dense F32/F16/BF16 prefill uses the tiled BM=64/BN=128/BK=32 kernel (bitwise identical to
+/// the legacy 32x32 tile); `OCAK_HIP_QMM_FLOAT_TILED=0` restores the old kernel.
+fn qmm_float_tiled_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("OCAK_HIP_QMM_FLOAT_TILED").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
+}
+
 pub(crate) fn small_batch_max() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -2773,6 +2885,9 @@ pub struct HipKernels {
     qmm_f32: HipFunction,
     qmm_f16: HipFunction,
     qmm_bf16: HipFunction,
+    qmm_f32_tiled: HipFunction,
+    qmm_f16_tiled: HipFunction,
+    qmm_bf16_tiled: HipFunction,
     qmm_q4_0: HipFunction,
     qmm_q4_1: HipFunction,
     qmm_q5_0: HipFunction,
@@ -2894,6 +3009,9 @@ impl HipKernels {
             qmm_f32: module.function("qmm_f32")?,
             qmm_f16: module.function("qmm_f16")?,
             qmm_bf16: module.function("qmm_bf16")?,
+            qmm_f32_tiled: module.function("qmm_f32_tiled")?,
+            qmm_f16_tiled: module.function("qmm_f16_tiled")?,
+            qmm_bf16_tiled: module.function("qmm_bf16_tiled")?,
             qmm_q4_0: module.function("qmm_q4_0")?,
             qmm_q4_1: module.function("qmm_q4_1")?,
             qmm_q5_0: module.function("qmm_q5_0")?,
@@ -3396,9 +3514,13 @@ impl HipKernels {
             }
             return Ok(());
         }
+        let tiled = qmm_float_tiled_enabled() && k.is_multiple_of(32);
         let func = match ty {
+            HipWType::F32 if tiled => return self.launch_qmm_float_tiled(&self.qmm_f32_tiled, stream, w, x_f32, y, k, m, batch),
             HipWType::F32 => return self.launch_qmm_float(&self.qmm_f32, stream, w, x_f32, y, k, m, batch),
+            HipWType::F16 if tiled => return self.launch_qmm_float_tiled(&self.qmm_f16_tiled, stream, w, x_f32, y, k, m, batch),
             HipWType::F16 => return self.launch_qmm_float(&self.qmm_f16, stream, w, x_f32, y, k, m, batch),
+            HipWType::BF16 if tiled => return self.launch_qmm_float_tiled(&self.qmm_bf16_tiled, stream, w, x_f32, y, k, m, batch),
             HipWType::BF16 => return self.launch_qmm_float(&self.qmm_bf16, stream, w, x_f32, y, k, m, batch),
             HipWType::Q4_0 => &self.qmm_q4_0,
             HipWType::Q4_1 => &self.qmm_q4_1,
@@ -3659,6 +3781,61 @@ impl HipKernels {
             &mut b as *mut _ as *mut c_void,
         ];
         unsafe { func.launch(stream, (m.div_ceil(4), 1, 1), (32, 4, 1), 0, &mut params) }
+    }
+
+    /// Explicit float-matmul variant pick for tests: `tiled` selects the BM=64/BN=128/BK=32 kernel
+    /// (requires `k % 32 == 0`) over the legacy 32x32 tile.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qmm_float_explicit(
+        &self,
+        ty: HipWType,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+        tiled: bool,
+    ) -> Result<(), HipError> {
+        match (ty, tiled) {
+            (HipWType::F32, true) => self.launch_qmm_float_tiled(&self.qmm_f32_tiled, stream, w, x, y, k, m, batch),
+            (HipWType::F32, false) => self.launch_qmm_float(&self.qmm_f32, stream, w, x, y, k, m, batch),
+            (HipWType::F16, true) => self.launch_qmm_float_tiled(&self.qmm_f16_tiled, stream, w, x, y, k, m, batch),
+            (HipWType::F16, false) => self.launch_qmm_float(&self.qmm_f16, stream, w, x, y, k, m, batch),
+            (HipWType::BF16, true) => self.launch_qmm_float_tiled(&self.qmm_bf16_tiled, stream, w, x, y, k, m, batch),
+            (HipWType::BF16, false) => self.launch_qmm_float(&self.qmm_bf16, stream, w, x, y, k, m, batch),
+            _ => Err(HipError::InvalidArg(format!("qmm_float_explicit: unsupported {ty:?}"))),
+        }
+    }
+
+    fn launch_qmm_float_tiled(
+        &self,
+        func: &HipFunction,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let mut wp = w.as_device_ptr();
+        let mut xp = x.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut k = k;
+        let mut m = m;
+        let mut b = batch;
+        let mut params: [*mut c_void; 6] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        unsafe { func.launch(stream, (m.div_ceil(64), batch.div_ceil(128), 1), (256, 1, 1), 0, &mut params) }
     }
 
     fn launch_qmm_float(

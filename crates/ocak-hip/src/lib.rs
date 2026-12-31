@@ -647,6 +647,53 @@ mod tests {
     }
 
     #[test]
+    fn hip_qmm_float_tiled_matches_legacy() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(0x71ed);
+        for (k, m, batch) in [
+            (256usize, 64usize, 128usize),
+            (64, 130, 200),
+            (96, 17, 33),
+            (512, 2048, 64),
+            (32, 300, 129),
+        ] {
+            for (gty, hty) in [
+                (GgmlType::F32, HipWType::F32),
+                (GgmlType::BF16, HipWType::BF16),
+                (GgmlType::F16, HipWType::F16),
+            ] {
+                let w = rand_weights(gty, k, m, &mut rng);
+                let x: Vec<f32> = (0..batch * k).map(|_| rng.f()).collect();
+                let bw = ctx.buffer_from_slice(&w).unwrap();
+                let bx = ctx.buffer_from_slice(&x).unwrap();
+                let by1 = ctx.alloc_buffer(batch * m * 4).unwrap();
+                let by2 = ctx.alloc_buffer(batch * m * 4).unwrap();
+                kernels
+                    .qmm_float_explicit(hty, &stream, &bw, &bx, &by1, k as u32, m as u32, batch as u32, false)
+                    .unwrap();
+                kernels
+                    .qmm_float_explicit(hty, &stream, &bw, &bx, &by2, k as u32, m as u32, batch as u32, true)
+                    .unwrap();
+                stream.synchronize().unwrap();
+                let (mut a, mut b) = (vec![0f32; batch * m], vec![0f32; batch * m]);
+                by1.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+                by2.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+                for i in 0..a.len() {
+                    assert_eq!(
+                        a[i].to_bits(),
+                        b[i].to_bits(),
+                        "{hty:?} k={k} m={m} batch={batch} [{i}]: tiled {} vs legacy {}",
+                        b[i],
+                        a[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hip_blas_dense_matches_qmm() {
         let Some((_g, ctx)) = try_ctx() else { return };
         let kernels = HipKernels::compile(&ctx).unwrap();
