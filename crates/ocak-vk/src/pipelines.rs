@@ -1586,16 +1586,17 @@ impl Pipelines {
                         bp_rows(512, kv_spv!("attention_prefill_512r_f2"), "attention_prefill_512r_f2", 16)?,
                     ]
                 } else if cfg!(windows) {
-                    // AMD's Windows driver: for head_dim 128 the 4 rows per lane of the builds below, unrolled by spirv-opt
-                    // (see `unroll_rows` in build.rs). With 6 rows the arrays stay in scratch memory even so. ms per call at
-                    // 6.6k tokens on an RX 6900 XT (32 heads, 2 KV heads): 18.2 -> 2.4, attention_prefill.comp 3.9.
-                    // More than 16 heads per KV head use attention_prefill.comp.
+                    // AMD's Windows driver: the 4 rows per lane of `attention_prefill_few`, unrolled by spirv-opt (see
+                    // `unroll_rows` in build.rs). With 6 rows the arrays stay in scratch memory even so (head_dim 128). ms
+                    // per call at 6.6k tokens on an RX 6900 XT (head_dim 128, 32 heads, 2 KV heads): 18.2 -> 2.4,
+                    // attention_prefill.comp 3.9. More than 8 heads per KV head (16 for head_dim 128) take
+                    // the builds of `OCAK_ATTN_ROWS=0`.
                     vec![
-                        bp_rows(64, kv_spv!("attention_prefill_64r_p16"), "attention_prefill_64r_p16", 24)?,
+                        bp_rows(64, kv_spv!("attention_prefill_64s_p16"), "attention_prefill_64s_p16", 8)?,
                         bp_rows(128, kv_spv!("attention_prefill_128s_p16"), "attention_prefill_128s_p16", 8)?,
                         bp_rows(128, kv_spv!("attention_prefill_128s16_p16"), "attention_prefill_128s16_p16", 16)?,
-                        bp_rows(256, kv_spv!("attention_prefill_256r_p16"), "attention_prefill_256r_p16", 24)?,
-                        bp_rows(512, kv_spv!("attention_prefill_512r_p16"), "attention_prefill_512r_p16", 48)?,
+                        bp_rows(256, kv_spv!("attention_prefill_256s_p16"), "attention_prefill_256s_p16", 8)?,
+                        bp_rows(512, kv_spv!("attention_prefill_512s_p16"), "attention_prefill_512s_p16", 8)?,
                     ]
                 } else {
                     vec![
@@ -1647,7 +1648,8 @@ impl Pipelines {
                 }
             },
             attention_prefill_q: match qreg {
-                _ if has_fp16 && attn_rows => vec![],
+                // Windows without the mixed-float dot keeps them for the heads that do not fit the rows (see above).
+                _ if has_fp16 && attn_rows && (has_mixed_dot || !cfg!(windows)) => vec![],
                 AttnQreg::Off => vec![],
                 _ if has_mixed_dot => vec![
                     (
