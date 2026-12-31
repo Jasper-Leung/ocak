@@ -12,6 +12,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 pub mod tools;
+mod video;
 mod vision;
 
 use axum::middleware::{self};

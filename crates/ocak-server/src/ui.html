@@ -444,15 +444,15 @@
           <div id="attachRow"></div>
           <textarea id="input" rows="1" placeholder="Message Ocak…"></textarea>
           <div class="composer-bar">
-            <button id="attachBtn" class="icon-btn" title="Attach images, documents (PDF, Word, Excel, PowerPoint, OpenDocument, EPUB, RTF, HTML, text, code) or audio" data-icon="clip"></button>
+            <button id="attachBtn" class="icon-btn" title="Attach images, documents (PDF, Word, Excel, PowerPoint, OpenDocument, EPUB, RTF, HTML, text, code), audio or video" data-icon="clip"></button>
             <button id="micBtn" class="icon-btn" title="Record from the microphone (click again to stop)" data-icon="mic"></button>
-            <input id="fileInput" type="file" accept="image/*,audio/*,.pdf,.docx,.xlsx,.pptx,.odt,.ods,.odp,.rtf,.epub,.doc,.xls,.ppt,.xhtml,.txt,.md,.markdown,.rst,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.toml,.ini,.cfg,.log,.html,.htm,.css,.js,.mjs,.ts,.tsx,.jsx,.py,.rs,.go,.c,.h,.cc,.cpp,.hpp,.java,.kt,.cs,.rb,.php,.sh,.bash,.zsh,.ps1,.sql,.lua,.swift,.tex,.srt,.vtt,text/*,application/pdf" multiple hidden/>
+            <input id="fileInput" type="file" accept="image/*,audio/*,video/*,.mkv,.avi,.pdf,.docx,.xlsx,.pptx,.odt,.ods,.odp,.rtf,.epub,.doc,.xls,.ppt,.xhtml,.txt,.md,.markdown,.rst,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.toml,.ini,.cfg,.log,.html,.htm,.css,.js,.mjs,.ts,.tsx,.jsx,.py,.rs,.go,.c,.h,.cc,.cpp,.hpp,.java,.kt,.cs,.rb,.php,.sh,.bash,.zsh,.ps1,.sql,.lua,.swift,.tex,.srt,.vtt,text/*,application/pdf" multiple hidden/>
             <span id="ctxMeter" class="ctx-meter" title="Estimated conversation context usage"></span>
             <span style="margin-left:auto"></span>
             <button id="sendBtn" class="send-btn" title="Send" data-icon="send"></button>
           </div>
         </div>
-        <div class="hint"><span>Enter to send · Shift+Enter for a new line · 📎 images (vision models), documents (PDF, Office, EPUB, text) · audio: Gemma 4 E2B / E4B / 12B</span><span id="status"></span></div>
+        <div class="hint"><span>Enter to send · Shift+Enter for a new line · 📎 images (vision models), documents (PDF, Office, EPUB, text) · audio: Gemma 4 E2B / E4B / 12B, MiniCPM-o · video: MiniCPM-o</span><span id="status"></span></div>
       </div>
     </div>
   </section>
@@ -1051,7 +1051,7 @@ document.addEventListener('keydown', e => {
   }
 });
 // ---------------- model menu (header) ----------------
-const CAPS = { text: 'Text', image: 'Image', audio: 'Audio' };
+const CAPS = { text: 'Text', image: 'Image', audio: 'Audio', video: 'Video' };
 const resClass = r => String(r || '').replace(/[^A-Za-z0-9_-]/g, '');
 function modelInfo() { return models.find(m => m.id === settings.model) || null; }
 function showModel() {
@@ -1069,6 +1069,7 @@ function showModel() {
   }
 }
 function imageOk() { const info = modelInfo(); return !info || !Array.isArray(info.modalities) || info.modalities.includes('image'); }
+function videoOk() { const info = modelInfo(); return !!info && Array.isArray(info.modalities) && info.modalities.includes('video'); }
 function audioOk() { const info = modelInfo(); return !info || !Array.isArray(info.modalities) || info.modalities.includes('audio'); }
 function pickModel(id) { settings.model = id; saveSettings(); showModel(); closeModelMenu(); estimateAll(); $('input').focus(); }
 let menuQuery = '';
@@ -1160,11 +1161,12 @@ let currentId = store.get('ocak_current_chat', null);
 // bytes live on the server (see "attachments on the server") and come back when the chat is opened.
 function stripChatForStore(c) {
   const strip = m => {
-    if (!m.audio && !m.docs && !m.images) return m;
+    if (!m.audio && !m.docs && !m.images && !m.videos) return m;
     const o = { ...m };
     if (m.audio) o.audio = m.audio.map(a => ({ name: a.name, seconds: a.seconds, att: a.att }));
     if (m.docs) o.docs = m.docs.map(d => ({ name: d.name, size: d.size, att: d.att }));
     if (m.images) o.images = m.images.map(i => ({ name: i.name, w: i.w, h: i.h, att: i.att }));
+    if (m.videos) o.videos = m.videos.map(v => ({ name: v.name, length: v.length, att: v.att }));
     return o;
   };
   return { ...c, messages: (c.messages || []).map(strip) };
@@ -1753,9 +1755,10 @@ function messageView(m, idx, isLast) {
       }
       wrap.append(box);
     }
+    for (const v of m.videos || []) wrap.append(videoView(v));
     for (const d of m.docs || []) wrap.append(docChip(d, d.dataUrl ? null : attNote(d)));
     for (const a of m.audio || []) wrap.append(clipView(a));
-    if (m.content || !((m.audio || []).length + (m.docs || []).length + (m.images || []).length)) wrap.append(el('div', 'bubble', m.content));
+    if (m.content || !((m.audio || []).length + (m.docs || []).length + (m.images || []).length + (m.videos || []).length)) wrap.append(el('div', 'bubble', m.content));
     if (!busy) {
       const uActs = el('div', 'u-acts');
       const ed = iconButton('edit', 'Edit & retry');
@@ -1987,7 +1990,7 @@ function editUserMessage(idx, wrap, m) {
   const save = el('button', 'primary', 'Save & send');
   const commit = () => {
     const nextText = ta.value.trim();
-    if (!nextText && !((m.audio || []).length + (m.docs || []).length + (m.images || []).length)) return;
+    if (!nextText && !((m.audio || []).length + (m.docs || []).length + (m.images || []).length + (m.videos || []).length)) return;
     m.content = nextText;
     c.messages.length = idx + 1;
     send(null);
@@ -2026,7 +2029,7 @@ async function uploadAttachment(x) {
   } catch {}
 }
 const attTried = new WeakSet();
-function attItems(c) { return c.messages.flatMap(m => [...(m.audio || []), ...(m.docs || []), ...(m.images || [])]); }
+function attItems(c) { return c.messages.flatMap(m => [...(m.audio || []), ...(m.docs || []), ...(m.images || []), ...(m.videos || [])]); }
 // Fetches the attachments of `c` that are known only by id; resolves to how many arrived.
 async function hydrateChat(c) {
   const todo = attItems(c).filter(x => x.att && !x.b64 && !x.dataUrl && !x.lost && !attTried.has(x));
@@ -2088,6 +2091,84 @@ function addClip(name, pcm) {
   renderAttach();
   uploadAttachment(clip);
 }
+// A video becomes one picture per second (at most 64, evenly spaced) and its sound, both taken by the browser: `dataUrl` is
+// the JSON of the message part that carries them. A file the browser cannot play goes to the server as it is, which
+// needs ffmpeg there.
+const MAX_FRAMES = 64, MAX_FRAME_SIDE = 896;
+const isVideoFile = f => f.type.startsWith('video/') || /\.(mp4|m4v|mov|mkv|avi)$/i.test(f.name);
+const once = (t, ok, ms) => new Promise((res, rej) => {
+  const end = f => e => { clearTimeout(timer); t.removeEventListener(ok, good); t.removeEventListener('error', bad); f(e); };
+  const good = end(res), bad = end(() => rej(new Error('not playable')));
+  const timer = setTimeout(bad, ms);
+  t.addEventListener(ok, good); t.addEventListener('error', bad);
+});
+async function videoAttachment(f) {
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.preload = 'auto';
+  const url = URL.createObjectURL(f);
+  try {
+    const ready = once(v, 'loadeddata', 20000);
+    v.src = url;
+    await ready;
+    if (!isFinite(v.duration)) {   // recordings without a length: the browser finds it when it looks for the end
+      const found = once(v, 'seeked', 20000);
+      v.currentTime = 1e7;
+      await found;
+    }
+    const length = isFinite(v.duration) ? v.duration : v.currentTime;
+    if (length > MAX_CLIP_S) throw new RangeError('longer than ' + MAX_CLIP_S + ' s');
+    if (!v.videoWidth) throw new Error('no pictures');
+    const n = Math.max(1, Math.min(MAX_FRAMES, Math.round(length))), step = Math.max(1, length / n);
+    const k = Math.min(1, MAX_FRAME_SIDE / Math.max(v.videoWidth, v.videoHeight));
+    const cv = document.createElement('canvas');
+    cv.width = Math.max(1, Math.round(v.videoWidth * k)); cv.height = Math.max(1, Math.round(v.videoHeight * k));
+    const g = cv.getContext('2d'), frames = [];
+    for (let i = 0; i < n; i++) {
+      const at = Math.min(i * step, Math.max(0, length - 0.05));
+      if (Math.abs(v.currentTime - at) > 1e-3) { const there = once(v, 'seeked', 20000); v.currentTime = at; await there; }
+      g.drawImage(v, 0, 0, cv.width, cv.height);
+      frames.push(cv.toDataURL('image/jpeg', 0.9));
+    }
+    const part = { type: 'video', video: frames, fps: 1 / step };
+    if (audioOk()) {
+      // No sound track: decodeAudioData fails.
+      const b = await f.arrayBuffer().then(d => new OfflineAudioContext(1, 1, RATE).decodeAudioData(d)).catch(() => null);
+      if (b && b.length >= RATE / 10) part.audio = wavB64(mono(b));
+    }
+    return { length, dataUrl: JSON.stringify(part) };
+  } finally { v.removeAttribute('src'); v.load(); URL.revokeObjectURL(url); }
+}
+const MAX_VIDEO_BYTES = 24 << 20;
+async function addVideo(f) {
+  const d = { kind: 'video', name: f.name || 'video' };
+  $('status').textContent = 'Reading ' + d.name + '…';
+  try { Object.assign(d, await videoAttachment(f)); }
+  catch (e) {
+    if (e instanceof RangeError) { $('status').textContent = d.name + ': ' + e.message; return; }
+    if (f.size > MAX_VIDEO_BYTES) { $('status').textContent = d.name + ': the browser cannot play it, and it is larger than 24 MB'; return; }
+    const url = await fileDataUrl(f);
+    if (!url) { $('status').textContent = d.name + ': could not be read'; return; }
+    d.dataUrl = JSON.stringify({ type: 'video_url', video_url: { url } });
+  }
+  $('status').textContent = '';
+  pending.push(d); renderAttach(); uploadAttachment(d);
+}
+const fileDataUrl = f => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); }).catch(() => null);
+function videoPart(v) { try { return JSON.parse(v.dataUrl); } catch { return null; } }
+// First picture, name and length.
+function videoView(v, chip) {
+  const box = el(chip ? 'span' : 'div', chip ? 'chip img' : 'clip-note');
+  const p = v.dataUrl && videoPart(v);
+  if (chip && p && p.video) { const im = el('img'); im.src = p.video[0]; im.alt = ''; box.append(im); }
+  const info = v.length ? fmtTime(v.length) : '';
+  if (chip) box.append(el('span', null, v.name), el('span', 'len', info));
+  else if (p && p.video) {
+    const pics = el('div', 'pics'), im = el('img'); pics.style.maxWidth = 'none'; im.src = p.video[0]; im.alt = v.name; pics.append(im);
+    box.append(pics, '🎞 ' + v.name + (info ? ' · ' + info : ''));
+  }
+  else box.append('🎞 ' + v.name + (info ? ' · ' + info : '') + (v.dataUrl ? '' : attNote(v)));
+  return box;
+}
 const AUDIO_EXT = /\.(wav|mp3|flac|ogg|oga|opus|m4a|aac|webm|weba)$/i;
 const isAudioFile = f => f.type.startsWith('audio/') || AUDIO_EXT.test(f.name);
 const MAX_DOC_BYTES = 32 << 20;
@@ -2108,6 +2189,11 @@ async function imageAttachment(f) {
 }
 async function addFiles(files) {
   for (const f of files) {
+    if (isVideoFile(f)) {
+      if (!videoOk()) { $('status').textContent = settings.model + ' takes no video input'; continue; }
+      await addVideo(f);
+      continue;
+    }
     if (isImageFile(f)) {
       if (!imageOk()) { $('status').textContent = settings.model + ' takes no image input'; continue; }
       try { const img = await imageAttachment(f); pending.push(img); renderAttach(); uploadAttachment(img); }
@@ -2124,7 +2210,7 @@ async function addFiles(files) {
       continue;
     }
     if (f.size > MAX_DOC_BYTES) { $('status').textContent = f.name + ': larger than 32 MB'; continue; }
-    const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); }).catch(() => null);
+    const dataUrl = await fileDataUrl(f);
     if (!dataUrl) { $('status').textContent = f.name + ': could not be read'; continue; }
     const d = { kind: 'doc', name: f.name, size: f.size, dataUrl };
     pending.push(d);
@@ -2181,6 +2267,7 @@ function renderAttach() {
   $('attachRow').replaceChildren(...pending.map((a, i) => {
     let chip;
     if (a.kind === 'doc') chip = docChip(a);
+    else if (a.kind === 'video') chip = videoView(a, true);
     else if (a.kind === 'image') {
       chip = el('span', 'chip img');
       const im = el('img'); im.src = a.dataUrl; im.alt = '';
@@ -2544,11 +2631,13 @@ async function send(text, clips) {
     const m = { role: 'user', content: text };
     const audio = (clips || []).filter(a => a.kind === 'audio'), docs = (clips || []).filter(a => a.kind === 'doc');
     const images = (clips || []).filter(a => a.kind === 'image');
+    const videos = (clips || []).filter(a => a.kind === 'video');
     if (images.length) m.images = images;
+    if (videos.length) m.videos = videos;
     if (audio.length) m.audio = audio;
     if (docs.length) m.docs = docs;
     c.messages.push(m);
-    const first = images[0] ? '🖼 ' + images[0].name : docs[0] ? '📄 ' + docs[0].name : audio[0] ? '♪ ' + audio[0].name : '';
+    const first = videos[0] ? '🎞 ' + videos[0].name : images[0] ? '🖼 ' + images[0].name : docs[0] ? '📄 ' + docs[0].name : audio[0] ? '♪ ' + audio[0].name : '';
     if (c.title === 'New chat') c.title = (text || first).replace(/\s+/g, ' ').slice(0, 60) || 'New chat';
   }
   // A message with attachments becomes OpenAI content parts: images, documents (`file`, extracted by the server), audio clips
@@ -2557,8 +2646,10 @@ async function send(text, clips) {
   const toApi = m => {
     const clipsIn = (m.audio || []).filter(a => a.b64), docsIn = (m.docs || []).filter(d => d.dataUrl);
     const imgsIn = (m.images || []).filter(i => i.dataUrl);
-    if (!clipsIn.length && !docsIn.length && !imgsIn.length) return { role: m.role, content: m.content || '' };
+    const vidsIn = (m.videos || []).filter(v => v.dataUrl).map(videoPart).filter(Boolean);
+    if (!clipsIn.length && !docsIn.length && !imgsIn.length && !vidsIn.length) return { role: m.role, content: m.content || '' };
     const parts = imgsIn.map(i => ({ type: 'image_url', image_url: { url: i.dataUrl } }));
+    parts.push(...vidsIn);
     parts.push(...docsIn.map(d => ({ type: 'file', file: { filename: d.name, file_data: d.dataUrl } })));
     parts.push(...clipsIn.map(a => ({ type: 'input_audio', input_audio: { data: a.b64, format: 'wav' } })));
     if (m.content) parts.push({ type: 'text', text: m.content });

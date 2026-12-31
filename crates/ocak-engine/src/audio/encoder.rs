@@ -323,7 +323,8 @@ pub(crate) fn softmax(x: &mut [f32], scale: f32) {
 #[cfg(feature = "vulkan")]
 pub(crate) mod vk {
     use super::*;
-    use crate::vision_gemma_vk::{be, up_lin, up_vec, GemmaVkEncoder, VLin};
+    use crate::vision_gemma_vk::{be, up_lin_in, up_vec, GemmaVkEncoder, VLin};
+    use crate::vision_muse_vk::{scratch_alloc, stage_fits, weights_in_host};
     use ocak_vk::{Buffer, Recorder, VkContext};
 
     /// The tiled matmul kernels read and write whole tiles, so buffers are padded past their last row.
@@ -341,6 +342,14 @@ pub(crate) mod vk {
                 b: up_vec(ctx, &n.b)?,
             })
         }
+        fn twin(&self, ctx: &Arc<VkContext>) -> Result<Self, EngineError> {
+            let mk = |b: &Buffer| ctx.create_device_buffer(b.size()).map_err(be);
+            Ok(Self {
+                w: mk(&self.w)?,
+                b: mk(&self.b)?,
+            })
+        }
+
         pub fn run(&self, rec: &mut Recorder<'_>, x: &Buffer, out: &Buffer, d: u32, n: u32, eps: f32) {
             rec.layernorm_rows(x, 0, &self.w, &self.b, out, 0, d, n, eps);
             rec.barrier();
@@ -398,6 +407,39 @@ pub(crate) mod vk {
         eps: f32,
         blocks: Vec<VBlock>,
         chunked: bool,
+        /// The weights live in host memory (VRAM was taken by the chat model); each block is copied to `stage` before it
+        /// runs.
+        host: bool,
+        stage: Option<VBlock>,
+    }
+
+    impl VBlock {
+        fn lins(&self) -> [&VLin; 4] {
+            [&self.qkv, &self.o, &self.up, &self.down]
+        }
+
+        fn twin(&self, ctx: &Arc<VkContext>) -> Result<Self, EngineError> {
+            Ok(Self {
+                ln1: self.ln1.twin(ctx)?,
+                qkv: self.qkv.twin(ctx)?,
+                o: self.o.twin(ctx)?,
+                ln2: self.ln2.twin(ctx)?,
+                up: self.up.twin(ctx)?,
+                down: self.down.twin(ctx)?,
+            })
+        }
+
+        fn copy_from(&self, rec: &mut Recorder<'_>, other: &Self) {
+            let mut pairs = Vec::new();
+            for (to, from) in self.lins().into_iter().zip(other.lins()) {
+                to.copy_from(from, &mut pairs);
+            }
+            for (to, from) in [(&self.ln1, &other.ln1), (&self.ln2, &other.ln2)] {
+                pairs.push((&from.w, 0, &to.w, 0, from.w.size()));
+                pairs.push((&from.b, 0, &to.b, 0, from.b.size()));
+            }
+            rec.copy_buf_regions(&pairs);
+        }
     }
 
     impl AudioEncoderVk {
@@ -409,7 +451,9 @@ pub(crate) mod vk {
             if e.chunk != 0 && (e.chunk != Recorder::ATTENTION_CHUNK || hd != 64) {
                 return Err(EngineError::Unsupported(format!("GPU audio encoder: chunks of {} rows", e.chunk)));
             }
-            let blocks = e
+            let host = weights_in_host(ctx, e.blocks.iter().flat_map(|b| [&b.q, &b.k, &b.v, &b.o, &b.up, &b.down]));
+            let up = |parts: &[&Lin]| up_lin_in(ctx, &e.g, parts, false, false, host);
+            let blocks: Vec<VBlock> = e
                 .blocks
                 .iter()
                 .map(|b| {
@@ -418,14 +462,22 @@ pub(crate) mod vk {
                     }
                     Ok(VBlock {
                         ln1: VNorm::new(ctx, &b.ln1)?,
-                        qkv: up_lin(ctx, &e.g, &[&b.q, &b.k, &b.v], false, false)?,
-                        o: up_lin(ctx, &e.g, &[&b.o], false, false)?,
+                        qkv: up(&[&b.q, &b.k, &b.v])?,
+                        o: up(&[&b.o])?,
                         ln2: VNorm::new(ctx, &b.ln2)?,
-                        up: up_lin(ctx, &e.g, &[&b.up], false, false)?,
-                        down: up_lin(ctx, &e.g, &[&b.down], false, false)?,
+                        up: up(&[&b.up])?,
+                        down: up(&[&b.down])?,
                     })
                 })
                 .collect::<Result<_, _>>()?;
+            let same = |b: &VBlock| b.lins().iter().zip(blocks[0].lins()).all(|(a, b)| a.fits(b));
+            let stage = match blocks
+                .first()
+                .filter(|b| host && blocks.iter().all(same) && stage_fits(ctx, &b.lins()))
+            {
+                Some(b) => Some(b.twin(ctx)?),
+                None => None,
+            };
             Ok(Self {
                 ctx: Arc::clone(ctx),
                 d: e.d,
@@ -433,6 +485,8 @@ pub(crate) mod vk {
                 eps: e.eps,
                 blocks,
                 chunked: e.chunk != 0,
+                host,
+                stage,
             })
         }
 
@@ -441,7 +495,7 @@ pub(crate) mod vk {
             let (ctx, d) = (&self.ctx, self.d);
             let hd = d / self.n_head;
             let ffn = self.blocks.first().map_or(1, |b| b.up.m as usize);
-            let mk = |elems: usize| ctx.create_device_buffer(((elems + PAD_ELEMS) * 4) as u64).map_err(be);
+            let mk = scratch_alloc(ctx, self.host, ((7 * n * d + n * ffn + 6 * PAD_ELEMS) * 4) as u64, PAD_ELEMS);
             let (hid, xn, o, attn) = (mk(n * d)?, mk(n * d)?, mk(n * d)?, mk(n * d)?);
             let (qkv, up) = (mk(n * 3 * d)?, mk(n * ffn)?);
             ctx.upload(&hid, 0, bytemuck::cast_slice(hid0)).map_err(be)?;
@@ -454,6 +508,13 @@ pub(crate) mod vk {
                 let mut rec = ctx.try_begin().map_err(be)?;
                 rec.set_defer_barriers(true);
                 for b in chunk {
+                    let b = match &self.stage {
+                        Some(s) => {
+                            s.copy_from(&mut rec, b);
+                            s
+                        }
+                        None => b,
+                    };
                     b.ln1.run(&mut rec, &hid, &xn, dd, nn, self.eps);
                     lin(&mut rec, &b.qkv, &xn, &qkv, 0, nn, false);
                     let (heads, scale) = (self.n_head as u32, 1.0 / (hd as f32).sqrt());

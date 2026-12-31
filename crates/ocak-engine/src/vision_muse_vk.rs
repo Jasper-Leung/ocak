@@ -34,6 +34,33 @@ pub(crate) fn weights_in_host<'a>(ctx: &VkContext, lins: impl Iterator<Item = &'
     }
 }
 
+/// VRAM left alone by encoders that share the card with a chat model.
+const SPARE: u64 = 256 << 20;
+
+/// Whether one block's weights fit in VRAM, for encoders that keep them in host memory and copy block by block.
+pub(crate) fn stage_fits(ctx: &VkContext, lins: &[&VLin]) -> bool {
+    let need: u64 = lins.iter().map(|l| l.w.size()).sum();
+    ctx.vram_free().is_some_and(|free| free > need + SPARE)
+}
+
+/// Allocator for one encode's scratch buffers (`total` bytes in all): with `host` weights, host memory too when VRAM has
+/// no room. Every buffer gets `pad` more floats: the tiled matmul kernels read whole tiles.
+pub(crate) fn scratch_alloc(
+    ctx: &Arc<VkContext>,
+    host: bool,
+    total: u64,
+    pad: usize,
+) -> impl Fn(usize) -> Result<Buffer, EngineError> + '_ {
+    let in_host = host && ctx.vram_free().is_some_and(|free| free < total + SPARE);
+    move |floats: usize| {
+        let bytes = ((floats + pad) * 4) as u64;
+        match in_host {
+            true => ctx.create_gtt_buffer(bytes).map_err(be),
+            false => ctx.create_device_buffer(bytes).map_err(be),
+        }
+    }
+}
+
 struct VBlock {
     ln1: (Buffer, Buffer),
     ln2: (Buffer, Buffer),

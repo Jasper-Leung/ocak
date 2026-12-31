@@ -72,8 +72,8 @@ pub(crate) struct Patches {
 /// RoPE positions of a picture whose rows are not one grid (MiniCPM: overview, slices and separators).
 #[derive(Debug)]
 pub struct Canvas {
-    /// (h, w) of every row, from the picture's start position; t stays at the start.
-    pub at: Vec<[i32; 2]>,
+    /// (t, h, w) of every row, from the group's start position. t stays 0 inside one picture and grows over a video.
+    pub at: Vec<[i32; 3]>,
     /// How far the picture moves the position of the text after it.
     pub advance: i64,
 }
@@ -136,11 +136,11 @@ impl VisionEmbeds {
             // Like text: one position per row.
             return [s + i as i32; 3];
         }
-        let [h, w] = match &self.canvas {
+        let at = match &self.canvas {
             Some(c) => c.at[i],
-            None => [(i / self.grid.1) as i32, (i % self.grid.1) as i32],
+            None => [0, (i / self.grid.1) as i32, (i % self.grid.1) as i32],
         };
-        [s, (s + h).max(0), (s + w).max(0)]
+        at.map(|p| (s + p).max(0))
     }
 
     /// Embeddings of an audio clip: rows in time order, no grid.
@@ -614,6 +614,49 @@ impl VisionEncoder {
             (_, Picture::One(chw, h, w)) => self.encode(chw, *h, *w),
             _ => Err(EngineError::Unsupported("picture prepared for another encoder".into())),
         }
+    }
+
+    /// Whether `encode_video` works.
+    pub fn takes_video(&self) -> bool {
+        self.minicpm().is_some()
+    }
+
+    fn minicpm(&self) -> Option<&crate::vision_minicpm::MiniCpmVisionEncoder> {
+        match self {
+            Self::MiniCpmCpu(e) => Some(e),
+            #[cfg(feature = "vulkan")]
+            Self::MiniCpmVk(e) => Some(e.cpu()),
+            _ => None,
+        }
+    }
+
+    /// A video as one group: `frames` (interleaved RGB, width, height) with their times in seconds, ascending, and the
+    /// whole sound track from `ChatAudioEncoder::encode`.
+    pub fn encode_video(
+        &self,
+        frames: &[(Vec<u8>, usize, usize)],
+        times: &[f64],
+        sound: Option<&VisionEmbeds>,
+    ) -> Result<VisionEmbeds, EngineError> {
+        let e = self
+            .minicpm()
+            .ok_or_else(|| EngineError::Unsupported("this model takes no video".into()))?;
+        // No room for slices: a frame is its overview.
+        let tiles = frames
+            .par_iter()
+            .map(|(rgb, w, h)| e.tiles(rgb, *w, *h, 0))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rows = match self {
+            #[cfg(feature = "vulkan")]
+            Self::MiniCpmVk(v) => v.encode_tiles(&tiles.iter().flat_map(|t| &t.tiles).collect::<Vec<_>>())?,
+            _ => e.encode_tiles(&tiles.iter().flat_map(|t| &t.tiles).collect::<Vec<_>>())?,
+        };
+        let pictures = tiles
+            .iter()
+            .zip(rows)
+            .map(|(t, r)| e.assemble(t, vec![r]))
+            .collect::<Result<Vec<_>, _>>()?;
+        e.video(pictures, times, sound)
     }
 
     /// `gpu`: try the Vulkan encoder first (any failure to set it up falls back to the CPU one).

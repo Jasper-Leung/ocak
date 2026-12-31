@@ -58,14 +58,14 @@ pub(crate) fn sampler_seed(seed: Option<i64>) -> u64 {
     seed.map(|s| (s as u64).max(1)).unwrap_or(0)
 }
 
-/// True when any message carries an image or audio part (OpenAI `image_url` / `input_image` / `input_audio`,
+/// True when any message carries an image, audio or video part (OpenAI `image_url` / `input_image` / `input_audio`,
 /// Anthropic `image`).
 pub(crate) fn has_image_parts(messages: &[Value]) -> bool {
     fn any_image(content: &Value) -> bool {
         content.as_array().is_some_and(|parts| {
             parts
                 .iter()
-                .any(|p| crate::vision::is_image_part(p) || crate::vision::is_audio_part(p) || p.get("content").is_some_and(any_image))
+                .any(|p| crate::vision::is_media_part(p) || p.get("content").is_some_and(any_image))
         })
     }
     messages.iter().any(|m| m.get("content").is_some_and(any_image))
@@ -462,10 +462,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let vision_model = !images.is_empty() || st.takes_media(&entry);
     // Image markers counted as placeholders (one per image part), before they become marker text: a client's literal
     // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
-    let n_image_markers = prompt
-        .chars()
-        .filter(|&c| c == crate::vision::IMAGE_PLACEHOLDER || c == crate::vision::AUDIO_PLACEHOLDER)
-        .count();
+    let n_image_markers = crate::vision::count_placeholders(&prompt);
     if vision_model {
         prompt = crate::vision::splice_markers(&prompt, st.marker_arch(&entry));
     }

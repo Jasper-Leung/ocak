@@ -5,8 +5,8 @@ use crate::exec::EngineError;
 use crate::vision::VisionEmbeds;
 use crate::vision_gemma::Lin;
 use crate::vision_gemma_vk::{be, up_lin_in, up_vec, GemmaVkEncoder, VLin};
-use crate::vision_minicpm::{MiniCpmVisionEncoder, Tiles, CELL};
-use crate::vision_muse_vk::weights_in_host;
+use crate::vision_minicpm::{MiniCpmVisionEncoder, Tile, Tiles, CELL};
+use crate::vision_muse_vk::{scratch_alloc, stage_fits, weights_in_host};
 use ocak_vk::{Buffer, Recorder, VkContext};
 use std::path::Path;
 use std::sync::Arc;
@@ -27,12 +27,49 @@ struct VBlock {
     down: VLin,
 }
 
+impl VBlock {
+    fn lins(&self) -> [&VLin; 6] {
+        let [q, k, v, o] = &self.qkvo;
+        [q, k, v, o, &self.up, &self.down]
+    }
+
+    fn twin(&self, ctx: &Arc<VkContext>) -> Result<Self, EngineError> {
+        let norm = |n: &Norm| -> Result<Norm, EngineError> {
+            let mk = |b: &Buffer| ctx.create_device_buffer(b.size()).map_err(be);
+            Ok((mk(&n.0)?, mk(&n.1)?))
+        };
+        let [q, k, v, o] = &self.qkvo;
+        Ok(Self {
+            ln1: norm(&self.ln1)?,
+            qkvo: [q.twin(ctx)?, k.twin(ctx)?, v.twin(ctx)?, o.twin(ctx)?],
+            ln2: norm(&self.ln2)?,
+            up: self.up.twin(ctx)?,
+            down: self.down.twin(ctx)?,
+        })
+    }
+
+    fn copy_from(&self, rec: &mut Recorder<'_>, other: &Self) {
+        let mut pairs = Vec::new();
+        for (to, from) in self.lins().into_iter().zip(other.lins()) {
+            to.copy_from(from, &mut pairs);
+        }
+        for (to, from) in [(&self.ln1, &other.ln1), (&self.ln2, &other.ln2)] {
+            pairs.push((&from.0, 0, &to.0, 0, from.0.size()));
+            pairs.push((&from.1, 0, &to.1, 0, from.1.size()));
+        }
+        rec.copy_buf_regions(&pairs);
+    }
+}
+
 pub struct MiniCpmVkEncoder {
     cpu: MiniCpmVisionEncoder,
     ctx: Arc<VkContext>,
     /// The weights live in host memory the GPU reads over the bus (VRAM was taken by the decoder).
     host: bool,
     blocks: Vec<VBlock>,
+    /// With `host`: room in VRAM for one block, which is copied there before it runs. The matmul kernels read the
+    /// weights once per few rows, over the bus that is most of the time.
+    stage: Option<VBlock>,
     /// The window merger; `ln2` is the norm over four rows.
     merger: VBlock,
     post_ln: Norm,
@@ -102,6 +139,14 @@ impl MiniCpmVkEncoder {
             .iter()
             .map(|b| block(&b.ln1, [&b.q, &b.k, &b.v, &b.o], &b.ln2, &b.up, &b.down))
             .collect::<Result<Vec<_>, _>>()?;
+        let same = |b: &VBlock| b.lins().iter().zip(blocks[0].lins()).all(|(a, b)| a.fits(b));
+        let stage = match blocks
+            .first()
+            .filter(|b| host && blocks.iter().all(same) && stage_fits(&ctx, &b.lins()))
+        {
+            Some(b) => Some(b.twin(&ctx)?),
+            None => None,
+        };
         let merger = block(&m.ln1, [&m.q, &m.k, &m.v, &m.o], &m.ds_ln, &m.up, &m.down)?;
         let mm_up = lin(&cpu.mm_up, true, false)?;
         let mm_down = lin(&cpu.mm_down, false, true)?;
@@ -116,6 +161,7 @@ impl MiniCpmVkEncoder {
             mm_ln: ln(&cpu.mm_ln)?,
             zeros: up_vec(&ctx, &vec![0f32; widest as usize])?,
             host,
+            stage,
             blocks,
             merger,
             mm_up,
@@ -135,14 +181,13 @@ impl MiniCpmVkEncoder {
 
     /// Same contract as `MiniCpmVisionEncoder::encode`.
     pub fn encode(&self, t: &Tiles) -> Result<VisionEmbeds, EngineError> {
-        let rows = self.encode_tiles(t)?;
+        let rows = self.encode_tiles(&t.tiles.iter().collect::<Vec<_>>())?;
         self.cpu.assemble(t, rows)
     }
 
     /// `MiniCpmVisionEncoder::encode_tile` of every tile.
-    fn encode_tiles(&self, t: &Tiles) -> Result<Vec<Vec<f32>>, EngineError> {
-        let grids = t
-            .tiles
+    pub(crate) fn encode_tiles(&self, tiles: &[&Tile]) -> Result<Vec<Vec<f32>>, EngineError> {
+        let grids = tiles
             .iter()
             .map(|(chw, h, w)| self.cpu.grid(chw, *h, *w))
             .collect::<Result<Vec<_>, _>>()?;
@@ -158,7 +203,7 @@ impl MiniCpmVkEncoder {
             let mut hid = Vec::with_capacity(n * self.cpu.n_embd);
             let mut sizes = Vec::new();
             for i in from..to {
-                let (chw, h, w) = &t.tiles[i];
+                let (chw, h, w) = tiles[i];
                 let (gh, gw) = grids[i];
                 hid.extend(self.cpu.embed(chw, *h, *w, gh, gw));
                 sizes.push(gh * gw);
@@ -230,15 +275,9 @@ impl MiniCpmVkEncoder {
         // Every buffer is padded past its last row (the tiled matmul kernels read whole tiles).
         const PAD: usize = 256 * 4096;
         let sizes_of = [n * d, n * d, 3 * n * d, n * d, n * d, act, 1];
-        let total: usize = sizes_of.iter().map(|s| (s + PAD) * 4).sum();
-        let in_host = self.host && ctx.vram_free().is_some_and(|free| free < total as u64 + (512 << 20));
-        let mk = |i: usize| -> Result<Buffer, EngineError> {
-            let bytes = ((sizes_of[i] + PAD) * 4) as u64;
-            match in_host {
-                true => ctx.create_gtt_buffer(bytes).map_err(be),
-                false => ctx.create_device_buffer(bytes).map_err(be),
-            }
-        };
+        let total: u64 = sizes_of.iter().map(|s| (s + PAD) as u64 * 4).sum();
+        let alloc = scratch_alloc(ctx, self.host, total, PAD);
+        let mk = |i: usize| alloc(sizes_of[i]);
         let s = Scratch {
             hid: mk(0)?,
             xn: mk(1)?,
@@ -295,6 +334,13 @@ impl MiniCpmVkEncoder {
         }
         for b in blocks {
             let mut rec = self.begin()?;
+            let b = match &self.stage {
+                Some(s) => {
+                    s.copy_from(&mut rec, b);
+                    s
+                }
+                None => b,
+            };
             self.attend(&mut rec, b, s, n, tiles.iter().copied());
             rec.layernorm_rows(&s.hid, 0, &b.ln2.0, &b.ln2.1, &s.xn, 0, d, n, self.cpu.eps);
             rec.barrier();
@@ -335,7 +381,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let a: Vec<Vec<f32>> = t.tiles.iter().map(|(c, h, w)| gpu.cpu.encode_tile(c, *h, *w).unwrap()).collect();
         let t1 = std::time::Instant::now();
-        let b = gpu.encode_tiles(&t).unwrap();
+        let b = gpu.encode_tiles(&t.tiles.iter().collect::<Vec<_>>()).unwrap();
         eprintln!("{} tiles, CPU {:.2?}, GPU {:.2?}", a.len(), t1 - t0, t1.elapsed());
         for (i, (x, y)) in a.iter().zip(&b).enumerate() {
             assert_eq!(x.len(), y.len());

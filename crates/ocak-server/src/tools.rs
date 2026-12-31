@@ -601,18 +601,14 @@ fn value_content_to_string(v: Option<&Value>) -> String {
     }
 }
 
-/// Text parts joined by newlines; an image part becomes the model's image marker (glued to its neighbours,
+/// Text parts joined by newlines; an image, audio or video part becomes its marker (glued to its neighbours,
 /// as the Qwen3-VL chat template does) that the engine later expands to the image's tokens.
 fn parts_to_string(parts: &[Value]) -> String {
     let mut out = String::new();
     let mut prev_text = false;
     for p in parts {
-        if crate::vision::is_image_part(p) || crate::vision::is_audio_part(p) {
-            out.push(if crate::vision::is_audio_part(p) {
-                crate::vision::AUDIO_PLACEHOLDER
-            } else {
-                crate::vision::IMAGE_PLACEHOLDER
-            });
+        if let Some(c) = crate::vision::placeholder(p) {
+            out.push(c);
             prev_text = false;
             continue;
         }

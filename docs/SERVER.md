@@ -162,6 +162,21 @@ name unchanged). `vision/MiniCPM-o-5_5-vision-F16.gguf` is only needed for pictu
 Whisper medium's with a view of one second ahead, takes about 0.4 s per 30 s of audio on Vulkan (RX 6700 XT) and 7 s on the CPU
 (Ryzen 5 5600). Clips and pictures can be mixed in any order. The model writes text; its speech output is not connected yet.
 
+**Video (MiniCPM-o 5.5; native).** A video is one picture per second, each followed by its second of sound. Send either
+
+- the file: `{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}` with an MP4, MOV, WebM, Matroska or AVI
+  file of up to 32 MiB. This needs `ffmpeg` on the computer that runs `ocakd`: in the `PATH`, or named by `OCAK_FFMPEG`. Or
+- the pictures: `{"type": "video", "video": ["data:image/jpeg;base64,...", ...], "fps": 1, "audio": "<base64 audio file>"}`, with 1 to
+  64 PNG or JPEG pictures, how many of them make a second (default 1) and, if there is any, the sound from the first picture on.
+  This needs no `ffmpeg`; the web page does it this way.
+
+A video can be 300 s long and has at most 64 pictures: longer than 64 s, they are spread evenly, and the sound stays complete.
+A picture takes about 70 decoder tokens and a second of sound 12, so 12 s are about 1000 tokens and 3 minutes about 6300. The
+pictures get no slices, so small text is hard to read: send a still picture for that. Without
+`MiniCPM-o-5_5-audio-F16.gguf` the model only sees the pictures. On an RX 6700 XT, 12 s of video take about 2 s to prepare
+and 3 minutes about 12 s; the last few videos, pictures and clips are remembered for the next turn. Pictures, clips and videos
+share the limit of 8 per request. The server never fetches a URL.
+
 **Documents (every model).** Chat messages can carry documents: OpenAI `file` parts
 (`{"type": "file", "file": {"filename": "report.pdf", "file_data": "data:application/pdf;base64,..."}}`), Responses-style
 `input_file` parts, and Anthropic `document` blocks (`base64` or `text` sources). The server extracts their text and puts
@@ -300,13 +315,15 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
   model's state, size and inputs; the audio buttons are disabled for models without audio input. The settings panel
   (gear button) holds the system prompt, reply length, thinking, the API key, and sampling overrides saved per model
   (temperature, top-p, top-k, min-p, repeat / presence / frequency penalties, seed); fields left blank are not sent,
-  so the model's preset applies. Audio for Gemma 4: 📎 attaches audio files (anything the browser can
+  so the model's preset applies. Audio for Gemma 4 and MiniCPM-o: 📎 attaches audio files (anything the browser can
   decode, including Opus / WebM / M4A, or drop them on the input) and 🎤 records from the microphone (needs localhost or
   https); clips are converted in the browser to 16 kHz mono WAV and sent as `input_audio` parts. They stay in memory for
   the page's lifetime and are resent with later turns.
+  Videos for MiniCPM-o: 📎 or drop. The browser takes a picture per second (at most 64) and the sound out of the file; one it
+  cannot play (up to 24 MB) goes to the server as it is, which needs `ffmpeg` there.
   Images for vision models: 📎, drop, or paste (screenshots) attaches PNG / JPEG / WebP / GIF / BMP / AVIF; the browser
   scales each to at most 1568 px on the long side and sends it as a JPEG `image_url` part (transparency becomes
-  white). Models without image input refuse them. Attachments (documents, audio, images) are also uploaded to the
+  white). Models without image input refuse them. Attachments (documents, audio, images, videos) are also uploaded to the
   server, into `.ocak-attachments/` next to the models, so a chat keeps them across page reloads: the browser saves
   only names, sizes and ids, and fetches the files again when the chat is opened or sent. Deleting a chat deletes
   its attachments; the store keeps at most 4 GiB (least recently used go first, and a missing one shows as "no longer

@@ -169,10 +169,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
     let vision_model = !images.is_empty() || st.takes_media(&entry);
     // Image markers counted as placeholders (one per image part), before they become marker text: a client's literal
     // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
-    let n_image_markers = prompt
-        .chars()
-        .filter(|&c| c == crate::vision::IMAGE_PLACEHOLDER || c == crate::vision::AUDIO_PLACEHOLDER)
-        .count();
+    let n_image_markers = crate::vision::count_placeholders(&prompt);
     if vision_model {
         prompt = crate::vision::splice_markers(&prompt, st.marker_arch(&entry));
     }

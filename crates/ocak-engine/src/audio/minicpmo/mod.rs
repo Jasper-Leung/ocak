@@ -16,6 +16,8 @@ mod vocoder;
 use crate::exec::EngineError;
 
 pub const SAMPLE_RATE: u32 = 24000;
+/// Embeddings per second of an audio clip in a chat message.
+pub const ROWS_PER_SECOND: usize = 10;
 /// Speech codes are smaller than this.
 pub const CODES: u32 = 6561;
 /// Codes per second of speech.

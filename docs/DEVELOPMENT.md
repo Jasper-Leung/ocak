@@ -258,6 +258,9 @@ Decided against, or not possible here, with the reason:
 - **MiniCPM-o 5.5's audio input**: `audio/minicpmo/listen.rs` (Whisper's mel and encoder with a chunked attention mask, projector, mean of
   5 rows). `scripts/minicpmo_audio_reference.py` writes reference values from PyTorch: relative difference below 1e-5 on clips of
   5, 47 and 142 s, CPU and Vulkan. Tests: `OCAK_TEST_MINICPMO_AUDIO=<audio GGUF> OCAK_TEST_MINICPMO_AUDIO_REF=<its output folder>`.
+- **MiniCPM-o 5.5's video input**: `ocak-server/src/video.rs` gets the pictures and the sound, `MiniCpmVisionEncoder::video` joins
+  them to one group that stands for one `<image>` token, like a picture with slices. Order and positions follow the reference's
+  omni mode (nothing between the pictures, no picture numbers); a test holds positions computed with OpenBMB's `mrope_canvas.py`.
 - **MiniCPM-o 5.5's speech output**: `audio/minicpmo/` (text and hidden states to speech codes, codes to audio; CPU). Not connected
   to the server or the main model yet: `speech.rs` is the interface, [PLAN-minicpmo-speech.md](PLAN-minicpmo-speech.md) has the
   numbers and what is missing.

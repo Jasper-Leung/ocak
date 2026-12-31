@@ -93,12 +93,21 @@ pub(crate) fn resolve_for(
 }
 
 /// Cache key of one image for one model and size limit.
-fn image_key(model: &str, max_tokens: usize, bytes: &[u8]) -> String {
+fn image_key(model: &str, max_tokens: usize, media: &crate::vision::Media) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(model.as_bytes());
     h.update(max_tokens.to_le_bytes());
-    h.update(bytes);
+    match media {
+        crate::vision::Media::Image(b) | crate::vision::Media::Audio(b) => h.update(b),
+        crate::vision::Media::Video(v) => {
+            h.update(v.fps().to_le_bytes());
+            for part in v.key_bytes() {
+                h.update(part.len().to_le_bytes());
+                h.update(part);
+            }
+        }
+    }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
 }
 
@@ -427,6 +436,9 @@ impl AppState {
         if projector.audio.is_some() {
             out.push("audio");
         }
+        if projector.minicpm && projector.path.is_some() {
+            out.push("video");
+        }
         out
     }
 
@@ -528,7 +540,7 @@ impl AppState {
         self.media_files(entry, &sources).map(|_| ())
     }
 
-    /// The encoder files that `sources` need: for pictures, for audio clips. An error when the model lacks one.
+    /// The encoder files that `sources` need: for pictures, for audio clips; a video takes both. An error when the model lacks one.
     #[allow(clippy::type_complexity)]
     fn media_files(
         &self,
@@ -538,7 +550,14 @@ impl AppState {
         use crate::vision::Media;
         let bad = |e: String| (axum::http::StatusCode::BAD_REQUEST, e);
         let p = self.projector(entry);
-        let image = match sources.iter().any(|m| matches!(m, Media::Image(_))) {
+        let video = sources.iter().any(|m| matches!(m, Media::Video(_)));
+        if video && !(p.minicpm && p.path.is_some()) {
+            return Err(bad(match p.minicpm {
+                true => self.image_unsupported(entry),
+                false => "this model takes no video input".into(),
+            }));
+        }
+        let image = match video || sources.iter().any(|m| matches!(m, Media::Image(_))) {
             true => Some(p.path.ok_or_else(|| bad(self.image_unsupported(entry)))?),
             false => None,
         };
@@ -549,12 +568,13 @@ impl AppState {
                     false => "this model takes no audio input".into(),
                 })
             })?),
-            false => None,
+            // Without an audio encoder a video is its pictures.
+            false => p.audio.filter(|_| video),
         };
         Ok((image, audio))
     }
 
-    /// Decodes the images and audio clips of a chat request and runs the vision / audio encoder on each. The error carries the HTTP
+    /// Decodes the images, audio clips and videos of a chat request and runs the vision / audio encoder on each. The error carries the HTTP
     /// status: 400 for something the client sent, 500 for a failing model.
     pub(crate) async fn prepare_images(
         &self,
@@ -587,8 +607,11 @@ impl AppState {
         } else {
             None
         };
+        if audio_enc.is_none() && sources.iter().any(|m| matches!(m, Media::Video(_))) {
+            tracing::warn!(model = %entry.id, "no audio encoder next to this model: the sound of videos is left out");
+        }
         let max_tokens = self.cfg.vision_max_tokens;
-        let keys: Vec<String> = sources.iter().map(|m| image_key(&entry.id, max_tokens, m.bytes())).collect();
+        let keys: Vec<String> = sources.iter().map(|m| image_key(&entry.id, max_tokens, m)).collect();
         let mut found: Vec<Option<Arc<ocak_engine::vision::VisionEmbeds>>> = {
             let c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
             keys.iter()
@@ -601,30 +624,35 @@ impl AppState {
             let lost_in = Arc::clone(&lost);
             let encoded: Result<Vec<(usize, Arc<ocak_engine::vision::VisionEmbeds>)>, (StatusCode, String)> =
                 tokio::task::spawn_blocking(move || {
+                    let bad = |e: String| (StatusCode::BAD_REQUEST, e);
+                    let failed = |e: ocak_engine::EngineError| {
+                        if e.is_device_lost() {
+                            lost_in.store(true, Ordering::Relaxed);
+                        }
+                        (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                    };
+                    // A lost device in the audio encoder is not the vision encoder's.
+                    let hear = |pcm: &[f32]| {
+                        let a = audio_enc.as_ref().expect("audio encoder");
+                        a.encode(pcm).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+                    };
+                    let see = || enc.as_ref().expect("vision encoder");
                     todo.iter()
                         .map(|(i, media)| {
-                            let bytes = match media {
-                                Media::Image(b) => b,
-                                Media::Audio(b) => {
-                                    let pcm = crate::vision::decode_audio(b).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-                                    let a = audio_enc.as_ref().expect("audio encoder");
-                                    return a
-                                        .encode(&pcm)
-                                        .map(|e| (*i, Arc::new(e)))
-                                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                            let e = match media {
+                                Media::Audio(b) => hear(&crate::vision::decode_audio(b).map_err(bad)?)?,
+                                Media::Image(b) => {
+                                    let (rgb, w, h) = crate::vision::decode_rgb(b).map_err(bad)?;
+                                    let picture = see().prepare(&rgb, w, h, max_tokens).map_err(|e| bad(e.to_string()))?;
+                                    see().encode_picture(&picture).map_err(failed)?
+                                }
+                                Media::Video(v) => {
+                                    let v = v.decode(audio_enc.is_some()).map_err(bad)?;
+                                    let sound = v.sound.as_deref().map(hear).transpose()?;
+                                    see().encode_video(&v.frames, &v.times, sound.as_ref()).map_err(failed)?
                                 }
                             };
-                            let enc = enc.as_ref().expect("vision encoder");
-                            let (rgb, w, h) = crate::vision::decode_rgb(bytes).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-                            let picture = enc
-                                .prepare(&rgb, w, h, max_tokens)
-                                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-                            enc.encode_picture(&picture).map(|e| (*i, Arc::new(e))).map_err(|e| {
-                                if e.is_device_lost() {
-                                    lost_in.store(true, Ordering::Relaxed);
-                                }
-                                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-                            })
+                            Ok((*i, Arc::new(e)))
                         })
                         .collect::<Result<Vec<_>, (StatusCode, String)>>()
                 })

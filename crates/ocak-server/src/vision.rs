@@ -1,5 +1,5 @@
-//! Image and audio input for chat requests: finds the image parts of OpenAI / Anthropic messages and the OpenAI
-//! `input_audio` parts, decodes them (base64 `data:` URLs / Anthropic base64 sources / base64 audio files: the server
+//! Image, audio and video input for chat requests: finds the image parts of OpenAI / Anthropic messages, the OpenAI
+//! `input_audio` parts and video parts (`crate::video`), decodes them (base64 `data:` URLs / Anthropic base64 sources / base64 audio files: the server
 //! never fetches URLs on a client's behalf) and marks their place in the rendered prompt.
 use base64::Engine as _;
 use serde_json::Value;
@@ -20,6 +20,17 @@ pub(crate) fn image_marker(arch: &str) -> &'static str {
 pub(crate) const IMAGE_PLACEHOLDER: char = '\u{E002}';
 /// The same for an audio clip.
 pub(crate) const AUDIO_PLACEHOLDER: char = '\u{E003}';
+/// The same for a video.
+pub(crate) const VIDEO_PLACEHOLDER: char = '\u{E004}';
+
+/// Media placeholders in a rendered prompt.
+pub(crate) fn count_placeholders(prompt: &str) -> usize {
+    prompt.chars().filter(|&c| is_media_placeholder(c)).count()
+}
+
+fn is_media_placeholder(c: char) -> bool {
+    matches!(c, IMAGE_PLACEHOLDER | AUDIO_PLACEHOLDER | VIDEO_PLACEHOLDER)
+}
 
 /// What goes where an audio clip is (Gemma 4); the engine expands `<|audio|>` to one token per 40 ms.
 pub(crate) fn audio_marker() -> &'static str {
@@ -44,15 +55,16 @@ pub(crate) fn splice_markers(prompt: &str, arch: &str) -> String {
 /// Marker family of MiniCPM-o 5.5 / MiniCPM-V 4.7, whose decoders have a Qwen3.5 architecture.
 pub(crate) const MINICPM: &str = "minicpm";
 
-/// MiniCPM: audio clips are `<|audio_start|><|audio_pad|><|audio_end|>` and pictures `<image_id>N</image_id><image>`, pictures counted from 0 over the whole prompt. The engine expands `<image>`
-/// to the whole group (`ocak_engine::vision_minicpm`). The model's template puts every content part on its own line.
+/// MiniCPM: audio clips are `<|audio_start|><|audio_pad|><|audio_end|>`, pictures `<image_id>N</image_id><image>`,
+/// counted from 0 over the whole prompt, and videos `<image>`. The engine expands `<image>` to the whole group, for a
+/// video all its frames and sounds (`ocak_engine::vision_minicpm`). The model's template puts every content part on its own line.
 fn splice_minicpm_media(prompt: &str) -> String {
     use ocak_tok::tokenizer::{LITERAL_CLOSE, LITERAL_OPEN};
     let mut out = String::with_capacity(prompt.len() + 64);
     let mut n = 0;
     let mut chars = prompt.chars().peekable();
     while let Some(c) = chars.next() {
-        if !matches!(c, IMAGE_PLACEHOLDER | AUDIO_PLACEHOLDER) {
+        if !is_media_placeholder(c) {
             out.push(c);
             continue;
         }
@@ -62,6 +74,8 @@ fn splice_minicpm_media(prompt: &str) -> String {
         if c == IMAGE_PLACEHOLDER {
             out.push_str(&format!("{LITERAL_CLOSE}<image_id>{n}</image_id><image>{LITERAL_OPEN}"));
             n += 1;
+        } else if c == VIDEO_PLACEHOLDER {
+            out.push_str(&format!("{LITERAL_CLOSE}<image>{LITERAL_OPEN}"));
         } else {
             out.push_str(&format!("{LITERAL_CLOSE}<|audio_start|><|audio_pad|><|audio_end|>{LITERAL_OPEN}"));
         }
@@ -162,7 +176,7 @@ const TOOL_TAGS: [(char, &str); 8] = [
 ];
 
 fn is_placeholder(c: char) -> bool {
-    c == IMAGE_PLACEHOLDER || c == AUDIO_PLACEHOLDER || TOOL_TAGS.iter().any(|(p, _)| *p == c)
+    is_media_placeholder(c) || TOOL_TAGS.iter().any(|(p, _)| *p == c)
 }
 
 /// Replaces the tool-tag placeholders of a rendered prompt by the tags, closing and reopening the literal fence around
@@ -218,25 +232,31 @@ pub(crate) fn is_audio_part(p: &Value) -> bool {
     p.get("type").and_then(|t| t.as_str()) == Some("input_audio")
 }
 
-fn is_media_part(p: &Value) -> bool {
-    is_image_part(p) || is_audio_part(p)
+pub(crate) fn is_media_part(p: &Value) -> bool {
+    placeholder(p).is_some()
+}
+
+/// What stands for a media part in message text, None for other parts.
+pub(crate) fn placeholder(p: &Value) -> Option<char> {
+    if is_image_part(p) {
+        Some(IMAGE_PLACEHOLDER)
+    } else if is_audio_part(p) {
+        Some(AUDIO_PLACEHOLDER)
+    } else if crate::video::is_video_part(p) {
+        Some(VIDEO_PLACEHOLDER)
+    } else {
+        None
+    }
 }
 
 const MAX_AUDIO_SECONDS: usize = 300;
 
-/// One image or audio clip of a request, still encoded.
+/// One image, audio clip or video of a request, still encoded.
 pub(crate) enum Media {
     Image(Vec<u8>),
     /// A WAV, MP3, FLAC, Ogg Vorbis / Opus, AAC-LC / M4A, ALAC or WebM file.
     Audio(Vec<u8>),
-}
-
-impl Media {
-    pub(crate) fn bytes(&self) -> &[u8] {
-        match self {
-            Media::Image(b) | Media::Audio(b) => b,
-        }
-    }
+    Video(crate::video::VideoSource),
 }
 
 /// The file bytes of an `input_audio` part (the container is recognised from the content; `format` is only checked
@@ -257,7 +277,7 @@ fn audio_part_bytes(p: &Value) -> Result<Vec<u8>, String> {
             "unsupported audio format {format:?}: send WAV, MP3, FLAC, Ogg (Vorbis / Opus), AAC-LC (aac, m4a), ALAC or WebM"
         ));
     }
-    decode_b64(&base64::engine::general_purpose::STANDARD, data)
+    base64_bytes(data)
 }
 
 /// Decodes an audio file (WAV, MP3, FLAC, Ogg Vorbis / Opus, AAC-LC, ALAC, WebM) to 16 kHz mono samples, at most `MAX_AUDIO_SECONDS` long.
@@ -272,19 +292,20 @@ pub(crate) fn decode_audio(bytes: &[u8]) -> Result<Vec<f32>, String> {
     Ok(pcm)
 }
 
+/// The content of a base64 `data:` URL.
+pub(crate) fn data_url_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let rest = url
+        .strip_prefix("data:")
+        .ok_or("only base64 data: URLs are accepted for images and videos (the server does not fetch remote URLs)")?;
+    let (meta, data) = rest.split_once(',').ok_or("malformed data: URL")?;
+    if !meta.ends_with(";base64") {
+        return Err("data: URLs must be base64 encoded".into());
+    }
+    base64_bytes(data)
+}
+
 /// The raw (still encoded) bytes of one image part.
 fn part_bytes(p: &Value) -> Result<Vec<u8>, String> {
-    let b64_engine = base64::engine::general_purpose::STANDARD;
-    let from_data_url = |url: &str| -> Result<Vec<u8>, String> {
-        let rest = url
-            .strip_prefix("data:")
-            .ok_or_else(|| "only base64 data: URLs are accepted for images (the server does not fetch remote URLs)".to_string())?;
-        let (meta, data) = rest.split_once(',').ok_or("malformed data: URL")?;
-        if !meta.ends_with(";base64") {
-            return Err("image data: URLs must be base64 encoded".into());
-        }
-        decode_b64(&b64_engine, data)
-    };
     match p.get("type").and_then(|t| t.as_str()) {
         Some("image_url") => {
             let url = p
@@ -292,16 +313,15 @@ fn part_bytes(p: &Value) -> Result<Vec<u8>, String> {
                 .or_else(|| p.get("image_url"))
                 .and_then(|u| u.as_str())
                 .ok_or("image_url part without a url")?;
-            from_data_url(url)
+            data_url_bytes(url)
         }
-        Some("input_image") => from_data_url(
+        Some("input_image") => data_url_bytes(
             p.get("image_url")
                 .and_then(|u| u.as_str())
                 .ok_or("input_image part without image_url")?,
         ),
         _ => match p.pointer("/source/type").and_then(|t| t.as_str()) {
-            Some("base64") => decode_b64(
-                &b64_engine,
+            Some("base64") => base64_bytes(
                 p.pointer("/source/data")
                     .and_then(|d| d.as_str())
                     .ok_or("image source without data")?,
@@ -311,11 +331,13 @@ fn part_bytes(p: &Value) -> Result<Vec<u8>, String> {
     }
 }
 
-fn decode_b64(e: &base64::engine::GeneralPurpose, data: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn base64_bytes(data: &str) -> Result<Vec<u8>, String> {
     if data.len() / 4 * 3 > MAX_ENCODED_BYTES {
-        return Err(format!("image larger than {} MiB", MAX_ENCODED_BYTES >> 20));
+        return Err(format!("image, audio or video file larger than {} MiB", MAX_ENCODED_BYTES >> 20));
     }
-    e.decode(data.trim()).map_err(|_| "image data is not valid base64".to_string())
+    base64::engine::general_purpose::STANDARD
+        .decode(data.trim())
+        .map_err(|_| "image, audio or video data is not valid base64".to_string())
 }
 
 fn collect<'a>(content: &'a Value, out: &mut Vec<&'a Value>) {
@@ -349,7 +371,7 @@ fn collect_results_first<'a>(content: &'a Value, out: &mut Vec<&'a Value>) {
     }
 }
 
-/// How many images and audio clips the messages carry (they share the per-request limit).
+/// How many images, audio clips and videos the messages carry (they share the per-request limit).
 pub(crate) fn count_media(messages: &[Value]) -> usize {
     let mut parts = Vec::new();
     for m in messages {
@@ -360,7 +382,7 @@ pub(crate) fn count_media(messages: &[Value]) -> usize {
     parts.len()
 }
 
-/// Encoded images and audio clips of all messages, in the order their markers appear in the rendered prompt
+/// Encoded images, audio clips and videos of all messages, in the order their markers appear in the rendered prompt
 /// (`tool_results_first`: the Anthropic route with a structured tool dialect, which moves tool results ahead of the
 /// message text).
 pub(crate) fn extract_media(messages: &[Value], tool_results_first: bool) -> Result<Vec<Media>, String> {
@@ -378,13 +400,15 @@ pub(crate) fn extract_media(messages: &[Value], tool_results_first: bool) -> Res
         }
     }
     if parts.len() > MAX_IMAGES {
-        return Err(format!("at most {MAX_IMAGES} images and audio clips per request"));
+        return Err(format!("at most {MAX_IMAGES} images, audio clips and videos per request"));
     }
     parts
         .into_iter()
         .map(|p| {
             if is_audio_part(p) {
                 audio_part_bytes(p).map(Media::Audio)
+            } else if crate::video::is_video_part(p) {
+                crate::video::part_source(p).map(Media::Video)
             } else {
                 part_bytes(p).map(Media::Image)
             }
@@ -397,7 +421,10 @@ pub(crate) fn extract_media(messages: &[Value], tool_results_first: bool) -> Res
 pub(crate) fn extract_images(messages: &[Value], tool_results_first: bool) -> Result<Vec<Vec<u8>>, String> {
     Ok(extract_media(messages, tool_results_first)?
         .into_iter()
-        .map(|m| m.bytes().to_vec())
+        .map(|m| match m {
+            Media::Image(b) | Media::Audio(b) => b,
+            Media::Video(_) => panic!("a video"),
+        })
         .collect())
 }
 
@@ -569,6 +596,12 @@ mod tests {
             s(format!("{O}{A}{P}{A}{P}what?{C}")),
             format!("{O}{clip}\n{}\n{clip}\n{}\nwhat?{C}", img(0), img(1))
         );
+        // A video is one group without a number.
+        const V: char = VIDEO_PLACEHOLDER;
+        let text = format!("{O}{P}{V}{P}what?{C}");
+        assert_eq!(count_placeholders(&text), 3);
+        assert_eq!(s(text), format!("{O}{}\n{C}<image>{O}\n{}\nwhat?{C}", img(0), img(1)));
+        assert_eq!(clean_text("a\u{E004}b"), "ab");
     }
 
     #[test]
