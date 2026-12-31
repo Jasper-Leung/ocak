@@ -29,6 +29,7 @@ fn draft_slot() -> super::ActiveSlot {
         swa_lease: None,
         swa_written: 0,
         park_snap: None,
+        marks: super::LinearSnaps::new(0),
         lp_k: None,
         logprobs: vec![],
         rope_delta: 0,
@@ -158,6 +159,7 @@ fn parked(id: usize, tokens: &[u32], used: u64, slot: bool) -> ParkedSeq {
         len: tokens.len(),
         tokens: tokens.to_vec(),
         snap: None,
+        marks: super::LinearSnaps::new(0),
         used,
         slot,
     }
@@ -1689,4 +1691,184 @@ fn drafts_of_two_slots_keep_their_replies() {
         assert_eq!(p.tokens, d.tokens);
         assert!(d.timings.mtp_accepted > 5, "{} accepted", d.timings.mtp_accepted);
     }
+}
+
+/// A one-layer llama.
+fn tiny_model() -> Vec<u8> {
+    fn string(b: &mut Vec<u8>, s: &str) {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s.as_bytes());
+    }
+    let ints = [
+        ("block_count", 1u32),
+        ("context_length", 64),
+        ("embedding_length", 8),
+        ("feed_forward_length", 8),
+        ("attention.head_count", 1),
+    ];
+    let tensors: [(&str, &[u64]); 12] = [
+        ("token_embd.weight", &[8, 8]),
+        ("output_norm.weight", &[8]),
+        ("output.weight", &[8, 8]),
+        ("blk.0.attn_norm.weight", &[8]),
+        ("blk.0.attn_q.weight", &[8, 8]),
+        ("blk.0.attn_k.weight", &[8, 8]),
+        ("blk.0.attn_v.weight", &[8, 8]),
+        ("blk.0.attn_output.weight", &[8, 8]),
+        ("blk.0.ffn_norm.weight", &[8]),
+        ("blk.0.ffn_gate.weight", &[8, 8]),
+        ("blk.0.ffn_up.weight", &[8, 8]),
+        ("blk.0.ffn_down.weight", &[8, 8]),
+    ];
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend((tensors.len() as u64).to_le_bytes());
+    b.extend((ints.len() as u64 + 5).to_le_bytes());
+    for (k, v) in [("general.architecture", "llama"), ("tokenizer.ggml.model", "llama")] {
+        string(&mut b, k);
+        b.extend(8u32.to_le_bytes());
+        string(&mut b, v);
+    }
+    for (k, v) in ints {
+        string(&mut b, &format!("llama.{k}"));
+        b.extend(4u32.to_le_bytes());
+        b.extend(v.to_le_bytes());
+    }
+    string(&mut b, "llama.attention.layer_norm_rms_epsilon");
+    b.extend(6u32.to_le_bytes());
+    b.extend(1e-5f32.to_le_bytes());
+    for (k, ty) in [("tokens", 8u32), ("scores", 6)] {
+        string(&mut b, &format!("tokenizer.ggml.{k}"));
+        b.extend(9u32.to_le_bytes());
+        b.extend(ty.to_le_bytes());
+        b.extend(8u64.to_le_bytes());
+        for t in ["<unk>", "<s>", "</s>", "a", "b", "c", "d", "e"] {
+            match ty {
+                8 => string(&mut b, t),
+                _ => b.extend(0f32.to_le_bytes()),
+            }
+        }
+    }
+    let mut at = 0u64;
+    for (name, ne) in tensors {
+        string(&mut b, name);
+        b.extend((ne.len() as u32).to_le_bytes());
+        ne.iter().for_each(|d| b.extend(d.to_le_bytes()));
+        b.extend(0u32.to_le_bytes());
+        b.extend(at.to_le_bytes());
+        at += ne.iter().product::<u64>() * 4; // a multiple of 32
+    }
+    b.resize(b.len().next_multiple_of(32) + at as usize, 0);
+    b
+}
+
+/// `OCAK_LINEAR_SNAPS` in the engine: a conversation changes, is parked for another one, comes back and changes again.
+/// Wherever a prompt resumes, the model's state must be the one after the prompt's own tokens up to there.
+#[test]
+fn linear_snaps_follow_a_conversation_that_is_parked() {
+    use super::{BackendKind, EngineOptions, LinearSnaps, NativeEngine};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    /// A state that tells which tokens led to it.
+    fn state(tokens: &[u32]) -> Vec<u8> {
+        let h = tokens.iter().fold(7u64, |h, &t| h.wrapping_mul(0x0100_0000_01b3) ^ u64::from(t));
+        h.to_le_bytes().to_vec()
+    }
+    #[derive(Default)]
+    struct States {
+        live: Vec<u8>,
+        parked: HashMap<usize, Vec<u8>>,
+    }
+    struct Fake(Arc<Mutex<States>>);
+    impl Executor for Fake {
+        fn name(&self) -> String {
+            "fake".into()
+        }
+        fn forward(&mut self, _: u32, _: usize, _: &[u32], _: Out) -> Result<(), EngineError> {
+            unreachable!()
+        }
+        fn logits(&self) -> &[f32] {
+            &[]
+        }
+        fn hidden(&self) -> &[f32] {
+            &[]
+        }
+        fn supports_hybrid_slots(&self) -> bool {
+            true
+        }
+        fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+            self.0.lock().unwrap().live = state(&[]);
+            Ok(())
+        }
+        fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+            self.0.lock().unwrap().live = data.to_vec();
+            Ok(true)
+        }
+        fn park_sequence(&mut self, id: usize, _: usize) -> Result<bool, EngineError> {
+            let mut s = self.0.lock().unwrap();
+            let live = s.live.clone();
+            s.parked.insert(id, live);
+            Ok(true)
+        }
+        fn unpark_sequence(&mut self, id: usize) -> Result<bool, EngineError> {
+            let mut s = self.0.lock().unwrap();
+            s.live = s.parked.remove(&id).unwrap();
+            Ok(true)
+        }
+        fn drop_parked(&mut self, id: usize) {
+            self.0.lock().unwrap().parked.remove(&id);
+        }
+    }
+    /// Evaluates `prompt`, with a copy of the state every 1000 tokens, and returns where it resumed.
+    fn turn(e: &mut NativeEngine, s: &Mutex<States>, prompt: &[u32]) -> usize {
+        let (n, _) = e.match_prefix_for_prompt(prompt).unwrap();
+        assert!(s.lock().unwrap().live == state(&prompt[..n]), "the state of other tokens at {n}");
+        for at in (1000..prompt.len()).step_by(1000).filter(|&at| at > n) {
+            e.linear_snaps.add(prompt, at, false, state(&prompt[..at]));
+        }
+        s.lock().unwrap().live = state(prompt);
+        e.linear_cached = prompt.to_vec();
+        n
+    }
+    let change = |c: &[u32], at: usize| {
+        let mut c = c.to_vec();
+        c[at] += 100_000;
+        c
+    };
+
+    #[cfg(feature = "vulkan")]
+    if !crate::gpu_mem::host_has_room(0) {
+        return; // short of RAM, the engine drops what is parked
+    }
+    let path = std::env::temp_dir().join(format!("ocak-linear-snaps-{}.gguf", std::process::id()));
+    std::fs::write(&path, tiny_model()).unwrap();
+    let opts = EngineOptions {
+        backend: BackendKind::CpuAvx2,
+        max_ctx: 64,
+        kv_pages: 8,
+    };
+    let mut e = NativeEngine::load(&path, opts).unwrap();
+    let s = Arc::new(Mutex::new(States::default()));
+    e.exec = Box::new(Fake(Arc::clone(&s)));
+    e.cfg.arch = "qwen4exp".into();
+    e.cfg.is_hybrid = true;
+    e.rec_ok = false;
+    e.linear_snaps = LinearSnaps::new(5);
+
+    let chat: Vec<u32> = (0..6000).collect();
+    let other: Vec<u32> = (50_000..55_500).collect();
+    assert_eq!(turn(&mut e, &s, &chat), 0);
+    let edited = change(&chat, 3500);
+    assert_eq!(turn(&mut e, &s, &edited), 3000);
+    assert_eq!(turn(&mut e, &s, &other), 0);
+    assert_eq!(e.linear_snaps.resume_at(&edited, 5999), None, "they left with their conversation");
+    // It comes back, with its states.
+    let next = [&edited[..], &[7, 7, 7]].concat();
+    assert_eq!(turn(&mut e, &s, &next), 6000);
+    assert_eq!(turn(&mut e, &s, &change(&next, 2500)), 2000);
+    // A parked conversation that changes in the middle is read from its start.
+    assert_eq!(turn(&mut e, &s, &change(&other, 4200)), 0);
+    drop(e);
+    let _ = std::fs::remove_file(&path);
 }

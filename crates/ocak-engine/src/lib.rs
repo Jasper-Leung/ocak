@@ -34,6 +34,7 @@ pub mod hip_exec;
 pub mod inkling_exec;
 #[cfg(feature = "hip")]
 pub mod inkling_hip;
+pub mod linear_snaps;
 mod lookup;
 pub mod mtp;
 pub mod nemochonk_exec;

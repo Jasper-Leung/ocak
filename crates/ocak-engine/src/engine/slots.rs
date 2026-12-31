@@ -95,6 +95,8 @@ pub struct ActiveSlot {
     /// Handed over from the single-request path of an executor that keeps whole sequences (Qwen4): the end of the slot
     /// parks it for that path's next turn, with this turn-start snapshot.
     pub(super) park_snap: Option<Option<(Vec<u32>, Vec<u8>)>>,
+    /// With `park_snap`: the sequence's states from further back (`NativeEngine::linear_snaps`).
+    pub(super) marks: LinearSnaps,
     pub(super) lp_k: Option<usize>,
     pub(super) logprobs: Vec<TokenLogprob>,
     /// RoPE position minus KV slot of this sequence (images shift the text that follows them).
@@ -256,6 +258,7 @@ impl NativeEngine {
         let mut turn_snap = None;
         if self.cfg.is_hybrid && !self.rec_ok {
             self.linear_cached.clear();
+            self.linear_snaps.clear();
             turn_snap = self.linear_snap.take().filter(|_| slot_turn_snap(&self.cfg.arch));
         }
         let (cache_n, mut pages) = match matched {
@@ -618,6 +621,7 @@ impl NativeEngine {
             swa_lease,
             swa_written: 0,
             park_snap: (rec_slot.is_some() && slot_turn_snap(&self.cfg.arch)).then_some(turn_snap),
+            marks: LinearSnaps::new(0),
             lp_k: req.logprobs,
             logprobs: Vec::new(),
             rope_delta: slot_delta,
@@ -850,7 +854,7 @@ impl NativeEngine {
                 self.slot_parking_enabled()
             };
             if slot.pager_epoch == self.pager_epoch && slot.done && park {
-                if let Err(e) = self.park_slot_state(id, &keys, slot.eval_len, solo) {
+                if let Err(e) = self.park_slot_state(id, &keys, slot.eval_len, solo, slot.marks.take()) {
                     eprintln!("ocak: could not park slot sequence for prefix reuse: {e}");
                 }
             }

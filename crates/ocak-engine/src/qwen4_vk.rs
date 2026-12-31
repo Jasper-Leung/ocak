@@ -619,6 +619,9 @@ pub struct Qwen4VkExec {
     pending_mtp_warm: Vec<(Vec<f32>, u32, usize)>,
     /// The part of the vocabulary the MTP head looks at.
     mtp_window: DraftWindow,
+    /// Copies of the linear state to take between prefill chunks (`plan_linear_snaps`), and those taken.
+    snap_plan: Option<crate::linear_snaps::SnapPlan>,
+    snaps: Vec<(usize, bool, Vec<u8>)>,
     /// PLE conv kernel and dilation (1, 1 without PLE).
     ple_conv: (u32, u32),
     n_vocab: usize,
@@ -1736,6 +1739,8 @@ impl Qwen4VkExec {
                 Some(_) => DraftWindow::new(g.strings("tokenizer.ggml.tokens")),
                 None => DraftWindow::default(),
             },
+            snap_plan: None,
+            snaps: Vec::new(),
             ple_conv: (ple_kern as u32, ple_dil as u32),
             n_vocab,
             slots: Vec::new(),
@@ -3152,6 +3157,33 @@ impl Qwen4VkExec {
         let r = self.run_inputs(&inputs, pos0, true);
         self.vbt = 0;
         r.map(|_| true)
+    }
+
+    /// Between two chunks of a prompt, the next one ending at `next`: copies the linear state after token `at` if the plan
+    /// asks for it and the computer has the RAM.
+    fn snap_between(&mut self, at: usize, next: usize) -> Result<(), EngineError> {
+        let Some(pinned) = self.snap_plan.as_mut().and_then(|p| p.wants(at, next)) else {
+            return Ok(());
+        };
+        let bytes: u64 = self
+            .layers
+            .iter()
+            .map(|l| match &l.mixer {
+                GMixer::Linear { conv_state, ssm_state, .. } => conv_state.size() + ssm_state.size(),
+                GMixer::Full { .. } => 0,
+            })
+            .sum::<u64>()
+            + self.b.ple_hist.size()
+            + at as u64 * 4;
+        if !crate::gpu_mem::host_has_room(bytes) {
+            eprintln!("ocak: no state kept at token {at}: little free RAM");
+            return Ok(());
+        }
+        if let Some(mut state) = self.export_linear_state()? {
+            state.shrink_to_fit();
+            self.snaps.push((at, pinned, state));
+        }
+        Ok(())
     }
 
     /// The logits rows (moved out) and the residual rows of the last verify.
@@ -5225,6 +5257,9 @@ impl Executor for Qwen4VkExec {
                 .keep_before(pos0 + at..pos0 + end)
                 .and_then(|()| self.run(&tokens[at..end], pos0 + at, last && out.logits));
             self.want_h = false;
+            if r.is_ok() && !last {
+                r = self.snap_between(pos0 + end, pos0 + (end + self.pb).min(tokens.len()));
+            }
             if r.is_err() {
                 break;
             }
@@ -5440,6 +5475,12 @@ impl Executor for Qwen4VkExec {
                     rows[at + f + i] = row.to_vec();
                 }
             }
+            if !last {
+                r = self.snap_between(pos0 + end, pos0 + (end + self.pb).min(total));
+                if r.is_err() {
+                    break;
+                }
+            }
             at = end;
         }
         if lent && r.is_err() {
@@ -5521,6 +5562,16 @@ impl Executor for Qwen4VkExec {
     fn keep_linear_state(&mut self, at: Option<usize>) -> Option<(usize, Vec<u8>)> {
         self.keep_at = at;
         self.kept.take()
+    }
+
+    fn plan_linear_snaps(&mut self, plan: Option<crate::linear_snaps::SnapPlan>) {
+        self.snaps.clear();
+        self.snap_plan = plan;
+    }
+
+    fn take_linear_snaps(&mut self) -> Vec<(usize, bool, Vec<u8>)> {
+        self.snap_plan = None;
+        std::mem::take(&mut self.snaps)
     }
 
     fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
