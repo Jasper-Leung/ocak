@@ -31,6 +31,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -116,6 +117,17 @@ pub struct DiskStoreStats {
     pub l2_grows: u64,
     pub l2_shrinks: u64,
     pub l2_prewarms: u64,
+    pub lookahead_issued: u64,
+    pub lookahead_hits: u64,
+    pub lookahead_bytes: u64,
+    // Micro-profiling breakdown (wall-clock seconds inside `fetch_experts_batch_with_lookahead`)
+    pub prof_la_wait_s: f64,
+    pub prof_l2_copy_s: f64,
+    pub prof_la_copy_s: f64,
+    pub prof_l2_admit_s: f64,
+    pub prof_l2_admit_deferred_s: f64,
+    pub prof_l3_seek_ns: u64,
+    pub prof_l3_bounce_ns: u64,
 }
 
 /// On-disk layout of one MoE layer's stacked expert tensors (`[gate, up, down]` for 3-tensor SwiGLU MoE,
@@ -404,6 +416,10 @@ fn prefill_async_enabled() -> bool {
     std::env::var("OCAK_EXPERT_PREFILL_ASYNC").as_deref() != Ok("0")
 }
 
+fn defer_l2_admit_enabled() -> bool {
+    !matches!(std::env::var("OCAK_DEFER_L2_ADMIT").as_deref(), Ok("0") | Ok("off") | Ok("false"))
+}
+
 fn l3_max_threads() -> usize {
     std::env::var("OCAK_EXPERT_L3_THREADS")
         .ok()
@@ -545,12 +561,28 @@ fn read_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8]) -> std::io::R
 
 /// Reads `[offset .. offset + dst.len()]` from `shard`, aligning to `ALIGN` when `shard.direct` is set.
 fn read_shard_slice(shard: &ShardFile, offset: u64, dst: &mut [u8], bounce: &mut AlignedBuf) -> Result<(), EngineError> {
+    read_shard_slice_timed(shard, offset, dst, bounce, None, None)
+}
+
+fn read_shard_slice_timed(
+    shard: &ShardFile,
+    offset: u64,
+    dst: &mut [u8],
+    bounce: &mut AlignedBuf,
+    seek_ns: Option<&AtomicU64>,
+    copy_ns: Option<&AtomicU64>,
+) -> Result<(), EngineError> {
     if dst.is_empty() {
         return Ok(());
     }
     if !shard.direct {
-        return read_exact_at(&shard.file, offset, dst)
-            .map_err(|e| EngineError::Backend(format!("disk expert read failed at {offset}: {e}")));
+        let ts = seek_ns.map(|_| Instant::now());
+        let r =
+            read_exact_at(&shard.file, offset, dst).map_err(|e| EngineError::Backend(format!("disk expert read failed at {offset}: {e}")));
+        if let (Some(a), Some(t)) = (seek_ns, ts) {
+            a.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        return r;
     }
     let aligned_off = (offset / ALIGN as u64) * ALIGN as u64;
     let skip = (offset - aligned_off) as usize;
@@ -561,6 +593,7 @@ fn read_shard_slice(shard: &ShardFile, offset: u64, dst: &mut [u8], bounce: &mut
     // length is not a multiple of `ALIGN`, as long as it covers `skip + dst.len()`.
     let need = skip + dst.len();
     let mut got = 0usize;
+    let ts = seek_ns.map(|_| Instant::now());
     while got < need {
         // A short direct read can leave `aligned_off + got` (and `&mut buf[got..]`) unaligned to `ALIGN`,
         // which `O_DIRECT` / `FILE_FLAG_NO_BUFFERING` refuses with EINVAL; fall back to a buffered read for the rest.
@@ -583,7 +616,14 @@ fn read_shard_slice(shard: &ShardFile, offset: u64, dst: &mut [u8], bounce: &mut
         }
         got += n;
     }
+    if let (Some(a), Some(t)) = (seek_ns, ts) {
+        a.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let tc = copy_ns.map(|_| Instant::now());
     dst.copy_from_slice(&buf[skip..skip + dst.len()]);
+    if let (Some(a), Some(t)) = (copy_ns, tc) {
+        a.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     Ok(())
 }
 
@@ -729,6 +769,158 @@ impl Drop for TensorPrefillPrefetcher {
     fn drop(&mut self) {
         self.work_tx.take();
         while self.ready_rx.recv().is_ok() {}
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Result returned by [`LookaheadPrefetcher`] after reading `expert_ids` for layer `il` into `buf`.
+struct LookaheadDone {
+    il: usize,
+    expert_ids: Vec<usize>,
+    buf: Vec<u8>,
+    exp_bytes: usize,
+}
+
+/// Persistent background NVMe prefetcher for single-token inter-layer lookahead (`li -> next_moe`).
+/// Transfers ownership of its reusable `Vec<u8>` buffer across `mpsc` channels so zero data race is possible,
+/// and never mutates L2 RAM (false positives are simply discarded).
+struct LookaheadPrefetcher {
+    work_tx: Option<mpsc::Sender<(usize, Vec<usize>, Vec<u8>)>>,
+    ready_rx: mpsc::Receiver<Result<LookaheadDone, EngineError>>,
+    buf: Option<Vec<u8>>,
+    in_flight: bool,
+    pending_il: usize,
+    pending_eids: Vec<usize>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl LookaheadPrefetcher {
+    fn spawn(shards: Arc<Vec<ShardFile>>, layers: Arc<Vec<Option<LayerDiskDesc>>>) -> Self {
+        let (work_tx, work_rx) = mpsc::channel::<(usize, Vec<usize>, Vec<u8>)>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<LookaheadDone, EngineError>>();
+        // Private 2-thread rayon pool isolated from the global pool so background lookahead reads
+        // can NEVER contend with or deadlock against foreground `fetch_experts_batch_with_lookahead`.
+        let la_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(l3_max_threads().min(2))
+            .thread_name(|i| format!("ocak-la-{i}"))
+            .build()
+            .ok();
+        let worker = std::thread::spawn(move || {
+            while let Ok((il, expert_ids, mut buf)) = work_rx.recv() {
+                let res = (|| -> Result<LookaheadDone, EngineError> {
+                    let desc = layers
+                        .get(il)
+                        .and_then(|d| *d)
+                        .ok_or_else(|| EngineError::Backend(format!("lookahead layer {il} is not DiskCached")))?;
+                    let exp_bytes = desc.expert_bytes();
+                    let need = expert_ids.len() * exp_bytes;
+                    if buf.len() < need {
+                        buf.resize(need, 0);
+                    }
+                    let mut slice_tasks: Vec<(usize, u64, &mut [u8])> = Vec::with_capacity(expert_ids.len() * desc.n_tensors);
+                    let mut rem = &mut buf[..need];
+                    for &e_id in &expert_ids {
+                        let (exp_dst, next_rem) = rem.split_at_mut(exp_bytes);
+                        rem = next_rem;
+                        let e = e_id as u64;
+                        let mut erem = exp_dst;
+                        for k in 0..desc.n_tensors {
+                            let len = desc.slice_bytes[k] as usize;
+                            let (dst_k, tail) = erem.split_at_mut(len);
+                            erem = tail;
+                            slice_tasks.push((desc.shard_idx[k], desc.base_off[k] + e * desc.slice_bytes[k], dst_k));
+                        }
+                    }
+                    if slice_tasks.len() == 1 || la_pool.is_none() {
+                        WORKER_BOUNCE.with(|cell| {
+                            let mut local_bounce = cell.borrow_mut();
+                            for (s_idx, off, dst_k) in slice_tasks.iter_mut() {
+                                read_shard_slice(&shards[*s_idx], *off, dst_k, &mut local_bounce)?;
+                            }
+                            Ok::<(), EngineError>(())
+                        })?;
+                    } else if let Some(pool) = la_pool.as_ref() {
+                        let n_threads = slice_tasks.len().min(pool.current_num_threads().max(1));
+                        let chunk_sz = slice_tasks.len().div_ceil(n_threads);
+                        pool.install(|| {
+                            slice_tasks
+                                .par_chunks_mut(chunk_sz)
+                                .try_for_each(|part| -> Result<(), EngineError> {
+                                    WORKER_BOUNCE.with(|cell| {
+                                        let mut local_bounce = cell.borrow_mut();
+                                        for (s_idx, off, dst_k) in part.iter_mut() {
+                                            read_shard_slice(&shards[*s_idx], *off, dst_k, &mut local_bounce)?;
+                                        }
+                                        Ok(())
+                                    })
+                                })
+                        })?;
+                    }
+                    Ok(LookaheadDone {
+                        il,
+                        expert_ids,
+                        buf,
+                        exp_bytes,
+                    })
+                })();
+                if ready_tx.send(res).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            work_tx: Some(work_tx),
+            ready_rx,
+            buf: Some(Vec::new()),
+            in_flight: false,
+            pending_il: 0,
+            pending_eids: Vec::new(),
+            worker: Some(worker),
+        }
+    }
+
+    fn submit(&mut self, il: usize, expert_ids: Vec<usize>) {
+        debug_assert!(!self.in_flight);
+        let buf = self.buf.take().unwrap_or_default();
+        self.pending_il = il;
+        self.pending_eids.clear();
+        self.pending_eids.extend_from_slice(&expert_ids);
+        if let Some(tx) = &self.work_tx {
+            if tx.send((il, expert_ids, buf)).is_ok() {
+                self.in_flight = true;
+            } else {
+                self.pending_eids.clear();
+            }
+        }
+    }
+
+    fn take(&mut self) -> Result<Option<LookaheadDone>, EngineError> {
+        if !self.in_flight {
+            return Ok(None);
+        }
+        self.in_flight = false;
+        self.pending_eids.clear();
+        let done = self
+            .ready_rx
+            .recv()
+            .map_err(|_| EngineError::Backend("lookahead NVMe worker exited unexpectedly".into()))??;
+        Ok(Some(done))
+    }
+
+    fn recycle(&mut self, buf: Vec<u8>) {
+        self.buf = Some(buf);
+    }
+}
+
+impl Drop for LookaheadPrefetcher {
+    fn drop(&mut self) {
+        self.work_tx.take();
+        if self.in_flight {
+            let _ = self.ready_rx.recv();
+            self.in_flight = false;
+        }
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
@@ -1143,6 +1335,10 @@ pub struct DiskExpertStore {
     /// The size of the RAM cache when its growth was last reported.
     logged_bytes: u64,
     bounce: AlignedBuf,
+    lookahead: Option<LookaheadPrefetcher>,
+    /// Deferred L2 admissions (`(il, expert_id, miss_stage_byte_off, exp_bytes, force_admit)`)
+    /// queued to run concurrently with GPU DMA/compute (`rec.submit` .. `rec.wait_and_read`).
+    pending_l2_admits: Vec<(usize, usize, usize, usize, bool)>,
     stats: DiskStoreStats,
     direct_io: bool,
     prefill_direct_io: bool,
@@ -1289,6 +1485,8 @@ impl DiskExpertStore {
             last_grow: now - GROW_COOLDOWN,
             logged_bytes: initial_bytes,
             bounce,
+            lookahead: None,
+            pending_l2_admits: Vec::new(),
             stats: DiskStoreStats::default(),
             direct_io,
             prefill_direct_io,
@@ -1313,6 +1511,53 @@ impl DiskExpertStore {
 
     pub fn is_prefill_direct_io(&self) -> bool {
         self.prefill_direct_io
+    }
+
+    /// Read-only L2 presence check (zero mutation to LRU order or LFU frequencies).
+    #[inline]
+    pub fn contains_l2(&self, il: usize, expert: usize) -> bool {
+        self.cache.index.contains_key(&(il as u16, expert as u16))
+    }
+
+    /// Discards any in-flight lookahead prefetch (e.g. if a layer had 0 L1 misses or at chunk end).
+    pub fn discard_lookahead(&mut self) {
+        if let Some(la) = self.lookahead.as_mut() {
+            if let Ok(Some(done)) = la.take() {
+                la.recycle(done.buf);
+            }
+        }
+    }
+
+    /// Launches a non-blocking L3 NVMe prefetch for up to `max_k` predicted `candidate_ids` of layer `il`
+    /// that are not already resident in L2 RAM. Returns the number of experts actually queued for L3 read.
+    /// Does not mutate L2 or LFU counters; false positives are discarded on harvest.
+    pub fn start_lookahead(&mut self, il: usize, candidate_ids: &[usize], max_k: usize) -> usize {
+        self.discard_lookahead();
+        if max_k == 0 || candidate_ids.is_empty() {
+            return 0;
+        }
+        let Some(desc) = self.layers.get(il).and_then(|d| *d) else {
+            return 0;
+        };
+        let mut eids: Vec<usize> = Vec::with_capacity(max_k);
+        for &e in candidate_ids {
+            if e < desc.n_expert && !self.contains_l2(il, e) && !eids.contains(&e) {
+                eids.push(e);
+                if eids.len() >= max_k {
+                    break;
+                }
+            }
+        }
+        if eids.is_empty() {
+            return 0;
+        }
+        let n = eids.len();
+        let shards = Arc::clone(&self.shards);
+        let layers = Arc::clone(&self.layers);
+        let la = self.lookahead.get_or_insert_with(|| LookaheadPrefetcher::spawn(shards, layers));
+        la.submit(il, eids);
+        self.stats.lookahead_issued += n as u64;
+        n
     }
 
     pub fn record_prefill_stats(&mut self, bytes: u64, elapsed_s: f64) {
@@ -1877,19 +2122,121 @@ impl DiskExpertStore {
 
     /// Fetches a batch of missed experts for layer `il` into strided records of `dst` (`stride` bytes per expert).
     /// Supports both 2-tensor (`[up | down]`) and 3-tensor (`[gate | up | down]`) MoE layers.
-    /// Serves L2 RAM hits immediately, reads remaining L2 misses from L3 NVMe in parallel via `rayon` with
-    /// reusable thread-local aligned bounce buffers, and admits `freq >= 2` (or free-slot) experts into L2.
+    /// Serves L2 RAM hits immediately, absorbs any matching in-flight lookahead prefetch (discarding false positives
+    /// without L2 pollution), reads remaining L2 misses from L3 NVMe in parallel, and admits `freq >= 2` experts
+    /// into the elastic L2 LFU-LRU cache.
     pub fn fetch_experts_batch(&mut self, il: usize, expert_ids: &[usize], dst: &mut [u8], stride: usize) -> Result<(), EngineError> {
-        if expert_ids.is_empty() {
-            return Ok(());
+        self.fetch_experts_batch_with_lookahead(il, expert_ids, dst, stride)?;
+        Ok(())
+    }
+
+    /// Returns `true` when deferred L2 admissions are queued and must be flushed before `miss_stage` is overwritten.
+    #[inline]
+    pub fn has_pending_l2_admits(&self) -> bool {
+        !self.pending_l2_admits.is_empty()
+    }
+
+    /// Drops any queued deferred L2 admissions (used on chunk error cleanup so stale entries never linger).
+    pub fn clear_pending_l2_admits(&mut self) {
+        self.pending_l2_admits.clear();
+    }
+
+    /// Flushes deferred L2 admissions from `miss_stage_bytes` (read-only slice, safe to call while GPU DMA reads
+    /// the same `miss_stage` buffer between `rec.submit` and `rec.wait_and_read`).
+    pub fn flush_pending_l2_admits(&mut self, miss_stage_bytes: &[u8]) {
+        if self.pending_l2_admits.is_empty() {
+            return;
         }
+        let ta = Instant::now();
+        let pending = std::mem::take(&mut self.pending_l2_admits);
+        let any_admit = pending.iter().any(|&(_, _, _, _, a)| a);
+        self.maybe_adapt(false, any_admit);
+        let mut admit_writes: Vec<(u32, &[u8])> = Vec::with_capacity(pending.len());
+        let freq_ref = &self.freq;
+        for &(il, e_id, byte_off, exp_bytes, admit) in &pending {
+            if (admit || !self.cache.is_full()) && byte_off + exp_bytes <= miss_stage_bytes.len() {
+                if let Some(slot_id) = self.cache.alloc_slot_id_lfu((il as u16, e_id as u16), |l, ex| {
+                    freq_ref.get(l as usize).and_then(|v| v.get(ex as usize)).copied().unwrap_or(0)
+                }) {
+                    admit_writes.push((slot_id, &miss_stage_bytes[byte_off..byte_off + exp_bytes]));
+                }
+            }
+        }
+        self.cache.write_slots_parallel(&admit_writes);
+        self.stats.prof_l2_admit_deferred_s += ta.elapsed().as_secs_f64();
+    }
+
+    /// Like [`Self::fetch_experts_batch`], additionally returning `(lookahead_hits, lookahead_issued)` for layer `il`
+    /// so the caller can drive an adaptive per-transition precision gate.
+    pub fn fetch_experts_batch_with_lookahead(
+        &mut self,
+        il: usize,
+        expert_ids: &[usize],
+        dst: &mut [u8],
+        stride: usize,
+    ) -> Result<(usize, usize), EngineError> {
+        self.fetch_experts_batch_with_lookahead_mode(il, expert_ids, dst, stride, false)
+    }
+
+    /// Like [`Self::fetch_experts_batch_with_lookahead`], optionally deferring L2 RAM admission (`miss_stage -> L2`)
+    /// into [`Self::flush_pending_l2_admits`] so the caller can overlap it with the GPU compute/DMA wait window.
+    pub fn fetch_experts_batch_with_lookahead_deferred(
+        &mut self,
+        il: usize,
+        expert_ids: &[usize],
+        dst: &mut [u8],
+        stride: usize,
+        allow_defer: bool,
+    ) -> Result<(usize, usize), EngineError> {
+        let defer = allow_defer && defer_l2_admit_enabled();
+        self.fetch_experts_batch_with_lookahead_mode(il, expert_ids, dst, stride, defer)
+    }
+
+    fn fetch_experts_batch_with_lookahead_mode(
+        &mut self,
+        il: usize,
+        expert_ids: &[usize],
+        dst: &mut [u8],
+        stride: usize,
+        defer_admit: bool,
+    ) -> Result<(usize, usize), EngineError> {
+        debug_assert!(
+            self.pending_l2_admits.is_empty(),
+            "flush_pending_l2_admits must be called before overwriting miss_stage"
+        );
+        self.pending_l2_admits.clear();
         let desc = self.layers[il].ok_or_else(|| EngineError::Backend(format!("layer {il} is not DiskCached")))?;
         let exp_bytes = desc.expert_bytes();
 
+        if expert_ids.is_empty() {
+            let t_la_w = Instant::now();
+            let la_done = if let Some(la) = self.lookahead.as_mut() { la.take()? } else { None };
+            if la_done.is_some() {
+                self.stats.prof_la_wait_s += t_la_w.elapsed().as_secs_f64();
+            }
+            let la_issued = la_done.as_ref().map_or(0, |d| if d.il == il { d.expert_ids.len() } else { 0 });
+            if let (Some(la), Some(done)) = (self.lookahead.as_mut(), la_done) {
+                la.recycle(done.buf);
+            }
+            return Ok((0, la_issued));
+        }
+
+        // Phase 1 (metadata only, ~2 us): classify each missed expert into L2 hit, in-flight Lookahead hit
+        // (using `pending_eids` WITHOUT blocking on `la.take()` yet!), or synchronous L3 NVMe read.
+        let la_in_flight_for_il = self.lookahead.as_ref().is_some_and(|la| la.in_flight && la.pending_il == il);
+        let la_issued = self.lookahead.as_ref().map_or(0, |la| {
+            if la.in_flight && la.pending_il == il {
+                la.pending_eids.len()
+            } else {
+                0
+            }
+        });
+
         let mut l2_copy_jobs: Vec<(u32, &mut [u8])> = Vec::with_capacity(expert_ids.len());
-        let mut l3_jobs: Vec<(usize, bool, &mut [u8])> = Vec::with_capacity(expert_ids.len());
+        let mut la_copy_jobs: Vec<(usize, usize, bool, usize, &mut [u8])> = Vec::new();
+        let mut l3_jobs: Vec<(usize, usize, bool, &mut [u8])> = Vec::with_capacity(expert_ids.len());
         let mut rest = dst;
-        for &e_id in expert_ids {
+        for (j, &e_id) in expert_ids.iter().enumerate() {
             let take = stride.min(rest.len());
             let (rec_dst, tail) = rest.split_at_mut(take);
             rest = tail;
@@ -1898,82 +2245,214 @@ impl DiskExpertStore {
             if let Some(slot_id) = self.cache.get_slot_touch(key) {
                 l2_copy_jobs.push((slot_id, &mut rec_dst[..exp_bytes]));
                 self.stats.l2_hits += 1;
+            } else if la_in_flight_for_il {
+                if let Some(la_idx) = self
+                    .lookahead
+                    .as_ref()
+                    .and_then(|la| la.pending_eids.iter().position(|&x| x == e_id))
+                {
+                    la_copy_jobs.push((j, e_id, f >= 2, la_idx, &mut rec_dst[..exp_bytes]));
+                } else {
+                    l3_jobs.push((j, e_id, f >= 2, &mut rec_dst[..exp_bytes]));
+                }
             } else {
-                l3_jobs.push((e_id, f >= 2, &mut rec_dst[..exp_bytes]));
+                l3_jobs.push((j, e_id, f >= 2, &mut rec_dst[..exp_bytes]));
             }
         }
-
-        if !l2_copy_jobs.is_empty() {
-            let cache_ro = &self.cache;
-            if l2_copy_jobs.len() == 1 {
-                let (slot_id, rec_dst) = &mut l2_copy_jobs[0];
-                rec_dst.copy_from_slice(&cache_ro.slot_slice(*slot_id)[..exp_bytes]);
-            } else {
-                l2_copy_jobs.par_iter_mut().for_each(|(slot_id, rec_dst)| {
-                    rec_dst.copy_from_slice(&cache_ro.slot_slice(*slot_id)[..exp_bytes]);
-                });
-            }
+        let la_hits = la_copy_jobs.len();
+        if la_hits > 0 {
+            self.stats.lookahead_hits += la_hits as u64;
+            self.stats.lookahead_bytes += (la_hits * exp_bytes) as u64;
+            self.stats.l3_reads += la_hits as u64;
+            self.stats.l3_bytes += (la_hits * exp_bytes) as u64;
         }
 
-        if l3_jobs.is_empty() {
-            return Ok(());
-        }
-
-        let t0 = Instant::now();
+        // Phase 2 (overlapped via `rayon::scope`, strict DAG with zero blocking inside rayon workers):
+        // - Branch A is spawned onto the global rayon pool to start L3 NVMe `seek_read`s at t=0 us.
+        // - Branch B runs directly on the calling (main) thread: copies L2 RAM hits, harvests `la.take()`
+        //   (whose background worker runs on its own private 2-thread pool), and copies Lookahead hits into `miss_stage`.
+        let t_join = Instant::now();
         let shards = &*self.shards;
-        let mut slice_tasks: Vec<(usize, u64, &mut [u8])> = Vec::with_capacity(l3_jobs.len() * desc.n_tensors);
-        for (e_id, _, out) in l3_jobs.iter_mut() {
-            let e = *e_id as u64;
-            let mut rem = &mut **out;
-            for k in 0..desc.n_tensors {
-                let len = desc.slice_bytes[k] as usize;
-                let (dst_k, tail) = rem.split_at_mut(len);
-                rem = tail;
-                slice_tasks.push((desc.shard_idx[k], desc.base_off[k] + e * desc.slice_bytes[k], dst_k));
-            }
-        }
-        if slice_tasks.len() == 1 {
-            let (s_idx, off, dst_k) = &mut slice_tasks[0];
-            read_shard_slice(&shards[*s_idx], *off, dst_k, &mut self.bounce)?;
-        } else {
-            let n_threads = slice_tasks.len().min(l3_max_threads());
-            let chunk_sz = slice_tasks.len().div_ceil(n_threads);
-            slice_tasks
-                .par_chunks_mut(chunk_sz)
-                .try_for_each(|part| -> Result<(), EngineError> {
-                    WORKER_BOUNCE.with(|cell| {
-                        let mut local_bounce = cell.borrow_mut();
-                        for (s_idx, off, dst_k) in part.iter_mut() {
-                            read_shard_slice(&shards[*s_idx], *off, dst_k, &mut local_bounce)?;
-                        }
-                        Ok(())
-                    })
-                })?;
-        }
-        let l3_elapsed = t0.elapsed().as_secs_f64();
+        let cache_ro = &self.cache;
+        let lookahead_slot = &mut self.lookahead;
+        let bounce_single = &mut self.bounce;
 
-        let any_admit = l3_jobs.iter().any(|&(_, a, _)| a);
-        self.maybe_adapt(false, any_admit);
-        let mut admit_writes: Vec<(u32, &[u8])> = Vec::with_capacity(l3_jobs.len());
-        {
-            let freq_ref = &self.freq;
-            for &(e_id, admit, ref out) in &l3_jobs {
-                if admit || !self.cache.is_full() {
-                    if let Some(slot_id) = self.cache.alloc_slot_id_lfu((il as u16, e_id as u16), |l, ex| {
-                        freq_ref.get(l as usize).and_then(|v| v.get(ex as usize)).copied().unwrap_or(0)
-                    }) {
-                        admit_writes.push((slot_id, &out[..exp_bytes]));
+        let seek_ns = AtomicU64::new(0);
+        let bounce_ns = AtomicU64::new(0);
+        let mut l2_copy_s = 0.0f64;
+        let mut la_wait_s = 0.0f64;
+        let mut la_copy_s = 0.0f64;
+        let had_l3 = !l3_jobs.is_empty();
+
+        let mut l3_res: Result<(), EngineError> = Ok(());
+        let mut la_res: Result<Option<LookaheadDone>, EngineError> = Ok(None);
+
+        let mut run_branch_b =
+            |l2_copy_s: &mut f64, la_wait_s: &mut f64, la_copy_s: &mut f64| -> Result<Option<LookaheadDone>, EngineError> {
+                if !l2_copy_jobs.is_empty() {
+                    let tc = Instant::now();
+                    if l2_copy_jobs.len() == 1 {
+                        let (slot_id, rec_dst) = &mut l2_copy_jobs[0];
+                        rec_dst.copy_from_slice(&cache_ro.slot_slice(*slot_id)[..exp_bytes]);
+                    } else {
+                        l2_copy_jobs.par_iter_mut().for_each(|(slot_id, rec_dst)| {
+                            rec_dst.copy_from_slice(&cache_ro.slot_slice(*slot_id)[..exp_bytes]);
+                        });
+                    }
+                    *l2_copy_s = tc.elapsed().as_secs_f64();
+                }
+                let t_la_w = Instant::now();
+                let la_done = if let Some(la) = lookahead_slot.as_mut() { la.take()? } else { None };
+                if la_done.is_some() {
+                    *la_wait_s = t_la_w.elapsed().as_secs_f64();
+                }
+                if let Some(done) = la_done.as_ref().filter(|d| d.il == il && d.exp_bytes == exp_bytes) {
+                    if !la_copy_jobs.is_empty() {
+                        let tc = Instant::now();
+                        if la_copy_jobs.len() == 1 {
+                            let (_, _, _, la_idx, rec_dst) = &mut la_copy_jobs[0];
+                            let src = &done.buf[*la_idx * exp_bytes..(*la_idx + 1) * exp_bytes];
+                            rec_dst.copy_from_slice(src);
+                        } else {
+                            la_copy_jobs.par_iter_mut().for_each(|(_, _, _, la_idx, rec_dst)| {
+                                let src = &done.buf[*la_idx * exp_bytes..(*la_idx + 1) * exp_bytes];
+                                rec_dst.copy_from_slice(src);
+                            });
+                        }
+                        *la_copy_s = tc.elapsed().as_secs_f64();
                     }
                 }
+                Ok(la_done)
+            };
+
+        if had_l3 {
+            rayon::scope(|s| {
+                let l3_res_ref = &mut l3_res;
+                let l3_jobs_ref = &mut l3_jobs;
+                let seek_ns_ref = &seek_ns;
+                let bounce_ns_ref = &bounce_ns;
+                s.spawn(move |_| {
+                    *l3_res_ref = (|| -> Result<(), EngineError> {
+                        let mut slice_tasks: Vec<(usize, u64, &mut [u8])> = Vec::with_capacity(l3_jobs_ref.len() * desc.n_tensors);
+                        for (_, e_id, _, out) in l3_jobs_ref.iter_mut() {
+                            let e = *e_id as u64;
+                            let mut rem = &mut **out;
+                            for k in 0..desc.n_tensors {
+                                let len = desc.slice_bytes[k] as usize;
+                                let (dst_k, tail) = rem.split_at_mut(len);
+                                rem = tail;
+                                slice_tasks.push((desc.shard_idx[k], desc.base_off[k] + e * desc.slice_bytes[k], dst_k));
+                            }
+                        }
+                        if slice_tasks.len() == 1 {
+                            let (s_idx, off, dst_k) = &mut slice_tasks[0];
+                            read_shard_slice_timed(&shards[*s_idx], *off, dst_k, bounce_single, Some(seek_ns_ref), Some(bounce_ns_ref))?;
+                        } else {
+                            let n_threads = slice_tasks.len().min(l3_max_threads());
+                            let chunk_sz = slice_tasks.len().div_ceil(n_threads);
+                            slice_tasks
+                                .par_chunks_mut(chunk_sz)
+                                .try_for_each(|part| -> Result<(), EngineError> {
+                                    WORKER_BOUNCE.with(|cell| {
+                                        let mut local_bounce = cell.borrow_mut();
+                                        for (s_idx, off, dst_k) in part.iter_mut() {
+                                            read_shard_slice_timed(
+                                                &shards[*s_idx],
+                                                *off,
+                                                dst_k,
+                                                &mut local_bounce,
+                                                Some(seek_ns_ref),
+                                                Some(bounce_ns_ref),
+                                            )?;
+                                        }
+                                        Ok(())
+                                    })
+                                })?;
+                        }
+                        Ok(())
+                    })();
+                });
+                la_res = run_branch_b(&mut l2_copy_s, &mut la_wait_s, &mut la_copy_s);
+            });
+        } else {
+            la_res = run_branch_b(&mut l2_copy_s, &mut la_wait_s, &mut la_copy_s);
+        }
+        let join_wall_s = t_join.elapsed().as_secs_f64();
+        let la_done = la_res?;
+        if let Err(e) = l3_res {
+            if let (Some(la), Some(done)) = (self.lookahead.as_mut(), la_done) {
+                la.recycle(done.buf);
+            }
+            return Err(e);
+        }
+
+        // Phase 3 (L2 admission): either queue lightweight offsets for deferred flush during the GPU compute/DMA
+        // wait window (`defer_admit == true`), or admit immediately in parallel into `OsChunk`s (`defer_admit == false`).
+        let n_l3_reads = l3_jobs.len() as u64;
+        let mut admit_s = 0.0f64;
+        if !la_copy_jobs.is_empty() || !l3_jobs.is_empty() {
+            if defer_admit {
+                self.pending_l2_admits.reserve(la_copy_jobs.len() + l3_jobs.len());
+                if la_done.as_ref().is_some_and(|d| d.il == il && d.exp_bytes == exp_bytes) {
+                    for &(j, e_id, admit, _, _) in &la_copy_jobs {
+                        self.pending_l2_admits.push((il, e_id, j * stride, exp_bytes, admit));
+                    }
+                }
+                for &(j, e_id, admit, _) in &l3_jobs {
+                    self.pending_l2_admits.push((il, e_id, j * stride, exp_bytes, admit));
+                }
+            } else {
+                let any_admit = la_copy_jobs.iter().any(|&(_, _, a, _, _)| a) || l3_jobs.iter().any(|&(_, _, a, _)| a);
+                let ta = Instant::now();
+                self.maybe_adapt(false, any_admit);
+                let mut admit_writes: Vec<(u32, &[u8])> = Vec::with_capacity(la_copy_jobs.len() + l3_jobs.len());
+                if let Some(done) = la_done.as_ref().filter(|d| d.il == il && d.exp_bytes == exp_bytes) {
+                    let freq_ref = &self.freq;
+                    for &(_, e_id, admit, la_idx, _) in &la_copy_jobs {
+                        if admit || !self.cache.is_full() {
+                            if let Some(slot_id) = self.cache.alloc_slot_id_lfu((il as u16, e_id as u16), |l, ex| {
+                                freq_ref.get(l as usize).and_then(|v| v.get(ex as usize)).copied().unwrap_or(0)
+                            }) {
+                                admit_writes.push((slot_id, &done.buf[la_idx * exp_bytes..(la_idx + 1) * exp_bytes]));
+                            }
+                        }
+                    }
+                }
+                {
+                    let freq_ref = &self.freq;
+                    for &(_, e_id, admit, ref out) in &l3_jobs {
+                        if admit || !self.cache.is_full() {
+                            if let Some(slot_id) = self.cache.alloc_slot_id_lfu((il as u16, e_id as u16), |l, ex| {
+                                freq_ref.get(l as usize).and_then(|v| v.get(ex as usize)).copied().unwrap_or(0)
+                            }) {
+                                admit_writes.push((slot_id, &out[..exp_bytes]));
+                            }
+                        }
+                    }
+                }
+                self.cache.write_slots_parallel(&admit_writes);
+                admit_s = ta.elapsed().as_secs_f64();
             }
         }
-        self.cache.write_slots_parallel(&admit_writes);
 
-        let n_l3_reads = l3_jobs.len() as u64;
-        self.stats.l3_time_s += l3_elapsed;
+        if let (Some(la), Some(done)) = (self.lookahead.as_mut(), la_done) {
+            la.recycle(done.buf);
+        }
+
+        // Update stats: when Branch B ran concurrently with Branch A (`had_l3`), `join_wall_s` already includes both.
+        if had_l3 {
+            self.stats.l3_time_s += join_wall_s;
+        } else {
+            self.stats.prof_l2_copy_s += l2_copy_s;
+            self.stats.prof_la_wait_s += la_wait_s;
+            self.stats.prof_la_copy_s += la_copy_s;
+        }
+        self.stats.prof_l2_admit_s += admit_s;
+        self.stats.prof_l3_seek_ns += seek_ns.load(Ordering::Relaxed);
+        self.stats.prof_l3_bounce_ns += bounce_ns.load(Ordering::Relaxed);
         self.stats.l3_reads += n_l3_reads;
         self.stats.l3_bytes += n_l3_reads * exp_bytes as u64;
-        Ok(())
+        Ok((la_hits, la_issued))
     }
 
     /// Streams one full expert tensor (`which`: 0=gate, 1=up, 2=down) of layer `il` from disk in chunks
@@ -2098,6 +2577,8 @@ mod tests {
             last_grow: Instant::now(),
             logged_bytes: 0,
             bounce: AlignedBuf::new(4096),
+            lookahead: None,
+            pending_l2_admits: Vec::new(),
             stats: DiskStoreStats::default(),
             direct_io: false,
             prefill_direct_io: false,
@@ -2191,6 +2672,8 @@ mod tests {
             last_grow: Instant::now(),
             logged_bytes: 0,
             bounce: AlignedBuf::new(4096),
+            lookahead: None,
+            pending_l2_admits: Vec::new(),
             stats: DiskStoreStats::default(),
             direct_io: false,
             prefill_direct_io: false,
@@ -2329,6 +2812,8 @@ mod tests {
             last_grow: now,
             logged_bytes: 0,
             bounce: AlignedBuf::new(16 * 1024),
+            lookahead: None,
+            pending_l2_admits: Vec::new(),
             stats: DiskStoreStats::default(),
             direct_io: true,
             prefill_direct_io: true,
@@ -2387,6 +2872,243 @@ mod tests {
         assert_eq!(c.get((0, 1)).unwrap(), &[11u8; 16], "hot key (0,1) must survive burst");
         assert_eq!(c.get((0, 3)).unwrap(), &[33u8; 16]);
         assert_eq!(c.get((0, 4)).unwrap(), &[44u8; 16]);
+    }
+
+    #[test]
+    fn lookahead_prefetch_serves_exact_hit_and_discards_false_positive_without_l2_pollution() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("ocak_lookahead_test_{}.bin", std::process::id()));
+        let n_exp = 4usize;
+        let u_sl = 4096usize;
+        let d_sl = 2048usize;
+        let u_off = 512u64;
+        let d_off = u_off + (n_exp * u_sl) as u64;
+        let mut file_data = vec![0u8; d_off as usize + n_exp * d_sl + 1024];
+        for e in 0..n_exp {
+            file_data[u_off as usize + e * u_sl..u_off as usize + (e + 1) * u_sl].fill((e as u8 + 1) * 17);
+            file_data[d_off as usize + e * d_sl..d_off as usize + (e + 1) * d_sl].fill((e as u8 + 1) * 31);
+        }
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&file_data).unwrap();
+            f.sync_all().unwrap();
+        }
+        let shard = open_shard(&path, true).unwrap();
+        let prefill_shard = open_prefill_shard(&path, true).unwrap();
+        let desc = LayerDiskDesc {
+            n_tensors: 2,
+            shard_idx: [0, 0, 0],
+            base_off: [u_off, d_off, 0],
+            slice_bytes: [u_sl as u64, d_sl as u64, 0],
+            total_bytes: [(n_exp * u_sl) as u64, (n_exp * d_sl) as u64, 0],
+            n_expert: n_exp,
+        };
+        let now = Instant::now();
+        let mut store = DiskExpertStore {
+            shards: Arc::new(vec![shard]),
+            prefill_shards: Arc::new(vec![prefill_shard]),
+            layers: Arc::new(vec![Some(desc)]),
+            freq: vec![vec![0u16; n_exp]],
+            access_ticks: 0,
+            cache: ExpertRamCache::new_chunked(((u_sl + d_sl) * 4) as u64, u_sl + d_sl, (u_sl + d_sl) * 4),
+            policy: RamBudgetPolicy::fixed(((u_sl + d_sl) * 4) as u64),
+            low_mem: LowMemWatcher::new(),
+            last_check: now,
+            last_grow: now,
+            logged_bytes: 0,
+            bounce: AlignedBuf::new(16 * 1024),
+            lookahead: None,
+            pending_l2_admits: Vec::new(),
+            stats: DiskStoreStats::default(),
+            direct_io: true,
+            prefill_direct_io: true,
+        };
+        let stride = u_sl + d_sl;
+        // Prefetch experts [1 (true hit), 2 (false positive)] asynchronously.
+        let queued = store.start_lookahead(0, &[1, 2], 2);
+        assert_eq!(queued, 2);
+        // Actual exact routing only needs [1, 3] (expert 2 was mispredicted!).
+        let mut out = vec![0u8; 2 * stride];
+        let (hits, issued) = store.fetch_experts_batch_with_lookahead(0, &[1, 3], &mut out, stride).unwrap();
+        assert_eq!(issued, 2);
+        assert_eq!(hits, 1);
+        assert_eq!(&out[..u_sl], &vec![34u8; u_sl][..]);
+        assert_eq!(&out[u_sl..stride], &vec![62u8; d_sl][..]);
+        assert_eq!(&out[stride..stride + u_sl], &vec![68u8; u_sl][..]);
+        assert_eq!(&out[stride + u_sl..2 * stride], &vec![124u8; d_sl][..]);
+        // Expert 1 & 3 admitted into L2; false-positive expert 2 MUST NOT pollute L2!
+        assert!(store.contains_l2(0, 1));
+        assert!(store.contains_l2(0, 3));
+        assert!(!store.contains_l2(0, 2), "mispredicted expert 2 must not pollute L2");
+        assert_eq!(store.stats().lookahead_issued, 2);
+        assert_eq!(store.stats().lookahead_hits, 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn lookahead_parallel_overlap_stress_no_deadlock() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("ocak_lookahead_stress_{}.bin", std::process::id()));
+        let n_exp = 16usize;
+        let u_sl = 65536usize;
+        let d_sl = 65536usize;
+        let u_off = 512u64;
+        let d_off = u_off + (n_exp * u_sl) as u64;
+        let mut file_data = vec![0u8; d_off as usize + n_exp * d_sl + 4096];
+        for e in 0..n_exp {
+            file_data[u_off as usize + e * u_sl..u_off as usize + (e + 1) * u_sl].fill((e as u8).wrapping_mul(13).wrapping_add(7));
+            file_data[d_off as usize + e * d_sl..d_off as usize + (e + 1) * d_sl].fill((e as u8).wrapping_mul(29).wrapping_add(3));
+        }
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&file_data).unwrap();
+            f.sync_all().unwrap();
+        }
+        let shard = open_shard(&path, true).unwrap();
+        let prefill_shard = open_prefill_shard(&path, true).unwrap();
+        let desc = LayerDiskDesc {
+            n_tensors: 2,
+            shard_idx: [0, 0, 0],
+            base_off: [u_off, d_off, 0],
+            slice_bytes: [u_sl as u64, d_sl as u64, 0],
+            total_bytes: [(n_exp * u_sl) as u64, (n_exp * d_sl) as u64, 0],
+            n_expert: n_exp,
+        };
+        let stride = u_sl + d_sl;
+        let now = Instant::now();
+        let mut store = DiskExpertStore {
+            shards: Arc::new(vec![shard]),
+            prefill_shards: Arc::new(vec![prefill_shard]),
+            layers: Arc::new(vec![Some(desc)]),
+            freq: vec![vec![0u16; n_exp]],
+            access_ticks: 0,
+            // 6 L2 slots for 16 experts forces constant L2 hits + LFU evictions + parallel L2 admits.
+            cache: ExpertRamCache::new_chunked((stride * 6) as u64, stride, stride * 6),
+            policy: RamBudgetPolicy::fixed((stride * 6) as u64),
+            low_mem: LowMemWatcher::new(),
+            last_check: now,
+            last_grow: now,
+            logged_bytes: 0,
+            bounce: AlignedBuf::new(256 * 1024),
+            lookahead: None,
+            pending_l2_admits: Vec::new(),
+            stats: DiskStoreStats::default(),
+            direct_io: true,
+            prefill_direct_io: true,
+        };
+        let mut out = vec![0u8; 8 * stride];
+        for iter in 0..80usize {
+            let pred0 = (iter * 3 + 1) % n_exp;
+            let pred1 = (iter * 5 + 2) % n_exp;
+            store.start_lookahead(0, &[pred0, pred1], 2);
+            // Mix L2 hits, LA hit (pred0 on even iters), LA miss, and multiple L3 misses.
+            let mut req = Vec::with_capacity(6);
+            for k in 0..6usize {
+                let e = if k == 0 && iter % 2 == 0 { pred0 } else { (iter + k * 3) % n_exp };
+                if !req.contains(&e) {
+                    req.push(e);
+                }
+            }
+            let buf_len = req.len() * stride;
+            out[..buf_len].fill(0);
+            store
+                .fetch_experts_batch_with_lookahead(0, &req, &mut out[..buf_len], stride)
+                .unwrap();
+            for (j, &e) in req.iter().enumerate() {
+                let eu = (e as u8).wrapping_mul(13).wrapping_add(7);
+                let ed = (e as u8).wrapping_mul(29).wrapping_add(3);
+                let rec = &out[j * stride..(j + 1) * stride];
+                assert_eq!(rec[0], eu, "iter={iter} e={e} up start mismatch");
+                assert_eq!(rec[u_sl - 1], eu, "iter={iter} e={e} up end mismatch");
+                assert_eq!(rec[u_sl], ed, "iter={iter} e={e} down start mismatch");
+                assert_eq!(rec[stride - 1], ed, "iter={iter} e={e} down end mismatch");
+            }
+        }
+        assert!(store.stats().l2_hits > 0);
+        assert!(store.stats().lookahead_hits > 0);
+        assert!(store.stats().l3_reads > 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn deferred_l2_admit_flushes_both_lookahead_and_l3_exact_bytes() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("ocak_defer_admit_test_{}.bin", std::process::id()));
+        let n_exp = 6usize;
+        let u_sl = 8192usize;
+        let d_sl = 4096usize;
+        let u_off = 512u64;
+        let d_off = u_off + (n_exp * u_sl) as u64;
+        let mut file_data = vec![0u8; d_off as usize + n_exp * d_sl + 4096];
+        for e in 0..n_exp {
+            file_data[u_off as usize + e * u_sl..u_off as usize + (e + 1) * u_sl].fill((e as u8 + 1) * 19);
+            file_data[d_off as usize + e * d_sl..d_off as usize + (e + 1) * d_sl].fill((e as u8 + 1) * 37);
+        }
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&file_data).unwrap();
+            f.sync_all().unwrap();
+        }
+        let shard = open_shard(&path, true).unwrap();
+        let prefill_shard = open_prefill_shard(&path, true).unwrap();
+        let desc = LayerDiskDesc {
+            n_tensors: 2,
+            shard_idx: [0, 0, 0],
+            base_off: [u_off, d_off, 0],
+            slice_bytes: [u_sl as u64, d_sl as u64, 0],
+            total_bytes: [(n_exp * u_sl) as u64, (n_exp * d_sl) as u64, 0],
+            n_expert: n_exp,
+        };
+        let stride = (u_sl + d_sl).next_multiple_of(256);
+        let now = Instant::now();
+        let mut store = DiskExpertStore {
+            shards: Arc::new(vec![shard]),
+            prefill_shards: Arc::new(vec![prefill_shard]),
+            layers: Arc::new(vec![Some(desc)]),
+            freq: vec![vec![0u16; n_exp]],
+            access_ticks: 0,
+            cache: ExpertRamCache::new_chunked(((u_sl + d_sl) * 4) as u64, u_sl + d_sl, (u_sl + d_sl) * 4),
+            policy: RamBudgetPolicy::fixed(((u_sl + d_sl) * 4) as u64),
+            low_mem: LowMemWatcher::new(),
+            last_check: now,
+            last_grow: now,
+            logged_bytes: 0,
+            bounce: AlignedBuf::new(32 * 1024),
+            lookahead: None,
+            pending_l2_admits: Vec::new(),
+            stats: DiskStoreStats::default(),
+            direct_io: true,
+            prefill_direct_io: true,
+        };
+        // Prefetch expert 1 via lookahead, then fetch [1 (LA hit), 4 (L3 miss)] with defer enabled.
+        store.start_lookahead(0, &[1], 1);
+        let mut miss_stage = vec![0u8; 2 * stride];
+        let (hits, issued) = store
+            .fetch_experts_batch_with_lookahead_deferred(0, &[1, 4], &mut miss_stage, stride, true)
+            .unwrap();
+        assert_eq!((hits, issued), (1, 1));
+        assert!(store.has_pending_l2_admits());
+        assert!(!store.contains_l2(0, 1) && !store.contains_l2(0, 4), "must not admit before flush");
+
+        // Flush read-only from `miss_stage` (simulating GPU submit .. wait_and_read overlap).
+        store.flush_pending_l2_admits(&miss_stage);
+        assert!(!store.has_pending_l2_admits());
+        assert!(store.contains_l2(0, 1) && store.contains_l2(0, 4));
+        assert!(store.stats().prof_l2_admit_deferred_s >= 0.0);
+
+        // Next fetch of [1, 4] must come 100% from L2 RAM with exact bytes and 0 extra L3 reads!
+        let l3_before = store.stats().l3_reads;
+        miss_stage.fill(0);
+        store
+            .fetch_experts_batch_with_lookahead_deferred(0, &[1, 4], &mut miss_stage, stride, true)
+            .unwrap();
+        assert_eq!(store.stats().l3_reads, l3_before);
+        assert_eq!(store.stats().l2_hits, 2);
+        assert_eq!(&miss_stage[..u_sl], &vec![38u8; u_sl][..]);
+        assert_eq!(&miss_stage[u_sl..u_sl + d_sl], &vec![74u8; d_sl][..]);
+        assert_eq!(&miss_stage[stride..stride + u_sl], &vec![95u8; u_sl][..]);
+        assert_eq!(&miss_stage[stride + u_sl..stride + u_sl + d_sl], &vec![185u8; d_sl][..]);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
