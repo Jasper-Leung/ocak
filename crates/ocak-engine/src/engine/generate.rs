@@ -368,7 +368,9 @@ impl NativeEngine {
         } else {
             Vec::new()
         };
-        if let Some(path) = self.kv_cache_path.clone() {
+        // An image prompt of a hybrid or sliding-window model (Inkling aside) does not look at the file.
+        let from_disk = !has_images || !(self.cfg.is_hybrid || self.swa.is_some()) || self.linear_image_reuse();
+        if let Some(path) = self.kv_cache_path.clone().filter(|_| from_disk) {
             let keys = if has_images { &cache_keys } else { &tokens };
             match self.load_kv_cache(&path, keys) {
                 Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV pages from {}", path.display()),

@@ -49,8 +49,11 @@ read. Gemma 4 12B costs about 193 KB/token (about 184 KB of it SWA) and is cappe
      not reproduce the original keys (and the project's rule is identical output with and without the cache).
      The cost is that two prompts sharing only a long system prompt (no continuation) do not reuse it.
    - The radix tree and its page lifecycle are unchanged; shared global pages are never rewritten.
-5. **Out of scope first cut.** Disk KV cache for SWA-pool models (it addresses pages per layer): disabled for
-   them, as it already is for mixed-geometry models.
+5. **Disk.** The paged disk KV cache addresses pages per layer, so it does not serve SWA-pool models. On Vulkan,
+   `OCAK_KV_CACHE_FILE` keeps their longest finished conversation instead (`engine/kv_file.rs`, `engine/seq_file.rs`): its
+   whole global pages, the whole ring of its lease, the tokens and one past the last position written to the ring. The
+   first prompt after a load that `resume_at`, the adoption rule above, allows brings it back as radix pages and a retained
+   lease, which the request then adopts. HIP does not have it.
 
 ## Memory (Q8 KV, 12 GB card)
 

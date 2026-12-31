@@ -19,6 +19,9 @@ pub(crate) const TOKEN_CHANNEL_CAP: usize = 1 << 17;
 
 pub const MAX_BATCH_SLOTS: usize = 8;
 
+/// The error of requests that `ocakd` does not get to any more.
+const CLOSING: &str = "ocakd is closing";
+
 pub struct BatchJob {
     pub model_id: String,
     pub greq: GenRequest,
@@ -77,6 +80,8 @@ pub struct BatchCoordinator {
     /// The batcher is working on a request (from taking it off the queue until its answer is sent). A request that arrives
     /// while `running` but not `job_active` came after the previous one finished: a client sending turns back to back.
     job_active: AtomicBool,
+    /// `ocakd` is closing (`close`).
+    closing: AtomicBool,
     /// When a request last arrived while the batcher was already busy (ms since `epoch`, plus one;
     /// 0 = never). Hybrid models use it to decide between the single-request path and slots.
     last_overlap_ms: AtomicU64,
@@ -98,10 +103,20 @@ impl BatchCoordinator {
             idle_timer: Mutex::new(None),
             running: AtomicBool::new(false),
             job_active: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             last_overlap_ms: AtomicU64::new(0),
             epoch: Instant::now(),
             last_retry_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Ends the running replies at their next token and fails every other request, queued or new.
+    pub(crate) fn close(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    fn closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
     }
 
     /// After a lost GPU, requests run again at most once in this time.
@@ -185,6 +200,9 @@ impl BatchCoordinator {
         let mut fresh = token_tx.is_none() || slot.is_none();
         let on_chunk = |_: u32, piece: &str, lps: &[TokenLogprob]| {
             send_logprobs(&lp_tx, lps, &mut lp_sent);
+            if self.closing() {
+                return false;
+            }
             if piece.is_empty() {
                 return !token_tx.as_ref().map_or(done_tx.is_closed(), |tx| tx.is_closed());
             }
@@ -203,7 +221,8 @@ impl BatchCoordinator {
             }
         };
         let text_only = !engine.slots_take_images();
-        let yield_now = || hand_over && self.waiting(model, text_only);
+        // A closing reply ends here, where its conversation stays the live one, and not in a slot.
+        let yield_now = || hand_over && !self.closing() && self.waiting(model, text_only);
         let res = match slot {
             Some(slot) => engine.resume_solo(slot, &greq, on_chunk, &yield_now),
             None => engine.generate_yielding(&greq, on_chunk, &yield_now),
@@ -410,6 +429,10 @@ impl BatchCoordinator {
             if first_job.done_tx.is_closed() {
                 continue; // the client gave up while the job was queued
             }
+            if self.closing() {
+                let _ = first_job.done_tx.send(Err(CLOSING.into()));
+                continue;
+            }
             let target_model = first_job.model_id.clone();
             // `ensure_native` releases the load lock before this thread takes the engine lock again, so
             // a request for another model (or the idle watchdog) can swap or unload the model in
@@ -503,8 +526,14 @@ impl BatchCoordinator {
             let mut pending: Vec<PendingJob> = Vec::new();
             let mut busy_at: Option<usize> = None;
             while !live.is_empty() || !pending.is_empty() {
+                if self.closing() {
+                    for pj in pending.drain(..) {
+                        active.engine.abort_pending(pj.slot);
+                        let _ = pj.done_tx.send(Err(CLOSING.into()));
+                    }
+                }
                 // Admit any queued jobs for the same model up to MAX_BATCH_SLOTS (avoiding HOL blocking)
-                while live.len() + pending.len() < MAX_BATCH_SLOTS {
+                while !self.closing() && live.len() + pending.len() < MAX_BATCH_SLOTS {
                     // No device memory was left for another hybrid sequence: do not re-tokenize the
                     // waiting prompt every decode step, wait until a running slot finishes.
                     if busy_at.is_some_and(|n| live.len() + pending.len() >= n) {
@@ -743,6 +772,9 @@ impl BatchCoordinator {
                 }
 
                 let step_res = active.engine.step_slots(&mut slots_tmp, |idx, _tok, piece| {
+                    if self.closing() {
+                        return false;
+                    }
                     if piece.is_empty() {
                         return !metas[idx].1.is_closed();
                     }

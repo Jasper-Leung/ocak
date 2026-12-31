@@ -36,7 +36,7 @@ pub(super) fn park_max() -> usize {
 
 /// Shortest sequence worth parking (`OCAK_PARK_MIN`, default 256 tokens, Nemotron-H 1024): a shorter one costs little to
 /// evaluate again. Nemotron-H's Mamba states make even a short sequence 50-170 MiB.
-fn park_min(arch: &str) -> usize {
+pub(super) fn park_min(arch: &str) -> usize {
     let default = if crate::nemotron_h_exec::is_nemotron_h(arch) { 1024 } else { 256 };
     std::env::var("OCAK_PARK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
@@ -91,7 +91,7 @@ pub(super) fn parked_lru_index(parked: &[ParkedSeq]) -> Option<usize> {
 
 /// Tokens of `prompt` a sequence can resume from: its whole live sequence when the prompt extends it, else its turn-start
 /// snapshot when the prompt extends that (both at most `limit`, so one token is left to evaluate).
-fn resume_len(live: &[u32], snap: Option<&(Vec<u32>, Vec<u8>)>, prompt: &[u32], limit: usize) -> usize {
+pub(super) fn resume_len(live: &[u32], snap: Option<&(Vec<u32>, Vec<u8>)>, prompt: &[u32], limit: usize) -> usize {
     let extends = |t: &[u32]| !t.is_empty() && t.len() <= limit && prompt[..t.len()] == *t;
     if extends(live) {
         live.len()

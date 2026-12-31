@@ -22,6 +22,8 @@ rayon.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 bytemuck.workspace = true
+# Checksum of the conversation file (already in the tree through png / flate2).
+crc32fast = "1.5"
 serde_json.workspace = true
 serde.workspace = true
 # Compressed audio for Gemma 4 / Qwen3-ASR input (pure Rust; MP3, FLAC, Ogg Vorbis, AAC-LC and ALAC in MP4/M4A or raw ADTS, Vorbis in WebM).

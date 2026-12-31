@@ -35,6 +35,7 @@ mod json;
 mod kv_file;
 mod memory;
 mod prefix;
+mod seq_file;
 mod slots;
 
 use drafts::{draft_tokens_per_step, load_draft_model, load_foreign_mtp};
@@ -360,11 +361,19 @@ pub struct NativeEngine {
     kv_format: &'static str,
     vram_bytes: u64,
     kv_cache_path: Option<PathBuf>,
+    /// The file at `kv_cache_path` was read or, for a saved conversation, is no longer waited for: it is resumed or unusable.
     kv_cache_loaded: bool,
     /// The disk KV cache, read once and kept resident so every request can restore its own prefix.
     kv_file: Option<KvFileCache>,
+    /// The conversation read back from the disk (`restore_sequence`): its tokens and those its snapshot covers. Unloading
+    /// does not write the same one again.
+    seq_on_disk: Option<(Vec<u32>, usize)>,
+    /// The saved conversation could not be read back: its length is no reason to keep it.
+    seq_damaged: bool,
     model_path: PathBuf,
     model_len: u64,
+    /// When the model file was last changed, as it was loaded.
+    model_time: Option<std::time::SystemTime>,
     /// Which RoPE frequency-factor tensor the model runs with (its data offset; Phi-3 LongRoPE picks the short or the
     /// long set from the context size), so cached K rotated with one set is never restored under the other.
     rope_factors: Option<u64>,
@@ -383,6 +392,8 @@ impl NativeEngine {
     /// `is_draft`: the model drafts for another one.
     fn load_with(path: impl AsRef<Path>, opts: EngineOptions, draft_choice: DraftChoice, is_draft: bool) -> Result<Self, EngineError> {
         let model_path = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
+        // Read first: a file replaced after this must not pass for the one that was loaded.
+        let model_time = std::fs::metadata(&model_path).and_then(|m| m.modified()).ok();
         let mut gf = GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?;
         if gf
             .arch_u64("rope.scaling.original_context_length")
@@ -832,10 +843,13 @@ impl NativeEngine {
             kv_cache_path: std::env::var("OCAK_KV_CACHE_FILE")
                 .ok()
                 .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
+                .map(|s| kv_file::path_for(Path::new(&s), &model_path)),
             kv_cache_loaded: false,
             kv_file: None,
+            seq_on_disk: None,
+            seq_damaged: false,
             model_len: g.file_len(),
+            model_time,
             rope_factors: g.tensor("rope_freqs.weight").map(|t| t.offset),
             model_path,
         })
@@ -853,9 +867,9 @@ impl NativeEngine {
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some() || self.native_mtp
     }
-    /// Overrides `OCAK_KV_CACHE_FILE` (disk-backed prefix cache) for this engine.
+    /// Overrides `OCAK_KV_CACHE_FILE` (disk-backed prefix cache) for this engine; `{model}` in it stands for the model too.
     pub fn set_kv_cache_file(&mut self, path: Option<PathBuf>) {
-        self.kv_cache_path = path;
+        self.kv_cache_path = path.map(|p| kv_file::path_for(&p, &self.model_path));
         self.kv_cache_loaded = false;
         self.kv_file = None;
     }
@@ -981,6 +995,8 @@ impl NativeEngine {
         self.pager_epoch = self.pager_epoch.wrapping_add(1);
         self.kv_cache_loaded = false;
         self.kv_file = None;
+        self.seq_on_disk = None;
+        self.seq_damaged = false;
     }
 
     /// Capacity and grace period (ms) for returning a grown context to its base once the batch

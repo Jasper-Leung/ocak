@@ -114,7 +114,10 @@ a parked sequence copies it back, so an agent's side requests or a switch betwee
 
 With `OCAK_KV_CACHE_FILE`, cached prefixes are written to disk when the model is unloaded
 (8-bit compressed, tagged with the model file and KV layout) and restored on the next matching
-prompt.
+prompt. Qwen4 on Vulkan has no such pages: it writes the longest conversation it holds as it is in memory (tokens in clear, turn-start
+snapshot, KV, indexer keys, DeltaNet state; `engine/seq_file.rs`) in 64 MiB pieces with a checksum, and the first prompt
+that continues it after a load resumes from there. Models with a sliding-window ring pool on Vulkan write theirs to the same
+kind of file: the global pages and the ring, which come back as cached pages and a retained ring.
 
 Prompts longer than the context are trimmed on the OpenAI routes (system message + the most
 recent turns that fit, leaving room for the reply).
