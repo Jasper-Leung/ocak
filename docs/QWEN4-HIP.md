@@ -30,7 +30,8 @@ detailed sections at the end.
 - **`cd4a53b` — gap fixes**:
   - Prefill GTT->VRAM staging is now off for IQ4_XS experts unless `OCAK_QWEN4_STAGE_MIN=N` is set (direct GTT
     faster on IQ4/IQ3: IQ4 745-token prefill 590.8 vs 464.9 tok/s). Staged/direct remains bitwise
-    (`STAGE_AB_MATCH`).
+    (`STAGE_AB_MATCH`). (Revisited 2026-12-31: with `BATCH_MAX=1024` staging is a large IQ4 win on
+    long prompts, see the grouped-kernel section near the end; default still off.)
   - Model-aware expert-cache default: target 35 slots per GTT layer, capped 1536 MiB, solving GTT
     layer count iteratively. IQ4: 14/40 VRAM + 26 GTT + 1479 MiB cache (35 slots/layer) on the
     test run (live free VRAM can give 13/27/1536); IQ3: 25/40 VRAM + 15 GTT + 672 MiB (34 slots).
@@ -88,7 +89,8 @@ detailed sections at the end.
   `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=N` (staging from N tokens; off by default for IQ4_XS),
   `OCAK_QWEN4_NO_STAGE=1`, `OCAK_QWEN4_EXPERT_CACHE_MB=640..1536`,
   `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_QWEN4_BATCH_MAX=N` (prefill chunk rows, 64..=2048, default 512),
-  `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_PROFILE=1`, `OCAK_HIP_PROFILE_KERNELS=1`, `HIP_AUDIT=1`.
+  `OCAK_HIP_QMMG_X2=0`, `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_PROFILE=1`, `OCAK_HIP_PROFILE_KERNELS=1`,
+  `HIP_AUDIT=1`.
 
 ## Progress on this project
 
@@ -859,6 +861,33 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   only ~36% at 512; 2048 would halve the remainder with another +196 MiB scratch and no placement
   gain. Verdict: keep default 512 (opt-in only, IQ4 long prompts); changing the default needs
   approval.
+- **Grouped-kernel prefetch `OCAK_HIP_QMMG_X2` + IQ4 staging/chunk combo (2026-12-31, uncommitted)**:
+  new `qmmg_iq4_xs_x2` / `qmmg_q4_k_x2` double the k-block prefetch depth (two 32-k blocks per
+  barrier pair, same pattern as `qmmg_nvfp4_x2`); bitwise identical to the single-block kernels
+  (`hip_qmmg_skips_dead_columns_bitwise` now asserts x2 vs x1 on IQ4XS/Q4K; `STAGE_AB_MATCH` and
+  4096-token logits bitwise across configs). `OCAK_HIP_QMMG_X2=0` restores the old kernels.
+  - **Finding: IQ4 `qmmg` is GTT-streaming bound, not compute bound.** Per call the kernel reads
+    ~139 MiB (gate/up) / 144 MiB (down) of expert weights across 256 experts; the GTT share
+    (27/40 layers) divided by measured per-call time is ~26-30 GB/s = PCIe 4.0 x16 ceiling. X2
+    prefetch only helps when the weights are read from VRAM: with direct GTT (`BATCH_MAX=512`)
+    `qmmg_iq4_xs` 3263→3216 ms (-1.5%), `qmmg_q4_k` 1885→1756 ms (-6.8%); with staging +
+    `BATCH_MAX=1024` 842.5→759.2 ms (-9.9%) and 690.7→590.0 ms (-14.6%).
+  - **Chunk-size curve (IQ4, 4160 tokens, profile totals, no staging)**: 128→9585 ms (14/40 VRAM,
+    50 MiB scratch), 256→7755 (14/40, 100 MiB), 512→6311 (13/40, 200 MiB), 1024→5679 (13/40,
+    401 MiB), 2048→5492 (12/40, 804 MiB). Per-call time grows sublinearly because skewed routing
+    brings more distinct experts (and >32-token experts need a second column tile) as chunks grow.
+  - **Staging + chunk for IQ4** (`OCAK_QWEN4_BATCH_MAX=1024 OCAK_QWEN4_STAGE_MIN=64`): 6.2k prompt
+    wall 10.3-11.6 s (default) → 9.0-9.2 s (1024 only) → **6.5 s** (1024+staging, 962-965 tok/s),
+    kernel profile total 9582→5728 ms (-40%), `qmmg_iq4_xs` 3216→759 ms, `qmmg_q4_k` 1756→590 ms;
+    512/128 (745 tok) prefill 607-652→**1019 tok/s** (+56-68%), decode within noise (84 vs 84),
+    MTP 74/74. Staging alone at `BATCH_MAX=512` matches the old finding (745-tok prefill ~602 vs
+    652 tok/s; 6.2k 8.3-9.5 s). **Do not combine staging with 2048**: `qmm_q8_0` balloons to 5680 ms
+    (looks like VRAM overcommit/migration), wall 11.4 s. IQ3 (staging already default): 1024 gives
+    512/128 932→1137 tok/s (+22%), long 6.2k flat/noisy (6.22-6.25 vs 6.34-7.10 s), but placement
+    drops one VRAM layer (25→24/40).
+  - **Verdict**: best IQ4 opt-in combo is 1024+staging; defaults left unchanged (512, IQ4 staging off)
+    pending approval, since flipping `BATCH_MAX` default or IQ4 staging default is a tuning/placement
+    decision.
 - **Policy**: default non-bitwise kernels allowed after user approval, with tolerance/parity
   checks and exact old paths kept behind env switches where practical (`OCAK_QWEN4_DENSE_GQA=0`);
   `BATCH_MAX`, VRAM reserve floors and placement changes still require explicit approval.

@@ -5881,6 +5881,7 @@ mod tests {
                             Some(&blist),
                             n_tokens as u32,
                             skip_dead,
+                            None,
                         )
                         .unwrap();
                     assert!(ok, "{hty:?} qmm_grouped_q8 unavailable");
@@ -5891,6 +5892,46 @@ mod tests {
                 }
                 for (i, (a, b)) in outs[0].iter().zip(&outs[1]).enumerate() {
                     assert_eq!(a.to_bits(), b.to_bits(), "{hty:?} x_div={x_div} gate mismatch at {i}: {a} vs {b}");
+                }
+                if matches!(hty, HipWType::IQ4XS | HipWType::Q4K) {
+                    // The double-buffered x2 kernel must be bitwise identical to the single-block one.
+                    let mut outs2 = Vec::new();
+                    for x2 in [false, true] {
+                        let by = ctx.alloc_buffer(y_rows * m * 4).unwrap();
+                        by.zero_async(&stream).unwrap();
+                        let ok = moe
+                            .qmm_grouped_q8_tile(
+                                &stream,
+                                hty,
+                                &bw,
+                                &bxq,
+                                &bxsc,
+                                &iq_tbl,
+                                slice_bytes as u64,
+                                x_div as u32,
+                                &by,
+                                0,
+                                k as u32,
+                                m as u32,
+                                n_groups as u32,
+                                Some(&blist),
+                                n_tokens as u32,
+                                true,
+                                Some(x2),
+                            )
+                            .unwrap();
+                        assert!(ok);
+                        stream.synchronize().unwrap();
+                        let mut out = vec![0f32; y_rows * m];
+                        by.download(bytemuck::cast_slice_mut(&mut out)).unwrap();
+                        outs2.push(out);
+                    }
+                    for (i, (a, b)) in outs2[0].iter().zip(&outs2[1]).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "{hty:?} x_div={x_div} x2 mismatch at {i}: {a} vs {b}");
+                    }
+                    for (i, (a, b)) in outs[1].iter().zip(&outs2[1]).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "{hty:?} x_div={x_div} x2-vs-default mismatch at {i}");
+                    }
                 }
                 let mut scale = 0f32;
                 for (g, ents) in entries.iter().enumerate() {
