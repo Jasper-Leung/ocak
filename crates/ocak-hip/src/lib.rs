@@ -2619,6 +2619,123 @@ mod tests {
     }
 
     #[test]
+    fn hip_qwen4_attn_prefill_gqa_matches_reference() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(0x9a11);
+        let (nh, nkv, hd, ntok, npos) = (16usize, 2usize, 256usize, 16usize, 96usize);
+        let pos0 = npos - ntok;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let group = nh / nkv;
+        let q: Vec<f32> = (0..ntok * nh * hd).map(|_| rng.f()).collect();
+        let k: Vec<f32> = (0..npos * nkv * hd).map(|_| rng.f()).collect();
+        let v: Vec<f32> = (0..npos * nkv * hd).map(|_| rng.f()).collect();
+        let bq = ctx.buffer_from_slice(&q).unwrap();
+        let bk = ctx.buffer_from_slice(&k).unwrap();
+        let bv = ctx.buffer_from_slice(&v).unwrap();
+        let bo = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+        hops.qwen4_attn(
+            &stream,
+            &bq,
+            &bk,
+            &bv,
+            &bo,
+            None,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            pos0 as u32,
+            ntok as u32,
+            scale,
+            false,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let mut o = vec![0f32; ntok * nh * hd];
+        bo.download(bytemuck::cast_slice_mut(&mut o)).unwrap();
+        for t in 0..ntok {
+            let n_p = pos0 + t + 1;
+            for h in 0..nh {
+                let kvh = h / group;
+                let sc: Vec<f32> = (0..n_p)
+                    .map(|p| (0..hd).map(|d| q[(t * nh + h) * hd + d] * k[(p * nkv + kvh) * hd + d]).sum::<f32>() * scale)
+                    .collect();
+                let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let ex: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f32 = ex.iter().sum();
+                for d in 0..hd {
+                    let want: f32 = (0..n_p).map(|p| ex[p] / sum * v[(p * nkv + kvh) * hd + d]).sum();
+                    let got = o[(t * nh + h) * hd + d];
+                    assert!((got - want).abs() < 1e-3 * (1.0 + want.abs()), "t{t} h{h} d{d}: {got} vs {want}");
+                }
+            }
+        }
+        // Same positions through pos_buf (graph-replay path).
+        let bpos = ctx.buffer_from_slice(&[0u32, pos0 as u32, 0u32]).unwrap();
+        let bo_pos = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+        hops.qwen4_attn(
+            &stream,
+            &bq,
+            &bk,
+            &bv,
+            &bo_pos,
+            Some(&bpos),
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            0,
+            ntok as u32,
+            scale,
+            false,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let mut op = vec![0f32; ntok * nh * hd];
+        bo_pos.download(bytemuck::cast_slice_mut(&mut op)).unwrap();
+        for i in 0..o.len() {
+            assert_eq!(o[i].to_bits(), op[i].to_bits(), "pos_buf prefill differs at {i}");
+        }
+        // Q8 KV path on the same shapes against the f32 reference.
+        let row_vals = nkv * hd;
+        let row_words = (row_vals / 32) * 9;
+        let bkq8 = ctx.alloc_buffer(npos * row_words * 4).unwrap();
+        let bvq8 = ctx.alloc_buffer(npos * row_words * 4).unwrap();
+        let bpos0 = ctx.buffer_from_slice(&[0u32, 0u32, 0u32]).unwrap();
+        hops.kv_store_q8(&stream, &bkq8, &bk, &bpos0, row_vals as u32, npos as u32).unwrap();
+        hops.kv_store_q8(&stream, &bvq8, &bv, &bpos0, row_vals as u32, npos as u32).unwrap();
+        let boq8 = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+        hops.qwen4_attn(
+            &stream,
+            &bq,
+            &bkq8,
+            &bvq8,
+            &boq8,
+            None,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            pos0 as u32,
+            ntok as u32,
+            scale,
+            true,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let mut oq8 = vec![0f32; ntok * nh * hd];
+        boq8.download(bytemuck::cast_slice_mut(&mut oq8)).unwrap();
+        for i in 0..o.len() {
+            assert!(
+                (oq8[i] - o[i]).abs() < 2e-2 * (1.0 + o[i].abs()),
+                "q8 prefill {i}: {} vs f32 {}",
+                oq8[i],
+                o[i]
+            );
+        }
+    }
+
+    #[test]
     fn hip_qwen4_attn_split_matches_reference() {
         let Some((_g, ctx)) = try_ctx() else { return };
         ctx.synchronize().ok();
@@ -3265,7 +3382,16 @@ mod tests {
         let stream = ctx.create_stream().unwrap();
         let (nh, nkv, hd) = (16usize, 2usize, 256usize);
         let scale = 1.0 / (hd as f32).sqrt();
-        for &(npos, ntok) in &[(58usize, 1usize), (745, 1), (2048, 1), (4096, 1), (745, 3)] {
+        for &(npos, ntok) in &[
+            (58usize, 1usize),
+            (745, 1),
+            (2048, 1),
+            (4096, 1),
+            (745, 3),
+            (745, 64),
+            (4096, 64),
+            (512, 512),
+        ] {
             let pos0 = npos - ntok;
             let q: Vec<f32> = (0..ntok * nh * hd).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
             let k: Vec<f32> = (0..npos * nkv * hd).map(|i| ((i % 29) as f32 - 14.0) * 0.01).collect();
@@ -3317,7 +3443,7 @@ mod tests {
                 };
                 run();
                 stream.synchronize().unwrap();
-                let n = 50usize;
+                let n = if ntok >= 64 { 5usize } else { 50usize };
                 let e0 = ctx.create_event(true).unwrap();
                 let e1 = ctx.create_event(true).unwrap();
                 e0.record(&stream).unwrap();

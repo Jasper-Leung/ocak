@@ -506,6 +506,100 @@ void qwen4_attn_f32(
     }
 }
 
+// Dense causal GQA attention for prefill chunks: one workgroup per (kv head, token, 8-head group),
+// 8 warps = 8 query heads sharing one decode of each K/V row into LDS (8x less KV work than
+// `qwen4_attn_f32` on Qwen4's 8:1 GQA). Arithmetic order matches the per-head online softmax.
+#define Q4_ATTN_GQA_G 8u
+extern "C" __global__ __launch_bounds__(256)
+void qwen4_attn_gqa_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ kvk,
+    const float* __restrict__ kvv,
+    float* __restrict__ o,
+    const u32* __restrict__ pos_buf,
+    u32 n_heads, u32 n_kv, u32 hd, u32 pos0, u32 n_tokens, float scale, u32 kv_q8
+) {
+    __shared__ float sk[2][256];
+    __shared__ float sv[2][256];
+    u32 kvh = blockIdx.x;
+    u32 t = blockIdx.y;
+    u32 gbase = blockIdx.z * Q4_ATTN_GQA_G;
+    u32 warp = threadIdx.x >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u32 base = pos_buf ? pos_buf[1] : pos0;
+    u32 n_pos = base + t + 1u;
+    u32 group = n_heads / n_kv;
+    u32 head_lo = kvh * group + gbase;
+    u32 head_hi = min(head_lo + Q4_ATTN_GQA_G, (kvh + 1u) * group);
+    u32 h = head_lo + warp;
+    bool live = h < head_hi;
+    float qv[8];
+    if (live) {
+        const float* qp = q + ((u64)t * n_heads + h) * hd;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 d = lane + 32u * j;
+            qv[j] = (d < hd) ? qp[d] * scale : 0.0f;
+        }
+    } else {
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) qv[j] = 0.0f;
+    }
+    float m = -3.402823466e38f;
+    float l = 0.0f;
+    float acc[8];
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; j++) acc[j] = 0.0f;
+    u32 d0 = kvh * hd;
+    u32 ld_d = warp * 32u + lane;
+    bool ld_live = (warp < 8u) && (ld_d < hd);
+    u64 row_words = (u64)(n_kv * hd / 32u);
+    u32 buf = 0u;
+    for (u32 p = 0u; p < n_pos; p++) {
+        if (ld_live) {
+            if (kv_q8 != 0u) {
+                u64 qbase = (u64)p * row_words * 9u;
+                sk[buf][ld_d] = q4_kv_q8_load_warp((const u32*)kvk, qbase, (d0 >> 5u) + warp, lane);
+                sv[buf][ld_d] = q4_kv_q8_load_warp((const u32*)kvv, qbase, (d0 >> 5u) + warp, lane);
+            } else {
+                const float* kp = kvk + ((u64)p * n_kv + kvh) * hd;
+                const float* vp = kvv + ((u64)p * n_kv + kvh) * hd;
+                sk[buf][ld_d] = kp[ld_d];
+                sv[buf][ld_d] = vp[ld_d];
+            }
+        }
+        lds_barrier();
+        if (live) {
+            float part = 0.0f;
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; j++) {
+                u32 d = lane + 32u * j;
+                if (d < hd) part = __fmaf_rn(qv[j], sk[buf][d], part);
+            }
+            float s = wave32_sum_f32(part);
+            float m_new = fmaxf(m, s);
+            float alpha = __expf(m - m_new);
+            float pe = __expf(s - m_new);
+            l = l * alpha + pe;
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; j++) {
+                u32 d = lane + 32u * j;
+                if (d < hd) acc[j] = __fmaf_rn(acc[j], alpha, pe * sv[buf][d]);
+            }
+            m = m_new;
+        }
+        buf ^= 1u;
+    }
+    if (live) {
+        float* op = o + ((u64)t * n_heads + h) * hd;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 d = lane + 32u * j;
+            if (d < hd) op[d] = acc[j] / l;
+        }
+    }
+}
+
 // Merges the `n_splits` partial (unnormalized numerator, max, sum) states of one (token, head).
 extern "C" __global__ __launch_bounds__(256)
 void qwen4_attn_merge_f32(
@@ -1571,6 +1665,7 @@ pub struct HipHybridOps {
     deltanet_step_tok_snap_f32: HipFunction,
     deltanet_chunk_f32: HipFunction,
     qwen4_attn_f32: HipFunction,
+    qwen4_attn_gqa_f32: HipFunction,
     qwen4_attn_merge_f32: HipFunction,
     kv_store_f32: HipFunction,
     kv_store_q8_f32: HipFunction,
@@ -1603,6 +1698,7 @@ impl HipHybridOps {
             deltanet_step_tok_snap_f32: module.function("deltanet_step_tok_snap_f32")?,
             deltanet_chunk_f32: module.function("deltanet_chunk_f32")?,
             qwen4_attn_f32: module.function("qwen4_attn_f32")?,
+            qwen4_attn_gqa_f32: module.function("qwen4_attn_gqa_f32")?,
             qwen4_attn_merge_f32: module.function("qwen4_attn_merge_f32")?,
             kv_store_f32: module.function("kv_store_f32")?,
             kv_store_q8_f32: module.function("kv_store_q8_f32")?,
@@ -2118,6 +2214,40 @@ impl HipHybridOps {
             )));
         }
         if n_tokens == 0 {
+            return Ok(());
+        }
+        if n_splits == 1 && n_tokens > 4 && std::env::var("OCAK_QWEN4_DENSE_GQA").map_or(true, |v| v != "0") {
+            let groups_per_kv = (n_heads / n_kv).div_ceil(8u32);
+            let mut qp = q.as_device_ptr();
+            let mut kp = kvk.as_device_ptr();
+            let mut vp = kvv.as_device_ptr();
+            let mut op = o.as_device_ptr();
+            let mut pp = pos_buf.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
+            let mut nh = n_heads;
+            let mut nk = n_kv;
+            let mut hd = head_dim;
+            let mut p0 = pos0;
+            let mut nt = n_tokens;
+            let mut sc = scale;
+            let mut q8 = u32::from(kv_q8);
+            let mut params: [*mut c_void; 12] = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut kp as *mut _ as *mut c_void,
+                &mut vp as *mut _ as *mut c_void,
+                &mut op as *mut _ as *mut c_void,
+                &mut pp as *mut _ as *mut c_void,
+                &mut nh as *mut _ as *mut c_void,
+                &mut nk as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+                &mut p0 as *mut _ as *mut c_void,
+                &mut nt as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+                &mut q8 as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.qwen4_attn_gqa_f32
+                    .launch(stream, (n_kv, n_tokens, groups_per_kv), (256, 1, 1), 0, &mut params)?
+            };
             return Ok(());
         }
         let mut qp = q.as_device_ptr();

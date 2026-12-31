@@ -758,3 +758,28 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   IQ3+IQ4 `qwen4_hip_mtp_check` `HIP MTP CHECK OK` with rows/rollback `maxdiff 0.0000` (40/60).
   512/128 bench remains within noise (IQ4 603.3/63.3, 640.3/71.3, 609.5/68.7; IQ3 782-966 /
   66-89).
+
+
+## Dense prefill GQA attention (2026-12-30, step 6 WIP)
+
+- **Non-bitwise exception approved by user** ("relax bitwise, try non-bitwise defaults"): default
+  arithmetic-equivalent kernels may differ in rounding/reduction order; keep parity, tolerance tests
+  and an env opt-out for exact old paths.
+- **New `qwen4_attn_gqa_f32`** in `crates/ocak-hip/src/hybrid_ops.rs`: dense causal prefill
+  attention grouped as `(n_kv, n_tokens, 8-head group)` workgroups with 8 warps = 8 query heads
+  sharing one K/V row decode per position in LDS (f32 or Q8 KV). Used for `n_splits == 1 &&
+  n_tokens > 4` in `qwen4_attn_impl`; decode/verify split path unchanged. Disable with
+  `OCAK_QWEN4_DENSE_GQA=0` to restore the old 8-warp position-split kernel.
+- **Correctness/accuracy**: `hip_qwen4_attn_prefill_gqa_matches_reference` checks f32 GQA prefill
+  against the CPU reference (maxdiff ~1.9e-7 on 64×512), pos_buf vs pos0 bitwise, and Q8 KV vs
+  f32 within 2e-2. Gates: `PARITY OK` IQ3+IQ4, `qwen4_hip_mtp_check` `maxdiff 0.0000` and
+  `HIP MTP CHECK OK` (draft acceptance shifted 40/60 → 36/60 from prefill rounding sensitivity;
+  end-to-end 512/128 MTP remains 74/74).
+- **Measured**: kernel profile `qwen4_long_ab` n=5200 max_ctx=6000 IQ3: dense attention
+  604.3 ms / 40 calls → **257.1 ms** (2.35x), total kernel profile 5884.9 → 5550.7 ms (-5.7%);
+  wall-clock noisy (~7.0-7.7 s both). `hip_qwen4_attn_bench` prefill shapes: npos=4096 ntok=64
+  2898 us (GQA) vs 6445 us (old split path); npos=512 ntok=512 1289 us (GQA) vs 3709 us (old
+  split4). 512/128 bench remains noise-bound (IQ3 841/79, 847/82; IQ4 628/58, 636/76, MTP 74/74).
+- **Tried and reverted**: sparse split tile T=4/8 online softmax and per-position QI8/sdot4 query
+  quantization were both slower than the existing sparse split kernel (10.6 → 11.9/12.5 ms at
+  nt=512) and were dropped.
