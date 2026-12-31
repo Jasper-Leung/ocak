@@ -33,6 +33,7 @@ struct DFlashLayer {
     attn_norm: Buffer,
     attn_conv_base: Option<Buffer>,
     attn_conv_proj: Option<Wt>,
+    attn_gate: Option<Wt>,
     wq: Wt,
     wk: Wt,
     wv: Wt,
@@ -47,6 +48,16 @@ struct DFlashLayer {
     w_down: Wt,
     k_cache: Buffer,
     v_cache: Buffer,
+}
+
+struct DSparkMarkov {
+    w1_ti: TensorInfo,
+    w2: Wt,
+    rank: usize,
+    w1_row_buf: Buffer,
+    bias_buf: Buffer,
+    conf_w: Option<Vec<f32>>,
+    conf_b: f32,
 }
 
 struct DFlash2Selector {
@@ -83,11 +94,15 @@ pub struct DFlashDrafter {
     ring_cap: usize,
 
     fc: Wt,
+    fc_norm: Option<Vec<f32>>,
+    gelu_erf: bool,
+    sample_from_anchor: bool,
     enc_norm: Buffer,
     output_norm: Buffer,
     dummy_factors: Buffer,
     layers: Vec<DFlashLayer>,
     selector: Option<DFlash2Selector>,
+    markov: Option<DSparkMarkov>,
 
     // Scratch buffers (sized for max(block_size, INJECT_CHUNK))
     feat_buf: Buffer,
@@ -95,6 +110,7 @@ pub struct DFlashDrafter {
     xn: Buffer,
     conv_dyn: Buffer,
     conv_out: Buffer,
+    attn_gate_buf: Option<Buffer>,
     q: Buffer,
     k: Buffer,
     v: Buffer,
@@ -300,9 +316,14 @@ impl DFlashDrafter {
                 "dflash embedding_length {n_embd} != target {target_n_embd}"
             )));
         }
-        if head_dim > 128 {
-            return Err(EngineError::Unsupported(format!("dflash head_dim {head_dim} > 128")));
+        if head_dim > 256 {
+            return Err(EngineError::Unsupported(format!("dflash head_dim {head_dim} > 256")));
         }
+        let gelu_erf = g
+            .arch_str("hidden_activation")
+            .is_some_and(|a| a.eq_ignore_ascii_case("gelu") || a.eq_ignore_ascii_case("gelu_pytorch_tanh"));
+        let has_markov = g.tensor("markov_w1.weight").is_some() && g.tensor("markov_w2.weight").is_some();
+        let sample_from_anchor = g.get_bool("dflash.sample_from_anchor").unwrap_or(has_markov);
         let rope_base = g.arch_f64("rope.freq_base").unwrap_or(500_000.0) as f32;
         let eps = g.arch_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32;
         let block_size = g.arch_u64("block_size").unwrap_or(16) as usize;
@@ -349,6 +370,20 @@ impl DFlashDrafter {
         };
 
         let fc = weight("fc.weight")?;
+        let fc_norm = match g.tensor("fc_norm.weight") {
+            Some(ti) => {
+                let v = g.tensor_to_f32(ti);
+                let expect = target_layers.len() * n_embd;
+                if v.len() != expect {
+                    return Err(EngineError::Unsupported(format!(
+                        "dflash fc_norm.weight len {} != {expect}",
+                        v.len()
+                    )));
+                }
+                Some(v)
+            }
+            None => None,
+        };
         let enc_norm = upload_f32(&ctx, &g, "enc.output_norm.weight")?;
         let output_norm = upload_f32(&ctx, &g, "output_norm.weight")?;
         let dummy_factors = ctx.create_device_buffer(4).map_err(be)?;
@@ -363,6 +398,10 @@ impl DFlashDrafter {
                 attn_conv_proj: g
                     .tensor(&p("attn_conv_proj.weight"))
                     .map(|_| weight(&p("attn_conv_proj.weight")))
+                    .transpose()?,
+                attn_gate: g
+                    .tensor(&p("attn_gate.weight"))
+                    .map(|_| weight(&p("attn_gate.weight")))
                     .transpose()?,
                 wq: weight(&p("attn_q.weight"))?,
                 wk: weight(&p("attn_k.weight"))?,
@@ -398,6 +437,43 @@ impl DFlashDrafter {
             None
         };
 
+        let markov = if has_markov {
+            let w1_ti = req_t(&g, "markov_w1.weight")?.clone();
+            let rank = w1_ti.n_cols();
+            let w2 = weight("markov_w2.weight")?;
+            let w1_row_buf = ctx.create_device_buffer((rank.max(1) * 4) as u64).map_err(be)?;
+            let bias_buf = ctx.create_device_buffer((target_n_vocab.max(1) * 4) as u64).map_err(be)?;
+            let conf_w = match g.tensor("conf_proj.weight") {
+                Some(ti) => {
+                    let v = g.tensor_to_f32(ti);
+                    let expect = n_embd + rank;
+                    if v.len() != expect {
+                        return Err(EngineError::Unsupported(format!(
+                            "dflash conf_proj.weight len {} != {expect}",
+                            v.len()
+                        )));
+                    }
+                    Some(v)
+                }
+                None => None,
+            };
+            let conf_b = g
+                .tensor("conf_proj.bias")
+                .map(|ti| g.tensor_to_f32(ti).first().copied().unwrap_or(0.0))
+                .unwrap_or(0.0);
+            Some(DSparkMarkov {
+                w1_ti,
+                w2,
+                rank,
+                w1_row_buf,
+                bias_buf,
+                conf_w,
+                conf_b,
+            })
+        } else {
+            None
+        };
+
         eprintln!(
             "ocak: dflash weights: {:.2} of {:.2} GiB in VRAM, the rest in host memory (VRAM was {:.2} GiB free)",
             in_vram as f64 / (1u64 << 30) as f64,
@@ -418,6 +494,8 @@ impl DFlashDrafter {
         let xn = mk(max_b * n_embd)?;
         let conv_dyn = mk(block_size * conv_proj_dim)?;
         let conv_out = mk(block_size * n_embd)?;
+        let has_attn_gate = layers.iter().any(|l| l.attn_gate.is_some());
+        let attn_gate_buf = if has_attn_gate { Some(mk(block_size * n_head)?) } else { None };
         let q = mk(block_size * n_head * head_dim)?;
         let k = mk(max_b * n_kv * head_dim)?;
         let v = mk(max_b * n_kv * head_dim)?;
@@ -452,18 +530,27 @@ impl DFlashDrafter {
             sliding_window,
             ring_cap,
             min_likely: 0.0,
-            draft_cap: block_size.saturating_sub(1),
+            draft_cap: if sample_from_anchor {
+                block_size
+            } else {
+                block_size.saturating_sub(1)
+            },
             fc,
+            fc_norm,
+            gelu_erf,
+            sample_from_anchor,
             enc_norm,
             output_norm,
             dummy_factors,
             layers,
             selector,
+            markov,
             feat_buf,
             x,
             xn,
             conv_dyn,
             conv_out,
+            attn_gate_buf,
             q,
             k,
             v,
@@ -496,7 +583,12 @@ impl DFlashDrafter {
 
     /// For a target whose plain steps are fast: drafts of at most `cap` tokens, which end where the drafter is unsure.
     pub fn short_drafts(&mut self, cap: usize) {
-        self.draft_cap = cap.min(self.block_size.saturating_sub(1));
+        let max_b = if self.sample_from_anchor {
+            self.block_size
+        } else {
+            self.block_size.saturating_sub(1)
+        };
+        self.draft_cap = cap.min(max_b);
         self.min_likely = 0.25;
     }
 
@@ -533,7 +625,26 @@ impl DFlashDrafter {
             let chunk = (n_tokens - off).min(INJECT_CHUNK);
             let p0 = pos0 + off;
             let slice = &features[off * feat_dim..(off + chunk) * feat_dim];
-            self.ctx.upload(&self.feat_buf, 0, bytemuck::cast_slice(slice)).map_err(be)?;
+            if let Some(fcn) = &self.fc_norm {
+                let n_taps = self.target_layers.len();
+                let ne_usize = self.n_embd;
+                let mut normed = slice.to_vec();
+                for tok_i in 0..chunk {
+                    let row = &mut normed[tok_i * feat_dim..(tok_i + 1) * feat_dim];
+                    for t in 0..n_taps {
+                        let sub = &mut row[t * ne_usize..(t + 1) * ne_usize];
+                        let ss: f32 = sub.iter().map(|&v| v * v).sum();
+                        let inv = 1.0 / (ss / ne_usize as f32 + self.eps).sqrt();
+                        let w = &fcn[t * ne_usize..(t + 1) * ne_usize];
+                        for (x, &wi) in sub.iter_mut().zip(w.iter()) {
+                            *x *= inv * wi;
+                        }
+                    }
+                }
+                self.ctx.upload(&self.feat_buf, 0, bytemuck::cast_slice(&normed)).map_err(be)?;
+            } else {
+                self.ctx.upload(&self.feat_buf, 0, bytemuck::cast_slice(slice)).map_err(be)?;
+            }
 
             let mut rec = self.ctx.try_begin().map_err(be)?;
             rec.set_defer_barriers(true);
@@ -618,7 +729,7 @@ impl DFlashDrafter {
         if n_draft == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
-        let b_len = n_draft + 1;
+        let b_len = if self.sample_from_anchor { n_draft } else { n_draft + 1 };
         let bt = b_len as u32;
         let mut blk_toks = vec![self.mask_token_id; b_len];
         blk_toks[0] = anchor_tok;
@@ -712,6 +823,13 @@ impl DFlashDrafter {
             );
             rec.barrier();
 
+            if let (Some(ag), Some(agb)) = (&l.attn_gate, &self.attn_gate_buf) {
+                rec.qmm(ag.ty, &ag.buf, 0, attn_in, 0, agb, 0, ag.k, ag.m, bt);
+                rec.barrier();
+                rec.mul_head_sigmoid_batch(&self.attn_out, agb, nh, hd, bt);
+                rec.barrier();
+            }
+
             rec.qmm(l.wo.ty, &l.wo.buf, 0, &self.attn_out, 0, &self.proj_out, 0, l.wo.k, l.wo.m, bt);
             rec.barrier();
 
@@ -771,7 +889,11 @@ impl DFlashDrafter {
             );
             rec.qmm(l.w_up.ty, &l.w_up.buf, 0, ffn_in, 0, &self.up_buf, 0, l.w_up.k, l.w_up.m, bt);
             rec.barrier();
-            rec.swiglu(&self.gate_buf, 0, &self.up_buf, 0, &self.act_buf, 0, bt * self.n_ff as u32);
+            if self.gelu_erf {
+                rec.geglu(&self.gate_buf, 0, &self.up_buf, 0, &self.act_buf, 0, bt * self.n_ff as u32, true);
+            } else {
+                rec.swiglu(&self.gate_buf, 0, &self.up_buf, 0, &self.act_buf, 0, bt * self.n_ff as u32);
+            }
             rec.barrier();
             rec.qmm(
                 l.w_down.ty,
@@ -807,16 +929,17 @@ impl DFlashDrafter {
             rec.barrier();
         }
 
-        // Final norm -> LM head on rows 1..b_len (n_draft rows)
+        // Final norm -> LM head on rows 0..n_draft (sample_from_anchor) or 1..b_len (standard DFlash)
         rec.rms_norm_batch(&self.x, 0, &self.output_norm, 0, &self.xn, 0, ne, self.eps, bt);
         rec.barrier();
         let n_vocab = self.lm_head.3 as usize;
+        let head_off = if self.sample_from_anchor { 0u64 } else { ne as u64 };
         rec.qmm(
             self.lm_head.1,
             &self.lm_head.0,
             0,
             &self.xn,
-            ne as u64, // skip row 0 (anchor)
+            head_off,
             &self.logits_buf,
             0,
             self.lm_head.2,
@@ -829,7 +952,7 @@ impl DFlashDrafter {
                 &sel.hidden.buf,
                 0,
                 &self.xn,
-                ne as u64, // rows 1..b_len
+                head_off,
                 sg,
                 0,
                 sel.hidden.k,
@@ -838,6 +961,73 @@ impl DFlashDrafter {
             );
         }
         rec.barrier();
+
+        if let Some(mk) = &self.markov {
+            static CONF_THRESH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+            let conf_thresh = *CONF_THRESH.get_or_init(|| {
+                std::env::var("OCAK_DSPARK_CONF_THRESH")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0.0)
+            });
+            let need_conf = conf_thresh > 0.0 && mk.conf_w.is_some();
+            let mut x_host = if need_conf { vec![0f32; n_draft * self.n_embd] } else { Vec::new() };
+            if need_conf {
+                rec.finish_and_read(&mut [(&self.x, 0, bytemuck::cast_slice_mut(&mut x_host))])
+                    .map_err(be)?;
+            } else {
+                rec.finish_and_read(&mut []).map_err(be)?;
+            }
+            let w1_data = self.g.tensor_data(&mk.w1_ti);
+            let w1_rb = mk.w1_ti.row_bytes();
+            let mut w1_row = vec![0f32; mk.rank];
+            let mut prev_tok = anchor_tok as usize;
+            let mut ids = Vec::with_capacity(n_draft);
+            for p in 0..n_draft {
+                if prev_tok < mk.w1_ti.n_rows() {
+                    let _ = dequantize_row(
+                        mk.w1_ti.ty,
+                        &w1_data[prev_tok * w1_rb..(prev_tok + 1) * w1_rb],
+                        &mut w1_row,
+                        mk.rank,
+                    );
+                } else {
+                    w1_row.fill(0.0);
+                }
+                if need_conf && p > 0 {
+                    if let Some(cw) = &mk.conf_w {
+                        let xp = &x_host[p * self.n_embd..(p + 1) * self.n_embd];
+                        let mut dot = mk.conf_b;
+                        for (a, b) in xp.iter().zip(cw.iter()) {
+                            dot += a * b;
+                        }
+                        for (a, b) in w1_row.iter().zip(cw[self.n_embd..].iter()) {
+                            dot += a * b;
+                        }
+                        let conf = 1.0 / (1.0 + (-dot).exp());
+                        if conf < conf_thresh {
+                            break;
+                        }
+                    }
+                }
+                self.ctx.upload(&mk.w1_row_buf, 0, bytemuck::cast_slice(&w1_row)).map_err(be)?;
+                let mut r2 = self.ctx.try_begin().map_err(be)?;
+                r2.set_defer_barriers(true);
+                r2.qmv(mk.w2.ty, &mk.w2.buf, 0, &mk.w1_row_buf, 0, &mk.bias_buf, 0, mk.w2.k, mk.w2.m);
+                r2.barrier();
+                let lo = (p * n_vocab) as u64;
+                r2.add(&mk.bias_buf, 0, &self.logits_buf, lo, n_vocab as u32);
+                r2.barrier();
+                r2.argmax(&mk.bias_buf, 0, &self.topk_ids_buf, n_vocab as u32);
+                r2.barrier();
+                let mut next_id = [0u32; 1];
+                r2.finish_and_read(&mut [(&self.topk_ids_buf, 0, bytemuck::cast_slice_mut(&mut next_id))])
+                    .map_err(be)?;
+                ids.push(next_id[0]);
+                prev_tok = next_id[0] as usize;
+            }
+            return Ok((ids, Vec::new()));
+        }
 
         if let (Some(sel), Some(sg)) = (&self.selector, &self.sel_gate_buf) {
             let mut gates = vec![0f32; n_draft * sel.rank];
