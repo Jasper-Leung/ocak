@@ -243,6 +243,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
             .filter(|_| tools::reasoning_limit_applies(dialect, has_tools))
             .map(|m| ThinkingCfg { max_tokens: m }),
         images,
+        hiddens: None,
     };
     let msg_id = format!("msg_{}", Uuid::new_v4().simple());
     // Opaque `signature` for thinking blocks: clients echo it back unchanged; ocak never needs

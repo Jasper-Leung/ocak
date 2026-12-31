@@ -43,6 +43,8 @@ pub struct AppState {
     pub(crate) downloads: crate::hf::Downloads,
     /// Gemma 4 audio encoder of the model last asked for audio (Vulkan conformer on E2B / E4B, else CPU).
     pub(crate) audio: Mutex<Option<(String, Arc<ocak_engine::audio::input::ChatAudioEncoder>)>>,
+    /// The voice of a chat model that speaks. Runs on the CPU.
+    pub(crate) voices: crate::voice::Voices,
     /// Recent encoder outputs by image content, so a multi-turn chat does not re-encode the same picture.
     pub(crate) vision_cache: std::sync::Mutex<Vec<(String, Arc<ocak_engine::vision::VisionEmbeds>)>>,
     /// Loaded native model: (id, template family, multi-slot, template opens `<think>` only on
@@ -239,6 +241,8 @@ struct Projector {
     audio: Option<std::path::PathBuf>,
     /// A MiniCPM projector: other picture markers than the decoder's architecture has.
     minicpm: bool,
+    /// The folder with its speech output.
+    voice: Option<std::path::PathBuf>,
     /// Why the projector next to the model is not used.
     skipped: Option<String>,
 }
@@ -401,6 +405,7 @@ impl AppState {
         };
         Projector {
             minicpm: minicpm && (path.is_some() || audio.is_some()),
+            voice: Some(dir.to_path_buf()).filter(|d| minicpm && ocak_engine::audio::minicpmo::speech::SpeechOutput::is_in(d)),
             audio,
             path,
             skipped,
@@ -408,7 +413,7 @@ impl AppState {
     }
 
     /// What a chat model accepts: text, plus images when it has a vision projector and audio when that projector
-    /// carries an audio encoder (Gemma 4 E2B / E4B / 12B) or has one beside it (MiniCPM-o).
+    /// carries an audio encoder (Gemma 4 E2B / E4B / 12B) or has one beside it (MiniCPM-o). `voice`: it can speak its replies.
     pub(crate) fn modalities(&self, e: &CatalogEntry) -> Vec<&'static str> {
         if e.is_mmproj {
             return Vec::new();
@@ -439,7 +444,15 @@ impl AppState {
         if projector.minicpm && projector.path.is_some() {
             out.push("video");
         }
+        if projector.voice.is_some() {
+            out.push("voice");
+        }
         out
+    }
+
+    /// The folder with the speech output of `e`.
+    pub(crate) fn voice_dir(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
+        self.projector(e).voice
     }
 
     pub(crate) fn engine_kind(&self, e: &CatalogEntry) -> &'static str {
@@ -753,6 +766,7 @@ impl AppState {
             encoder: Mutex::new(None),
             vision: Mutex::new(None),
             audio: Mutex::new(None),
+            voices: Default::default(),
             downloads: Default::default(),
             vision_cache: std::sync::Mutex::new(Vec::new()),
             active_meta: std::sync::RwLock::new(None),
@@ -994,6 +1008,7 @@ impl AppState {
                 }
             }
         }
+        unloaded |= self.voices.drop_loaded(Some(id)).await;
         {
             // A sleeping model must not keep its vision encoder's VRAM.
             let mut vis = self.vision.lock().await;

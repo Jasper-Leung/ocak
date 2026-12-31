@@ -227,6 +227,10 @@ pub struct GenRequest {
     /// Vision-encoder outputs, one per `<|image_pad|>` marker in the prompt (in order). The marker expands to
     /// one KV slot per image token. Image requests skip prefix-cache reuse, speculation and batching.
     pub images: Vec<std::sync::Arc<crate::vision::VisionEmbeds>>,
+    /// Gets every token of the reply with the hidden state behind it (after the last norm), as MiniCPM-o's speech output
+    /// needs them. A token's comes when the token after it is computed, so a reply cut off by its length lacks the last.
+    /// Such a request runs alone and without drafts.
+    pub hiddens: Option<std::sync::mpsc::Sender<(u32, Vec<f32>)>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1290,6 +1294,7 @@ impl NativeEngine {
             logprobs: None,
             thinking: None,
             images: Vec::new(),
+            hiddens: None,
         };
         let _ = self.exec.set_rope_delta(0);
         self.kept_logits = Some(Vec::new());

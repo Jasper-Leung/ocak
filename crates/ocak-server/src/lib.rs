@@ -14,6 +14,7 @@ mod tests;
 pub mod tools;
 mod video;
 mod vision;
+mod voice;
 
 use axum::middleware::{self};
 use axum::routing::{get, post};

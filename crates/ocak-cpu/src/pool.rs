@@ -170,6 +170,31 @@ pub fn is_busy() -> bool {
     spin_enabled() && global_pool().busy.0.load(Ordering::Relaxed)
 }
 
+thread_local! {
+    /// This thread runs the outermost work of `install`.
+    static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `pool.install(f)` for `f` with kernels one after another: they may use the pool's threads, as `in_parallel` says.
+pub fn install<R: Send>(pool: &rayon::ThreadPool, f: impl FnOnce() -> R + Send) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INSTALLED.set(self.0);
+        }
+    }
+    pool.install(|| {
+        let _restore = Restore(INSTALLED.replace(true));
+        f()
+    })
+}
+
+/// Whether the caller is a part of parallel work, where a kernel should not split its own.
+#[inline]
+pub fn in_parallel() -> bool {
+    (rayon::current_thread_index().is_some() && !INSTALLED.get()) || is_busy()
+}
+
 /// Number of worker threads in the CPU pool (matches Rayon's thread count).
 #[inline]
 pub fn num_threads() -> usize {
@@ -301,6 +326,16 @@ mod tests {
             });
         });
         assert_eq!(total.load(Ordering::Relaxed), 128 * 129 / 2);
+    }
+
+    #[test]
+    fn work_in_an_own_pool_may_be_split() {
+        assert!(!in_parallel());
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        assert!(pool.install(in_parallel));
+        assert!(!install(&pool, in_parallel));
+        assert!(pool.install(in_parallel));
+        assert!(!in_parallel());
     }
 
     #[test]

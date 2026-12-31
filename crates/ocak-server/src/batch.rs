@@ -115,7 +115,7 @@ impl BatchCoordinator {
         self.closing.store(true, Ordering::Release);
     }
 
-    fn closing(&self) -> bool {
+    pub(crate) fn closing(&self) -> bool {
         self.closing.load(Ordering::Acquire)
     }
 

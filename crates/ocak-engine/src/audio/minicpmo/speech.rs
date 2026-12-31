@@ -1,4 +1,4 @@
-//! Text with hidden states in, pieces of audio out. Not connected to a server or to the main model yet:
+//! Text with hidden states in, pieces of audio out. `ocakd` speaks chat replies with it (`ocak-server/src/voice.rs`):
 //!
 //! ```text
 //! let voice = SpeechOutput::load(dir)?;              // once
@@ -49,6 +49,11 @@ fn tts_file(dir: &Path, fast: bool) -> Result<PathBuf, EngineError> {
 }
 
 impl SpeechOutput {
+    /// Whether `dir` has the files that `load` needs.
+    pub fn is_in(dir: &Path) -> bool {
+        dir.join("token2wav-gguf/flow_matching.gguf").is_file() && tts_file(dir, false).is_ok()
+    }
+
     /// From a folder with `tts/*-tts-*.gguf` and `token2wav-gguf/*.gguf`, as in the model's repository.
     pub fn load(dir: &Path) -> Result<Self, EngineError> {
         Self::from_files(&tts_file(dir, false)?, &dir.join("token2wav-gguf"), false)

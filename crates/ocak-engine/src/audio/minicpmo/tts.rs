@@ -224,7 +224,7 @@ impl Tts {
 
     fn on_cores<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
         match &self.cores {
-            Some(p) => p.install(f),
+            Some(p) => ocak_cpu::pool::install(p, f),
             None => f(),
         }
     }

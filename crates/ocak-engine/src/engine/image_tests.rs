@@ -356,6 +356,7 @@ fn ask(e: &mut NativeEngine, sh: &Mutex<Shared>, prompt: &str, images: &[Arc<Vis
         logprobs: None,
         thinking: None,
         images: images.to_vec(),
+        hiddens: None,
     };
     let r = e.generate(&req, |_, _| true).unwrap();
     let sh = sh.lock().unwrap();

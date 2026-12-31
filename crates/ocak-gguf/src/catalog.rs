@@ -70,9 +70,19 @@ pub fn companion_folder(path: &str) -> Option<&'static str> {
     match path.split_once('/')?.0 {
         "vision" => Some("mmproj"),
         "audio" => Some("audio"),
-        "tts" | "token2wav-gguf" => Some("speech"),
+        d if SPEECH_FOLDERS.contains(&d) => Some("speech"),
         _ => None,
     }
+}
+
+/// The subfolders with MiniCPM-o's speech output. They are kept next to the model as they are: their files have names like
+/// `encoder.gguf`.
+const SPEECH_FOLDERS: [&str; 2] = ["tts", "token2wav-gguf"];
+
+/// The subfolder in which a file of a repository is saved (see `SPEECH_FOLDERS`); None for all others.
+pub fn kept_folder(path: &str) -> Option<&'static str> {
+    let dir = path.split_once('/')?.0;
+    SPEECH_FOLDERS.into_iter().find(|d| *d == dir)
 }
 
 fn quant_summary(g: &GgufFile) -> String {
@@ -127,6 +137,10 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<CatalogEntry> {
         for p in paths {
             let mut files = Vec::new();
             if p.is_dir() {
+                // The voice of the model in `d`, whose files are no models of their own.
+                if p.file_name().is_some_and(|n| SPEECH_FOLDERS.iter().any(|s| n == *s)) {
+                    continue;
+                }
                 if let Ok(sub) = std::fs::read_dir(&p) {
                     let mut sp: Vec<_> = sub.filter_map(|e| e.ok()).map(|e| e.path()).collect();
                     sp.sort();

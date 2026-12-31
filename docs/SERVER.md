@@ -18,7 +18,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/v1/models` | Models found in the models directory; `aliases` are the other names from the [preset file](CONFIGURATION.md#aliases); `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others; `ocak.modalities` lists the inputs it takes (`text`, `image`, `audio`; `speech` for a text-to-speech model, `embedding` and `rerank` for text encoders, `decisions` for decision models) |
+| `GET` | `/v1/models` | Models found in the models directory; `aliases` are the other names from the [preset file](CONFIGURATION.md#aliases); `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others; `ocak.modalities` lists the inputs it takes (`text`, `image`, `audio`, `video`; `voice` for a chat model that can speak its replies, `speech` for a text-to-speech model, `embedding` and `rerank` for text encoders, `decisions` for decision models) |
 | `GET` | `/models` | The same list, at the path of llama.cpp's router. `status.value` is `unloaded`, `loading` or `loaded` |
 | `POST` | `/models/load` | `{"model": NAME}`: load a model, as in llama.cpp's router. Takes the exact id or an alias. Answers `{"success": true}` once the model is loaded (llama.cpp answers at once), 404 for an unknown model, 400 if it is already loaded |
 | `POST` | `/models/unload` | `{"model": NAME}`: unload a model and release the GPU, after a reply that is still being written. 400 if it is unknown or not loaded |
@@ -160,7 +160,32 @@ have no audio encoder (400).
 `audio/MiniCPM-o-5_5-audio-F16.gguf` in OpenBMB's repository: put it next to the model (or anywhere in the models folders, with its
 name unchanged). `vision/MiniCPM-o-5_5-vision-F16.gguf` is only needed for pictures. One second of audio becomes 10 decoder tokens. The encoder,
 Whisper medium's with a view of one second ahead, takes about 0.4 s per 30 s of audio on Vulkan (RX 6700 XT) and 7 s on the CPU
-(Ryzen 5 5600). Clips and pictures can be mixed in any order. The model writes text; its speech output is not connected yet.
+(Ryzen 5 5600). Clips and pictures can be mixed in any order. 
+**Spoken replies (MiniCPM-o 5.5; native).** The model can answer with its own voice, as in OpenAI's API:
+
+```bash
+curl http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "MiniCPM-o-5_5-Q4_K_M", "messages": [{"role": "user", "content": "Tell me a joke."}],
+  "modalities": ["text", "audio"], "audio": {"voice": "default", "format": "wav"}}' \
+  | jq -r '.choices[0].message.audio.data' | base64 -d > joke.wav
+```
+
+- **Files**: the folders `tts` and `token2wav-gguf` of OpenBMB's repository, with their names, next to the model (1.8 GB; the web
+  page downloads them with the model). `ocak.modalities` of the model then lists `voice`.
+- **The reply** has `audio: {"id", "data", "transcript", "expires_at"}` and `content: null`: the text is the `transcript`. With
+  `stream: true` the pieces of both come as `delta.audio.transcript` and `delta.audio.data` (base64, about one second each);
+  the text is far ahead of the sound, and `finish_reason` comes after the last sound.
+- **Formats**: `wav` (default without `stream`), `mp3` and `pcm16` (24 kHz, one channel; default with `stream`). There is one voice, so
+  `audio.voice` can be anything. It speaks English and Chinese.
+- **The next turn** can send the text as `content`, or only `"audio": {"id": ...}`: the server remembers the text of its last 512
+  spoken replies until it is restarted.
+- **Speed**: the voice runs on the CPU, next to the text model. On a Ryzen 5 5600 the first sound comes after about 1 s, and
+  the rest 1.3 to 1.5 times as fast as it is spoken. On a slower CPU try `OCAK_VOICE_FAST=1` (see
+  [CONFIGURATION.md](CONFIGURATION.md)). It takes up to 2 GB of RAM while the model is loaded. Two replies are spoken at the same
+  time, both slower; more wait for their turn.
+- **Limits**: a spoken reply does not think first, takes no `n` above 1 and no `response_format`, and its text is written without drafts
+  and not next to other replies. A tool call is not spoken, only the text before it. `/v1/responses` and `/v1/messages` have no spoken
+  replies.
 
 **Video (MiniCPM-o 5.5; native).** A video is one picture per second, each followed by its second of sound. Send either
 
@@ -315,7 +340,7 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
   model's state, size and inputs; the audio buttons are disabled for models without audio input. The settings panel
   (gear button) holds the system prompt, reply length, thinking, the API key, and sampling overrides saved per model
   (temperature, top-p, top-k, min-p, repeat / presence / frequency penalties, seed); fields left blank are not sent,
-  so the model's preset applies. Audio for Gemma 4 and MiniCPM-o: 📎 attaches audio files (anything the browser can
+  so the model's preset applies. 🔊 below the input lets a model with a voice (MiniCPM-o) speak its answers. Audio for Gemma 4 and MiniCPM-o: 📎 attaches audio files (anything the browser can
   decode, including Opus / WebM / M4A, or drop them on the input) and 🎤 records from the microphone (needs localhost or
   https); clips are converted in the browser to 16 kHz mono WAV and sent as `input_audio` parts. They stay in memory for
   the page's lifetime and are resent with later turns.

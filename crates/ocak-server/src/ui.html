@@ -254,6 +254,7 @@
   .send-btn.stop { background:var(--fg); color:var(--bg); box-shadow:none; }
   .send-btn.stop:hover:not(:disabled) { background:var(--fg); }
   #micBtn.rec { width:auto; padding:0 10px; color:var(--err); background:rgba(248,113,113,.1); font-family:var(--mono); font-size:12px; }
+  #voiceBtn[aria-pressed="true"] { color:var(--acc); background:var(--acc-soft); }
   #micBtn.rec::before { content:""; width:8px; height:8px; border-radius:50%; background:var(--err); animation:pulse 1.2s infinite; }
   @keyframes pulse { 0% { box-shadow:0 0 0 0 rgba(248,113,113,.6); } 100% { box-shadow:0 0 0 8px rgba(248,113,113,0); } }
   #attachRow { display:flex; flex-wrap:wrap; gap:6px; padding:2px 0 6px; }
@@ -446,6 +447,7 @@
           <div class="composer-bar">
             <button id="attachBtn" class="icon-btn" title="Attach images, documents (PDF, Word, Excel, PowerPoint, OpenDocument, EPUB, RTF, HTML, text, code), audio or video" data-icon="clip"></button>
             <button id="micBtn" class="icon-btn" title="Record from the microphone (click again to stop)" data-icon="mic"></button>
+            <button id="voiceBtn" class="icon-btn" data-icon="speaker" aria-pressed="false" hidden></button>
             <input id="fileInput" type="file" accept="image/*,audio/*,video/*,.mkv,.avi,.pdf,.docx,.xlsx,.pptx,.odt,.ods,.odp,.rtf,.epub,.doc,.xls,.ppt,.xhtml,.txt,.md,.markdown,.rst,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.toml,.ini,.cfg,.log,.html,.htm,.css,.js,.mjs,.ts,.tsx,.jsx,.py,.rs,.go,.c,.h,.cc,.cpp,.hpp,.java,.kt,.cs,.rb,.php,.sh,.bash,.zsh,.ps1,.sql,.lua,.swift,.tex,.srt,.vtt,text/*,application/pdf" multiple hidden/>
             <span id="ctxMeter" class="ctx-meter" title="Estimated conversation context usage"></span>
             <span style="margin-left:auto"></span>
@@ -1051,7 +1053,7 @@ document.addEventListener('keydown', e => {
   }
 });
 // ---------------- model menu (header) ----------------
-const CAPS = { text: 'Text', image: 'Image', audio: 'Audio', video: 'Video' };
+const CAPS = { text: 'Text', image: 'Image', audio: 'Audio', video: 'Video', voice: 'Voice' };
 const resClass = r => String(r || '').replace(/[^A-Za-z0-9_-]/g, '');
 function modelInfo() { return models.find(m => m.id === settings.model) || null; }
 function showModel() {
@@ -1067,7 +1069,14 @@ function showModel() {
     mic.disabled = !audioOk();
     mic.title = audioOk() ? 'Record from the microphone (click again to stop)' : settings.model + ' takes no audio input';
   }
+  // Models with a voice of their own can speak their answers.
+  const vb = $('voiceBtn'), on = voiceOn();
+  vb.hidden = !hasVoice();
+  vb.setAttribute('aria-pressed', String(on));
+  vb.title = on ? 'Answers are spoken (click for text only)' : 'Speak the answers';
 }
+function hasVoice() { const info = modelInfo(); return !!info && (info.modalities || []).includes('voice'); }
+function voiceOn() { return !!settings.speak && hasVoice(); }
 function imageOk() { const info = modelInfo(); return !info || !Array.isArray(info.modalities) || info.modalities.includes('image'); }
 function videoOk() { const info = modelInfo(); return !!info && Array.isArray(info.modalities) && info.modalities.includes('video'); }
 function audioOk() { const info = modelInfo(); return !info || !Array.isArray(info.modalities) || info.modalities.includes('audio'); }
@@ -1789,9 +1798,11 @@ function messageView(m, idx, isLast) {
     const meta = el('div', 'meta');
     const cp = iconButton('copy', 'Copy'); cp.onclick = () => copyText(m.content || '', cp);
     meta.append(cp);
-    if (m.content && !m.error && canSpeak()) {
-      const sp = iconButton(speech && speech.m === m ? 'stop' : 'speaker', speech && speech.m === m ? 'Stop' : 'Read aloud (English)');
-      sp.onclick = () => speak(m, bubble, sp); meta.append(sp);
+    const playing = !!speech && speech.m === m;
+    if (m.content && !m.error && (canSpeak() || sounds.has(m) || playing)) {
+      const sp = iconButton(playing ? 'stop' : 'speaker', playing ? 'Stop' : speakTitle(m));
+      if (playing) speech.btn = sp;
+      sp.onclick = () => (sounds.has(m) ? playSound(m, sp) : speak(m, bubble, sp)); meta.append(sp);
     }
     if (isLast) { const rg = iconButton('redo', 'Regenerate'); rg.onclick = () => regenerate(); meta.append(rg); }
     const st = statsText(m);
@@ -2348,6 +2359,7 @@ async function stopRec() {
 $('attachBtn').onclick = () => $('fileInput').click();
 $('fileInput').onchange = () => { addFiles([...$('fileInput').files]); $('fileInput').value = ''; };
 $('micBtn').onclick = () => (rec ? stopRec() : startRec());
+$('voiceBtn').onclick = () => { settings.speak = !settings.speak; saveSettings(); showModel(); if (!settings.speak && speech && !busy) stopSpeech(); };
 // Images pasted into the box (screenshots, copied pictures) are attached too.
 $('input').addEventListener('paste', e => {
   const files = [...(e.clipboardData ? e.clipboardData.files : [])].filter(isImageFile);
@@ -2458,8 +2470,10 @@ async function showRepo(repo) {
   const pick = ['F16', 'BF16', 'Q8_0', 'F32'].map(q => projs.find(p => p.quant === q)).find(Boolean) || projs[0];
   // MiniCPM-o's audio encoder is a file of its own.
   const hear = r.files.find(f => f.kind === 'audio');
+  // Its voice is several files; the projector is in the main one too.
+  const voice = r.files.filter(f => f.kind === 'speech' && !/-projector-/.test(f.name)), voiceMissing = voice.filter(f => !f.downloaded);
   const out = [head];
-  let projBox = null, hearBox = null;
+  let projBox = null, hearBox = null, voiceBox = null;
   const fitCells = new Map();
   let drafter = null, draftBox = null;
   const draftLab = el('label', 'proj'); draftLab.hidden = true;
@@ -2469,6 +2483,13 @@ async function showRepo(repo) {
     catch (e) { b.disabled = false; alert2(e.message); }
   };
   const busy = new Set(dlJobsCache.filter(j => ['queued', 'running', 'verifying'].includes(j.state)).flatMap(j => j.files.map(f => f.name)));
+  // For those who have the model already.
+  const only = (lab, text, paths) => {
+    if (!models.some(f => f.downloaded)) return;
+    const b = el('button', null, text); b.type = 'button'; b.style.flexShrink = '0';
+    b.onclick = e => { e.preventDefault(); download(b, paths); };
+    lab.append(b);
+  };
   const showDrafter = d => {
     const have = r.files.some(f => f.path === d.path && f.downloaded), now = busy.has(d.name);
     const what = d.name + ', ' + fmtGB(d.size);
@@ -2477,11 +2498,7 @@ async function showRepo(repo) {
     drafter = d;
     draftBox = el('input'); draftBox.type = 'checkbox'; draftBox.checked = true;
     draftLab.append(draftBox, el('span', null, 'Also download the drafter (' + what + '): a small helper that makes answers faster, most of all code. It takes about its size in extra memory.'));
-    if (models.some(f => f.downloaded)) {
-      const b = el('button', null, 'Only the drafter'); b.type = 'button'; b.style.flexShrink = '0';
-      b.onclick = e => { e.preventDefault(); download(b, [d.path]); };
-      draftLab.append(b);
-    }
+    only(draftLab, 'Only the drafter', [d.path]);
   };
   if (pick) {
     const lab = el('label', 'proj');
@@ -2489,6 +2506,7 @@ async function showRepo(repo) {
     lab.append(projBox, el('span', null, pick.downloaded
       ? 'Vision projector ' + pick.name + ' already downloaded.'
       : 'Also download the vision projector (' + pick.name + ', ' + fmtGB(pick.size) + '): needed for images, and audio on Gemma 4.'));
+    if (!pick.downloaded) only(lab, 'Only this', [pick.path]);
     out.push(lab);
   }
   if (hear) {
@@ -2497,6 +2515,16 @@ async function showRepo(repo) {
     lab.append(hearBox, el('span', null, hear.downloaded
       ? 'Audio encoder ' + hear.name + ' already downloaded.'
       : 'Also download the audio encoder (' + hear.name + ', ' + fmtGB(hear.size) + '): needed for audio clips.'));
+    if (!hear.downloaded) only(lab, 'Only this', [hear.path]);
+    out.push(lab);
+  }
+  if (voice.length) {
+    const lab = el('label', 'proj');
+    voiceBox = el('input'); voiceBox.type = 'checkbox'; voiceBox.disabled = !voiceMissing.length;
+    lab.append(voiceBox, el('span', null, voiceMissing.length
+      ? 'Also download the voice (' + voiceMissing.length + ' files, ' + fmtGB(voiceMissing.reduce((n, f) => n + f.size, 0)) + '): the model can speak its answers. It runs on the processor.'
+      : 'Voice already downloaded.'));
+    if (voiceMissing.length) only(lab, 'Only the voice', voiceMissing.map(f => f.path));
     out.push(lab);
   }
   out.push(draftLab);
@@ -2525,6 +2553,7 @@ async function showRepo(repo) {
           const files = [f.path];
           if (pick && projBox && projBox.checked && !pick.downloaded) files.push(pick.path);
           if (hearBox && hearBox.checked && !hear.downloaded) files.push(hear.path);
+          if (voiceBox && voiceBox.checked) files.push(...voiceMissing.map(v => v.path));
           if (drafter && draftBox.checked) files.push(drafter.path);
           download(b, files);
         };
@@ -2665,12 +2694,15 @@ async function send(text, clips) {
   setBusy(true);
   $('status').textContent = 'Waiting for ' + settings.model + '…';
   abortCtl = new AbortController();
+  stopSpeech();
+  const voice = voiceOn() ? speech = player(reply, null) : null, sound = [];
   const body = {
     model: settings.model, stream: true, messages: history,
     ...sampling(),
     ...(settings.max_tokens > 0 ? { max_tokens: settings.max_tokens } : {}),
     stream_options: { include_usage: true },
     chat_template_kwargs: { enable_thinking: settings.thinking },
+    ...(voice ? { modalities: ['text', 'audio'], audio: { voice: 'default', format: 'pcm16' } } : {}),
   };
   try {
     const res = await fetch('/v1/chat/completions', {
@@ -2693,6 +2725,15 @@ async function send(text, clips) {
         if (j.error) throw new Error(j.error.message || 'generation failed');
         const ch = j.choices && j.choices[0];
         if (ch && ch.delta) {
+          // A spoken answer: its text comes as the transcript of the sound.
+          const said = ch.delta.audio;
+          if (said && said.transcript) ch.delta.content = said.transcript;
+          if (said && said.data) {
+            const bytes = Uint8Array.from(atob(said.data), c => c.charCodeAt(0));
+            sound.push(bytes);
+            if (speech === voice) voice.push(bytes);
+            $('status').textContent = 'Speaking…';
+          }
           if (ch.delta.reasoning_content) reply.reasoning += ch.delta.reasoning_content;
           if (ch.delta.content) {
             if (!reply.content) reply.thinkingOpen = false;
@@ -2727,6 +2768,8 @@ async function send(text, clips) {
     }
   } finally {
     reply.streaming = false;
+    if (sound.length) sounds.set(reply, sound);
+    if (voice && speech === voice) { if (reply.finish === 'cancelled' || !sound.length) stopSpeech(); else voice.end(); }
     if (!(reply.reasoning || '').trim()) delete reply.reasoning;
     abortCtl = null;
     setBusy(false);
@@ -2738,13 +2781,45 @@ async function send(text, clips) {
 // ---------------- read aloud ----------------
 // The server sends 24 kHz samples while it speaks; each piece is queued right after the one before it.
 let speech = null;
+// What a model said with its own voice, by message, for as long as the page is open.
+const sounds = new WeakMap();
+function speakTitle(m) { return sounds.has(m) ? 'Play again' : 'Read aloud (English)'; }
+function player(m, btn) {
+  const s = { m, btn, abort: new AbortController(), ctx: new AudioContext({ sampleRate: 24000 }) };
+  let odd = new Uint8Array(0), at = 0;
+  s.push = value => {
+    const all = new Uint8Array(odd.length + value.length);
+    all.set(odd); all.set(value, odd.length);
+    const n = all.length >> 1;
+    odd = all.slice(2 * n);
+    if (!n) return;
+    const buf = s.ctx.createBuffer(1, n, 24000), out = buf.getChannelData(0), view = new DataView(all.buffer);
+    for (let i = 0; i < n; i++) out[i] = view.getInt16(2 * i, true) / 32768;
+    const src = s.ctx.createBufferSource();
+    src.buffer = buf; src.connect(s.ctx.destination);
+    at = Math.max(at, s.ctx.currentTime + 0.05);
+    src.start(at); at += buf.duration;
+  };
+  s.end = () => setTimeout(() => { if (speech === s) stopSpeech(); }, Math.max(0, at - s.ctx.currentTime) * 1000 + 200);
+  return s;
+}
+function playSound(m, btn) {
+  const again = speech && speech.m === m;
+  stopSpeech();
+  if (again) return;
+  btn.replaceChildren(icon('stop')); btn.title = 'Stop';
+  speech = player(m, btn);
+  for (const part of sounds.get(m)) speech.push(part);
+  speech.end();
+}
 function canSpeak() { return lastModels.some(m => (m.modalities || []).includes('speech')); }
 function stopSpeech() {
   if (!speech) return;
   const s = speech; speech = null;
   s.abort.abort(); s.ctx.close().catch(() => {});
+  if (!s.btn) return;
   if (s.btn === $('voiceTry')) s.btn.textContent = 'Listen';
-  else if (s.btn.isConnected) { s.btn.replaceChildren(icon('speaker')); s.btn.title = 'Read aloud (English)'; }
+  else if (s.btn.isConnected) { s.btn.replaceChildren(icon('speaker')); s.btn.title = speakTitle(s.m); }
 }
 // `af_heart`: language (a = American, b = British), sex, name.
 const VOICE_LANG = { a: 'American', b: 'British', e: 'Spanish', f: 'French', h: 'Hindi', i: 'Italian', j: 'Japanese', p: 'Portuguese', z: 'Chinese' };
@@ -2785,7 +2860,7 @@ async function speakText(input, m, btn) {
   const again = speech && speech.m === m;
   stopSpeech();
   if (again || !input) return;
-  const s = speech = { m, btn, abort: new AbortController(), ctx: new AudioContext({ sampleRate: 24000 }) };
+  const s = speech = player(m, btn);
   if (m === 'try') btn.textContent = 'Stop';
   else { btn.replaceChildren(icon('stop')); btn.title = 'Stop'; }
   const req = { input, response_format: 'pcm', speed: settings.voice_speed || 1 };
@@ -2797,23 +2872,12 @@ async function speakText(input, m, btn) {
     });
     if (!r.ok) throw new Error((await r.json()).error.message);
     const reader = r.body.getReader();
-    let odd = new Uint8Array(0), at = 0;
     for (;;) {
       const { done, value } = await reader.read();
       if (done || speech !== s) break;
-      const all = new Uint8Array(odd.length + value.length);
-      all.set(odd); all.set(value, odd.length);
-      const n = all.length >> 1;
-      odd = all.slice(2 * n);
-      if (!n) continue;
-      const buf = s.ctx.createBuffer(1, n, 24000), out = buf.getChannelData(0), view = new DataView(all.buffer);
-      for (let i = 0; i < n; i++) out[i] = view.getInt16(2 * i, true) / 32768;
-      const src = s.ctx.createBufferSource();
-      src.buffer = buf; src.connect(s.ctx.destination);
-      at = Math.max(at, s.ctx.currentTime + 0.05);
-      src.start(at); at += buf.duration;
+      s.push(value);
     }
-    setTimeout(() => { if (speech === s) stopSpeech(); }, Math.max(0, at - s.ctx.currentTime) * 1000 + 200);
+    s.end();
   } catch (e) {
     if (speech === s) { stopSpeech(); $('status').textContent = 'Could not read aloud: ' + e.message; }
   }

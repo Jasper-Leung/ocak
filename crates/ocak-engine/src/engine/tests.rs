@@ -391,6 +391,7 @@ fn disk_kv_cache_restores_like_memory_hit() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        hiddens: None,
     };
     let (mem_text, mem_cache_n) = {
         let mut a = NativeEngine::load(&model, opts.clone()).unwrap();
@@ -407,6 +408,64 @@ fn disk_kv_cache_restores_like_memory_hit() {
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(r.timings.cache_n, mem_cache_n, "restored prefix length");
     assert_eq!(r.text, mem_text);
+}
+
+/// `GenRequest::hiddens` gives every token but the last with its own hidden state, on Vulkan and the CPU. Skips without
+/// the model.
+#[test]
+fn hidden_states_belong_to_their_tokens() {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::sampler::SamplerParams;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model = std::env::var("OCAK_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
+    if !std::path::Path::new(&model).exists() {
+        eprintln!("skipping: {model} not found");
+        return;
+    }
+    for backend in [BackendKind::Vulkan, BackendKind::CpuAvx2] {
+        let opts = EngineOptions {
+            backend,
+            max_ctx: 512,
+            kv_pages: 64,
+        };
+        let mut e = NativeEngine::load(&model, opts).unwrap();
+        let mut req = GenRequest {
+            prompt: "One, two, three, four, one, two, three, four, one,".into(),
+            parse_special: false,
+            max_tokens: 9,
+            sampler: SamplerParams::greedy(),
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            forced_call: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+            hiddens: None,
+        };
+        let mut plain = Vec::new();
+        e.generate(&req, |t, _| {
+            plain.push(t);
+            true
+        })
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        req.hiddens = Some(tx);
+        assert!(e.needs_solo(&req));
+        e.generate(&req, |_, _| true).unwrap();
+        drop(req.hiddens.take());
+        let got: Vec<(u32, Vec<f32>)> = rx.iter().collect();
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), plain[..plain.len() - 1]);
+        let mut tokens = e.tokenizer.encode(&req.prompt, true, false);
+        for (t, h) in &got {
+            tokens.push(*t);
+            let want = e.last_hidden(&tokens).unwrap();
+            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+            let cos = dot(h, &want) / (dot(h, h) * dot(&want, &want)).sqrt();
+            assert!(cos > 0.999, "{backend:?}, token {t}: {cos}");
+        }
+    }
 }
 
 /// Hybrid prefix reuse: a second prompt that extends the first resumes from a recurrent-state
@@ -446,6 +505,7 @@ fn hybrid_prefix_reuse_matches_full_prefill() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        hiddens: None,
     };
     let base = "The quick brown fox jumps over the lazy dog. ".repeat(40);
     let first = mk(base.clone() + "Count from one to ten:");
@@ -504,6 +564,7 @@ fn qwen4_follow_up_turn_resumes_like_plain_decoding() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        hiddens: None,
     };
     let turn = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
     let follow = |p1: &str, r1: &str| format!("{p1}{r1}<|im_end|>\n{}", turn("Now say that in French."));
@@ -624,6 +685,7 @@ fn prompt_lookup_matches_plain_decoding() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        hiddens: None,
     };
     let mut eng = NativeEngine::load(&model, opts).unwrap();
     let with = eng.generate(&req, |_, _| true).unwrap();
@@ -683,6 +745,7 @@ fn draft_model_matches_plain_decoding() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        hiddens: None,
     };
     let plain_greedy = eng.generate(&mk(0.0), |_, _| true).unwrap();
     eng.clear_kv();
@@ -775,6 +838,7 @@ fn qwen3_and_gemma3_basic_generation() {
                 logprobs: None,
                 thinking: None,
                 images: Vec::new(),
+                hiddens: None,
             };
             let r = eng.generate(&mk(prompt.to_string(), 8), |_, _| true).unwrap();
             assert!(r.text.contains("Paris"), "{file} on {backend:?}: {:?}", r.text);
@@ -829,6 +893,7 @@ fn qwen3moe_slots_and_lookup_match_plain() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        hiddens: None,
     };
     let chat = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
     let prompts = [
@@ -885,6 +950,7 @@ fn cpu_split_matches_vram() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        hiddens: None,
     };
     // Continuations without close calls, which the rounding of another kernel could tip over.
     let prompts = [
@@ -980,6 +1046,7 @@ fn prompt_lookup_lossless_on_hybrid_repetitive_prompt() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        hiddens: None,
     };
     let mut eng = NativeEngine::load(&model, opts).unwrap();
     eng.set_prompt_lookup(false);
@@ -1044,6 +1111,7 @@ fn qwen4_slot_mtp_matches_plain_and_streams() {
                 logprobs: None,
                 thinking: None,
                 images: Vec::new(),
+                hiddens: None,
             };
             let mut slot = engine.open_slot(req).unwrap();
             let mut text = String::new();
@@ -1121,6 +1189,7 @@ fn qwen4_chunked_slot_matches_solo_generate() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        hiddens: None,
     };
     let opts = EngineOptions {
         backend: BackendKind::Vulkan,
@@ -1229,6 +1298,7 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
             logprobs: None,
             thinking: None,
             images: Vec::new(),
+            hiddens: None,
         };
         let list: String = (1..=120).map(|i| format!("Item {i} costs {} coins.\n", i * 7 % 50 + 3)).collect();
         let cases = [
@@ -1383,6 +1453,7 @@ fn multi_slot_matches_solo(model: &str, prompts: &[String], max_ctx: usize, kv_p
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        hiddens: None,
     };
     let mut solo = NativeEngine::load(model, opts.clone()).unwrap();
     solo.set_prompt_lookup(false);
@@ -1494,6 +1565,7 @@ fn hybrid_multi_slot_throughput() {
                     logprobs: None,
                     thinking: None,
                     images: Vec::new(),
+                    hiddens: None,
                 })
                 .unwrap()
             })
@@ -1671,6 +1743,7 @@ fn drafts_of_two_slots_keep_their_replies() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        hiddens: None,
     };
     let reqs = [
         mk("def fibonacci(n):\n    \"\"\"Return the n-th number.\"\"\"\n", 0.0, 80),

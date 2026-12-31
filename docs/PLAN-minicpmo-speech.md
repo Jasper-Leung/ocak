@@ -1,7 +1,7 @@
 # Speech output of MiniCPM-o 5.5
 
 State of 2026-12-31: the whole way from text tokens with hidden states to 24 kHz audio works on
-the CPU and matches the reference in numbers. It is not connected to the main model or the server. On a laptop (Ryzen 5
+the CPU and matches the reference in numbers, and `ocakd` speaks chat replies with it (`modalities`, see [SERVER.md](SERVER.md)). On a laptop (Ryzen 5
 5500U) `SpeechOutput::load_fast` makes **1.5 s of speech per second of computing**, with the first audio after 0.75 s. It uses
 8-bit matrices, which are less exact. `SpeechOutput::load`, with the matrices of the files, makes 0.85 s.
 
@@ -152,11 +152,19 @@ cold run).
 - When the 4096 positions are full (about 2.5 minutes), the TTS model goes on without what was said before. The reference has no
   rule for this. A test covers the change of context, not how it sounds.
 
+## With the main model
+
+MiniCPM-o 5.5 (mix_q3gud_im) on an RX 6700 XT, voice on a Ryzen 5 5600 with the F16 files. The model's own audio input wrote
+down replies of 11 to 61 s in English and Chinese without a wrong word, and 514 of 523 words of a reply of 193 s the same (some
+of the others are only spelled differently, one short passage was garbled). First sound 0.9 to 1.0 s after the request.
+
+The attention of the TTS model ran on one thread, because `CpuExec` saw itself inside a thread pool: a second of speech took 0.33 s
+for its codes at first and 0.90 s after a minute. With `ocak_cpu::pool::install` it is 0.30 and 0.42 s, with the same bits: a reply of
+61 s went from 1.05 to 1.42 times real time, one of 193 s makes 1.33.
+
 ## What is missing
 
-1. **The main model**: its text tokens and hidden states (2048 values, after the last norm), in pieces of about ten tokens.
-   Real hidden states were never used, so how the speech sounds with them is open.
-2. **The server**: `/v1/audio/speech` or audio in chat replies, stopping in the middle, a limit on speeches at the same time.
-3. **Listening**: whether 8 bits can be the usual way. Only a speech recognizer has judged the audio, and only in English.
-4. **Other voices**: needs the speaker model, the speech tokenizer and the state after a recording.
-5. Full-duplex conversation.
+1. **Listening**: whether 8 bits can be the usual way. Only speech recognizers have judged the audio.
+2. **Other voices**: needs the speaker model, the speech tokenizer and the state after a recording.
+3. **More than one reply at a time**: a spoken reply's text runs alone (`needs_solo`), as slots do not give hidden states.
+4. Full-duplex conversation.
