@@ -30,7 +30,8 @@ detailed sections at the end.
 - **`cd4a53b` — gap fixes**:
   - Prefill GTT->VRAM staging is now off for IQ4_XS experts unless `OCAK_QWEN4_STAGE_MIN=N` is set (direct GTT
     faster on IQ4/IQ3: IQ4 745-token prefill 590.8 vs 464.9 tok/s). Staged/direct remains bitwise
-    (`STAGE_AB_MATCH`).
+    (`STAGE_AB_MATCH`). (Revisited 2026-12-31: with `BATCH_MAX=1024` staging is a large IQ4 win on
+    long prompts, see the grouped-kernel section near the end; default still off.)
   - Model-aware expert-cache default: target 35 slots per GTT layer, capped 1536 MiB, solving GTT
     layer count iteratively. IQ4: 14/40 VRAM + 26 GTT + 1479 MiB cache (35 slots/layer) on the
     test run (live free VRAM can give 13/27/1536); IQ3: 25/40 VRAM + 15 GTT + 672 MiB (34 slots).
@@ -87,8 +88,12 @@ detailed sections at the end.
   `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`, `OCAK_QWEN4_HIP_GRAPH=0`,
   `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=N` (staging from N tokens; off by default for IQ4_XS),
   `OCAK_QWEN4_NO_STAGE=1`, `OCAK_QWEN4_EXPERT_CACHE_MB=640..1536`,
-  `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_PROFILE=1`,
-  `OCAK_HIP_PROFILE_KERNELS=1`, `HIP_AUDIT=1`.
+  `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_QWEN4_BATCH_MAX=N` (prefill chunk rows, 64..=2048, default 1024),
+  `OCAK_HIP_QMMG_X2=0`, `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_QMM_FLOAT_TILED=0`, `OCAK_QWEN4_GDN_CHUNK=1`
+  (opt into the WY chunkwise GDN prefill; default is the batched step kernel), `OCAK_HIP_PROFILE=1`,
+  `OCAK_HIP_PROFILE_KERNELS=1`, `OCAK_HIP_PROFILE_EVENTS=1`, `OCAK_HIP_PROFILE_BATCH=1` (keep the
+  batched verify path while per-kernel profiling; without it the profile falls back to per-token
+  verify), `HIP_AUDIT=1`.
 
 ## Progress on this project
 
@@ -840,9 +845,105 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   Remaining tiny kernels: `hc_reduce_q8` 79 ms, `hc_lo_q8`
   66 ms, `qwen4_ffn_prep` 69 ms, `qwen4_sh_down_dotsig` 52 ms, `hc_combine_norm_q8` 49 ms,
   `add_scaled_id` 37 ms (IQ3 profile).
+- **Prefill chunk size `OCAK_QWEN4_BATCH_MAX` (2026-12-31, approval packet in
+  `~/.opencode/plan/qwen4-hip-batchmax-approval-packet.md`, uncommitted)**: `BATCH_MAX` is now a
+  per-executor `batch_max` (env `OCAK_QWEN4_BATCH_MAX=N`, 64..=2048; default is now **1024**, changed
+  from 512 on 2026-12-31 after the tiled/X2/HD128 kernels landed: IQ3 512/128 prefill 1158→1375 tok/s
+  (+18.7%) with decode unchanged 97.6→97.4, IQ4 13/40 VRAM kept in the tested state; 4096-token
+  logits bitwise identical between 512 and 1024 on both models; invalid values warn and keep the
+  default). No reserve-floor, placement-algorithm or staging-policy change; batch scratch
+  is still allocated before the expert budget, so placement adapts on its own and a new load line
+  `ocak: qwen4exp HIP prefill batch: N rows, X MiB batch scratch` reports the size. Measured batch
+  scratch: 196.4 MiB at 512, 392.9 MiB at 1024 (+196.4; `max_ctx=2048`, indexer buffers absent).
+  IQ4 6.2k prompt: kernel profile total 9581.7→8763.5 ms (-8.5%), `qmmg_iq4_xs` 3258.8→2882.4 ms
+  (-11.6%), `qmmg_q4_k` 1828.9→1569.8 ms (-14.2%); wall 10.2-11.6→9.0-9.2 s. Placement stays
+  13/40 VRAM (budget 5791→5659 MiB). IQ3 6.2k prompt: 7.10/6.34→6.22/6.25 s (flat/noisy) but
+  loses a VRAM layer (25/40→24/40, budget 6644→6465 MiB) — not worth enabling for IQ3. 512/128:
+  IQ4 prefill 607/636→724/745 tok/s (745-token prompt 2 chunks→1), decode within noise
+  (82.0/82.8 vs 81.8/77.4), MTP 74/74; IQ3 prefill noisy, decode unchanged. Correctness: 4096-token
+  prompt final logits bitwise identical between 512 and 1024 on both IQ3 and IQ4 (maxdiff 0.0,
+  0/248320 non-bitwise); parity text match both models; IQ3 MTP check 36/60. Why not more: per-call
+  `qmmg` time fits fixed ~1.1 ms (weight pass) + ~3.9 µs/token (compute), so the weight pass is
+  only ~36% at 512; 2048 would halve the remainder with another +196 MiB scratch and no placement
+  gain. (Originally kept at 512 as opt-in; the default was later raised to 1024 — see the bullet
+  above and approval packet §9.)
+- **Grouped-kernel prefetch `OCAK_HIP_QMMG_X2` + IQ4 staging/chunk combo (2026-12-31, commit `87e8737`)**: 
+  new `qmmg_iq4_xs_x2` / `qmmg_q4_k_x2` double the k-block prefetch depth (two 32-k blocks per
+  barrier pair, same pattern as `qmmg_nvfp4_x2`); bitwise identical to the single-block kernels
+  (`hip_qmmg_skips_dead_columns_bitwise` now asserts x2 vs x1 on IQ4XS/Q4K; `STAGE_AB_MATCH` and
+  4096-token logits bitwise across configs). `OCAK_HIP_QMMG_X2=0` restores the old kernels.
+  - **Finding: IQ4 `qmmg` is GTT-streaming bound, not compute bound.** Per call the kernel reads
+    ~139 MiB (gate/up) / 144 MiB (down) of expert weights across 256 experts; the GTT share
+    (27/40 layers) divided by measured per-call time is ~26-30 GB/s = PCIe 4.0 x16 ceiling. X2
+    prefetch only helps when the weights are read from VRAM: with direct GTT (`BATCH_MAX=512`)
+    `qmmg_iq4_xs` 3263→3216 ms (-1.5%), `qmmg_q4_k` 1885→1756 ms (-6.8%); with staging +
+    `BATCH_MAX=1024` 842.5→759.2 ms (-9.9%) and 690.7→590.0 ms (-14.6%).
+  - **Chunk-size curve (IQ4, 4160 tokens, profile totals, no staging)**: 128→9585 ms (14/40 VRAM,
+    50 MiB scratch), 256→7755 (14/40, 100 MiB), 512→6311 (13/40, 200 MiB), 1024→5679 (13/40,
+    401 MiB), 2048→5492 (12/40, 804 MiB). Per-call time grows sublinearly because skewed routing
+    brings more distinct experts (and >32-token experts need a second column tile) as chunks grow.
+  - **Staging + chunk for IQ4** (`OCAK_QWEN4_BATCH_MAX=1024 OCAK_QWEN4_STAGE_MIN=64`): 6.2k prompt
+    wall 10.3-11.6 s (default) → 9.0-9.2 s (1024 only) → **6.5 s** (1024+staging, 962-965 tok/s),
+    kernel profile total 9582→5728 ms (-40%), `qmmg_iq4_xs` 3216→759 ms, `qmmg_q4_k` 1756→590 ms;
+    512/128 (745 tok) prefill 607-652→**1019 tok/s** (+56-68%), decode within noise (84 vs 84),
+    MTP 74/74. Staging alone at `BATCH_MAX=512` matches the old finding (745-tok prefill ~602 vs
+    652 tok/s; 6.2k 8.3-9.5 s). **Do not combine staging with 2048**: `qmm_q8_0` balloons to 5680 ms
+    (looks like VRAM overcommit/migration), wall 11.4 s. IQ3 (staging already default): 1024 gives
+    512/128 932→1137 tok/s (+22%), long 6.2k flat/noisy (6.22-6.25 vs 6.34-7.10 s), but placement
+    drops one VRAM layer (25→24/40).
+  - **Verdict**: best IQ4 opt-in combo is 1024+staging; defaults left unchanged (512, IQ4 staging off)
+    pending approval, since flipping `BATCH_MAX` default or IQ4 staging default is a tuning/placement
+    decision.
+  - **Update 2026-12-31: `BATCH_MAX` default is now 1024** (approved, see approval packet §9); IQ4
+    staging remains off by default.
+  - **IQ3 extended to X2 (2026-12-31)**: `qmmg_iq3_s_x2`, `qmmg_iq3_xxs_x2`, `qmmg_iq2_xxs_x2`,
+    `qmmg_iq2_s_x2` added (same `OCAK_HIP_QMMG_X2` switch, bitwise test covers all six types). IQ3
+    6.2k at `BATCH_MAX=1024`: `qmmg_iq3_s` 931.5→849.0 ms (-8.9%), `qmmg_iq2_s` 275.8→269.9,
+    `qmmg_iq2_xxs` 128.6→125.0, `qmmg_iq3_xxs` 126.0→121.4; kernel total 5742→5692 ms (-0.9%),
+    wall 6.27→5.83 s (1000→1075 tok/s); 512/128 prefill 1094→1107 tok/s. 4096-token logits
+    bitwise unchanged.
+- **Dense float prefill tiled kernels (2026-12-31)**:  the legacy `qmm_f32`/`qmm_f16`/
+  `qmm_bf16` were 32×32-tile 16×16-thread scalar kernels and ran 4.2× (BF16) / 2.7× (f32) slower
+  than Vulkan's `qmmt_bf16`/`qmmt_f32` (IQ3 6.2k: HIP 461 / 169 ms vs VK 109 / 62 ms). Added
+  `qmm_f32_tiled` / `qmm_bf16_tiled` / `qmm_f16_tiled`: BM=64 rows × BN=128 tokens × BK=32, 256
+  threads, TM=4 × TN=8 per-thread register block, vectorized weight/activation loads, padded LDS
+  tiles; each product is an explicit `__fmaf_rn` in k-ascending order, so bitwise identical to the
+  legacy kernels (also chosen only when `k % 32 == 0`; `OCAK_HIP_QMM_FLOAT_TILED=0` restores the
+  old kernel). Test `hip_qmm_float_tiled_matches_legacy` asserts bitwise equality on F32/BF16/F16
+  for odd shapes; IQ3 4096-token logits bitwise unchanged. IQ3 6.2k prompt: `qmm_bf16`
+  461.3→207.7 ms (-55%), `qmm_f32` 168.6→105.3 ms (-38%), kernel profile total 6535→6157 ms
+  (-5.8%), wall 6.67→6.29 s (940→996 tok/s); 512/128 prefill 1058→1103 tok/s. Still ~1.9×/1.7×
+  behind Vulkan because its QMM shader uses FP16 shared tiles and packed FP16 FMA (non-bitwise).
+- **IQ3 vs Vulkan profile (2026-12-31)**: Vulkan runs the prompt in ~3 chunks (~2048-2100 tokens)
+  where HIP chunks 512 (13 chunks), so HIP re-reads GTT expert weights ~4× more
+  (`qmmg_iq3_s` 1037 vs 521 ms; `qmm_q8_0` call count 3640 vs 835). HIP `BATCH_MAX=2048` on IQ3 6.2k
+  gives 1023 tok/s (6018 ms kernel) vs 1007 at 1024 (6104 ms) and 948 at 512 (6476 ms), but drops
+  a second VRAM layer (23/40 vs 24/40 at 1024) for only +1.6% — 1024 is the sweet spot. Other gaps:
+  sparse attention 919 vs 461 ms, DeltaNet 602 vs 195 ms, decode qmv kernels 2-3× slower across
+  formats and MTP verify `qmmg_iq3_s` 1064 vs 281 µs/call. Decode profile totals: HIP eager 1904 ms
+  vs VK serialized 608 ms for 16/64 (wall 85-98 vs 120-160 tok/s).
+- **DeltaNet prefill default switched to the batched step kernel (2026-12-31)**: 
+  `gdn_batch_dev` used the WY chunkwise kernel (`deltanet_chunk_f32`, 16-token chunks) for any
+  batch >= 256, but on real long prompts the batched step kernel (`deltanet_step_f32`, TC=16 staged,
+  zero barriers in the token loop) is ~2× faster. IQ3 6.2k at `BATCH_MAX=1024`: `deltanet_chunk`
+  599.9 ms vs `deltanet_step` 291.1 ms (-51%), kernel total 5643→5353 ms (-5.1%), wall
+  5.86→5.49 s (1069→1140 tok/s). IQ4 6.2k at default 512: 602.8→290.4 ms, kernel total
+  9270→8809 ms, wall 9.99→9.50 s (627→660 tok/s). 512/128 IQ3 prefill 1094→1136 tok/s, MTP 74/74.
+  Default is now the step kernel; `OCAK_QWEN4_GDN_CHUNK=1` opts back into chunkwise (env semantics
+  changed: it previously defaulted on). Non-bitwise vs the old default, but the existing tolerance
+  test `hip_deltanet_chunk_matches_step` passes (<1e-2 rel), parity `PARITY OK` for IQ3+IQ4, MTP
+  check 36/60 unchanged; 4096-token logits: argmax unchanged, top-20 overlap 18/20, and HIP step is
+  closer to Vulkan than HIP chunk was (rel maxdiff 0.049 vs 0.072).
+- **DeltaNet step HD128 specialization (2026-12-31)**: new `deltanet_step_hd128_f32` (same arithmetic
+  and launch geometry as `deltanet_step_f32`, head_dim fixed at 128 so the per-element `i < head_dim`
+  bounds checks are gone, matching Vulkan's `-DHD128` build) is selected for `head_dim == 128` and
+  is bitwise identical (4096-token logits `cmp`-identical). IQ3 6.2k bm1024: `deltanet`
+  290.2→251.2 ms (-13.4%), kernel profile total 5469→5317 ms, wall 5.96→5.62 s (1051→1114 tok/s).
+  Still ~1.3× behind Vulkan's 195 ms.
 - **Policy**: default non-bitwise kernels allowed after user approval, with tolerance/parity
   checks and exact old paths kept behind env switches where practical (`OCAK_QWEN4_DENSE_GQA=0`);
-  `BATCH_MAX`, VRAM reserve floors and placement changes still require explicit approval.
+  `BATCH_MAX` default changes (512→1024 approved 2026-12-31, `OCAK_QWEN4_BATCH_MAX=512` restores),
+  VRAM reserve floors and placement changes still require explicit approval.
 - **Measured snapshot** (RX 6700 XT):
   - 512/128: IQ3 ~841-847 prefill / 79-82 decode (MTP 74/74); IQ4 ~628-636 / 58-76 (74/74);
     run-to-run host noise dominates.

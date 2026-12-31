@@ -17,8 +17,27 @@ use ocak_hip::{
 use rayon::prelude::*;
 use std::sync::Arc;
 
-/// Max rows per batched prefill pass (dense qmm scratch is sized for this).
-const BATCH_MAX: usize = 512;
+/// Default max rows per batched prefill pass (dense qmm scratch is sized for this).
+/// `OCAK_QWEN4_BATCH_MAX` overrides it at load time (`env_batch_max`); larger chunks cut the number
+/// of full expert-weight passes over GTT at the cost of proportionally larger batch scratch.
+/// 1024 (was 512; approved 2026-12-31): bitwise-neutral, +18.7% IQ3 512/128 prefill with decode
+/// unchanged, and IQ4 keeps its 13/40 VRAM placement in the tested state.
+const BATCH_MAX: usize = 1024;
+
+/// `BATCH_MAX` override for batched prefill chunks: `OCAK_QWEN4_BATCH_MAX=N` with `64 <= N <= 2048`;
+/// anything else warns and keeps the 512 default.
+fn env_batch_max() -> usize {
+    match std::env::var("OCAK_QWEN4_BATCH_MAX") {
+        Ok(v) => match v.trim().parse::<usize>() {
+            Ok(n) if (64..=2048).contains(&n) => n,
+            _ => {
+                eprintln!("ocak: qwen4exp HIP OCAK_QWEN4_BATCH_MAX={v:?} invalid (expected 64..=2048); using {BATCH_MAX}");
+                BATCH_MAX
+            }
+        },
+        Err(_) => BATCH_MAX,
+    }
+}
 /// Sparse prefill attention tokens per block-split launch (scratch sized for this many tokens).
 const SPARSE_ATTN_SPLIT_TILE: usize = 64;
 /// Per-token stride of the expert-cache miss lists (>= (1 + 2 * MAX_IDS) * 4).
@@ -582,6 +601,13 @@ fn hip_profile_kernels_only() -> bool {
     std::env::var_os("OCAK_HIP_PROFILE").is_some() && std::env::var_os("OCAK_HIP_PROFILE_KERNELS").is_some()
 }
 
+/// Profiling aid: keep the batched verify path (same kernels as the captured verify graph) while
+/// graph capture is off for per-kernel profiling. Without this the verify profile falls back to the
+/// per-token step path and does not match production decode.
+fn profile_batch_enabled() -> bool {
+    std::env::var("OCAK_HIP_PROFILE_BATCH").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 /// True when adjacent decode kernels may be fused into one launch (`hc_ffn_combine_norm_q8` for the FFN
 /// epilogue+norm, `moe_topk_swiglu_q8` for top-k+shared SwiGLU). `OCAK_QWEN4_DECODE_FUSE=0` runs the exact
 /// unfused sequence instead.
@@ -611,11 +637,19 @@ fn mtp_dev_enabled() -> bool {
     *V.get_or_init(|| !std::env::var("OCAK_QWEN4_MTP_DEV").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
 }
 
-/// True when the chunkwise GDN prefill kernel is used (`OCAK_QWEN4_GDN_CHUNK=0` disables it). It is
-/// the default: pp512 203.0 vs 185.9 with the step path, parity OK.
+/// True when the chunkwise WY GDN prefill kernel is forced (`OCAK_QWEN4_GDN_CHUNK=1`). Default off:
+/// the batched step kernel is ~2x faster on long prefill (IQ3 6.2k: 291 vs 600 ms; wall 5.49 vs
+/// 5.86 s) and still ahead on 512/128 (1136 vs 1094 tok/s); both agree within the tolerance test
+/// `hip_deltanet_chunk_matches_step` and the parity gate, and `OCAK_QWEN4_GDN_CHUNK=1` restores the
+/// WY chunkwise path.
 fn gdn_chunk_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| !std::env::var("OCAK_QWEN4_GDN_CHUNK").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
+    *V.get_or_init(|| {
+        matches!(
+            std::env::var("OCAK_QWEN4_GDN_CHUNK").ok().as_deref(),
+            Some("1") | Some("true") | Some("TRUE")
+        )
+    })
 }
 
 fn argmax_f32(v: &[f32]) -> u32 {
@@ -1088,6 +1122,8 @@ pub struct Qwen4HipExec {
     n_used: usize,
     n_ff_sh: usize,
     max_ctx: usize,
+    /// Rows per batched prefill pass (`OCAK_QWEN4_BATCH_MAX`, default [`BATCH_MAX`]).
+    batch_max: usize,
     idx_heads: usize,
     idx_dim: usize,
     idx_top_k: usize,
@@ -1113,19 +1149,19 @@ pub struct Qwen4HipExec {
     ple_val_buf: HipBuffer,
     ple_g_buf: HipBuffer,
     ple_nrm_buf: HipBuffer,
-    /// Batched PLE norm/conv scratch for prefill chunks (`[BATCH_MAX][hc*n_embd]` each).
+    /// Batched PLE norm/conv scratch for prefill chunks (`[batch_max][hc*n_embd]` each).
     ple_g_batch: HipBuffer,
     ple_nrm_batch: HipBuffer,
     /// Host and device PLE histories differ until the next sync in that direction.
     ple_dev_hist_dirty: bool,
     ple_host_hist_dirty: bool,
-    /// Hyper-connection inject tails (`BATCH_MAX * hc` floats) written by the `hc_lo_f32` epilogue.
+    /// Hyper-connection inject tails (`batch_max * hc` floats) written by the `hc_lo_f32` epilogue.
     hc_inject: HipBuffer,
     // Batched prefill scratch (MAX_BATCH rows).
     bx: HipBuffer,
     /// Split-K scratch for batched prefill matmuls (small-m matrices get extra parallelism).
     split_buf: HipBuffer,
-    /// Q8 / beta-alpha batch scratch for the device GDN loop (`BATCH_MAX * 2*vh` floats).
+    /// Q8 / beta-alpha batch scratch for the device GDN loop (`batch_max * 2*vh` floats).
     ba_batch: HipBuffer,
     /// Per full-attention layer: device KV cache (f32 or Q8) and Q/K norm weights.
     kv_dev: Vec<Option<AttnDev>>,
@@ -1137,12 +1173,12 @@ pub struct Qwen4HipExec {
     kv_fallback_started: bool,
     /// Device KV cache uses packed Q8 blocks (Stage 4C).
     kv_q8: bool,
-    /// Staging for batched attention q/o (`BATCH_MAX * n_heads * head_dim` floats each).
+    /// Staging for batched attention q/o (`batch_max * n_heads * head_dim` floats each).
     attn_q: HipBuffer,
     attn_o: HipBuffer,
-    /// Attention output gate (`BATCH_MAX * n_heads * head_dim` floats), kept separate from `attn_q`.
+    /// Attention output gate (`batch_max * n_heads * head_dim` floats), kept separate from `attn_q`.
     attn_g: HipBuffer,
-    /// Batched prefill K/V staging (`BATCH_MAX * 2 * n_kv * head_dim` floats).
+    /// Batched prefill K/V staging (`batch_max * 2 * n_kv * head_dim` floats).
     attn_kv: HipBuffer,
     /// Partial softmax states for block-split decode attention (`n_tokens <= 4`).
     attn_split: HipBuffer,
@@ -1626,6 +1662,7 @@ fn mtp_kv_only(ex: &Qwen4HipExec, m: &mut MtpHip, h: &[f32], emb: &[f32], pos: u
 
 impl Qwen4HipExec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
+        let batch_max = env_batch_max();
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| unsupported(format!("qwen4exp: missing {s}")));
         let n_layer = main_layers(&g).ok_or_else(|| unsupported("qwen4exp: missing block_count"))?;
         let n_embd = req("embedding_length")? as usize;
@@ -2075,16 +2112,18 @@ impl Qwen4HipExec {
         let ple_val_buf = mk_f32(n_embd)?;
         let ple_g_buf = mk_f32(ch)?;
         let ple_nrm_buf = mk_f32(ch)?;
-        let ple_g_batch = mk_f32(BATCH_MAX * ch)?;
-        let ple_nrm_batch = mk_f32(BATCH_MAX * ch)?;
-        let hc_inject = mk_f32(BATCH_MAX * hc)?;
-        let bx = ctx.alloc_buffer(BATCH_MAX * ch * 4).map_err(map_e)?;
-        let ba_batch = ctx.alloc_buffer(BATCH_MAX * 2 * ssm_v_heads * 4).map_err(map_e)?;
-        let bxq = ctx.alloc_buffer(BATCH_MAX * ch).map_err(map_e)?;
-        let bxsc = ctx.alloc_buffer(BATCH_MAX * (ch / 32) * 16).map_err(map_e)?;
-        let by = ctx.alloc_buffer(BATCH_MAX * xn_rows * 4).map_err(map_e)?;
+        let ple_g_batch = mk_f32(batch_max * ch)?;
+        let ple_nrm_batch = mk_f32(batch_max * ch)?;
+        let hc_inject = mk_f32(batch_max * hc)?;
+        let bx = ctx.alloc_buffer(batch_max * ch * 4).map_err(map_e)?;
+        let ba_batch = ctx.alloc_buffer(batch_max * 2 * ssm_v_heads * 4).map_err(map_e)?;
+        let bxq = ctx.alloc_buffer(batch_max * ch).map_err(map_e)?;
+        let bxsc = ctx.alloc_buffer(batch_max * (ch / 32) * 16).map_err(map_e)?;
+        let by = ctx.alloc_buffer(batch_max * xn_rows * 4).map_err(map_e)?;
         let split_buf = mk_f32(2 * 1024 * 1024)?;
-        // Device-resident batched prefill scratch (allocated before the expert budget, ~14.25 MiB).
+        // Device-resident batched prefill scratch (allocated before the expert budget; ~393 KiB per
+        // batch row: ~196 MiB at 512, ~393 MiB at the 1024 default), so `OCAK_QWEN4_BATCH_MAX` trades
+        // VRAM budget for chunk size.
         let max_hc_up_k = layers
             .iter()
             .flat_map(|l| [&l.hc_attn, &l.hc_ffn])
@@ -2092,12 +2131,12 @@ impl Qwen4HipExec {
             .map(|h| h.up.k as usize)
             .max()
             .unwrap_or(ch);
-        let res_batch = mk_f32(BATCH_MAX * ch)?;
-        let cur_batch = mk_f32(BATCH_MAX * n_embd)?;
-        let y_batch = mk_f32(BATCH_MAX * n_embd)?;
-        let ple_emb_batch = mk_f32(BATCH_MAX * n_embd)?;
-        let sg_batch = mk_f32(BATCH_MAX)?;
-        let hc_inp_batch = mk_f32(BATCH_MAX * max_hc_up_k)?;
+        let res_batch = mk_f32(batch_max * ch)?;
+        let cur_batch = mk_f32(batch_max * n_embd)?;
+        let y_batch = mk_f32(batch_max * n_embd)?;
+        let ple_emb_batch = mk_f32(batch_max * n_embd)?;
+        let sg_batch = mk_f32(batch_max)?;
+        let hc_inp_batch = mk_f32(batch_max * max_hc_up_k)?;
         // Device KV cache of the full-attention layers, allocated before the expert budget. Up to
         // `top_k` (2048) every causal position is selected, so dense attention is exact; up to
         // `DEV_KV_MAX` positions Stage 3E/4C's device sparse indexer/attention handles the selection.
@@ -2176,25 +2215,25 @@ impl Qwen4HipExec {
             return Err(unsupported("no device indexer for contexts past top_k"));
         }
         let idx_scratch = if idx_dev_on {
-            Some(mk_f32(BATCH_MAX * idx_heads * idx_dim)?)
+            Some(mk_f32(batch_max * idx_heads * idx_dim)?)
         } else {
             None
         };
         let idx_scores = if idx_dev_on {
-            Some(mk_f32(BATCH_MAX * idx_pool_rows)?)
+            Some(mk_f32(batch_max * idx_pool_rows)?)
         } else {
             None
         };
         let idx_ids = if idx_dev_on {
-            Some(ctx.alloc_buffer(BATCH_MAX * top_pool * 4).map_err(map_e)?)
+            Some(ctx.alloc_buffer(batch_max * top_pool * 4).map_err(map_e)?)
         } else {
             None
         };
-        let idx_cnt = if idx_dev_on { Some(mk_f32(BATCH_MAX)?) } else { None };
-        let attn_q = mk_f32(BATCH_MAX * n_head * head_dim)?;
-        let attn_o = mk_f32(BATCH_MAX * n_head * head_dim)?;
-        let attn_g = mk_f32(BATCH_MAX * n_head * head_dim)?;
-        let attn_kv = mk_f32(BATCH_MAX * 2 * n_head_kv * head_dim)?;
+        let idx_cnt = if idx_dev_on { Some(mk_f32(batch_max)?) } else { None };
+        let attn_q = mk_f32(batch_max * n_head * head_dim)?;
+        let attn_o = mk_f32(batch_max * n_head * head_dim)?;
+        let attn_g = mk_f32(batch_max * n_head * head_dim)?;
+        let attn_kv = mk_f32(batch_max * 2 * n_head_kv * head_dim)?;
         let split_slots =
             (SPARSE_ATTN_SPLIT_TILE * HipMoeOps::QWEN4_SPARSE_SPLITS as usize).max(4 * HipHybridOps::QWEN4_ATTN_MAX_SPLITS as usize);
         let attn_split = mk_f32(split_slots * n_head * (head_dim + 2))?;
@@ -2599,9 +2638,9 @@ impl Qwen4HipExec {
             }
         }
         // Room for every routed id of a full batch (small-batch verify resolves per token at an offset).
-        let cache_slot_ids = ctx.alloc_buffer(BATCH_MAX * n_used * 4).map_err(map_e)?;
+        let cache_slot_ids = ctx.alloc_buffer(batch_max * n_used * 4).map_err(map_e)?;
         // One miss list per batch token for the pipelined short-batch verify path (512-byte stride).
-        let cache_misses = ctx.alloc_buffer(BATCH_MAX * CACHE_MISS_STRIDE).map_err(map_e)?;
+        let cache_misses = ctx.alloc_buffer(batch_max * CACHE_MISS_STRIDE).map_err(map_e)?;
         if audit::enabled() {
             for (il, l) in layers.iter().enumerate() {
                 let dev = if !placed.contains(&il) {
@@ -2631,12 +2670,12 @@ impl Qwen4HipExec {
                 max_q = max_q.max(k_gu).max(n_used * k_d).max(n_used * rows_gu);
             }
             let mk_f32 = |n: usize| ctx.alloc_buffer(n * 4).map_err(map_e);
-            let gu = BATCH_MAX * n_used * max_gu;
-            let dn = BATCH_MAX * n_used * max_dn;
-            let out = BATCH_MAX * max_dn.max(n_embd);
-            let qbuf = BATCH_MAX * max_q;
-            let qsc = (BATCH_MAX * max_q / 32 + 1) * 16;
-            let list = (n_expert * (BATCH_MAX + 1)) * 4;
+            let gu = batch_max * n_used * max_gu;
+            let dn = batch_max * n_used * max_dn;
+            let out = batch_max * max_dn.max(n_embd);
+            let qbuf = batch_max * max_q;
+            let qsc = (batch_max * max_q / 32 + 1) * 16;
+            let list = (n_expert * (batch_max + 1)) * 4;
             Some(HipExScratch {
                 gate: mk_f32(gu)?,
                 up: mk_f32(gu)?,
@@ -2645,12 +2684,60 @@ impl Qwen4HipExec {
                 out: mk_f32(out)?,
                 qbuf: ctx.alloc_buffer(qbuf).map_err(map_e)?,
                 qsc: ctx.alloc_buffer(qsc).map_err(map_e)?,
-                ids: ctx.alloc_buffer(BATCH_MAX * n_used * 4).map_err(map_e)?,
-                wts: mk_f32(BATCH_MAX * n_used)?,
+                ids: ctx.alloc_buffer(batch_max * n_used * 4).map_err(map_e)?,
+                wts: mk_f32(batch_max * n_used)?,
                 list: ctx.alloc_buffer(list).map_err(map_e)?,
             })
         };
 
+        {
+            let exb = ex.as_ref().map_or(0usize, |s| {
+                [
+                    s.gate.size(),
+                    s.up.size(),
+                    s.act.size(),
+                    s.down.size(),
+                    s.out.size(),
+                    s.qbuf.size(),
+                    s.qsc.size(),
+                    s.ids.size(),
+                    s.wts.size(),
+                    s.list.size(),
+                ]
+                .iter()
+                .sum()
+            });
+            let mx = |o: &Option<HipBuffer>| o.as_ref().map_or(0usize, |b| b.size());
+            let tot = ple_g_batch.size()
+                + ple_nrm_batch.size()
+                + hc_inject.size()
+                + bx.size()
+                + ba_batch.size()
+                + bxq.size()
+                + bxsc.size()
+                + by.size()
+                + res_batch.size()
+                + cur_batch.size()
+                + y_batch.size()
+                + ple_emb_batch.size()
+                + sg_batch.size()
+                + hc_inp_batch.size()
+                + mx(&idx_scratch)
+                + mx(&idx_scores)
+                + mx(&idx_ids)
+                + mx(&idx_cnt)
+                + attn_q.size()
+                + attn_o.size()
+                + attn_g.size()
+                + attn_kv.size()
+                + cache_slot_ids.size()
+                + cache_misses.size()
+                + exb;
+            eprintln!(
+                "ocak: qwen4exp HIP prefill batch: {batch_max} rows, {:.1} MiB batch scratch",
+                tot as f64 / (1024.0 * 1024.0)
+            );
+        }
         let mtp_path = if std::env::var_os("OCAK_DISABLE_MTP").is_some() || std::env::var("OCAK_QWEN4_MTP").is_ok_and(|v| v == "0") {
             None
         } else {
@@ -2704,6 +2791,7 @@ impl Qwen4HipExec {
             n_used,
             n_ff_sh,
             max_ctx,
+            batch_max,
             idx_heads,
             idx_dim,
             idx_top_k,
@@ -3182,8 +3270,8 @@ impl Qwen4HipExec {
             .ok_or_else(|| unsupported("qwen4exp: MTP device path needs the MoE kernels"))?;
         let (n_embd, hc) = (self.n_embd, self.hc);
         let row_vals = self.n_head_kv * self.head_dim;
-        // bx holds BATCH_MAX * hc * n_embd floats; one token's eh_proj input is hc * 2 * n_embd floats.
-        let group_max = BATCH_MAX / 2;
+        // bx holds batch_max * hc * n_embd floats; one token's eh_proj input is hc * 2 * n_embd floats.
+        let group_max = self.batch_max / 2;
         let mut g0 = 0usize;
         while g0 < hs.len() {
             let grp = (hs.len() - g0).min(group_max);
@@ -7698,7 +7786,7 @@ impl Qwen4HipExec {
     /// Batched dense matmul on the GPU: `xs` is `n` rows of `w.k`, returns `n` rows of `w.m`.
     fn gpu_mm_download(&self, w: &HipMat, xs: &[f32], n: usize) -> Result<Vec<f32>, EngineError> {
         let (k, m) = (w.k as usize, w.m as usize);
-        if n == 0 || n > BATCH_MAX {
+        if n == 0 || n > self.batch_max {
             return Err(EngineError::Backend(format!("qwen4exp: batch {n} out of range")));
         }
         if xs.len() != n * k {
@@ -8418,7 +8506,7 @@ impl Qwen4HipExec {
         preloaded: bool,
     ) -> Result<(), EngineError> {
         let _p = phase::begin(phase::EXPERTS_GPU);
-        if n == 0 || n > BATCH_MAX {
+        if n == 0 || n > self.batch_max {
             return Err(EngineError::Backend(format!("qwen4exp: expert batch {n} out of range")));
         }
         let (e, ne, nu) = (self.n_embd, self.n_expert, self.n_used);
@@ -8803,7 +8891,7 @@ impl Qwen4HipExec {
     /// is long enough for the grouped-expert kernels (n >= 8) and fits the device KV cache, RoPE is plain
     /// text positions, the dense indexer covers the chunk, and the HC low-rank input widths are Q8-aligned.
     fn batch_dev_eligible(&self, n: usize, pos0: usize) -> bool {
-        (8..=BATCH_MAX).contains(&n) && self.batch_dev_common_eligible(n, pos0)
+        (8..=self.batch_max).contains(&n) && self.batch_dev_common_eligible(n, pos0)
     }
 
     /// Shared eligibility for the device batch pipeline (also used by the batched verify graph, whose
@@ -8815,7 +8903,7 @@ impl Qwen4HipExec {
         if self.moe_ops.is_none() || self.ex.is_none() {
             return false;
         }
-        if n == 0 || n > BATCH_MAX || self.hc == 0 || !self.n_embd.is_multiple_of(32) {
+        if n == 0 || n > self.batch_max || self.hc == 0 || !self.n_embd.is_multiple_of(32) {
             return false;
         }
         if self.rope_delta != 0 || pos0 + n > self.kv_cap {
@@ -9370,7 +9458,8 @@ impl Qwen4HipExec {
         if !(2..=4).contains(&n) || n > self.ver_cap + 1 {
             return Ok(false);
         }
-        if hip_profile_kernels_only()
+        let prof_batch = hip_profile_kernels_only() && profile_batch_enabled();
+        if (hip_profile_kernels_only() && !prof_batch)
             || res_dev_host_mask() != 0
             || self.rope_delta != 0
             || self.moe_ops.is_none()
@@ -9440,12 +9529,17 @@ impl Qwen4HipExec {
             self.verify_pos.upload(bytemuck::cast_slice(&pos_all)).map_err(be)?;
         }
         let n_vocab = self.logit_buf.size() / 4;
+        let mut eager_batch = false;
         if need_capture && batch_path {
-            let exec = self
-                .stream
-                .capture_graph(|_s| self.verify_batch_enqueue(pos0, n).map_err(|e| HipError::InvalidArg(e.to_string())))
-                .map_err(be)?;
-            self.verify_graph = Some((n, exec));
+            if prof_batch {
+                eager_batch = true;
+            } else {
+                let exec = self
+                    .stream
+                    .capture_graph(|_s| self.verify_batch_enqueue(pos0, n).map_err(|e| HipError::InvalidArg(e.to_string())))
+                    .map_err(be)?;
+                self.verify_graph = Some((n, exec));
+            }
         }
         if need_capture && !batch_path {
             let n_vocab = n_vocab as u32;
@@ -9534,7 +9628,11 @@ impl Qwen4HipExec {
                 .map_err(be)?;
             self.verify_graph = Some((n, exec));
         }
-        self.verify_graph.as_ref().unwrap().1.launch(&self.stream).map_err(be)?;
+        if eager_batch {
+            self.verify_batch_enqueue(pos0, n)?;
+        } else {
+            self.verify_graph.as_ref().unwrap().1.launch(&self.stream).map_err(be)?;
+        }
         self.sync()?;
         if self.ple_hash.is_some() && self.layers.iter().any(|l| l.ple_key_dev.is_some()) {
             self.ple_dev_hist_dirty = false;
@@ -9943,7 +10041,7 @@ impl Qwen4HipExec {
             }
         }
         if let Some(b) = &self.idx_scores {
-            let scores_new = BATCH_MAX * (new_cap / self.kpool.max(1) + 1) * 4;
+            let scores_new = self.batch_max * (new_cap / self.kpool.max(1) + 1) * 4;
             delta = delta.saturating_add(scores_new.saturating_sub(b.size()));
             max_new_buf = max_new_buf.max(scores_new);
         }
@@ -10121,7 +10219,7 @@ impl Qwen4HipExec {
         }
         // idx_scores
         if let Some(b) = &mut self.idx_scores {
-            let scores_bytes = BATCH_MAX * (chosen / kpool.max(1) + 1) * 4;
+            let scores_bytes = self.batch_max * (chosen / kpool.max(1) + 1) * 4;
             if b.size() != scores_bytes {
                 let old_size = b.size();
                 let new_buf = ctx.alloc_buffer(scores_bytes).map_err(be)?;
@@ -10251,7 +10349,7 @@ impl Qwen4HipExec {
         }
 
         let new_scores = if self.idx_scores.is_some() {
-            let scores_bytes = BATCH_MAX * (target / kpool.max(1) + 1) * 4;
+            let scores_bytes = self.batch_max * (target / kpool.max(1) + 1) * 4;
             Some(ctx.alloc_buffer(scores_bytes).map_err(be)?)
         } else {
             None
@@ -10468,7 +10566,7 @@ impl Executor for Qwen4HipExec {
         }
         let mut at = 0;
         while at < tokens.len() {
-            let end = (at + BATCH_MAX).min(tokens.len());
+            let end = (at + self.batch_max).min(tokens.len());
             let last = end == tokens.len();
             self.run_batch(&tokens[at..end], pos0 + at, last && out.logits, None)?;
             at = end;
@@ -10625,7 +10723,7 @@ impl Executor for Qwen4HipExec {
         let mut rows: Vec<Vec<f32>> = vec![Vec::new(); total];
         let mut at = 0;
         while at < total {
-            let end = (at + BATCH_MAX).min(total);
+            let end = (at + self.batch_max).min(total);
             let last = end == total;
             let collect_from = (end > from).then(|| from.max(at) - at);
             let got = self.run_batch(&tokens[at..end], pos0 + at, last, collect_from)?;

@@ -836,6 +836,125 @@ void deltanet_step_f32(
     }
 }
 
+// HD128 specialization of `deltanet_step_f32`: identical arithmetic and launch geometry with the
+// head_dim 128 bounds checks removed (i = lane + 8*r is always < 128), matching the Vulkan -DHD128
+// build. Bitwise identical to the generic kernel.
+extern "C" __global__ __launch_bounds__(256)
+void deltanet_step_hd128_f32(
+    const float* __restrict__ qkv,
+    const float* __restrict__ alpha,
+    const float* __restrict__ beta,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    float* __restrict__ st,
+    float* __restrict__ o,
+    u32 n_k_heads,
+    u32 n_v_heads,
+    u32 head_dim,
+    float eps,
+    u32 batch,
+    u32 ab_stride
+) {
+    (void)head_dim;
+    __shared__ float sq[DN_TC * 128u];
+    __shared__ float sk[DN_TC * 128u];
+    __shared__ float sv[DN_TC * DN_RPW];
+    __shared__ f32x4 sc[DN_TC];
+    __shared__ f32x2 sgb[DN_TC];
+
+    u32 tid = threadIdx.x;
+    u32 lane = tid & 7u;
+    u32 c = tid >> 3;
+    const u32 hd = 128u;
+    u32 row0 = blockIdx.x * DN_RPW;
+    u32 h = row0 >> 7u;
+    if (h >= n_v_heads) return;
+    u32 j0 = row0 & 127u;
+    u32 j = j0 + c;
+    u32 kh = h % n_k_heads;
+    u32 k_total = n_k_heads * 128u;
+    u32 v_total = n_v_heads * 128u;
+    u32 conv_ch = 2u * k_total + v_total;
+
+    u64 s_base = ((u64)h * 128u + j) * 128u;
+    float s[DN_MAXR];
+    #pragma unroll
+    for (u32 r = 0u; r < DN_MAXR; r++) s[r] = st[s_base + lane + DN_CL * r];
+    float dt_b = dt_bias[h];
+    float sa_h = ssm_a[h];
+    const float inv_sqrt_hd = rsqrtf(128.0f);
+
+    for (u32 t0 = 0u; t0 < batch; t0 += DN_TC) {
+        u32 nt = min(DN_TC, batch - t0);
+        for (u32 idx = tid; idx < nt * 128u; idx += 256u) {
+            u32 tt = idx >> 7u;
+            u32 i = idx & 127u;
+            u64 qo = (u64)(t0 + tt) * conv_ch + (u64)kh * 128u + i;
+            sq[tt * 128u + i] = qkv[qo];
+            sk[tt * 128u + i] = qkv[qo + k_total];
+        }
+        for (u32 idx = tid; idx < nt * DN_RPW; idx += 256u) {
+            u32 tt = idx >> 5u;
+            sv[idx] = qkv[(u64)(t0 + tt) * conv_ch + 2u * k_total + (u64)h * 128u + j0 + (idx & 31u)];
+        }
+        if (tid < nt) {
+            u32 t = t0 + tid;
+            float ab = alpha[(u64)t * ab_stride + h] + dt_b;
+            float sp = (ab > 20.0f) ? ab : logf(1.0f + expf(ab));
+            sgb[tid] = { expf(sp * sa_h), 1.0f / (1.0f + expf(-beta[(u64)t * ab_stride + h])) };
+        }
+        lds_barrier();
+
+        for (u32 tt = c; tt < nt; tt += DN_RPW) {
+            float qq = 0.0f, kk = 0.0f, kq = 0.0f;
+            #pragma unroll
+            for (u32 r = 0u; r < DN_MAXR; r++) {
+                u32 i = lane + DN_CL * r;
+                float qv = sq[tt * 128u + i];
+                float kv = sk[tt * 128u + i];
+                qq = __fmaf_rn(qv, qv, qq);
+                kk = __fmaf_rn(kv, kv, kk);
+                kq = __fmaf_rn(kv, qv, kq);
+            }
+            qq += __shfl_xor(qq, 4, 8); qq += __shfl_xor(qq, 2, 8); qq += __shfl_xor(qq, 1, 8);
+            kk += __shfl_xor(kk, 4, 8); kk += __shfl_xor(kk, 2, 8); kk += __shfl_xor(kk, 1, 8);
+            kq += __shfl_xor(kq, 4, 8); kq += __shfl_xor(kq, 2, 8); kq += __shfl_xor(kq, 1, 8);
+            if (lane == 0u) {
+                sc[tt] = { rsqrtf(qq + eps) * inv_sqrt_hd, rsqrtf(kk + eps), kq, 0.0f };
+            }
+        }
+        lds_barrier();
+
+        for (u32 tt = 0u; tt < nt; tt++) {
+            float k[DN_MAXR];
+            float sk0 = 0.0f, sq0 = 0.0f;
+            #pragma unroll
+            for (u32 r = 0u; r < DN_MAXR; r++) {
+                u32 i = lane + DN_CL * r;
+                float qv = sq[tt * 128u + i];
+                k[r] = sk[tt * 128u + i];
+                sk0 = __fmaf_rn(s[r], k[r], sk0);
+                sq0 = __fmaf_rn(s[r], qv, sq0);
+            }
+            sk0 += __shfl_xor(sk0, 4, 8); sk0 += __shfl_xor(sk0, 2, 8); sk0 += __shfl_xor(sk0, 1, 8);
+            sq0 += __shfl_xor(sq0, 4, 8); sq0 += __shfl_xor(sq0, 2, 8); sq0 += __shfl_xor(sq0, 1, 8);
+            f32x4 scl = sc[tt];
+            f32x2 gb = sgb[tt];
+            float g = gb.x;
+            float dj = (sv[tt * DN_RPW + c] - g * sk0 * scl.y) * gb.y;
+            float kd = scl.y * dj;
+            #pragma unroll
+            for (u32 r = 0u; r < DN_MAXR; r++) s[r] = __fmaf_rn(k[r], kd, g * s[r]);
+            if (lane == 0u) {
+                o[(u64)(t0 + tt) * v_total + (u64)h * 128u + j] = (g * sq0 + dj * scl.z * scl.y) * scl.x;
+            }
+        }
+        lds_barrier();
+    }
+    #pragma unroll
+    for (u32 r = 0u; r < DN_MAXR; r++) st[s_base + lane + DN_CL * r] = s[r];
+}
+
 // 5b. Chunkwise Gated DeltaNet recurrence (matches ocak-vk deltanet_chunk.comp).
 // 16-token chunks, WY representation, same 8-lane cluster layout as deltanet_step_f32.
 #define DN_CH 16u
@@ -1672,6 +1791,7 @@ pub struct HipHybridOps {
     ssm_conv_silu_f32: HipFunction,
     ssm_conv_silu_snap_f32: HipFunction,
     deltanet_step_f32: HipFunction,
+    deltanet_step_hd128_f32: HipFunction,
     deltanet_step_tok_f32: HipFunction,
     deltanet_step_tok_snap_f32: HipFunction,
     deltanet_chunk_f32: HipFunction,
@@ -1705,6 +1825,7 @@ impl HipHybridOps {
             ssm_conv_silu_f32: module.function("ssm_conv_silu_f32")?,
             ssm_conv_silu_snap_f32: module.function("ssm_conv_silu_snap_f32")?,
             deltanet_step_f32: module.function("deltanet_step_f32")?,
+            deltanet_step_hd128_f32: module.function("deltanet_step_hd128_f32")?,
             deltanet_step_tok_f32: module.function("deltanet_step_tok_f32")?,
             deltanet_step_tok_snap_f32: module.function("deltanet_step_tok_snap_f32")?,
             deltanet_chunk_f32: module.function("deltanet_chunk_f32")?,
@@ -2048,7 +2169,12 @@ impl HipHybridOps {
             unsafe { self.deltanet_step_tok_f32.launch(stream, (gx, 1, 1), (256, 1, 1), 0, &mut params) }
         } else {
             let gx = (n_v_heads * head_dim).div_ceil(32);
-            unsafe { self.deltanet_step_f32.launch(stream, (gx, 1, 1), (256, 1, 1), 0, &mut params) }
+            let f = if head_dim == 128 {
+                &self.deltanet_step_hd128_f32
+            } else {
+                &self.deltanet_step_f32
+            };
+            unsafe { f.launch(stream, (gx, 1, 1), (256, 1, 1), 0, &mut params) }
         }
     }
 
