@@ -227,7 +227,7 @@ pub(crate) fn files(st: &AppState, repo: &str) -> Result<Value, String> {
         let lower = name.to_lowercase();
         let kind = if lower.starts_with("mmproj") {
             "mmproj"
-        } else if lower.contains("dflash") {
+        } else if lower.contains("dflash") || lower.contains("-dspark") {
             "dflash"
         } else {
             "model"
@@ -390,7 +390,7 @@ pub(crate) fn fit(st: &AppState, repo: &str, ctx: usize, free: ocak_engine::fit:
         .filter_map(|f| {
             let name = f.0.rsplit('/').next().unwrap_or(&f.0);
             let lower = name.to_lowercase();
-            if lower.contains("dflash") || ["mmproj", "mtp-"].iter().any(|p| lower.starts_with(p)) {
+            if lower.contains("dflash") || lower.contains("-dspark") || ["mmproj", "mtp-"].iter().any(|p| lower.starts_with(p)) {
                 return None;
             }
             match ocak_gguf::split_name(Path::new(name)) {

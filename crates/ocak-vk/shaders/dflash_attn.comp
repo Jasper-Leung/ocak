@@ -5,7 +5,7 @@
 // Each query token `q_idx` in `0..q_len` attends over `ctx_len` cached KV tokens
 // (stored in a ring buffer of capacity `ring_cap` starting at `ctx_start`)
 // concatenated with `q_len` block KV tokens (`k_blk`, `v_blk`).
-// One workgroup per (q_idx, q_head), local_size_x = 128 (head_dim <= 128).
+// One workgroup per (q_idx, q_head), local_size_x = 128 (head_dim <= 256: two elements per lane).
 // Uses subgroupAdd + 2-slot ping-pong shared reduction: 1 barrier per KV token
 // instead of 8 (down from a 7-step shared-memory tree reduction).
 layout(local_size_x = 128) in;

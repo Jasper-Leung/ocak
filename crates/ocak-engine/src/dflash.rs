@@ -95,7 +95,8 @@ pub struct DFlashDrafter {
 
     fc: Wt,
     fc_norm: Option<Vec<f32>>,
-    gelu_erf: bool,
+    /// Gated GELU instead of SiLU: `true` for the exact form, `false` for the tanh one.
+    gelu_erf: Option<bool>,
     sample_from_anchor: bool,
     enc_norm: Buffer,
     output_norm: Buffer,
@@ -319,9 +320,11 @@ impl DFlashDrafter {
         if head_dim > 256 {
             return Err(EngineError::Unsupported(format!("dflash head_dim {head_dim} > 256")));
         }
-        let gelu_erf = g
-            .arch_str("hidden_activation")
-            .is_some_and(|a| a.eq_ignore_ascii_case("gelu") || a.eq_ignore_ascii_case("gelu_pytorch_tanh"));
+        let gelu_erf = match g.arch_str("hidden_activation") {
+            Some(a) if a.eq_ignore_ascii_case("gelu") => Some(true),
+            Some(a) if a.eq_ignore_ascii_case("gelu_pytorch_tanh") => Some(false),
+            _ => None,
+        };
         let has_markov = g.tensor("markov_w1.weight").is_some() && g.tensor("markov_w2.weight").is_some();
         let sample_from_anchor = g.get_bool("dflash.sample_from_anchor").unwrap_or(has_markov);
         let rope_base = g.arch_f64("rope.freq_base").unwrap_or(500_000.0) as f32;
@@ -441,6 +444,12 @@ impl DFlashDrafter {
             let w1_ti = req_t(&g, "markov_w1.weight")?.clone();
             let rank = w1_ti.n_cols();
             let w2 = weight("markov_w2.weight")?;
+            if w2.k as usize != rank || w2.m != om || om as usize != target_n_vocab {
+                return Err(EngineError::Unsupported(format!(
+                    "dflash markov_w2.weight is {}x{}, expected {rank}x{target_n_vocab}",
+                    w2.k, w2.m
+                )));
+            }
             let w1_row_buf = ctx.create_device_buffer((rank.max(1) * 4) as u64).map_err(be)?;
             let bias_buf = ctx.create_device_buffer((target_n_vocab.max(1) * 4) as u64).map_err(be)?;
             let conf_w = match g.tensor("conf_proj.weight") {
@@ -494,6 +503,16 @@ impl DFlashDrafter {
         let xn = mk(max_b * n_embd)?;
         let conv_dyn = mk(block_size * conv_proj_dim)?;
         let conv_out = mk(block_size * n_embd)?;
+        if let Some(w) = layers
+            .iter()
+            .filter_map(|l| l.attn_gate.as_ref())
+            .find(|w| w.k as usize != n_embd || w.m as usize != n_head)
+        {
+            return Err(EngineError::Unsupported(format!(
+                "dflash attn_gate.weight is {}x{}, expected {n_embd}x{n_head}",
+                w.k, w.m
+            )));
+        }
         let has_attn_gate = layers.iter().any(|l| l.attn_gate.is_some());
         let attn_gate_buf = if has_attn_gate { Some(mk(block_size * n_head)?) } else { None };
         let q = mk(block_size * n_head * head_dim)?;
@@ -889,8 +908,8 @@ impl DFlashDrafter {
             );
             rec.qmm(l.w_up.ty, &l.w_up.buf, 0, ffn_in, 0, &self.up_buf, 0, l.w_up.k, l.w_up.m, bt);
             rec.barrier();
-            if self.gelu_erf {
-                rec.geglu(&self.gate_buf, 0, &self.up_buf, 0, &self.act_buf, 0, bt * self.n_ff as u32, true);
+            if let Some(erf) = self.gelu_erf {
+                rec.geglu(&self.gate_buf, 0, &self.up_buf, 0, &self.act_buf, 0, bt * self.n_ff as u32, erf);
             } else {
                 rec.swiglu(&self.gate_buf, 0, &self.up_buf, 0, &self.act_buf, 0, bt * self.n_ff as u32);
             }
@@ -985,7 +1004,7 @@ impl DFlashDrafter {
             let mut ids = Vec::with_capacity(n_draft);
             for p in 0..n_draft {
                 if prev_tok < mk.w1_ti.n_rows() {
-                    let _ = dequantize_row(
+                    dequantize_row(
                         mk.w1_ti.ty,
                         &w1_data[prev_tok * w1_rb..(prev_tok + 1) * w1_rb],
                         &mut w1_row,
