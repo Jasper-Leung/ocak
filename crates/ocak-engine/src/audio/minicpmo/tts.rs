@@ -25,6 +25,8 @@ const MAX_CTX: usize = 1 << 15;
 const PER_TOKEN: usize = 30;
 const LEAST: usize = 75;
 const MOST: usize = 500;
+/// Vectors that the model reads together.
+const BATCH: usize = 64;
 
 /// How codes are drawn.
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +110,17 @@ pub struct Tts {
     /// From the main model's hidden states: a matrix, the positive part, and another matrix.
     p1: (TensorInfo, Vec<f32>),
     p2: (TensorInfo, Vec<f32>),
+    /// One thread per core, where the CPU has more threads than cores: one code at a time mostly waits for the memory, and
+    /// more threads only get in each other's way.
+    cores: Option<rayon::ThreadPool>,
+}
+
+/// Cores of the computer, where Linux lists them.
+fn cores() -> Option<usize> {
+    let threads = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
+    let core = |e: std::fs::DirEntry| std::fs::read_to_string(e.path().join("topology/thread_siblings_list")).ok();
+    let cores: std::collections::HashSet<String> = threads.filter_map(|e| core(e.ok()?)).collect();
+    (!cores.is_empty()).then_some(cores.len())
 }
 
 /// A matrix from `inp` to `out` values of a type that can be computed with.
@@ -201,9 +214,19 @@ impl Tts {
             head: matrix(&g, "head_code.0.weight", d, CODES as usize + 1)?,
             p1: projector(1, from)?,
             p2: projector(2, d)?,
+            cores: cores()
+                .filter(|n| *n < rayon::current_num_threads())
+                .and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok()),
             cfg,
             g: Arc::new(g),
         })
+    }
+
+    fn on_cores<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        match &self.cores {
+            Some(p) => p.install(f),
+            None => f(),
+        }
     }
 
     /// Values of a hidden state of the main model.
@@ -318,16 +341,18 @@ impl Talk {
 
     /// Reads what is there and scores the code that follows.
     fn scores(&mut self) -> Result<Vec<f32>, EngineError> {
-        let n = self.unread.len();
-        for (i, x) in std::mem::take(&mut self.unread).iter().enumerate() {
-            let out = Out {
-                logits: false,
-                hidden: i + 1 == n,
-            };
-            self.exec.forward_embd(x, self.pos, &self.pages, out)?;
-            self.pos += 1;
-        }
-        let y = self.model.times(&self.model.head, self.exec.hidden());
+        let model = Arc::clone(&self.model);
+        let y = model.on_cores(|| {
+            for some in std::mem::take(&mut self.unread).chunks(BATCH) {
+                let out = Out {
+                    logits: false,
+                    hidden: true,
+                };
+                self.exec.forward_embds(&some.concat(), self.pos, &self.pages, out)?;
+                self.pos += some.len();
+            }
+            Ok::<_, EngineError>(model.times(&model.head, self.exec.hidden()))
+        })?;
         if y.iter().any(|v| !v.is_finite()) {
             return Err(bad("the model's scores are not numbers"));
         }
@@ -515,14 +540,16 @@ mod tests {
             (d / b.iter().map(|b| b * b).sum::<f32>()).sqrt()
         };
         let t = Instant::now();
-        let m = Arc::new(Tts::load(&file().expect("no model")).unwrap());
+        let other = std::env::var_os("OCAK_TEST_MINICPMO_TTS_FILE").map(std::path::PathBuf::from);
+        let quantized = other.is_some();
+        let m = Arc::new(Tts::load(&other.or_else(file).expect("no model")).unwrap());
         let loaded = t.elapsed();
         let mut talk = Talk::new(Arc::clone(&m), Sampling::default()).unwrap();
         println!("loaded in {loaded:.2?}, a new speech in {:.2?}", t.elapsed() - loaded);
         let (steps, codes) = (ints("steps"), ints("codes"));
         let (hidden, scores, probabilities) = (get("hidden"), get("logits"), get("probabilities"));
         let (mut at, mut worst) = (0, [0f32; 4]);
-        let (mut best, mut took) = (0, 0.0);
+        let (mut best, mut took, mut apart) = (0, 0.0, 0.0);
         for (i, n) in steps.iter().enumerate() {
             let last = i + 1 == steps.len();
             let before = talk.unread.len();
@@ -541,6 +568,7 @@ mod tests {
                 c.iter().for_each(|(c, v)| p[*c as usize] = *v);
                 let want = of(&probabilities, s.len());
                 worst[3] = p.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(worst[3], f32::max);
+                apart += p.iter().zip(&want).map(|(a, b)| (a - b).abs()).sum::<f32>() / 2.0;
                 best += (want[c[0].0 as usize] >= want.iter().fold(0.0, |a, b| f32::max(a, *b))) as usize;
                 talk.take(codes[at]);
                 at += 1;
@@ -552,10 +580,19 @@ mod tests {
             worst[0], worst[1], worst[2], worst[3]
         );
         println!(
+            "on average, {:.2}% of the codes would be drawn differently",
+            apart / at as f32 * 100.0
+        );
+        println!(
             "{:.1} codes/s with reading the text: {:.2} s of speech per second of computing",
             at as f64 / took,
             at as f64 / took / 25.0
         );
-        assert!(worst[0] < 1e-5 && worst[1] < 0.02 && worst[2] < 0.02 && worst[3] < 0.02);
+        let limits = if quantized {
+            [0.05, 0.2, 0.2, 0.2]
+        } else {
+            [1e-5, 0.02, 0.02, 0.02]
+        };
+        assert!(worst.iter().zip(limits).all(|(w, l)| *w < l));
     }
 }
