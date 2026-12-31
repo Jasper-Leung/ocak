@@ -502,6 +502,17 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// Recurrent-state rollback snapshots and verify argmax scratch for speculative decoding
+/// (`1..=cap` drafts -> `2..=cap+1` verified tokens, saving GDP conv+state after rows `0..cap`).
+struct NemoVerState {
+    /// Per GDP layer: `(conv_snaps, state_snaps)`, each holding `cap` contiguous snapshots.
+    snaps: Vec<(Buffer, Buffer)>,
+    /// Device-side argmax token ids for up to `cap + 1` verified rows (`u32`).
+    argmax_buf: Buffer,
+    /// Maximum drafts supported (`cap`, so verify chunks have up to `cap + 1` tokens).
+    cap: usize,
+}
+
 pub struct NemoChonkVkExec {
     g: Arc<GgufFile>,
     ctx: Arc<VkContext>,
@@ -519,6 +530,21 @@ pub struct NemoChonkVkExec {
     b: VkScratch,
     last_logits: Vec<f32>,
     last_hidden: Vec<f32>,
+    /// Hidden state fed to the MTP drafter (post-`output_norm` by default, or pre-`output_norm` `hc3_read` residual when `OCAK_NEMOCHONK_MTP_POST_NORM=0`).
+    last_mtp_hidden: Vec<f32>,
+    /// Optional hybrid CPU + shared-GPU native MTP drafter (`mtp-NemoChonk-*.gguf`).
+    mtp: Option<crate::nemochonk_mtp::NemoChonkMtp>,
+    /// Speculative verify rollback snapshots + argmax buffer.
+    ver: Option<NemoVerState>,
+    ver_cap: usize,
+    ver_active: bool,
+    ver_bt: usize,
+    ver_logits: Vec<Vec<f32>>,
+    ver_argmax: Vec<u32>,
+    ver_hiddens: Vec<Vec<f32>>,
+    /// Prefill tail hidden collection (`forward_batch_collect_hiddens_tail`).
+    collect_from: Option<usize>,
+    collected: Vec<f32>,
     /// Logits of the rows of a multi-slot step.
     row_logits: Vec<Vec<f32>>,
     /// `OCAK_NEMOCHONK_PROF=1`: per-token decode phase times, printed every 32 tokens.
@@ -673,7 +699,7 @@ impl NemoChonkVkExec {
                 + d_pb * max_ff
                 + m_pb * (cfg.n_used * max_ff_exp + cfg.n_used * cfg.moe_latent)
                 + 2 * (cfg.n_expert + cfg.n_expert * m_pb) // moe_list + moe_list_chunk
-                + SLOT_ROWS * cfg.n_vocab
+                + SLOT_ROWS.max(5) * cfg.n_vocab
                 + 1 + cand_pb * cfg.n_used * 2;
             (floats as u64) * 4
         };
@@ -747,8 +773,8 @@ impl NemoChonkVkExec {
             e_tmp: mk(moe_pb * cfg.n_used * cfg.moe_latent)?,
             sh_mid: mk(pb * max_ff_exp)?,
             sh_out: mk(pb * ne)?,
-            logits: mk(SLOT_ROWS * cfg.n_vocab)?,
-            argmax_out: mk(4)?,
+            logits: mk(SLOT_ROWS.max(5) * cfg.n_vocab)?,
+            argmax_out: mk(8)?,
             pt,
         };
 
@@ -1182,6 +1208,60 @@ impl NemoChonkVkExec {
                 .create_gtt_buffer(moe_list_chunk_bytes)
                 .map_err(|e| EngineError::Backend(e.to_string()))?,
         };
+        let mut disk_expert_bytes: u64 = 0;
+        let mut l1_disk_bytes: u64 = 0;
+        let mut cpu_mmap_expert_bytes: u64 = 0;
+        for l in &layers {
+            match &l.ffn {
+                VkFfn::Moe {
+                    storage: MoeStorage::DiskCached {
+                        u_slice, d_slice, cache, ..
+                    },
+                    ..
+                } => {
+                    let exp_b = *u_slice + *d_slice;
+                    disk_expert_bytes += exp_b * cfg.n_expert as u64;
+                    l1_disk_bytes += exp_b * cache.slots as u64;
+                }
+                VkFfn::Moe {
+                    storage: MoeStorage::Cpu { up_ti, down_ti },
+                    ..
+                } => {
+                    cpu_mmap_expert_bytes += up_ti.n_bytes + down_ti.n_bytes;
+                }
+                _ => {}
+            }
+        }
+        let l2_max_bytes: u64 = if disk_store.is_some() {
+            DiskExpertStore::configured_policy().max_bytes
+        } else {
+            0
+        };
+        let off_gpu_expert_bytes = disk_expert_bytes + cpu_mmap_expert_bytes;
+        let cpu_ram_backed = if cpu_mmap_expert_bytes > 0 {
+            let avail = ocak_sysfs::amdgpu::host_memory().available_bytes;
+            if avail == 0 {
+                cpu_mmap_expert_bytes
+            } else {
+                avail
+            }
+        } else {
+            0
+        };
+        let ram_backed_bytes = l1_disk_bytes + l2_max_bytes + cpu_ram_backed;
+        let mtp = if crate::nemochonk_mtp::should_enable_mtp(off_gpu_expert_bytes, ram_backed_bytes) {
+            crate::nemochonk_mtp::NemoChonkMtp::try_load(&g, &cfg, max_ctx)
+        } else {
+            if let Some((p, _)) = g.tensor("token_embd.weight").and_then(|t| g.tensor_file_location(t)) {
+                if crate::nemochonk_mtp::find_mtp_file(p).is_some() {
+                    let cov = (ram_backed_bytes as f64 * 100.0 / off_gpu_expert_bytes.max(1) as f64).min(100.0);
+                    eprintln!(
+                        "ocak: nemochonk MTP auto-skipped on NVMe-bound experts (L1+RAM covers {cov:.0}% of off-GPU experts; set OCAK_NEMOCHONK_MTP=1 to force)"
+                    );
+                }
+            }
+            None
+        };
         let lookahead_mode = if actual_disk_moe > 0 {
             LookaheadMode::from_env()
         } else {
@@ -1268,6 +1348,17 @@ impl NemoChonkVkExec {
             ctx,
             last_logits: vec![0.0; cfg.n_vocab],
             last_hidden: vec![0.0; cfg.n_embd],
+            last_mtp_hidden: vec![0.0; cfg.n_embd],
+            mtp,
+            ver: None,
+            ver_cap: 0,
+            ver_active: false,
+            ver_bt: 0,
+            ver_logits: Vec::new(),
+            ver_argmax: Vec::new(),
+            ver_hiddens: Vec::new(),
+            collect_from: None,
+            collected: Vec::new(),
             row_logits: Vec::new(),
             prof: std::env::var("OCAK_NEMOCHONK_PROF").is_ok_and(|v| v != "0").then_some([0.0; 5]),
             stream,
@@ -1592,45 +1683,81 @@ impl NemoChonkVkExec {
                         rec.barrier();
                     }
 
-                    // (sequence, first row, rows)
-                    let runs: Vec<_> = if seqs.is_empty() {
-                        vec![(&self.seq.work, 0, bt)]
+                    if self.ver_active && seqs.is_empty() && bt >= 2 {
+                        let ver = self.ver.as_ref().expect("verify state allocated");
+                        let conv = &self.seq.work.conv[*gdp_idx];
+                        let state = &self.seq.work.state[*gdp_idx];
+                        let cs = conv.size();
+                        let ss = state.size();
+                        let (snap_c, snap_s) = &ver.snaps[*gdp_idx];
+                        for r in 0..bt {
+                            rec.ssm_conv_silu_rows(&self.b.qkv_raw, ssm_conv1d, conv, &self.b.qkv_conv, conv_ch, k_conv, r, 1);
+                            rec.barrier();
+                            rec.gdp_step(
+                                &self.b.qkv_conv,
+                                &self.b.alpha,
+                                &self.b.beta,
+                                ssm_dt_b,
+                                ssm_a,
+                                state,
+                                &self.b.gdp_out,
+                                self.cfg.ssm_n_group as u32,
+                                self.cfg.ssm_d_state as u32,
+                                self.cfg.ssm_v_dim as u32,
+                                r_steps,
+                                1e-6,
+                                self.cfg.ssm_decay_min,
+                                r,
+                                1,
+                            );
+                            rec.barrier();
+                            if (r as usize) + 1 < bt as usize {
+                                rec.copy_buf_region(conv, 0, snap_c, r as u64 * cs, cs);
+                                rec.copy_buf_region(state, 0, snap_s, r as u64 * ss, ss);
+                                rec.barrier();
+                            }
+                        }
                     } else {
-                        seqs.iter().enumerate().map(|(t, (s, _))| (*s, t as u32, 1)).collect()
-                    };
-                    for &(s, row0, n) in &runs {
-                        rec.ssm_conv_silu_rows(
-                            &self.b.qkv_raw,
-                            ssm_conv1d,
-                            &s.conv[*gdp_idx],
-                            &self.b.qkv_conv,
-                            conv_ch,
-                            k_conv,
-                            row0,
-                            n,
-                        );
+                        // (sequence, first row, rows)
+                        let runs: Vec<_> = if seqs.is_empty() {
+                            vec![(&self.seq.work, 0, bt)]
+                        } else {
+                            seqs.iter().enumerate().map(|(t, (s, _))| (*s, t as u32, 1)).collect()
+                        };
+                        for &(s, row0, n) in &runs {
+                            rec.ssm_conv_silu_rows(
+                                &self.b.qkv_raw,
+                                ssm_conv1d,
+                                &s.conv[*gdp_idx],
+                                &self.b.qkv_conv,
+                                conv_ch,
+                                k_conv,
+                                row0,
+                                n,
+                            );
+                        }
+                        rec.barrier();
+                        for &(s, row0, n) in &runs {
+                            rec.gdp_step(
+                                &self.b.qkv_conv,
+                                &self.b.alpha,
+                                &self.b.beta,
+                                ssm_dt_b,
+                                ssm_a,
+                                &s.state[*gdp_idx],
+                                &self.b.gdp_out,
+                                self.cfg.ssm_n_group as u32,
+                                self.cfg.ssm_d_state as u32,
+                                self.cfg.ssm_v_dim as u32,
+                                r_steps,
+                                1e-6,
+                                self.cfg.ssm_decay_min,
+                                row0,
+                                n,
+                            );
+                        }
+                        rec.barrier();
                     }
-                    rec.barrier();
-                    for &(s, row0, n) in &runs {
-                        rec.gdp_step(
-                            &self.b.qkv_conv,
-                            &self.b.alpha,
-                            &self.b.beta,
-                            ssm_dt_b,
-                            ssm_a,
-                            &s.state[*gdp_idx],
-                            &self.b.gdp_out,
-                            self.cfg.ssm_n_group as u32,
-                            self.cfg.ssm_d_state as u32,
-                            self.cfg.ssm_v_dim as u32,
-                            r_steps,
-                            1e-6,
-                            self.cfg.ssm_decay_min,
-                            row0,
-                            n,
-                        );
-                    }
-                    rec.barrier();
                     // out = rms_norm_per_head(out * silu(gate)) * ssm_norm
                     rec.swiglu(&self.b.gdp_gate, 0, &self.b.gdp_out, 0, &self.b.gdp_out, 0, bt * hv_tot);
                     rec.barrier();
@@ -2721,7 +2848,7 @@ impl NemoChonkVkExec {
                                     }
                                 }
                                 let tp2 = std::time::Instant::now();
-                                if let Some(p) = self.prof.as_mut().filter(|_| bt == 1) {
+                                if let Some(p) = self.prof.as_mut().filter(|_| bt == 1 || self.ver_active) {
                                     p[0] += overlap_gpu_wait_s;
                                     p[1] += (tp2 - tp1).as_secs_f64();
                                 }
@@ -2974,11 +3101,87 @@ impl NemoChonkVkExec {
             return Ok(None);
         }
 
-        // Final readout for the last token in the chunk.
-        let last_off = ((bt - 1) * ne) as u64;
-        if want_logits || want_hidden || argmax {
+        let post_norm_mtp = self.mtp.as_ref().is_some_and(|m| m.wants_post_norm_hidden());
+
+        if self.ver_active {
+            let n_tok = bt as usize;
+            let ne_u = self.cfg.n_embd;
+            let nv = self.cfg.n_vocab;
+            let ver = self.ver.as_ref().expect("verify state allocated");
             rec.hc3_read(&self.b.streams, &self.b.tmp, ne, bt, self.hc_head_read);
             rec.barrier();
+            rec.rms_norm_batch(&self.b.tmp, 0, &self.output_norm, 0, &self.b.cur, 0, ne, eps, bt);
+            rec.barrier();
+            Self::record_proj(&mut rec, &self.output, &self.b.cur, &self.b.logits, 0, bt);
+            rec.barrier();
+            if !want_logits {
+                for t in 0..bt {
+                    rec.argmax_at(&self.b.logits, (t as u64) * (nv as u64), &ver.argmax_buf, t, nv as u32);
+                }
+                rec.barrier();
+            }
+            let h_buf = if post_norm_mtp { &self.b.cur } else { &self.b.tmp };
+            let mut h_flat = vec![0.0f32; n_tok * ne_u];
+            let tf = std::time::Instant::now();
+            if let (Some(store), Some(ms)) = (self.disk_store.as_mut(), self.miss_stage.as_ref()) {
+                store.flush_pending_l2_admits(ms.bytes());
+            }
+            if want_logits {
+                let mut l_flat = vec![0.0f32; n_tok * nv];
+                rec.finish_and_read(&mut [
+                    (&self.b.logits, 0, bytemuck::cast_slice_mut(&mut l_flat)),
+                    (h_buf, 0, bytemuck::cast_slice_mut(&mut h_flat)),
+                ])
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                self.ver_logits = l_flat.chunks(nv).map(<[f32]>::to_vec).collect();
+                self.ver_argmax.clear();
+            } else {
+                let mut ids = vec![0u32; n_tok];
+                rec.finish_and_read(&mut [
+                    (&ver.argmax_buf, 0, bytemuck::cast_slice_mut(&mut ids)),
+                    (h_buf, 0, bytemuck::cast_slice_mut(&mut h_flat)),
+                ])
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                self.ver_argmax = ids;
+                self.ver_logits.clear();
+            }
+            self.ver_hiddens = h_flat.chunks(ne_u).map(<[f32]>::to_vec).collect();
+            self.ver_bt = n_tok;
+            if let Some(p) = self.prof.as_mut() {
+                p[2] += tf.elapsed().as_secs_f64();
+                p[3] += t_start.elapsed().as_secs_f64();
+                p[4] += 1.0;
+                if (p[4] as u32).is_multiple_of(32) {
+                    self.print_prof_summary(&format!("verify(bt={bt})"));
+                }
+            }
+            return Ok(None);
+        }
+
+        // Final readout for the last token in the chunk (and optional tail hidden collection for MTP warmup).
+        let last_off = ((bt - 1) * ne) as u64;
+        if self.collect_from.is_some() || want_logits || want_hidden || argmax {
+            rec.hc3_read(&self.b.streams, &self.b.tmp, ne, bt, self.hc_head_read);
+            rec.barrier();
+        }
+        if let Some(from) = self.collect_from {
+            let n_rows = (bt as usize).saturating_sub(from);
+            if n_rows > 0 && post_norm_mtp {
+                rec.rms_norm_batch(
+                    &self.b.tmp,
+                    (from * self.cfg.n_embd) as u64,
+                    &self.output_norm,
+                    0,
+                    &self.b.upd,
+                    0,
+                    ne,
+                    eps,
+                    n_rows as u32,
+                );
+                rec.barrier();
+            }
+        }
+        if want_logits || want_hidden || argmax {
             rec.rms_norm(&self.b.tmp, last_off, &self.output_norm, 0, &self.b.cur, 0, ne, eps);
             rec.barrier();
             if want_logits || argmax {
@@ -3026,10 +3229,36 @@ impl NemoChonkVkExec {
             }
         }
 
+        if let Some(from) = self.collect_from {
+            let n_rows = (bt as usize).saturating_sub(from);
+            self.collected.resize(n_rows * self.cfg.n_embd, 0.0);
+            if n_rows > 0 {
+                if post_norm_mtp {
+                    self.ctx
+                        .download(&self.b.upd, 0, bytemuck::cast_slice_mut(&mut self.collected))
+                        .map_err(|e| EngineError::Backend(e.to_string()))?;
+                } else {
+                    self.ctx
+                        .download(
+                            &self.b.tmp,
+                            (from * self.cfg.n_embd * 4) as u64,
+                            bytemuck::cast_slice_mut(&mut self.collected),
+                        )
+                        .map_err(|e| EngineError::Backend(e.to_string()))?;
+                }
+            }
+        }
         if want_hidden {
             self.ctx
                 .download(&self.b.cur, 0, bytemuck::cast_slice_mut(&mut self.last_hidden))
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
+            if post_norm_mtp {
+                self.last_mtp_hidden.copy_from_slice(&self.last_hidden);
+            } else {
+                self.ctx
+                    .download(&self.b.tmp, last_off * 4, bytemuck::cast_slice_mut(&mut self.last_mtp_hidden))
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+            }
         }
         if want_logits {
             self.ctx
@@ -3044,6 +3273,78 @@ impl NemoChonkVkExec {
             return Ok(Some(id[0]));
         }
         Ok(None)
+    }
+
+    fn ensure_ver(&mut self, cap: usize) -> Result<(), EngineError> {
+        if self.ver.as_ref().is_some_and(|v| v.cap >= cap) {
+            return Ok(());
+        }
+        let n_gdp = self.seq.work.conv.len();
+        let need: u64 = (0..n_gdp)
+            .map(|i| (self.seq.work.conv[i].size() + self.seq.work.state[i].size()) * cap as u64)
+            .sum();
+        let tel = crate::gpu_mem::amd_telemetry(&self.ctx);
+        let free_vram = match &tel {
+            Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes),
+            None => crate::gpu_mem::free_vram(&self.ctx).unwrap_or(0),
+        };
+        let vram_guard: u64 = if cfg!(windows) { 512 << 20 } else { 256 << 20 };
+        let try_vram = free_vram >= need + vram_guard;
+        let mut snaps = Vec::with_capacity(n_gdp);
+        let mut all_vram = try_vram;
+        for i in 0..n_gdp {
+            let c_bytes = (self.seq.work.conv[i].size() * cap as u64).max(64);
+            let s_bytes = (self.seq.work.state[i].size() * cap as u64).max(64);
+            let mk_snap = |bytes: u64, allow_vram: &mut bool| -> Result<Buffer, EngineError> {
+                if *allow_vram {
+                    match self.ctx.create_device_buffer(bytes) {
+                        Ok(b) => return Ok(b),
+                        Err(_) => *allow_vram = false,
+                    }
+                }
+                self.ctx.create_gtt_buffer(bytes).map_err(|e| EngineError::Backend(e.to_string()))
+            };
+            let cb = mk_snap(c_bytes, &mut all_vram)?;
+            let sb = mk_snap(s_bytes, &mut all_vram)?;
+            snaps.push((cb, sb));
+        }
+        let argmax_bytes = ((cap + 1) * 4).max(16) as u64;
+        let argmax_buf = match self.ctx.create_device_buffer(argmax_bytes) {
+            Ok(b) => b,
+            Err(_) => self
+                .ctx
+                .create_gtt_buffer(argmax_bytes)
+                .map_err(|e| EngineError::Backend(e.to_string()))?,
+        };
+        eprintln!(
+            "ocak: nemochonk verify state: cap={} drafts ({} MiB in {})",
+            cap,
+            need >> 20,
+            if all_vram { "VRAM" } else { "GTT" }
+        );
+        self.ver = Some(NemoVerState { snaps, argmax_buf, cap });
+        Ok(())
+    }
+
+    fn verify(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<bool, EngineError> {
+        let bt = tokens.len();
+        if bt < 2 || bt > SLOT_ROWS.max(5) {
+            return Ok(false);
+        }
+        let need_cap = bt - 1;
+        if self.ver.as_ref().is_none_or(|v| v.cap < need_cap) {
+            if need_cap > self.max_verify_drafts() {
+                return Ok(false);
+            }
+            if self.ensure_ver(need_cap).is_err() {
+                return Ok(false);
+            }
+        }
+        self.ver_active = true;
+        let res = self.run_chunk(tokens, pos0, want_logits, false, !want_logits);
+        self.ver_active = false;
+        res?;
+        Ok(true)
     }
 
     fn print_prof_summary(&mut self, label: &str) {
@@ -3493,7 +3794,199 @@ impl Executor for NemoChonkVkExec {
     }
 
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+        if let Some(m) = self.mtp.as_mut() {
+            m.reset();
+        }
         self.seq.reset()
+    }
+
+    fn native_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    fn mtp_hidden(&self) -> &[f32] {
+        &self.last_mtp_hidden
+    }
+
+    fn mtp_draft(&mut self, h: Option<&[f32]>, token: u32, pos: usize) -> Result<u32, EngineError> {
+        let head_h = {
+            let m = self.mtp.as_mut().ok_or_else(|| EngineError::Unsupported("no native MTP".into()))?;
+            m.step(&self.g, h, token, pos, false)?
+                .ok_or_else(|| EngineError::Backend("nemochonk mtp: missing head_h".into()))?
+        };
+        let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+        rec.set_defer_barriers(true);
+        rec.update(&self.b.cur, 0, bytemuck::cast_slice(head_h));
+        rec.barrier();
+        rec.qmv(
+            self.output.ty,
+            &self.output.buf,
+            0,
+            &self.b.cur,
+            0,
+            &self.b.logits,
+            0,
+            self.cfg.n_embd as u32,
+            self.cfg.n_vocab as u32,
+        );
+        rec.barrier();
+        rec.argmax(&self.b.logits, 0, &self.b.argmax_out, self.cfg.n_vocab as u32);
+        let mut id = [0u32; 1];
+        rec.finish_and_read(&mut [(&self.b.argmax_out, 0, bytemuck::cast_slice_mut(&mut id))])
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        Ok(id[0])
+    }
+
+    fn mtp_warm(&mut self, hs: &[Vec<f32>], tokens: &[u32], pos0: usize) -> Result<usize, EngineError> {
+        let Some(m) = self.mtp.as_mut() else {
+            return Err(EngineError::Unsupported("no native MTP".into()));
+        };
+        m.warm(&self.g, hs, tokens, pos0)
+    }
+
+    fn collects_hiddens(&self) -> bool {
+        true
+    }
+
+    fn forward_batch_collect_hiddens_tail(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+        tail: usize,
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        let total = tokens.len();
+        let ne = self.cfg.n_embd;
+        let from = total.saturating_sub(tail);
+        let mut rows: Vec<Vec<f32>> = vec![Vec::new(); total];
+        let mut off = 0usize;
+        while off < total {
+            let end = (off + self.pb).min(total);
+            let is_last = end == total;
+            self.collect_from = (end > from).then(|| from.max(off) - off);
+            let r = self.run_chunk(&tokens[off..end], pos0 + off, is_last, is_last, false);
+            let cf = self.collect_from.take();
+            r?;
+            if let Some(f) = cf {
+                for (i, row) in self.collected.chunks(ne).enumerate() {
+                    rows[off + f + i] = row.to_vec();
+                }
+            }
+            off = end;
+        }
+        Ok(rows)
+    }
+
+    fn max_verify_drafts(&self) -> usize {
+        if std::env::var("OCAK_MTP_DRAFTS")
+            .ok()
+            .is_some_and(|v| v.parse::<usize>().ok().is_some_and(|n| n >= 4))
+        {
+            4
+        } else {
+            3
+        }
+    }
+
+    fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
+        let cap_max = self.max_verify_drafts();
+        let want = want_drafts.clamp(1, cap_max);
+        match self.ensure_ver(want) {
+            Ok(()) => {
+                self.ver_cap = want;
+                want
+            }
+            Err(e) => {
+                eprintln!("ocak: nemochonk verify state not allocated ({e}); speculation off");
+                self.ver_cap = 0;
+                0
+            }
+        }
+    }
+
+    fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
+        Ok(self
+            .verify(tokens, pos0, false)?
+            .then(|| (std::mem::take(&mut self.ver_argmax), std::mem::take(&mut self.ver_hiddens))))
+    }
+
+    fn forward_verify_logits(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>, EngineError> {
+        Ok(self
+            .verify(tokens, pos0, true)?
+            .then(|| (std::mem::take(&mut self.ver_logits), std::mem::take(&mut self.ver_hiddens))))
+    }
+
+    fn forward_verify2(
+        &mut self,
+        tokens: [u32; 2],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<([Vec<f32>; 2], [Vec<f32>; 2])>, EngineError> {
+        if !self.verify(&tokens, pos0, true)? {
+            return Ok(None);
+        }
+        let mut ls = std::mem::take(&mut self.ver_logits);
+        let mut hs = std::mem::take(&mut self.ver_hiddens);
+        let l1 = ls.pop().unwrap();
+        let l0 = ls.pop().unwrap();
+        let h1 = hs.pop().unwrap();
+        let h0 = hs.pop().unwrap();
+        Ok(Some(([l0, l1], [h0, h1])))
+    }
+
+    fn forward_verify2_argmax(
+        &mut self,
+        tokens: [u32; 2],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<([u32; 2], [Vec<f32>; 2])>, EngineError> {
+        if !self.verify(&tokens, pos0, false)? {
+            return Ok(None);
+        }
+        let ids = std::mem::take(&mut self.ver_argmax);
+        let mut hs = std::mem::take(&mut self.ver_hiddens);
+        let h1 = hs.pop().unwrap();
+        let h0 = hs.pop().unwrap();
+        Ok(Some(([ids[0], ids[1]], [h0, h1])))
+    }
+
+    fn restore_recurrent(&mut self) -> Result<(), EngineError> {
+        self.restore_recurrent_to(0)
+    }
+
+    fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
+        let bt = self.ver_bt;
+        if k + 1 >= bt {
+            return Ok(());
+        }
+        let Some(v) = self.ver.as_ref() else {
+            return Err(EngineError::Unsupported("no verify state".into()));
+        };
+        if k >= v.cap {
+            return Err(EngineError::Unsupported(format!("rollback index {k} >= cap {}", v.cap)));
+        }
+        let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+        let mut copies = Vec::with_capacity(self.seq.work.conv.len() * 2);
+        for i in 0..self.seq.work.conv.len() {
+            let conv = &self.seq.work.conv[i];
+            let state = &self.seq.work.state[i];
+            let cs = conv.size();
+            let ss = state.size();
+            copies.push((&v.snaps[i].0, k as u64 * cs, conv, 0u64, cs));
+            copies.push((&v.snaps[i].1, k as u64 * ss, state, 0u64, ss));
+        }
+        rec.copy_buf_regions(&copies);
+        rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))
     }
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
