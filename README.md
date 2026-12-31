@@ -51,6 +51,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 | | Models |
 | :--- | :--- |
 | **Qwen** | Qwen4 35B 🖼️ · Qwen3.8 27B 🖼️ · Qwen3.5 (4B, 35B, 122B) 🖼️ · Qwen3 (0.6B-32B, 30B-A3B) · Qwen3-VL 🖼️ · Qwen3-ASR 🎤 · Qwen2.5-VL 🖼️ · Qwen2.5, Qwen2 |
+| **Agnes AI** | Agnes 3.1 Flash 🖼️ |
 | **Google** | Gemma 4 (E2B, E4B, 12B, 26B, 31B) 🖼️ 🎤 · DiffusionGemma 26B · Gemma 3 🖼️ · Gemma 2 |
 | **Meta** | Muse Glimmer 1.5 30B 🖼️ · Llama |
 | **OpenAI** | gpt-oss 20B, 120B · Whisper (tiny to large-v3-turbo) 🎤 |
@@ -63,7 +64,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 | **Decision models** | Liquid d1 2B · T-Decision 2B · pplx-decider · Nemotron 3.5 Decision 8B |
 | **And more** | Kokoro 82M 🔊 · Cohere Transcribe 2.0 🎤 · Mellum 2.1 12B · Hy-MT2 1.8B, 7B, 30B (translation) · Ling 3.0 tiny · GigaChat 4 37B · Raon-1 mini · ZAYA1, ZAYA1.5 8B · Flint 1.1 40B · SenseNova Loop 9B · Relic-Y2K 20B · Spark X2.5, X2.6 · MiniCPM5 · MiniCPM-o 5.5 🖼️🎤🎬 · Phi-3, 3.5, 4 · SmolLM3 · OLMo 2 · Bienenelfe · Xing4.0 · Inkling-2-Mini, Neutrino-2 🖼️ · Nanbeige4.3 · Ornith · RVN · Ternary-Bonsai |
 
-🖼️ image input · 🎤 audio input (in chats: Gemma 4 E2B, E4B, 12B and MiniCPM-o 5.5) · 🎬 video input · 🔊 text to speech (MiniCPM-o 5.5 speaks its own replies and can hold a [live conversation](docs/SERVER.md#live-conversation))
+🖼️ image input · 🎤 audio input (in chats: Gemma 4 E2B, E4B, 12B and MiniCPM-o 5.5) · 🎬 video input · 🔊 text to speech (MiniCPM-o 5.5 speaks its own replies and can hold a [live conversation](docs/SERVER.md#live-conversation), with tools and OpenAI's Realtime API)
 
 **[All models in detail](docs/MODELS.md)**: sizes, backends, speeds and what is untested. Fine-tunes of these models work too,
 and other architectures can be served through a managed `llama-server` bridge.
