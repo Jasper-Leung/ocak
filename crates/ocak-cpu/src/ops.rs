@@ -1070,7 +1070,7 @@ pub fn attention_swa_cap_vis_sinks(
 
     let grp_stride = group * head_dim;
     // Parallelize across KV heads during long-context single-token decode (never nest inside an outer parallel region).
-    if n_kv_heads >= 4 && seq_len >= 128 && rayon::current_thread_index().is_none() && !crate::pool::is_busy() {
+    if n_kv_heads >= 4 && seq_len >= 128 && !crate::pool::in_parallel() {
         assert!(out.len() >= n_heads * head_dim);
         let out_ptr = SyncMutF32(out.as_mut_ptr());
         crate::pool::parallel_for(n_kv_heads, |kvh| {
@@ -1492,7 +1492,7 @@ pub fn attention_swa_cap_vis_sinks_f16(
     let use_f16c = kv_f16_fast_available();
 
     let grp_stride = group * head_dim;
-    if n_kv_heads >= 4 && seq_len >= 128 && rayon::current_thread_index().is_none() && !crate::pool::is_busy() {
+    if n_kv_heads >= 4 && seq_len >= 128 && !crate::pool::in_parallel() {
         assert!(out.len() >= n_heads * head_dim);
         let out_ptr = SyncMutF32(out.as_mut_ptr());
         crate::pool::parallel_for(n_kv_heads, |kvh| {
@@ -1874,7 +1874,7 @@ pub fn deltanet_step(
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx2 = false;
 
-    if n_v_heads >= 8 && head_dim >= 64 && rayon::current_thread_index().is_none() && !crate::pool::is_busy() {
+    if n_v_heads >= 8 && head_dim >= 64 && !crate::pool::in_parallel() {
         assert!(state.len() >= n_v_heads * head_dim * head_dim && out.len() >= n_v_heads * head_dim);
         let state_ptr = SyncMutF32(state.as_mut_ptr());
         let out_ptr = SyncMutF32(out.as_mut_ptr());

@@ -1431,6 +1431,25 @@ fn keep_positions(rope: &mut Vec<[i32; 3]>, n: usize) {
     rope.extend((rope.len()..n).map(|p| [p as i32; 3]));
 }
 
+/// The parts of a linear state that `Qwen4Vk::export_linear_state` wrote: the token history, the PLE conv history (`hist`
+/// values) and the states of the DeltaNet layers (`device` bytes). `None` when it does not fit; its counts may come from a
+/// file and be anything.
+pub(crate) fn split_linear_state(data: &[u8], hist: usize, device: usize) -> Option<(Vec<u32>, Vec<f32>, &[u8])> {
+    // A count, then as many values of 4 bytes.
+    fn counted(b: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (n, rest) = b.split_first_chunk::<8>()?;
+        rest.split_at_checked(usize::try_from(u64::from_le_bytes(*n)).ok()?.checked_mul(4)?)
+    }
+    let (toks, rest) = counted(data)?;
+    let (ple, states) = counted(rest)?;
+    if ple.len() != hist * 4 || states.len() != device {
+        return None;
+    }
+    let toks = toks.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let ple = ple.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    Some((toks, ple, states))
+}
+
 // Accessors used by the Vulkan executor (`qwen4_vk`), which keeps this one as its CPU half.
 impl Qwen4Exec {
     pub(crate) fn dims(&self) -> (usize, usize, usize, usize, usize, usize) {
@@ -1684,6 +1703,37 @@ fn delta_net_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts that do not match the data, among them those whose size in bytes wraps around to a small or the right one.
+    #[test]
+    fn a_linear_state_with_wrong_counts_is_refused() {
+        let (toks, hist, device) = ([7u32, 8, 9, 10, 11], [0.5f32; 6], [3u8; 40]);
+        let mut good = (toks.len() as u64).to_le_bytes().to_vec();
+        good.extend_from_slice(bytemuck::cast_slice(&toks));
+        good.extend((hist.len() as u64).to_le_bytes());
+        good.extend_from_slice(bytemuck::cast_slice(&hist));
+        good.extend(device);
+        let split = |b: &[u8]| split_linear_state(b, hist.len(), device.len()).map(|(t, h, d)| (t, h, d.to_vec()));
+        assert_eq!(split(&good), Some((toks.to_vec(), hist.to_vec(), device.to_vec())));
+        for (at, n) in [(0, toks.len() as u64), (8 + toks.len() * 4, hist.len() as u64)] {
+            let wraps = [(1 << 62) - 4, (1 << 62) - 2, 1 << 62, (1 << 62) + n, (3 << 62) + n];
+            for wrong in [0, 1, n - 1, n + 1, good.len() as u64 + 1, u32::MAX as u64, u64::MAX]
+                .into_iter()
+                .chain(wraps)
+            {
+                let mut bad = good.clone();
+                bad[at..at + 8].copy_from_slice(&wrong.to_le_bytes());
+                assert_eq!(split(&bad), None, "{wrong} for {n}");
+            }
+        }
+        for n in 0..good.len() {
+            assert_eq!(split(&good[..n]), None, "cut at {n}");
+        }
+        assert_eq!(split(&[&good[..], &[0]].concat()), None);
+        // Whole, but with a PLE history for buffers of another size.
+        assert!(split_linear_state(&good, hist.len() - 1, device.len()).is_none());
+        assert!(split_linear_state(&good, hist.len() + 1, device.len()).is_none());
+    }
 
     fn lcg(seed: &mut u64) -> f32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

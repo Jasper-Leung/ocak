@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.22.0"
+version = "0.22.1"
 edition = "2021"
 license = "MIT"
 authors = ["Mechres"]
@@ -24,7 +24,7 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 tokio = { version = "1.55.1", features = ["full"] }
 tokio-stream = "0.1.19"
 futures = "0.3.34"
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["ws"] }
 tower-http = { version = "0.7.1", features = ["limit", "trace"] }
 sha2 = "0.11.3"
 tracing = "0.1.45"

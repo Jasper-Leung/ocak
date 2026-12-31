@@ -230,7 +230,8 @@ impl NativeEngine {
                 self.max_ctx
             );
         }
-        if let Some(path) = self.kv_cache_path.clone() {
+        // An image prompt cannot adopt a sliding-window ring.
+        if let Some(path) = self.kv_cache_path.clone().filter(|_| !has_images || self.swa.is_none()) {
             match self.load_kv_cache(&path, &tokens) {
                 Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV pages from {}", path.display()),
                 Ok(_) => {}
@@ -399,10 +400,10 @@ impl NativeEngine {
         Ok(())
     }
 
-    /// Whether `req` has to run on the single-request path (`generate`): image requests on hybrid models, except
-    /// those that continue such chats as text (`linear_image_reuse`).
+    /// Whether `req` has to run on the single-request path (`generate`): requests for hidden states, and image requests on
+    /// hybrid models, except those that continue such chats as text (`linear_image_reuse`).
     pub fn needs_solo(&self, req: &GenRequest) -> bool {
-        !req.images.is_empty() && !self.slots_take_images()
+        req.hiddens.is_some() || (!req.images.is_empty() && !self.slots_take_images())
     }
 
     /// Whether requests with images can run beside others.

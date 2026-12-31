@@ -51,6 +51,9 @@ pub(crate) struct ChatReq {
     #[serde(default)]
     pub(crate) logprobs: bool,
     pub(crate) top_logprobs: Option<usize>,
+    /// `["text", "audio"]`: the reply is spoken too, as `audio: {"voice", "format"}` says (`crate::voice`).
+    pub(crate) modalities: Option<Value>,
+    pub(crate) audio: Option<Value>,
 }
 
 /// Maps a request seed to the sampler's (0 = random).
@@ -58,21 +61,21 @@ pub(crate) fn sampler_seed(seed: Option<i64>) -> u64 {
     seed.map(|s| (s as u64).max(1)).unwrap_or(0)
 }
 
-/// True when any message carries an image or audio part (OpenAI `image_url` / `input_image` / `input_audio`,
+/// True when any message carries an image, audio or video part (OpenAI `image_url` / `input_image` / `input_audio`,
 /// Anthropic `image`).
 pub(crate) fn has_image_parts(messages: &[Value]) -> bool {
     fn any_image(content: &Value) -> bool {
         content.as_array().is_some_and(|parts| {
             parts
                 .iter()
-                .any(|p| crate::vision::is_image_part(p) || crate::vision::is_audio_part(p) || p.get("content").is_some_and(any_image))
+                .any(|p| crate::vision::is_media_part(p) || p.get("content").is_some_and(any_image))
         })
     }
     messages.iter().any(|m| m.get("content").is_some_and(any_image))
 }
 
 pub(crate) const IMAGE_UNSUPPORTED: &str =
-    "this model takes no image or audio input: images need Qwen3-VL, Qwen3.5, Qwen4, Gemma 3, Gemma 4, Muse Glimmer, Inkling-2-Mini, Neutrino-2 or MiniCPM-o 5.5 with its mmproj in the same folder (audio: Gemma 4 E2B, E4B or 12B); remove those parts or use a bridged model";
+    "this model takes no image or audio input: images need Qwen3-VL, Qwen3.5, Qwen4, Gemma 3, Gemma 4, Muse Glimmer, Inkling-2-Mini, Neutrino-2 or MiniCPM-o 5.5 with its mmproj in the same folder (audio: Gemma 4 E2B, E4B or 12B, or MiniCPM-o 5.5 with its audio encoder file); remove those parts or use a bridged model";
 
 pub(crate) fn def_max_tok() -> usize {
     256
@@ -197,6 +200,8 @@ pub(crate) fn upstream_chat_body_with(req: &ChatReq, model: &str, stream: bool) 
     put("response_format", json!(req.response_format));
     put("chat_template_kwargs", json!(req.chat_template_kwargs));
     put("reasoning_effort", json!(req.reasoning_effort));
+    put("modalities", json!(req.modalities));
+    put("audio", json!(req.audio));
     b
 }
 
@@ -271,6 +276,9 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     // Attached documents (PDF, DOCX, text) become text parts, for every model and route.
     let images_ok = crate::documents::takes_images(&st, &req.model);
     if let Err(e) = crate::documents::expand_documents_async(&mut req.messages, images_ok).await {
+        return oai_error(StatusCode::BAD_REQUEST, e);
+    }
+    if let Err(e) = st.voices.fill_in(&mut req.messages) {
         return oai_error(StatusCode::BAD_REQUEST, e);
     }
     if headers.get("x-ocak-tier").and_then(|v| v.to_str().ok()) == Some("fleet") || req.model.starts_with("fleet:") {
@@ -397,6 +405,25 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         },
         None => None,
     };
+    let speaks = match crate::voice::wanted(req.modalities.as_ref(), req.audio.as_ref(), req.stream) {
+        Ok(v) => v,
+        Err(e) => return oai_error(StatusCode::BAD_REQUEST, e),
+    };
+    let voice_dir = st.voice_dir(&entry);
+    if speaks.is_some() {
+        let why = if voice_dir.is_none() {
+            "this model has no voice: spoken replies need MiniCPM-o 5.5 with the folders `tts` and `token2wav-gguf` of its repository next to it"
+        } else if n_choices > 1 {
+            "a spoken reply cannot be combined with n > 1"
+        } else if json_mode {
+            "a spoken reply cannot be combined with response_format"
+        } else {
+            ""
+        };
+        if !why.is_empty() {
+            return oai_error(StatusCode::BAD_REQUEST, why);
+        }
+    }
     if let Err((code, msg)) = st.check_media(&entry, &req.messages) {
         return oai_error(code, msg);
     }
@@ -412,6 +439,14 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         }
     } else {
         Vec::new()
+    };
+
+    let voice = match speaks.zip(voice_dir) {
+        Some((format, dir)) => match st.voices.get(&entry, dir, crate::voice::fast(req.audio.as_ref())).await {
+            Ok(v) => Some((v, format)),
+            Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        },
+        None => None,
     };
 
     let sampler = build_sampler(&st, &entry.id, &req);
@@ -456,16 +491,15 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     // MiniCPM5 renders with its own template, but is a ChatML model all the same: MiniCPM5 2B never stopped thinking here.
     let chat_ml = fam == ocak_tok::TemplateFamily::ChatMl || dialect == tools::ToolDialect::MiniCpm5;
     let direct = (forced_call && think_on_request) || (json_mode && chat_ml && st.template_can_skip_think(&entry.id));
+    // The voice was trained on replies that begin right away.
+    let direct = direct || voice.is_some();
     let enable_thinking = enable_thinking && !direct || (tools::always_thinks(&entry.arch) && !json_mode);
     let mut prompt = st.render_prompt_effort(&entry.id, fam, &chat_msgs, enable_thinking, effort.as_deref());
     prompt = crate::vision::splice_tool_tags(&prompt);
-    let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
+    let vision_model = !images.is_empty() || st.takes_media(&entry);
     // Image markers counted as placeholders (one per image part), before they become marker text: a client's literal
     // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
-    let n_image_markers = prompt
-        .chars()
-        .filter(|&c| c == crate::vision::IMAGE_PLACEHOLDER || c == crate::vision::AUDIO_PLACEHOLDER)
-        .count();
+    let n_image_markers = crate::vision::count_placeholders(&prompt);
     if vision_model {
         prompt = crate::vision::splice_markers(&prompt, st.marker_arch(&entry));
     }
@@ -506,6 +540,11 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         None
     };
     prompt.push_str(&call_prefix);
+    // A forced tool call has nothing to say.
+    let voice = voice.filter(|_| call_prefix.is_empty() && forced_call.is_none());
+    if voice.is_some() {
+        prompt.push_str("<|tts_bos|>");
+    }
     let internal_stop = tools::forced_call_stop(dialect, &call_prefix, &req.stop);
     // From here on the prefill is reply text: it is prepended to the generated text before parsing.
     let call_prefix = tools::prefill_text(&call_prefix);
@@ -515,6 +554,13 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
             "the number of media markers does not match the number of images and audio clips",
         );
     }
+    let (mut spoken, hiddens) = match voice {
+        Some((v, format)) => {
+            let (s, h) = crate::voice::Spoken::start(&st, v, format, sampler.seed);
+            (Some(s), Some(h))
+        }
+        None => (None, None),
+    };
     let greq = GenRequest {
         prompt: prompt.into(),
         parse_special: true,
@@ -537,6 +583,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
             .filter(|_| tools::reasoning_limit_applies(dialect, has_tools))
             .map(|m| ThinkingCfg { max_tokens: m }),
         images,
+        hiddens,
     };
 
     if req.stream {
@@ -569,9 +616,30 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
             } else {
                 tools::ToolCallGate::in_call()
             };
+            // The text of a spoken reply goes out as the transcript of its sound.
+            let said = spoken.as_ref().map(|s| (s.id.clone(), s.expires_at));
+            let text_chunk = |t: &str| match &said {
+                Some((aid, _)) => audio_chunk(&id, created, &model_id, json!({ "id": aid, "transcript": t })),
+                None => delta_chunk(&id, created, &model_id, false, t),
+            };
+            let mut voice_error = None;
             loop {
                 let piece = tokio::select! {
                     p = tok_rx.recv() => match p { Some(p) => p, None => break },
+                    s = next_sound(&mut spoken) => {
+                        match s {
+                            Some(Ok(data)) => {
+                                let (aid, _) = said.as_ref().expect("a sound has an id");
+                                let chunk = audio_chunk(&id, created, &model_id, json!({ "id": aid, "data": data }));
+                                if tx.send(Ok(Event::default().data(chunk))).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Some(Err(e)) => (voice_error, spoken) = (Some(e), None),
+                            None => spoken = None,
+                        }
+                        continue;
+                    }
                     _ = tx.closed() => return,
                 };
                 // Log-probabilities of the tokens decoded so far ride in their own chunk, ahead of
@@ -597,7 +665,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                     }
                 }
                 if !c_delta.is_empty() {
-                    let chunk = delta_chunk(&id, created, &model_id, false, &c_delta);
+                    let chunk = text_chunk(&c_delta);
                     if tx.send(Ok(Event::default().data(chunk))).await.is_err() {
                         return;
                     }
@@ -615,7 +683,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 let _ = tx.send(Ok(Event::default().data(chunk))).await;
             }
             if !c_tail.is_empty() {
-                let chunk = delta_chunk(&id, created, &model_id, false, &c_tail);
+                let chunk = text_chunk(&c_tail);
                 let _ = tx.send(Ok(Event::default().data(chunk))).await;
             }
             // Watch the client while waiting: returning drops `done_rx`, which the batcher sees as
@@ -643,6 +711,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 Err(_) => Err("generation failed or model swapped".to_string()),
             };
             if let Ok(gr) = done {
+                let mut transcript = reasoning::split_reasoning(&gr.text, started_in_think).1;
                 let mut finish_reason = json!(match gr.finish_reason {
                     FinishReason::Length => "length",
                     FinishReason::Stop | FinishReason::Cancelled => "stop",
@@ -653,9 +722,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                     // Text after the first tool call (or of a malformed one) was not streamed.
                     let rest = gate.unstreamed(&clean);
                     if !rest.is_empty() {
-                        let c = delta_chunk(&id, created, &model_id, false, rest);
+                        let c = text_chunk(rest);
                         let _ = tx.send(Ok(Event::default().data(c))).await;
                     }
+                    transcript = clean;
                     if !calls.is_empty() {
                         let tc_json: Vec<Value> = calls
                             .iter()
@@ -679,6 +749,33 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                         let _ = tx.send(Ok(Event::default().data(tc_chunk.to_string()))).await;
                         finish_reason = json!("tool_calls");
                     }
+                }
+                // The voice is behind the text.
+                while spoken.is_some() {
+                    let part = tokio::select! {
+                        s = next_sound(&mut spoken) => s,
+                        _ = tx.closed() => return,
+                    };
+                    match (part, &said) {
+                        (Some(Ok(data)), Some((aid, _))) => {
+                            let chunk = audio_chunk(&id, created, &model_id, json!({ "id": aid, "data": data }));
+                            let _ = tx.send(Ok(Event::default().data(chunk))).await;
+                        }
+                        (Some(Err(e)), _) => (voice_error, spoken) = (Some(e), None),
+                        _ => spoken = None,
+                    }
+                }
+                if let Some(e) = voice_error {
+                    let err =
+                        json!({ "error": { "message": format!("speaking the reply failed: {e}"), "type": "server_error", "code": null } });
+                    let _ = tx.send(Ok(Event::default().data(err.to_string()))).await;
+                    let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    return;
+                }
+                if let Some((aid, expires)) = &said {
+                    st.voices.remember(aid, &transcript);
+                    let chunk = audio_chunk(&id, created, &model_id, json!({ "id": aid, "expires_at": expires }));
+                    let _ = tx.send(Ok(Event::default().data(chunk))).await;
                 }
                 // The batcher sends a request's last log-probabilities before it completes it.
                 while let Ok(l) = lp_rx.try_recv() {
@@ -732,6 +829,9 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     // n completions run as concurrent requests (batched together on models that support it); each
     // gets its own sampler stream unless the caller pinned a seed, then seed + index.
     let mut receivers = Vec::with_capacity(n_choices);
+    // With somewhere to send the text to, a request whose voice has begun is not started again after a lost GPU.
+    let (text_tx, _text_rx) = mpsc::channel::<String>(batch::TOKEN_CHANNEL_CAP);
+    let text_tx = spoken.is_some().then_some(text_tx);
     for i in 0..n_choices {
         let mut g = greq.clone();
         if i > 0 && g.sampler.seed != 0 {
@@ -743,13 +843,15 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
             batch::BatchJob {
                 model_id: model_id.clone(),
                 greq: g,
-                token_tx: None,
+                token_tx: text_tx.clone(),
                 lp_tx: None,
                 done_tx,
             },
         );
         receivers.push(done_rx);
     }
+    // The voice ends when nobody can send it tokens any more.
+    drop(greq);
     let mut results = Vec::with_capacity(n_choices);
     for rx in receivers {
         match rx.await {
@@ -811,7 +913,19 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         }
         choice
     };
-    let choices: Vec<Value> = results.iter().enumerate().map(|(i, gr)| build_choice(i, gr)).collect();
+    let mut choices: Vec<Value> = results.iter().enumerate().map(|(i, gr)| build_choice(i, gr)).collect();
+    if let Some(s) = spoken {
+        let (aid, expires_at) = (s.id.clone(), s.expires_at);
+        let data = match s.all().await {
+            Ok(d) => d,
+            Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, format!("speaking the reply failed: {e}")),
+        };
+        let msg = &mut choices[0]["message"];
+        let text = msg["content"].take();
+        let transcript = text.as_str().unwrap_or("");
+        st.voices.remember(&aid, transcript);
+        msg["audio"] = json!({ "id": aid, "expires_at": expires_at, "data": data, "transcript": transcript });
+    }
     let gr = &results[0];
     let (prompt_n, completion_n) = (gr.timings.prompt_n, results.iter().map(|r| r.timings.predicted_n).sum::<usize>());
     Json(json!({
@@ -895,6 +1009,7 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        hiddens: None,
     };
     let id = format!("cmpl-{}", Uuid::new_v4());
     let created = unix_now();
@@ -1130,6 +1245,23 @@ fn logprob_entries(lps: &[ocak_engine::TokenLogprob]) -> Vec<Value> {
 }
 
 /// A stream chunk with an empty delta that carries only log-probabilities.
+/// A stream chunk with a part of the spoken reply.
+fn audio_chunk(id: &str, created: u64, model: &str, audio: Value) -> String {
+    json!({
+        "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+        "choices": [{ "index": 0, "delta": { "audio": audio }, "finish_reason": null }]
+    })
+    .to_string()
+}
+
+/// The next piece of sound; waits for ever without a voice.
+async fn next_sound(spoken: &mut Option<crate::voice::Spoken>) -> Option<Result<String, String>> {
+    match spoken {
+        Some(s) => s.next().await,
+        None => std::future::pending().await,
+    }
+}
+
 fn logprob_chunk(id: &str, created: u64, model: &str, lps: &[ocak_engine::TokenLogprob]) -> String {
     json!({
         "id": id, "object": "chat.completion.chunk", "created": created, "model": model,

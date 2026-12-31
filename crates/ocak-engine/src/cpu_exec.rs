@@ -1420,6 +1420,26 @@ impl CpuExec {
         Ok(x[x.len() - self.cfg.n_embd..].to_vec())
     }
 
+    /// `forward_embd` for several positions at once, `[position][n_embd]`: bit-identical to one after another for the
+    /// formats of `gemm_is_exact`.
+    pub(crate) fn forward_embds(&mut self, embds: &[f32], pos0: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        let e = self.cfg.n_embd;
+        if embds.len() <= e || !self.batchable() {
+            for (i, x) in embds.chunks_exact(e).enumerate() {
+                let last = (i + 1) * e == embds.len();
+                let out = Out {
+                    logits: last && out.logits,
+                    hidden: last && out.hidden,
+                };
+                self.forward_embd(x, pos0 + i, page_table, out)?;
+            }
+            return Ok(());
+        }
+        let x = self.layers_batched(embds.to_vec(), pos0, page_table, false, Some(out.logits || out.hidden), false);
+        self.finish(&x[x.len() - e..], out);
+        Ok(())
+    }
+
     fn ensure_verify_rec_snaps(&mut self, n_slots: usize) {
         if !self.cfg.is_hybrid || n_slots == 0 {
             return;

@@ -12,6 +12,8 @@ impl NativeEngine {
             "log-probabilities"
         } else if !req.images.is_empty() {
             "images"
+        } else if req.hiddens.is_some() {
+            "speech"
         } else {
             return Ok(());
         };

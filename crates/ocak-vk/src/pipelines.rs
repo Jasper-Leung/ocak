@@ -210,6 +210,7 @@ pub(crate) struct Pipelines {
     pub(crate) attention_bidir_128: PipelineBundle,
     pub(crate) attention_bidir_160: PipelineBundle,
     pub(crate) attention_bidir_64: PipelineBundle,
+    pub(crate) attention_chunk50_64: PipelineBundle,
     pub(crate) attention_bidir_72: PipelineBundle,
     pub(crate) attention_bidir_80: PipelineBundle,
     pub(crate) attention_bidir_96: PipelineBundle,
@@ -465,6 +466,7 @@ impl Pipelines {
             &self.attention_bidir_128,
             &self.attention_bidir_160,
             &self.attention_bidir_64,
+            &self.attention_chunk50_64,
             &self.attention_bidir_72,
             &self.attention_bidir_80,
             &self.attention_bidir_96,
@@ -1058,6 +1060,12 @@ impl Pipelines {
                 2,
                 36,
             )?,
+            attention_chunk50_64: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/attention_chunk50_64.spv")),
+                "attention_chunk50_64",
+                2,
+                36,
+            )?,
             attention_bidir_72: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_bidir_72.spv")),
                 "attention_bidir_72",
@@ -1577,6 +1585,19 @@ impl Pipelines {
                         bp_rows(256, kv_spv!("attention_prefill_256r_f2"), "attention_prefill_256r_f2", 16)?,
                         bp_rows(512, kv_spv!("attention_prefill_512r_f2"), "attention_prefill_512r_f2", 16)?,
                     ]
+                } else if cfg!(windows) {
+                    // AMD's Windows driver: the 4 rows per lane of `attention_prefill_few`, unrolled by spirv-opt (see
+                    // `unroll_rows` in build.rs). With 6 rows the arrays stay in scratch memory even so (head_dim 128). ms
+                    // per call at 6.6k tokens on an RX 6900 XT (head_dim 128, 32 heads, 2 KV heads): 18.2 -> 2.4,
+                    // attention_prefill.comp 3.9. More than 8 heads per KV head (16 for head_dim 128) take
+                    // the builds of `OCAK_ATTN_ROWS=0`.
+                    vec![
+                        bp_rows(64, kv_spv!("attention_prefill_64s_p16"), "attention_prefill_64s_p16", 8)?,
+                        bp_rows(128, kv_spv!("attention_prefill_128s_p16"), "attention_prefill_128s_p16", 8)?,
+                        bp_rows(128, kv_spv!("attention_prefill_128s16_p16"), "attention_prefill_128s16_p16", 16)?,
+                        bp_rows(256, kv_spv!("attention_prefill_256s_p16"), "attention_prefill_256s_p16", 8)?,
+                        bp_rows(512, kv_spv!("attention_prefill_512s_p16"), "attention_prefill_512s_p16", 8)?,
+                    ]
                 } else {
                     vec![
                         bp_rows(64, kv_spv!("attention_prefill_64r_p16"), "attention_prefill_64r_p16", 24)?,
@@ -1627,7 +1648,8 @@ impl Pipelines {
                 }
             },
             attention_prefill_q: match qreg {
-                _ if has_fp16 && attn_rows => vec![],
+                // Windows without the mixed-float dot keeps them for the heads that do not fit the rows (see above).
+                _ if has_fp16 && attn_rows && (has_mixed_dot || !cfg!(windows)) => vec![],
                 AttnQreg::Off => vec![],
                 _ if has_mixed_dot => vec![
                     (

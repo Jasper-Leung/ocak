@@ -1,7 +1,8 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
 // RMS norm of `n`-float rows: o = x * rsqrt(mean(x^2) + eps) * w. Workgroup y = row (batched).
-// 512 threads with a subgroup reduction (no shared-memory tree / barriers per step).
+// For n <= 2048, caches x in 4 registers so x is read once (zero re-read) while keeping exact
+// bit-for-bit accumulation order with rms_norm_quant.comp.
 layout(local_size_x = 512) in;
 layout(set = 0, binding = 0) readonly buffer X { float x[]; };
 layout(set = 0, binding = 1) readonly buffer W { float w[]; };
@@ -22,6 +23,32 @@ void main() {
     uint go = gl_WorkGroupID.x * pc.gstride;
     uint xo = pc.x_off + go + gl_WorkGroupID.y * pc.stride;
     uint oo = pc.out_off + go + gl_WorkGroupID.y * pc.out_stride;
+    uint wo = pc.w_off + go;
+    if (pc.n <= 2048u) {
+        float xv[4];
+        float acc = 0.0;
+        for (uint j = 0u; j < 4u; j++) {
+            uint i = tid + j * 512u;
+            if (i < pc.n) {
+                float v = x[xo + i];
+                xv[j] = v;
+                acc += v * v;
+            }
+        }
+        float s32 = subgroupClusteredAdd(acc, 32u);
+        if ((tid & 31u) == 0u) sm[tid >> 5] = s32;
+        barrier();
+        float tot = 0.0;
+        for (uint j = 0u; j < 16u; j++) tot += sm[j];
+        float scale = inversesqrt(tot / float(pc.n) + pc.eps);
+        for (uint j = 0u; j < 4u; j++) {
+            uint i = tid + j * 512u;
+            if (i < pc.n) {
+                o[oo + i] = xv[j] * scale * w[wo + i];
+            }
+        }
+        return;
+    }
     float acc = 0.0;
     for (uint i = tid; i < pc.n; i += 512u) {
         float v = x[xo + i];
@@ -34,6 +61,6 @@ void main() {
     for (uint j = 0u; j < 16u; j++) tot += sm[j];
     float scale = inversesqrt(tot / float(pc.n) + pc.eps);
     for (uint i = tid; i < pc.n; i += 512u) {
-        o[oo + i] = x[xo + i] * scale * w[pc.w_off + go + i];
+        o[oo + i] = x[xo + i] * scale * w[wo + i];
     }
 }

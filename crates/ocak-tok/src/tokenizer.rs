@@ -271,6 +271,8 @@ impl Tokenizer {
             "<|tool_response>",
             // Gemma 4 files that name `<turn|>` as the end: the model writes this one after a tool call.
             "<eos>",
+            // MiniCPM-o: the end of a spoken reply.
+            "<|tts_eos|>",
         ] {
             // In OpenAI Harmony (gpt-oss), `<|end|>` closes a channel (e.g. `analysis` before `final`),
             // NOT end-of-generation; `<|return|>` and `<|call|>` are the EOG tokens.

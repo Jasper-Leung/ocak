@@ -216,6 +216,7 @@ fn main() {
         ("embed_soft", "shaders/embed.comp", &["-DSOFT"]),
         ("moe_stage_listed", "shaders/moe_cache_fill.comp", &["-DLISTED"]),
         ("attention_bidir_64", "shaders/attention_bidir.comp", &["-DHD=64"]),
+        ("attention_chunk50_64", "shaders/attention_bidir.comp", &["-DHD=64", "-DCHUNK=50u"]),
         ("attention_bidir_72", "shaders/attention_bidir.comp", &["-DHD=72"]),
         ("rope_mrope", "shaders/rope_imrope.comp", &["-DIN_ORDER"]),
         ("rope_mrope_batch", "shaders/rope_imrope_batch.comp", &["-DIN_ORDER"]),
@@ -781,6 +782,20 @@ fn main() {
         "attention_prefill_512r_p16",
         "attention_prefill_512s_p16",
     ];
+    if for_windows() {
+        // 4 keys per lane instead of 8: with 8 the arrays stay in scratch memory even unrolled (see `unroll_rows`). ms per
+        // prompt call at 12k tokens on an RX 6900 XT: head_dim 256 20.6 -> 8.4, 512 20.3 -> 9.3.
+        for (name, _, defs) in &mut jobs {
+            let bk = match name.as_str() {
+                "attention_prefill_256s_p16" => "-DBK=8u",
+                "attention_prefill_512s_p16" => "-DBK=4u",
+                _ => continue,
+            };
+            for d in defs.iter_mut().filter(|d| d.starts_with("-DBK=")) {
+                *d = bk.to_string();
+            }
+        }
+    }
     let twins: Vec<(String, String, Vec<String>)> = jobs
         .iter()
         .filter(|(n, _, _)| kv_modules.contains(&n.as_str()))
@@ -921,11 +936,25 @@ enum Compiler {
     Glslang,
 }
 
+fn for_windows() -> bool {
+    std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows")
+}
+
+/// The builds of attention_prefill_rows.comp whose loops spirv-opt has to unroll. AMD's Windows driver keeps the local arrays
+/// in scratch memory otherwise, and reads and writes them for every tile: `128s16_p16` was 7-10x slower on an RX 6900 XT (Q8
+/// KV, 6.6k tokens). These are the `_p16` builds with 4 rows per lane.
+fn unroll_rows(name: &str) -> bool {
+    for_windows()
+        && ["64s", "128s", "128s16", "256s", "512s"]
+            .iter()
+            .any(|b| name.starts_with(&format!("attention_prefill_{b}_p16")))
+}
+
 fn compile(c: &Compiler, name: &str, src: &str, defs: &[String], dst: &Path) {
     let status = match c {
         Compiler::Glslc(bin) => {
             // spirv-opt would unroll this one's loops: five times the size (there are 80 builds), and no faster.
-            let opt = if src.ends_with("attention_prefill_rows.comp") {
+            let opt = if src.ends_with("attention_prefill_rows.comp") && !unroll_rows(name) {
                 "-O0"
             } else {
                 "-O"
@@ -952,14 +981,33 @@ fn compile(c: &Compiler, name: &str, src: &str, defs: &[String], dst: &Path) {
                     .expect("failed to invoke glslc")
             }
         }
-        Compiler::Glslang => Command::new("glslangValidator")
-            .args(["-V", "--target-env", "vulkan1.3"])
-            .args(defs)
-            .arg("-o")
-            .arg(dst)
-            .arg(src)
-            .status()
-            .expect("failed to invoke glslangValidator"),
+        Compiler::Glslang => {
+            let st = Command::new("glslangValidator")
+                .args(["-V", "--target-env", "vulkan1.3"])
+                .args(defs)
+                .arg("-o")
+                .arg(dst)
+                .arg(src)
+                .status()
+                .expect("failed to invoke glslangValidator");
+            if st.success() && unroll_rows(name) {
+                // To another file first: a failed run must leave the module above as it is.
+                let tmp = dst.with_extension("opt.spv");
+                let opt = Command::new("spirv-opt")
+                    .args(["--target-env=vulkan1.3", "-O", "-o"])
+                    .arg(&tmp)
+                    .arg(dst)
+                    .status();
+                if opt.is_ok_and(|s| s.success()) {
+                    fs::rename(&tmp, dst).expect("cannot replace the module");
+                } else {
+                    println!(
+                        "cargo:warning=spirv-opt missing or failed for {name}: OCAK_ATTN_ROWS=1 will be slow with AMD's Windows driver"
+                    );
+                }
+            }
+            st
+        }
     };
     assert!(status.success(), "shader compilation failed on {src} ({name})");
     let _ = fs::metadata(dst).expect("spv missing");

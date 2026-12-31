@@ -16,6 +16,9 @@
 //! of RoPE positions (OpenBMB's `mrope_canvas.py`): t stays at the group's start, a slice token sits at its place in the
 //! whole slice grid, and the overview is stretched over the same area. The whole group, separators included, is one
 //! `VisionEmbeds` that stands for the `<image>` token of the prompt; the separators' embeddings come from the decoder.
+//!
+//! A video is one group too: a frame without slices, `<|audio_start|>` its part of the sound `<|audio_end|>`, the next
+//! frame, .. with nothing in between (the reference's omni mode).
 
 use crate::exec::EngineError;
 use crate::nn::{gelu_erf, layer_norm};
@@ -38,6 +41,8 @@ const MAX_SLICES: usize = 9;
 pub const IMAGE_TOKEN: &str = "<image>";
 /// `<image>`, `</image>`, `<slice>`, `</slice>` and the newline between slice rows, as in the vocabulary.
 const SEPARATORS: [&str; 5] = [IMAGE_TOKEN, "</image>", "<slice>", "</slice>", "\u{10a}"];
+/// Around the sound of a video frame. MiniCPM-V's vocabulary has none.
+const SOUND_MARKS: [&str; 2] = ["<|audio_start|>", "<|audio_end|>"];
 
 pub(crate) struct Merger {
     pub(crate) ln1: (Vec<f32>, Vec<f32>),
@@ -72,11 +77,16 @@ pub struct MiniCpmVisionEncoder {
     pub(crate) mm_down: Lin,
     /// Decoder embeddings of `SEPARATORS`; empty until `set_decoder`.
     separators: Vec<Vec<f32>>,
+    /// The same for `SOUND_MARKS`, None when the decoder lacks them.
+    sound_marks: Option<[Vec<f32>; 2]>,
 }
 
-/// One picture ready for the encoder: planar `[3][h][w]` tiles, the overview first, then the slices row by row.
+/// Planar `[3][h][w]` pixels, h, w.
+pub(crate) type Tile = (Vec<f32>, usize, usize);
+
+/// One picture ready for the encoder: its tiles, the overview first, then the slices row by row.
 pub struct Tiles {
-    pub(crate) tiles: Vec<(Vec<f32>, usize, usize)>,
+    pub(crate) tiles: Vec<Tile>,
     /// (columns, rows) of the slices, (0, 0) without.
     pub(crate) slices: (usize, usize),
 }
@@ -116,7 +126,7 @@ impl MiniCpmVisionEncoder {
 
     /// Whether a decoder is a MiniCPM one (its architecture is plain Qwen3.5): its vocabulary has the separators.
     pub fn is_decoder(g: &GgufFile) -> bool {
-        separator_ids(g).is_some()
+        token_ids(g, SEPARATORS).is_some()
     }
 
     /// Decoder width of a projector file (OpenBMB's files leave `projection_dim` at 0).
@@ -224,13 +234,14 @@ impl MiniCpmVisionEncoder {
             mm_up,
             mm_down,
             separators: Vec::new(),
+            sound_marks: None,
             g,
         })
     }
 
     /// Reads the separators' embeddings from the decoder that the pictures are for.
     pub fn set_decoder(&mut self, g: &GgufFile) -> Result<(), EngineError> {
-        let ids = separator_ids(g).ok_or_else(|| bad("the decoder's vocabulary has no <image> / <slice> tokens".into()))?;
+        let ids = token_ids(g, SEPARATORS).ok_or_else(|| bad("the decoder's vocabulary has no <image> / <slice> tokens".into()))?;
         let t = g
             .tensor("token_embd.weight")
             .ok_or_else(|| bad("the decoder has no token_embd.weight".into()))?;
@@ -242,14 +253,15 @@ impl MiniCpmVisionEncoder {
             )));
         }
         let (data, rb, k) = (g.tensor_data(t), t.row_bytes(), t.n_cols());
-        self.separators = ids
-            .iter()
-            .map(|&i| {
-                let mut row = vec![0f32; k];
-                ocak_gguf::quant::dequantize_row(t.ty, &data[i * rb..(i + 1) * rb], &mut row, k);
-                row
-            })
-            .collect();
+        let row = |i: usize| {
+            let mut row = vec![0f32; k];
+            ocak_gguf::quant::dequantize_row(t.ty, &data[i * rb..(i + 1) * rb], &mut row, k);
+            row
+        };
+        self.separators = ids.iter().map(|&i| row(i)).collect();
+        self.sound_marks = token_ids(g, SOUND_MARKS)
+            .filter(|ids| ids.iter().all(|&i| i < t.n_rows()))
+            .map(|ids| ids.map(row));
         Ok(())
     }
 
@@ -356,12 +368,12 @@ impl MiniCpmVisionEncoder {
         out
     }
 
+    pub(crate) fn encode_tiles(&self, tiles: &[&Tile]) -> Result<Vec<Vec<f32>>, EngineError> {
+        tiles.iter().map(|(chw, h, w)| self.encode_tile(chw, *h, *w)).collect()
+    }
+
     pub fn encode(&self, t: &Tiles) -> Result<VisionEmbeds, EngineError> {
-        let rows = t
-            .tiles
-            .iter()
-            .map(|(chw, h, w)| self.encode_tile(chw, *h, *w))
-            .collect::<Result<Vec<_>, _>>()?;
+        let rows = self.encode_tiles(&t.tiles.iter().collect::<Vec<_>>())?;
         self.assemble(t, rows)
     }
 
@@ -387,6 +399,38 @@ impl MiniCpmVisionEncoder {
             });
         }
         Ok(VisionEmbeds::new_canvas(layout.size, main, layout.canvas))
+    }
+
+    /// Joins the encoded frames of a video and its sound (`audio::minicpmo::listen`, `ROWS_PER_SECOND`) to one group. `times`: when
+    /// each frame is, in seconds; the sound from there to the next frame follows it, the last frame gets the rest.
+    pub(crate) fn video(
+        &self,
+        frames: Vec<VisionEmbeds>,
+        times: &[f64],
+        sound: Option<&VisionEmbeds>,
+    ) -> Result<VisionEmbeds, EngineError> {
+        if frames.is_empty() || frames.len() != times.len() {
+            return Err(bad(format!("{} frames with {} times", frames.len(), times.len())));
+        }
+        let mut sound = match (sound, &self.sound_marks) {
+            (Some(s), Some(marks)) => Some((s.main.as_slice(), marks)),
+            _ => None,
+        };
+        let cuts = sound_cuts(times, sound.map_or(0, |s| s.0.len()));
+        let mut main = Vec::new();
+        let mut canvases = Vec::with_capacity(frames.len());
+        for (f, cut) in frames.into_iter().zip(cuts) {
+            let c = f.canvas.ok_or_else(|| bad("a frame without positions".into()))?;
+            main.extend(f.main);
+            canvases.push((c, cut.len()));
+            let Some((rows, marks)) = sound.as_mut().filter(|_| !cut.is_empty()) else {
+                continue;
+            };
+            main.push(marks[0].clone());
+            main.extend_from_slice(&rows[cut.clone()]);
+            main.push(marks[1].clone());
+        }
+        Ok(VisionEmbeds::new_canvas((1, main.len()), main, video_canvas(&canvases)))
     }
 
     /// OpenBMB's `slice_image`: the overview and the slices of a picture, Pillow's bicubic resampling. Fewer slices than
@@ -425,14 +469,41 @@ fn add(x: &mut [f32], y: &[f32]) {
     x.par_iter_mut().zip(y.par_iter()).for_each(|(a, b)| *a += b);
 }
 
-/// Vocabulary ids of `SEPARATORS`, None when one is missing.
-fn separator_ids(g: &GgufFile) -> Option<[usize; 5]> {
+/// Positions of a video: frames, each with the number of sound rows after it. Sound and its marks count like text.
+fn video_canvas(frames: &[(Canvas, usize)]) -> Canvas {
+    let (mut at, mut pos) = (Vec::new(), 0i32);
+    for (c, sound) in frames {
+        at.extend(c.at.iter().map(|p| p.map(|v| pos + v)));
+        pos += c.advance as i32;
+        if *sound > 0 {
+            let n = *sound as i32 + 2;
+            at.extend((pos..pos + n).map(|p| [p; 3]));
+            pos += n;
+        }
+    }
+    Canvas { at, advance: pos as i64 }
+}
+
+/// Which of the `rows` sound rows follow each frame.
+fn sound_cuts(times: &[f64], rows: usize) -> Vec<std::ops::Range<usize>> {
+    let row = |t: f64| ((t * crate::audio::minicpmo::ROWS_PER_SECOND as f64).round() as usize).min(rows);
+    (0..times.len())
+        .map(|i| {
+            // Sound before the first frame belongs to it.
+            let from = if i == 0 { 0 } else { row(times[i]) };
+            from..times.get(i + 1).map_or(rows, |&t| row(t)).max(from)
+        })
+        .collect()
+}
+
+/// Vocabulary ids of `names`, None when one is missing.
+fn token_ids<const N: usize>(g: &GgufFile, names: [&str; N]) -> Option<[usize; N]> {
     let Some(Value::Array(ArrayValue::Strings(toks))) = g.kv.get("tokenizer.ggml.tokens") else {
         return None;
     };
-    let mut ids = [usize::MAX; 5];
+    let mut ids = [usize::MAX; N];
     for (i, t) in toks.iter().enumerate() {
-        if let Some(s) = SEPARATORS.iter().position(|s| s == t) {
+        if let Some(s) = names.iter().position(|s| s == t) {
             ids[s] = i;
         }
     }
@@ -549,7 +620,7 @@ struct Layout {
     canvas: Canvas,
 }
 
-/// The group's rows with their (h, w) offsets from the group's start position: `overview` and `slice` are (rows,
+/// The group's rows with their (t, h, w) offsets from the group's start position: `overview` and `slice` are (rows,
 /// columns) in tokens, `grid` the (columns, rows) of the slices.
 fn canvas_layout(overview: (usize, usize), grid: (usize, usize), slice: (usize, usize)) -> Layout {
     let (cols, lines) = grid;
@@ -557,10 +628,10 @@ fn canvas_layout(overview: (usize, usize), grid: (usize, usize), slice: (usize, 
     let sliced = cols * lines > 0;
     let (ch, cw) = if sliced { (lines * sh, cols * sw) } else { overview };
     let mut rows = Vec::new();
-    let mut at: Vec<[i32; 2]> = Vec::new();
+    let mut at: Vec<[i32; 3]> = Vec::new();
     let mut push = |r: Row, h: i64, w: i64| {
         rows.push(r);
-        at.push([h as i32, w as i32]);
+        at.push([0, h as i32, w as i32]);
     };
     push(Row::Separator(0), -1, -1);
     // `torch.linspace(0, span - 1, n).round()`
@@ -662,24 +733,75 @@ mod tests {
         assert_eq!(l.canvas.advance, 7);
         assert_eq!(l.rows.len(), 1 + 4 + 1 + 4 * 8 + 1);
         let at = |i: usize| (&l.rows[i], l.canvas.at[i]);
-        assert_eq!(at(0), (&Row::Separator(0), [-1, -1]));
+        assert_eq!(at(0), (&Row::Separator(0), [0, -1, -1]));
         assert_eq!(
             [l.canvas.at[1], l.canvas.at[2], l.canvas.at[3], l.canvas.at[4]],
-            [[0, 0], [0, 5], [3, 0], [3, 5]]
+            [[0, 0, 0], [0, 0, 5], [0, 3, 0], [0, 3, 5]]
         );
-        assert_eq!(at(5), (&Row::Separator(1), [4, 6]));
-        assert_eq!(at(6), (&Row::Separator(2), [0, 0]));
-        assert_eq!(at(7), (&Row::Tile(1), [0, 0]));
-        assert_eq!(at(13), (&Row::Separator(3), [1, 2]));
-        assert_eq!(at(14), (&Row::Separator(2), [0, 3]));
-        assert_eq!(at(21), (&Row::Separator(3), [1, 5]));
-        assert_eq!(at(22), (&Row::Separator(4), [1, 6]));
-        assert_eq!(at(23), (&Row::Separator(2), [2, 0]));
-        assert_eq!(at(24), (&Row::Tile(3), [2, 0]));
+        assert_eq!(at(5), (&Row::Separator(1), [0, 4, 6]));
+        assert_eq!(at(6), (&Row::Separator(2), [0, 0, 0]));
+        assert_eq!(at(7), (&Row::Tile(1), [0, 0, 0]));
+        assert_eq!(at(13), (&Row::Separator(3), [0, 1, 2]));
+        assert_eq!(at(14), (&Row::Separator(2), [0, 0, 3]));
+        assert_eq!(at(21), (&Row::Separator(3), [0, 1, 5]));
+        assert_eq!(at(22), (&Row::Separator(4), [0, 1, 6]));
+        assert_eq!(at(23), (&Row::Separator(2), [0, 2, 0]));
+        assert_eq!(at(24), (&Row::Tile(3), [0, 2, 0]));
         // Without slices the overview is its own canvas.
         let l = canvas_layout((3, 5), (0, 0), (0, 0));
         assert_eq!((l.size, l.canvas.advance, l.rows.len()), ((3, 5), 6, 17));
-        assert_eq!(l.canvas.at[16], [3, 5]);
+        assert_eq!(l.canvas.at[16], [0, 3, 5]);
+    }
+
+    /// Against `_compute_canvas_single` of OpenBMB's `mrope_canvas.py`.
+    #[test]
+    fn video_positions_like_the_reference() {
+        let video = |frames: &[((usize, usize), usize)]| {
+            let frames: Vec<_> = frames
+                .iter()
+                .map(|&(grid, sound)| (canvas_layout(grid, (0, 0), (0, 0)).canvas, sound))
+                .collect();
+            let c = video_canvas(&frames);
+            (c.at, c.advance)
+        };
+        let want = vec![
+            [0, -1, -1],
+            [0, 0, 0],
+            [0, 0, 1],
+            [0, 1, 2],
+            [3, 3, 3],
+            [4, 4, 4],
+            [5, 5, 5],
+            [6, 6, 6],
+            [7, 6, 6],
+            [7, 7, 7],
+            [7, 7, 8],
+            [7, 8, 9],
+            [10, 10, 10],
+            [11, 11, 11],
+            [12, 12, 12],
+        ];
+        assert_eq!(video(&[((1, 2), 2), ((1, 2), 1)]), (want, 13));
+        let want = vec![
+            [0, -1, -1],
+            [0, 0, 0],
+            [0, 0, 1],
+            [0, 1, 2],
+            [3, 2, 2],
+            [3, 3, 3],
+            [3, 4, 3],
+            [3, 5, 4],
+        ];
+        assert_eq!(video(&[((1, 2), 0), ((2, 1), 0)]), (want, 6));
+    }
+
+    /// Frame, its second of sound, next frame: the last one gets what is left, a frame after the end of the sound none.
+    #[test]
+    fn sound_follows_its_frame() {
+        assert_eq!(sound_cuts(&[0.0, 1.0, 2.0], 23), [0..10, 10..20, 20..23]);
+        assert_eq!(sound_cuts(&[0.0, 1.0, 2.0], 12), [0..10, 10..12, 12..12]);
+        assert_eq!(sound_cuts(&[0.4, 2.5], 60), [0..25, 25..60]);
+        assert_eq!(sound_cuts(&[0.0, 1.0], 0), [0..0, 0..0]);
     }
 
     /// Values of `llama-mtmd-debug -p encode -n 224 --image cb` (llama.cpp, BF16 projector read as `minicpmv4_7`).

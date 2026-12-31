@@ -14,7 +14,7 @@ pub struct CatalogEntry {
     pub n_layers: u64,
     pub n_ctx_train: u64,
     pub sha256: Option<String>,
-    /// A companion file, not a model to load or chat with: a vision / audio projector (`mmproj-*`, arch `clip`), a
+    /// A companion file, not a model to load or chat with: a vision / audio projector (`mmproj-*`, arch `clip`, or `is_audio_projector`), a
     /// DFlash drafter (arch `dflash`) or a speculative-decoding head (`mtp-*.gguf`), both loaded next to their model. Only files whose name starts with `mtp-`
     /// count as heads: models with "mtp" elsewhere in the name carry their own NextN layer and are full models.
     pub is_mmproj: bool,
@@ -59,6 +59,32 @@ impl CatalogEntry {
     }
 }
 
+/// Whether a file is the audio encoder of MiniCPM-o: Whisper's encoder and a projector into the chat model, without a decoder.
+pub fn is_audio_projector(g: &GgufFile) -> bool {
+    g.architecture() == Some("whisper") && g.tensor("audio_projector.linear1.weight").is_some()
+}
+
+/// What the files of a repository's subfolder are when it keeps the parts of a multimodal model there, as OpenBMB does for
+/// MiniCPM-o: `mmproj` (pictures), `audio` (audio input) or `speech` (speech output). None for models.
+pub fn companion_folder(path: &str) -> Option<&'static str> {
+    match path.split_once('/')?.0 {
+        "vision" => Some("mmproj"),
+        "audio" => Some("audio"),
+        d if SPEECH_FOLDERS.contains(&d) => Some("speech"),
+        _ => None,
+    }
+}
+
+/// The subfolders with MiniCPM-o's speech output. They are kept next to the model as they are: their files have names like
+/// `encoder.gguf`.
+const SPEECH_FOLDERS: [&str; 2] = ["tts", "token2wav-gguf"];
+
+/// The subfolder in which a file of a repository is saved (see `SPEECH_FOLDERS`); None for all others.
+pub fn kept_folder(path: &str) -> Option<&'static str> {
+    let dir = path.split_once('/')?.0;
+    SPEECH_FOLDERS.into_iter().find(|d| *d == dir)
+}
+
 fn quant_summary(g: &GgufFile) -> String {
     let mut counts: Vec<(String, usize)> = Vec::new();
     for t in &g.tensors {
@@ -84,7 +110,8 @@ pub fn describe(path: &Path) -> Option<CatalogEntry> {
         _ => path.file_stem()?.to_string_lossy().to_string(),
     };
     let g = GgufFile::open(path).ok()?;
-    let is_mmproj = id.starts_with("mmproj") || id.starts_with("mtp-") || matches!(g.architecture(), Some("clip" | "dflash"));
+    let is_mmproj =
+        id.starts_with("mmproj") || id.starts_with("mtp-") || matches!(g.architecture(), Some("clip" | "dflash")) || is_audio_projector(&g);
     Some(CatalogEntry {
         id,
         path: path.to_path_buf(),
@@ -110,6 +137,10 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<CatalogEntry> {
         for p in paths {
             let mut files = Vec::new();
             if p.is_dir() {
+                // The voice of the model in `d`, whose files are no models of their own.
+                if p.file_name().is_some_and(|n| SPEECH_FOLDERS.iter().any(|s| n == *s)) {
+                    continue;
+                }
                 if let Ok(sub) = std::fs::read_dir(&p) {
                     let mut sp: Vec<_> = sub.filter_map(|e| e.ok()).map(|e| e.path()).collect();
                     sp.sort();

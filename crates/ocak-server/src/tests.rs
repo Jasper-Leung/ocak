@@ -455,6 +455,7 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                 logprobs: None,
                 thinking: None,
                 images: Vec::new(),
+                hiddens: None,
             },
             token_tx: Some(slow_tx),
             lp_tx: None,
@@ -480,6 +481,7 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                 logprobs: None,
                 thinking: None,
                 images: Vec::new(),
+                hiddens: None,
             },
             token_tx: None,
             lp_tx: None,
@@ -516,6 +518,7 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                     logprobs: None,
                     thinking: None,
                     images: Vec::new(),
+                    hiddens: None,
                 },
                 token_tx: None,
                 lp_tx: None,
@@ -1948,6 +1951,10 @@ fn tiny_gguf_arch_kv_str(path: &std::path::Path, arch: &str, key: &str, value: &
 
 /// A model file with one tensor of one value.
 fn tiny_gguf_tensor(path: &std::path::Path, name: &str) {
+    tiny_gguf_tensor_arch(path, "llama", name);
+}
+
+fn tiny_gguf_tensor_arch(path: &std::path::Path, arch: &str, name: &str) {
     let mut b = b"GGUF".to_vec();
     b.extend_from_slice(&3u32.to_le_bytes());
     b.extend_from_slice(&1u64.to_le_bytes()); // tensors
@@ -1955,8 +1962,8 @@ fn tiny_gguf_tensor(path: &std::path::Path, name: &str) {
     b.extend_from_slice(&20u64.to_le_bytes());
     b.extend_from_slice(b"general.architecture");
     b.extend_from_slice(&8u32.to_le_bytes());
-    b.extend_from_slice(&5u64.to_le_bytes());
-    b.extend_from_slice(b"llama");
+    b.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+    b.extend_from_slice(arch.as_bytes());
     b.extend_from_slice(&(name.len() as u64).to_le_bytes());
     b.extend_from_slice(name.as_bytes());
     b.extend_from_slice(&2u32.to_le_bytes()); // n_dims
@@ -2203,6 +2210,21 @@ async fn unsupported_projector_is_named() {
         assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains(want), "{body}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// MiniCPM-o's audio encoder has Whisper's architecture name, but is no model: not listed, not for transcriptions.
+#[test]
+fn an_audio_projector_is_a_companion_file() {
+    let dir = std::env::temp_dir().join(format!("ocak-audio-projector-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_arch(&dir.join("whisper.gguf"), "whisper");
+    tiny_gguf_tensor_arch(&dir.join("M-audio-F16.gguf"), "whisper", "audio_projector.linear1.weight");
+    let found = ocak_gguf::catalog::scan(std::slice::from_ref(&dir));
+    let of = |id: &str| found.iter().find(|e| e.id == id).unwrap();
+    assert!(of("whisper").is_speech() && !of("whisper").is_mmproj);
+    assert!(of("M-audio-F16").is_mmproj && !of("M-audio-F16").is_speech());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

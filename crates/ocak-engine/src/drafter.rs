@@ -4,9 +4,9 @@ use crate::engine::{effective_backend, BackendKind};
 use ocak_gguf::GgufFile;
 use std::path::{Path, PathBuf};
 
-/// Whether a file name is a drafter's: `dflash-<model>-<quant>.gguf`, `<model>-DFlash2-<quant>.gguf` or `neutrino-2-draft.gguf`.
+/// Whether a file name is a drafter's: `dflash-<model>-<quant>.gguf`, `<model>-DFlash2-<quant>.gguf`, `<model>-DSpark-*.gguf` or `neutrino-2-draft.gguf`.
 fn is_drafter_name(lower: &str) -> bool {
-    lower.starts_with("dflash-") || lower.contains("-dflash") || neutrino_draft(lower).is_some()
+    lower.starts_with("dflash-") || lower.contains("-dflash") || lower.contains("-dspark") || neutrino_draft(lower).is_some()
 }
 
 /// The model that a draft head of Neutrino is for, from its file name.
@@ -22,7 +22,12 @@ fn neutrino_draft(lower: &str) -> Option<&str> {
 /// (`Muse-Glimmer-1.5-30B-INT4-Q4_K` -> `dflash-Muse-Glimmer-1.5-30B-Q4_K_M`).
 fn drafter_fits(drafter: &str, model: &str) -> bool {
     let name = drafter.strip_prefix("dflash-").unwrap_or(drafter);
-    if let Some(base) = name.split_once("-dflash").map(|(base, _)| base).or(neutrino_draft(name)) {
+    if let Some(base) = name
+        .split_once("-dflash")
+        .or_else(|| name.split_once("-dspark"))
+        .map(|(base, _)| base)
+        .or(neutrino_draft(name))
+    {
         return !base.is_empty()
             && model
                 .strip_prefix(base)
@@ -111,6 +116,9 @@ mod tests {
             assert!(!drafter_fits(d, "lfm3-1.7bx-q4_k_m"));
         }
         assert!(!drafter_fits("lfm3-1.7b-q8_0.gguf", "lfm3-1.7b-q4_k_m"));
+        assert!(drafter_fits("spark-x2.6-4b-dspark-q4_k_m.gguf", "spark-x2.6-4b-q8_0"));
+        assert!(!drafter_fits("spark-x2.6-4b-dspark-q4_k_m.gguf", "muse-glimmer-1.5-30b-iq3_xxs"));
+        assert!(is_drafter_name("spark-x2.6-4b-dspark.gguf"));
         for m in ["neutrino-2-trellis", "neutrino-2-packed"] {
             assert!(drafter_fits("neutrino-2-draft.gguf", m));
         }

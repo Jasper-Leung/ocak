@@ -30,17 +30,17 @@ struct DecBlock {
 }
 
 /// A 1-D convolution of width 3 as a matrix over unfolded inputs: row = `[kx][c_in]`, padded to a multiple of 32.
-struct Conv {
-    w: Vec<f32>,
-    b: Vec<f32>,
+pub(crate) struct Conv {
+    pub w: Vec<f32>,
+    pub b: Vec<f32>,
     c_in: usize,
-    k: usize,
-    m: usize,
+    pub k: usize,
+    pub m: usize,
     stride: usize,
 }
 
 impl Conv {
-    fn load(g: &GgufFile, base: &str, c_in: usize, m: usize, stride: usize) -> Result<Self, EngineError> {
+    pub fn load(g: &GgufFile, base: &str, c_in: usize, m: usize, stride: usize) -> Result<Self, EngineError> {
         let w = f32s(g, &format!("{base}.weight"), 3 * c_in * m)?;
         let b = f32s(g, &format!("{base}.bias"), m)?;
         let k = (3 * c_in).next_multiple_of(32);
@@ -63,7 +63,7 @@ impl Conv {
     }
 
     /// Unfolds `x` (`[n][c_in]`, one row of zeros assumed on each side) into `[n / stride][k]`.
-    fn unfold(&self, x: &[f32], n: usize) -> Vec<f32> {
+    pub fn unfold(&self, x: &[f32], n: usize) -> Vec<f32> {
         let c = self.c_in;
         let mut y = vec![0f32; n.div_ceil(self.stride) * self.k];
         y.par_chunks_mut(self.k).enumerate().for_each(|(i, row)| {
@@ -77,7 +77,7 @@ impl Conv {
     }
 
     /// Convolution, bias and GELU on the CPU.
-    fn run(&self, x: &[f32], n: usize) -> Vec<f32> {
+    pub fn run(&self, x: &[f32], n: usize) -> Vec<f32> {
         let u = self.unfold(x, n);
         let rows = n.div_ceil(self.stride);
         let mut y = vec![0f32; rows * self.m];
@@ -126,7 +126,7 @@ fn bad(m: impl Into<String>) -> EngineError {
     EngineError::Unsupported(format!("whisper: {}", m.into()))
 }
 
-fn f32s(g: &GgufFile, name: &str, len: usize) -> Result<Vec<f32>, EngineError> {
+pub(crate) fn f32s(g: &GgufFile, name: &str, len: usize) -> Result<Vec<f32>, EngineError> {
     let t = g.tensor(name).ok_or_else(|| bad(format!("missing {name}")))?;
     let v = g.try_tensor_to_f32(t).map_err(|e| EngineError::Gguf(e.to_string()))?;
     if v.len() != len {

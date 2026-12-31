@@ -592,6 +592,90 @@ fn vk_recurrent_batch_matches_cpu() {
     }
 }
 
+/// Chunkwise DeltaNet with keys that are alike, so that the matrix it inverts is far from the identity: a wrong read
+/// there then shows. Repeated, since such an error may depend on timing.
+#[test]
+fn vk_deltanet_chunk_matches_cpu_when_keys_are_alike() {
+    const REPEATS: usize = 20;
+    // Of the largest value. Rounding gives about 5e-7, one wrong read most often about 1e-2.
+    const TOLERANCE: f32 = 1e-4;
+    let c = ctx();
+    let mut rng = Lcg(4242);
+    let (nkh, nvh, hd) = (16usize, 32usize, 128usize);
+    let (k_total, v_total) = (nkh * hd, nvh * hd);
+    let cc = 2 * k_total + v_total;
+    let up = |v: &[f32]| {
+        let b = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+        b
+    };
+    let max_abs = |v: &[f32]| v.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let diff = |want: &[f32], got: &[f32]| {
+        let d = want.iter().zip(got).map(|(a, b)| (a - b).abs());
+        d.fold(0f32, |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) }) / max_abs(want)
+    };
+    let common: Vec<f32> = (0..k_total).map(|_| rng.f()).collect();
+    let dt_bias: Vec<f32> = (0..nvh).map(|_| rng.f() * 0.1).collect();
+    let ssm_a: Vec<f32> = (0..nvh).map(|_| -0.05 - 0.1 * rng.f().abs()).collect();
+    let st0: Vec<f32> = (0..nvh * hd * hd).map(|_| rng.f() * 0.1).collect();
+    let (b_dt, b_sa) = (up(&dt_bias), up(&ssm_a));
+    let mut wrong = Vec::new();
+    for nt in [256usize, 300, 512] {
+        let mut qkv = Vec::with_capacity(nt * cc);
+        for _ in 0..nt {
+            for _ in 0..2 {
+                qkv.extend(common.iter().map(|x| x + 0.5 * rng.f()));
+            }
+            qkv.extend((0..v_total).map(|_| rng.f()));
+        }
+        let alpha: Vec<f32> = (0..nt * nvh).map(|_| rng.f()).collect();
+        let beta: Vec<f32> = (0..nt * nvh).map(|_| 1.0 + rng.f()).collect();
+        let mut st = st0.clone();
+        let mut out = vec![0f32; nt * v_total];
+        for t in 0..nt {
+            ocak_cpu::ops::deltanet_step(
+                &qkv[t * cc..(t + 1) * cc],
+                &alpha[t * nvh..(t + 1) * nvh],
+                &beta[t * nvh..(t + 1) * nvh],
+                &dt_bias,
+                &ssm_a,
+                &mut st,
+                &mut out[t * v_total..(t + 1) * v_total],
+                nkh,
+                nvh,
+                hd,
+                1e-6,
+            );
+        }
+        let (b_qkv, b_al, b_bt) = (up(&qkv), up(&alpha), up(&beta));
+        let b_o = c.create_device_buffer((out.len() * 4) as u64).unwrap();
+        let (mut bad, mut worst) = (0, 0f32);
+        for _ in 0..REPEATS {
+            let b_st = up(&st0);
+            let mut rec = c.begin();
+            rec.deltanet_step_batch(
+                &b_qkv, &b_al, &b_bt, &b_dt, &b_sa, &b_st, &b_o, nkh as u32, nvh as u32, hd as u32, 1e-6, nt as u32,
+            );
+            let mut o_gpu = vec![0f32; out.len()];
+            let mut st_gpu = vec![0f32; st.len()];
+            rec.finish_and_read(&mut [
+                (&b_o, 0, bytemuck::cast_slice_mut(&mut o_gpu)),
+                (&b_st, 0, bytemuck::cast_slice_mut(&mut st_gpu)),
+            ])
+            .unwrap();
+            let d = diff(&out, &o_gpu).max(diff(&st, &st_gpu));
+            bad += usize::from(d > TOLERANCE);
+            worst = worst.max(d);
+        }
+        let line = format!("batch {nt}: {bad} of {REPEATS} runs, largest difference {worst:.1e}");
+        eprintln!("deltanet chunk {line}");
+        if bad > 0 {
+            wrong.push(line);
+        }
+    }
+    assert!(wrong.is_empty(), "differs from the CPU: {}", wrong.join(", "));
+}
+
 #[test]
 fn vk_argmax_first_max() {
     let c = ctx();
@@ -5052,6 +5136,42 @@ fn vk_attention_bidir_matches_cpu() {
                     let err = (got[r * d + h * hd + j] - want).abs();
                     assert!(err < 1e-4, "hd={hd} row={r} head={h} dim={j}: err {err}");
                 }
+            }
+        }
+    }
+}
+
+/// Every row sees the rows up to the end of its own chunk: the values equal plain attention over just those rows.
+#[test]
+fn vk_attention_chunked_matches_plain_attention_per_chunk() {
+    let c = ctx();
+    let mut rng = Lcg(78);
+    let (nh, hd, chunk) = (3usize, 64usize, Recorder::ATTENTION_CHUNK);
+    let d = nh * hd;
+    let scale = 1.0 / (hd as f32).sqrt();
+    for n in [7usize, 50, 233] {
+        let qkv: Vec<f32> = (0..n * 3 * d).map(|_| 3.0 * rng.f()).collect();
+        let bi = c.create_device_buffer((qkv.len() * 4) as u64).unwrap();
+        c.upload(&bi, 0, bytemuck::cast_slice(&qkv)).unwrap();
+        let run = |rows: usize, chunked: bool| -> Vec<f32> {
+            let bo = c.create_device_buffer((n * d * 4) as u64).unwrap();
+            let mut rec = c.begin();
+            if chunked {
+                rec.attention_chunked(&bi, &bo, rows as u32, nh as u32, d as u32, scale);
+            } else {
+                rec.attention_bidir(&bi, &bo, rows as u32, nh as u32, hd as u32, d as u32, scale);
+            }
+            rec.finish_and_wait().unwrap();
+            let mut got = vec![0f32; rows * d];
+            c.download(&bo, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
+            got
+        };
+        let got = run(n, true);
+        for from in (0..n).step_by(chunk) {
+            let end = (from + chunk).min(n);
+            let want = run(end, false);
+            for i in from * d..end * d {
+                assert!((got[i] - want[i]).abs() < 1e-5, "n={n} row={}: {} {}", i / d, got[i], want[i]);
             }
         }
     }

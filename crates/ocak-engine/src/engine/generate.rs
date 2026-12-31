@@ -144,7 +144,7 @@ impl NativeEngine {
     where
         F: FnMut(u32, &str, &[TokenLogprob]) -> bool,
     {
-        if !self.can_hand_over() || (!req.images.is_empty() && !self.linear_image_reuse()) {
+        if !self.can_hand_over() || req.hiddens.is_some() || (!req.images.is_empty() && !self.linear_image_reuse()) {
             return self.generate_to_end(req, on_chunk).map(Generated::Done);
         }
         // Slots opened earlier may have left a RoPE offset behind.
@@ -368,7 +368,9 @@ impl NativeEngine {
         } else {
             Vec::new()
         };
-        if let Some(path) = self.kv_cache_path.clone() {
+        // An image prompt of a hybrid or sliding-window model (Inkling aside) does not look at the file.
+        let from_disk = !has_images || !(self.cfg.is_hybrid || self.swa.is_some()) || self.linear_image_reuse();
+        if let Some(path) = self.kv_cache_path.clone().filter(|_| from_disk) {
             let keys = if has_images { &cache_keys } else { &tokens };
             match self.load_kv_cache(&path, keys) {
                 Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV pages from {}", path.display()),
@@ -410,7 +412,7 @@ impl NativeEngine {
             return Err(e);
         }
 
-        let use_mtp = self.solo_mtp_ok();
+        let use_mtp = self.solo_mtp_ok() && req.hiddens.is_none();
         if let Some(m) = &mut self.mtp {
             m.reset();
         }
@@ -566,7 +568,7 @@ impl NativeEngine {
             let feat_dim = df.target_layers().len() * self.cfg.n_embd;
             let n_tapped = taps.len().checked_div(feat_dim).unwrap_or(0);
             df.resume(&tokens[..cache_n]);
-            if !has_images && self.verify_cap > 0 && n_tapped > 0 {
+            if !has_images && self.verify_cap > 0 && n_tapped > 0 && req.hiddens.is_none() {
                 let pos0 = prompt_len.saturating_sub(n_tapped);
                 match df.inject(&taps, &tokens[..pos0], &tokens[pos0..pos0 + n_tapped]) {
                     Ok(()) => true,
@@ -621,7 +623,7 @@ impl NativeEngine {
         let json_g = self.reply_gate(req, &tokens, in_think);
         let think_gov = req.thinking.as_ref().and_then(|tc| self.think_governor(tc, in_think));
 
-        let hidden = if use_mtp { self.exec.hidden().to_vec() } else { Vec::new() };
+        let hidden = if use_mtp { self.exec.mtp_hidden().to_vec() } else { Vec::new() };
         let st = SoloState {
             tokens,
             eval_len: prompt_len,
@@ -727,6 +729,7 @@ impl NativeEngine {
             && req.sampler.frequency_penalty == 0.0
             && json_g.is_none()
             && req.logprobs.is_none()
+            && req.hiddens.is_none()
             && !use_mtp;
         let prof_mtp = std::env::var("OCAK_MTP_PROFILE").is_ok();
         let mtp_fill_gaps = std::env::var("OCAK_MTP_NOFILL").is_err();
@@ -761,8 +764,9 @@ impl NativeEngine {
         let mut use_lookup = self.mtp.is_none()
             && !self.native_mtp
             && (self.prompt_lookup || use_draft || use_dflash || self.exec.self_drafts() > 0)
-            && self.verify_cap > 0;
-        let mut use_self = self.exec.self_drafts() > 0;
+            && self.verify_cap > 0
+            && req.hiddens.is_none();
+        let mut use_self = self.exec.self_drafts() > 0 && req.hiddens.is_none();
         // Drafts also where plain steps are faster (to compare the two).
         let self_always = ["OCAK_SELF_DRAFT", "OCAK_ZAYA_DRAFT"]
             .iter()
@@ -1594,11 +1598,15 @@ impl NativeEngine {
                 &pages,
                 Out {
                     logits: true,
-                    hidden: use_mtp,
+                    hidden: use_mtp || req.hiddens.is_some(),
                 },
             ) {
                 self.pager.release(&pages);
                 return Err(e);
+            }
+            if let Some(tx) = &req.hiddens {
+                // Whoever wanted them may have gone: the text goes on.
+                let _ = tx.send((next_tok, self.exec.hidden().to_vec()));
             }
             eval_len = pos + 1;
             logits_buf.copy_from_slice(self.exec.logits());

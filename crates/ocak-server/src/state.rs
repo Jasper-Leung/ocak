@@ -41,8 +41,12 @@ pub struct AppState {
     pub(crate) vision: Mutex<Option<(String, Arc<ocak_engine::vision::VisionEncoder>)>>,
     /// Hugging Face downloads started from the web UI.
     pub(crate) downloads: crate::hf::Downloads,
+    /// The place for the one live conversation.
+    pub(crate) live_seat: Arc<tokio::sync::Semaphore>,
     /// Gemma 4 audio encoder of the model last asked for audio (Vulkan conformer on E2B / E4B, else CPU).
-    pub(crate) audio: Mutex<Option<(String, Arc<ocak_engine::audio::gemma::AudioEncoder>)>>,
+    pub(crate) audio: Mutex<Option<(String, Arc<ocak_engine::audio::input::ChatAudioEncoder>)>>,
+    /// The voice of a chat model that speaks. Runs on the CPU.
+    pub(crate) voices: crate::voice::Voices,
     /// Recent encoder outputs by image content, so a multi-turn chat does not re-encode the same picture.
     pub(crate) vision_cache: std::sync::Mutex<Vec<(String, Arc<ocak_engine::vision::VisionEmbeds>)>>,
     /// Loaded native model: (id, template family, multi-slot, template opens `<think>` only on
@@ -63,10 +67,8 @@ pub struct AppState {
     pub kv_radix_hits_total: AtomicU64,
     pub prompt_tokens_total: AtomicU64,
     pub requests_total: AtomicU64,
-    /// Memoized `vision_mmproj` results per model id (probing opens GGUFs; cleared by `rescan`).
+    /// Memoized `projector` results per model id (probing opens GGUFs; cleared by `rescan`).
     vision_mmproj_cache: std::sync::Mutex<std::collections::HashMap<String, Projector>>,
-    /// Memoized "the projector has an audio encoder" per model id (see `modalities`).
-    audio_cache: std::sync::Mutex<std::collections::HashMap<String, bool>>,
     telemetry_cache: std::sync::Mutex<Option<(Instant, Option<GpuTelemetry>, HostMemory, CpuInfo)>>,
     /// Last engine status read while the engine was idle, served while a generation holds it.
     active_status_cache: std::sync::Mutex<Option<ActiveEngineStatus>>,
@@ -95,12 +97,21 @@ pub(crate) fn resolve_for(
 }
 
 /// Cache key of one image for one model and size limit.
-fn image_key(model: &str, max_tokens: usize, bytes: &[u8]) -> String {
+fn image_key(model: &str, max_tokens: usize, media: &crate::vision::Media) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(model.as_bytes());
     h.update(max_tokens.to_le_bytes());
-    h.update(bytes);
+    match media {
+        crate::vision::Media::Image(b) | crate::vision::Media::Audio(b) => h.update(b),
+        crate::vision::Media::Video(v) => {
+            h.update(v.fps().to_le_bytes());
+            for part in v.key_bytes() {
+                h.update(part.len().to_le_bytes());
+                h.update(part);
+            }
+        }
+    }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
 }
 
@@ -223,12 +234,24 @@ pub(crate) fn not_an_embedding_model(entry: &CatalogEntry) -> Option<String> {
     None
 }
 
+/// See `AppState::live_model`.
+pub(crate) struct LiveModel {
+    pub(crate) entry: CatalogEntry,
+    pub(crate) audio: std::path::PathBuf,
+    pub(crate) voice: Option<std::path::PathBuf>,
+}
+
 /// What `probe_vision_mmproj` found for a decoder.
 #[derive(Clone, Default)]
 struct Projector {
+    /// Reads pictures.
     path: Option<std::path::PathBuf>,
+    /// Reads audio clips; the same file for Gemma 4.
+    audio: Option<std::path::PathBuf>,
     /// A MiniCPM projector: other picture markers than the decoder's architecture has.
     minicpm: bool,
+    /// The folder with its speech output.
+    voice: Option<std::path::PathBuf>,
     /// Why the projector next to the model is not used.
     skipped: Option<String>,
 }
@@ -238,12 +261,33 @@ const DEFAULT_SLEEP_SECS: u64 = 120;
 const BATTERY_SLEEP_SECS: u64 = 30;
 
 impl AppState {
-    /// The vision projector of a decoder that the native engine serves with image input (`native_vision` on, a
-    /// projector of the model's family, see `probe_vision_mmproj`: `qwen2.5vl_merger` for Qwen2.5-VL, `qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` /
-    /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer[-1.5]` for Muse Glimmer, `inkling2v` for
-    /// Inkling-2 / Neutrino-2, `minicpmo5_5` / `minicpmo5` / `minicpmv4_7` for MiniCPM; not the ASR model).
-    pub(crate) fn vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
-        self.projector(e).path
+    /// Whether chat messages for `e` may carry pictures or audio clips.
+    pub(crate) fn takes_media(&self, e: &CatalogEntry) -> bool {
+        let p = self.projector(e);
+        p.path.is_some() || p.audio.is_some()
+    }
+
+    /// The model for a live conversation, with its audio encoder and its voice: the one called `name`, else (clients send names
+    /// of their own) the loaded one, else the first there is.
+    pub(crate) fn live_model(&self, name: Option<&str>) -> Result<LiveModel, String> {
+        let live = |e: CatalogEntry| {
+            let p = self.projector(&e);
+            let audio = p.audio.filter(|_| p.minicpm)?;
+            Some(LiveModel {
+                entry: e,
+                audio,
+                voice: p.voice,
+            })
+        };
+        if let Some(e) = name.and_then(|n| self.find_model_exact(n)) {
+            let id = e.id.clone();
+            return live(e).ok_or_else(|| format!("`{id}` cannot hold a live conversation; MiniCPM-o 5.5 with its audio encoder can"));
+        }
+        let loaded = self.active_meta.read().unwrap().as_ref().map(|m| m.0.clone());
+        let loaded = loaded.and_then(|id| self.find_model_exact(&id)).and_then(live);
+        loaded.or_else(|| self.catalog().iter().cloned().find_map(live)).ok_or_else(|| {
+            "a live conversation needs MiniCPM-o 5.5 with MiniCPM-o-5_5-audio-F16.gguf next to it, on the Vulkan backend".into()
+        })
     }
 
     /// The architecture whose picture markers go into `e`'s prompts.
@@ -261,6 +305,10 @@ impl AppState {
             .unwrap_or_else(|| crate::routes::IMAGE_UNSUPPORTED.to_string())
     }
 
+    /// The encoder files of a decoder that the native engine serves with image input (`native_vision` on, a
+    /// projector of the model's family, see `probe_vision_mmproj`: `qwen2.5vl_merger` for Qwen2.5-VL, `qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` /
+    /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer[-1.5]` for Muse Glimmer, `inkling2v` for
+    /// Inkling-2 / Neutrino-2, `minicpmo5_5` / `minicpmo5` / `minicpmv4_7` for MiniCPM; not the ASR model).
     fn projector(&self, e: &CatalogEntry) -> Projector {
         if !self.cfg.native_vision
             || !matches!(e.arch.as_str(), "qwen2vl" | "qwen3vl" | "qwen4exp" | "qwen35" | "qwen35moe" | "gemma3" | "gemma4" | "muse-glimmer" | "inkling2_loop")
@@ -364,15 +412,40 @@ impl AppState {
                     )
                 })
             });
+        let audio = if minicpm {
+            // MiniCPM-o's encoder is a file of its own: next to the model, or named like it.
+            let named = |m: &CatalogEntry| {
+                let id = m.id.to_lowercase();
+                id.split_once("-audio").is_some_and(|(p, _)| e.id.to_lowercase().contains(p))
+            };
+            catalog
+                .iter()
+                .filter(|m| m.is_mmproj && m.arch == "whisper" && (m.path.parent() == Some(dir) || named(m)))
+                .filter(|m| {
+                    ocak_gguf::GgufFile::open(&m.path)
+                        .ok()
+                        .is_some_and(|g| ocak_engine::audio::minicpmo::listen::MiniCpmAudio::file_width(&g).map(|w| w as u64) == width)
+                })
+                .min_by_key(|m| m.path.parent() != Some(dir))
+                .map(|m| m.path.clone())
+        } else {
+            path.clone().filter(|p| {
+                ocak_gguf::GgufFile::open(p)
+                    .ok()
+                    .is_some_and(|g| ocak_engine::audio::input::ChatAudioEncoder::is_file(&g))
+            })
+        };
         Projector {
-            minicpm: minicpm && path.is_some(),
+            minicpm: minicpm && (path.is_some() || audio.is_some()),
+            voice: Some(dir.to_path_buf()).filter(|d| minicpm && ocak_engine::audio::minicpmo::speech::SpeechOutput::is_in(d)),
+            audio,
             path,
             skipped,
         }
     }
 
     /// What a chat model accepts: text, plus images when it has a vision projector and audio when that projector
-    /// carries an audio encoder (Gemma 4 E2B / E4B / 12B).
+    /// carries an audio encoder (Gemma 4 E2B / E4B / 12B) or has one beside it (MiniCPM-o). `voice`: it can speak its replies.
     pub(crate) fn modalities(&self, e: &CatalogEntry) -> Vec<&'static str> {
         if e.is_mmproj {
             return Vec::new();
@@ -393,25 +466,29 @@ impl AppState {
             return vec!["embedding"];
         }
         let mut out = vec!["text"];
-        if let Some(mmproj) = self.vision_mmproj(e) {
+        let projector = self.projector(e);
+        if projector.path.is_some() {
             out.push("image");
-            let cached = self.audio_cache.lock().unwrap_or_else(|p| p.into_inner()).get(&e.id).copied();
-            let audio = cached.unwrap_or_else(|| {
-                let has = ocak_gguf::GgufFile::open(&mmproj)
-                    .ok()
-                    .is_some_and(|g| ocak_engine::audio::gemma::GemmaAudioEncoder::kind_of(&g).is_some());
-                self.audio_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(e.id.clone(), has);
-                has
-            });
-            if audio {
-                out.push("audio");
-            }
+        }
+        if projector.audio.is_some() {
+            out.push("audio");
+        }
+        if projector.minicpm && projector.path.is_some() {
+            out.push("video");
+        }
+        if projector.voice.is_some() {
+            out.push("voice");
         }
         out
     }
 
+    /// The folder with the speech output of `e`.
+    pub(crate) fn voice_dir(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
+        self.projector(e).voice
+    }
+
     pub(crate) fn engine_kind(&self, e: &CatalogEntry) -> &'static str {
-        if self.vision_mmproj(e).is_some() {
+        if self.takes_media(e) {
             "native-vulkan"
         } else {
             engine_kind_for(e)
@@ -455,12 +532,12 @@ impl AppState {
         Ok(enc)
     }
 
-    /// The audio encoder in `mmproj` (Gemma 4 E2B / E4B / 12B), None when the projector has none.
-    async fn ensure_audio(
+    /// The audio encoder in `mmproj`, None when the file has none.
+    pub(crate) async fn ensure_audio(
         &self,
         entry: &CatalogEntry,
         mmproj: &std::path::Path,
-    ) -> Result<Option<Arc<ocak_engine::audio::gemma::AudioEncoder>>, String> {
+    ) -> Result<Option<Arc<ocak_engine::audio::input::ChatAudioEncoder>>, String> {
         {
             let slot = self.audio.lock().await;
             if let Some((id, enc)) = slot.as_ref() {
@@ -484,7 +561,7 @@ impl AppState {
         // OCAK_VISION_CPU=1 forces the CPU reference encoders (diagnostic).
         let gpu = self.cfg.backend != BackendKind::CpuAvx2 && std::env::var_os("OCAK_VISION_CPU").is_none();
         let enc = tokio::task::spawn_blocking(move || {
-            ocak_engine::audio::gemma::AudioEncoder::load(&path, gpu).map_err(|e| format!("audio encoder load failed: {e}"))
+            ocak_engine::audio::input::ChatAudioEncoder::load(&path, gpu).map_err(|e| format!("audio encoder load failed: {e}"))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -501,17 +578,48 @@ impl AppState {
         if !crate::routes::has_image_parts(messages) {
             return Ok(());
         }
-        if self.vision_mmproj(entry).is_none() {
+        if !self.takes_media(entry) {
             return Err((StatusCode::BAD_REQUEST, self.image_unsupported(entry)));
         }
         let sources = crate::vision::extract_media(messages, false).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        if sources.iter().any(|m| matches!(m, crate::vision::Media::Audio(_))) && !self.modalities(entry).contains(&"audio") {
-            return Err((StatusCode::BAD_REQUEST, "this model takes no audio input".to_string()));
-        }
-        Ok(())
+        self.media_files(entry, &sources).map(|_| ())
     }
 
-    /// Decodes the images and audio clips of a chat request and runs the vision / audio encoder on each. The error carries the HTTP
+    /// The encoder files that `sources` need: for pictures, for audio clips; a video takes both. An error when the model lacks one.
+    #[allow(clippy::type_complexity)]
+    fn media_files(
+        &self,
+        entry: &CatalogEntry,
+        sources: &[crate::vision::Media],
+    ) -> Result<(Option<std::path::PathBuf>, Option<std::path::PathBuf>), (axum::http::StatusCode, String)> {
+        use crate::vision::Media;
+        let bad = |e: String| (axum::http::StatusCode::BAD_REQUEST, e);
+        let p = self.projector(entry);
+        let video = sources.iter().any(|m| matches!(m, Media::Video(_)));
+        if video && !(p.minicpm && p.path.is_some()) {
+            return Err(bad(match p.minicpm {
+                true => self.image_unsupported(entry),
+                false => "this model takes no video input".into(),
+            }));
+        }
+        let image = match video || sources.iter().any(|m| matches!(m, Media::Image(_))) {
+            true => Some(p.path.ok_or_else(|| bad(self.image_unsupported(entry)))?),
+            false => None,
+        };
+        let audio = match sources.iter().any(|m| matches!(m, Media::Audio(_))) {
+            true => Some(p.audio.ok_or_else(|| {
+                bad(match p.minicpm {
+                    true => "this model takes no audio input: for MiniCPM-o 5.5, put MiniCPM-o-5_5-audio-F16.gguf next to it".into(),
+                    false => "this model takes no audio input".into(),
+                })
+            })?),
+            // Without an audio encoder a video is its pictures.
+            false => p.audio.filter(|_| video),
+        };
+        Ok((image, audio))
+    }
+
+    /// Decodes the images, audio clips and videos of a chat request and runs the vision / audio encoder on each. The error carries the HTTP
     /// status: 400 for something the client sent, 500 for a failing model.
     pub(crate) async fn prepare_images(
         &self,
@@ -520,22 +628,23 @@ impl AppState {
         tool_results_first: bool,
     ) -> Result<Vec<Arc<ocak_engine::vision::VisionEmbeds>>, (axum::http::StatusCode, String)> {
         use axum::http::StatusCode;
-        let Some(mmproj) = self.vision_mmproj(entry) else {
+        if !self.takes_media(entry) {
             return Err((StatusCode::BAD_REQUEST, self.image_unsupported(entry)));
-        };
+        }
         let sources = crate::vision::extract_media(messages, tool_results_first).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let (image_file, audio_file) = self.media_files(entry, &sources)?;
         use crate::vision::Media;
-        let enc = if sources.iter().any(|m| matches!(m, Media::Image(_))) {
+        let enc = if let Some(file) = &image_file {
             Some(
-                self.ensure_vision(entry, &mmproj)
+                self.ensure_vision(entry, file)
                     .await
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?,
             )
         } else {
             None
         };
-        let audio_enc = if sources.iter().any(|m| matches!(m, Media::Audio(_))) {
-            match self.ensure_audio(entry, &mmproj).await {
+        let audio_enc = if let Some(file) = &audio_file {
+            match self.ensure_audio(entry, file).await {
                 Ok(Some(a)) => Some(a),
                 Ok(None) => return Err((StatusCode::BAD_REQUEST, "this model takes no audio input".to_string())),
                 Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
@@ -543,8 +652,11 @@ impl AppState {
         } else {
             None
         };
+        if audio_enc.is_none() && sources.iter().any(|m| matches!(m, Media::Video(_))) {
+            tracing::warn!(model = %entry.id, "no audio encoder next to this model: the sound of videos is left out");
+        }
         let max_tokens = self.cfg.vision_max_tokens;
-        let keys: Vec<String> = sources.iter().map(|m| image_key(&entry.id, max_tokens, m.bytes())).collect();
+        let keys: Vec<String> = sources.iter().map(|m| image_key(&entry.id, max_tokens, m)).collect();
         let mut found: Vec<Option<Arc<ocak_engine::vision::VisionEmbeds>>> = {
             let c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
             keys.iter()
@@ -557,30 +669,35 @@ impl AppState {
             let lost_in = Arc::clone(&lost);
             let encoded: Result<Vec<(usize, Arc<ocak_engine::vision::VisionEmbeds>)>, (StatusCode, String)> =
                 tokio::task::spawn_blocking(move || {
+                    let bad = |e: String| (StatusCode::BAD_REQUEST, e);
+                    let failed = |e: ocak_engine::EngineError| {
+                        if e.is_device_lost() {
+                            lost_in.store(true, Ordering::Relaxed);
+                        }
+                        (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                    };
+                    // A lost device in the audio encoder is not the vision encoder's.
+                    let hear = |pcm: &[f32]| {
+                        let a = audio_enc.as_ref().expect("audio encoder");
+                        a.encode(pcm).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+                    };
+                    let see = || enc.as_ref().expect("vision encoder");
                     todo.iter()
                         .map(|(i, media)| {
-                            let bytes = match media {
-                                Media::Image(b) => b,
-                                Media::Audio(b) => {
-                                    let pcm = crate::vision::decode_audio(b).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-                                    let a = audio_enc.as_ref().expect("audio encoder");
-                                    return a
-                                        .encode(&pcm)
-                                        .map(|e| (*i, Arc::new(e)))
-                                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                            let e = match media {
+                                Media::Audio(b) => hear(&crate::vision::decode_audio(b).map_err(bad)?)?,
+                                Media::Image(b) => {
+                                    let (rgb, w, h) = crate::vision::decode_rgb(b).map_err(bad)?;
+                                    let picture = see().prepare(&rgb, w, h, max_tokens).map_err(|e| bad(e.to_string()))?;
+                                    see().encode_picture(&picture).map_err(failed)?
+                                }
+                                Media::Video(v) => {
+                                    let v = v.decode(audio_enc.is_some()).map_err(bad)?;
+                                    let sound = v.sound.as_deref().map(hear).transpose()?;
+                                    see().encode_video(&v.frames, &v.times, sound.as_ref()).map_err(failed)?
                                 }
                             };
-                            let enc = enc.as_ref().expect("vision encoder");
-                            let (rgb, w, h) = crate::vision::decode_rgb(bytes).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-                            let picture = enc
-                                .prepare(&rgb, w, h, max_tokens)
-                                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-                            enc.encode_picture(&picture).map(|e| (*i, Arc::new(e))).map_err(|e| {
-                                if e.is_device_lost() {
-                                    lost_in.store(true, Ordering::Relaxed);
-                                }
-                                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-                            })
+                            Ok((*i, Arc::new(e)))
                         })
                         .collect::<Result<Vec<_>, (StatusCode, String)>>()
                 })
@@ -606,6 +723,31 @@ impl AppState {
             }
         }
         Ok(found.into_iter().flatten().collect())
+    }
+
+    /// Whether closing `ocakd` saves the loaded model's cache or conversation (`OCAK_KV_CACHE_FILE`).
+    pub fn saves_on_close() -> bool {
+        std::env::var_os("OCAK_KV_CACHE_FILE").is_some_and(|v| !v.is_empty())
+    }
+
+    /// Ends the running replies at their next token, refuses new ones and writes `OCAK_KV_CACHE_FILE`. The evaluation of a
+    /// prompt cannot be cut short: when one outlasts the wait, nothing is written and the file stays as it was.
+    pub async fn save_on_close(&self) {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+        self.batcher.close();
+        let Ok(mut native) = tokio::time::timeout(WAIT, self.native.lock()).await else {
+            tracing::warn!("the model is still busy: closing without saving the conversation");
+            return;
+        };
+        if let Some(mut a) = native.take() {
+            // The engine goes back in place: its teardown is left to the end of the process, as without a file.
+            *native = tokio::task::spawn_blocking(move || {
+                a.engine.clear_kv();
+                a
+            })
+            .await
+            .ok();
+        }
     }
 
     /// Stops all llama-server bridge processes (called on shutdown: `AppState` itself is kept
@@ -655,7 +797,9 @@ impl AppState {
             tts: Mutex::new(None),
             encoder: Mutex::new(None),
             vision: Mutex::new(None),
+            live_seat: Arc::new(tokio::sync::Semaphore::new(1)),
             audio: Mutex::new(None),
+            voices: Default::default(),
             downloads: Default::default(),
             vision_cache: std::sync::Mutex::new(Vec::new()),
             active_meta: std::sync::RwLock::new(None),
@@ -669,7 +813,6 @@ impl AppState {
             prompt_tokens_total: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
             vision_mmproj_cache: std::sync::Mutex::new(Default::default()),
-            audio_cache: std::sync::Mutex::new(Default::default()),
             telemetry_cache: std::sync::Mutex::new(None),
             active_status_cache: std::sync::Mutex::new(None),
         });
@@ -738,7 +881,6 @@ impl AppState {
         let n = fresh.len();
         *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(fresh);
         self.vision_mmproj_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.audio_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.warn_alias_conflicts();
         n
     }
@@ -899,6 +1041,7 @@ impl AppState {
                 }
             }
         }
+        unloaded |= self.voices.drop_loaded(Some(id)).await;
         {
             // A sleeping model must not keep its vision encoder's VRAM.
             let mut vis = self.vision.lock().await;

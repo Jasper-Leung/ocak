@@ -336,6 +336,24 @@ enum Cmd {
         #[arg(long, env = "OCAK_MODELS_DIR")]
         models_dir: Option<PathBuf>,
     },
+    /// Split routed MoE experts into a 4K-aligned .ocak-exp sidecar + tiny backbone.gguf (+0 GiB total disk, reversible)
+    SplitExperts {
+        /// Path to source GGUF (or backbone.gguf when --restore is set)
+        #[arg(long)]
+        model: PathBuf,
+        /// Output path [default: ...-backbone.gguf for split; required for --restore]
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Companion .ocak-exp sidecar path [default: <model>.ocak-exp; reused if already valid]
+        #[arg(long)]
+        sidecar: Option<PathBuf>,
+        /// Delete the original GGUF file(s) ONLY after verifying both backbone.gguf and .ocak-exp
+        #[arg(long)]
+        delete_source: bool,
+        /// Reconstruct a standalone GGUF from backbone.gguf + .ocak-exp (100% lossless)
+        #[arg(long)]
+        restore: bool,
+    },
     /// Point a coding agent at ocakd: writes Claude Code, OpenCode or Pi settings (backs up the file first)
     Connect {
         /// The agent to configure
@@ -653,6 +671,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 logprobs: None,
                 thinking: None,
                 images: Vec::new(),
+                hiddens: None,
             };
             let res = eng.generate(&req, |_, piece| printer.push(piece))?;
             printer.finish();
@@ -710,6 +729,56 @@ async fn async_main(cli: Cli) -> Result<()> {
         } => {
             let dir = models_dir.unwrap_or_else(default_models_dir);
             tokio::task::spawn_blocking(move || shrink::run(&model, &dir, out, force)).await??;
+        }
+        Cmd::SplitExperts {
+            model,
+            out,
+            sidecar,
+            delete_source,
+            restore,
+        } => {
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                if restore {
+                    if delete_source {
+                        anyhow::bail!("--delete-source cannot be combined with --restore");
+                    }
+                    let dst = out.context("--out is required with --restore")?;
+                    let bytes = ocak_engine::disk_expert_store::restore_split_gguf(&model, &dst).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    println!(
+                        "Restored standalone GGUF: {} ({:.2} GiB)",
+                        dst.display(),
+                        bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                    );
+                } else {
+                    let dst = out.unwrap_or_else(|| ocak_engine::disk_expert_store::default_backbone_path(&model));
+                    let rep = ocak_engine::disk_expert_store::split_gguf_experts(&model, &dst, sidecar.as_deref(), delete_source)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+                    println!(
+                        "Split complete and verified ({} MoE layers, sidecar {}):",
+                        rep.n_moe_layers,
+                        if rep.reused_sidecar { "reused" } else { "built" }
+                    );
+                    println!("  backbone : {} ({:.2} GiB)", rep.backbone_path.display(), gib(rep.backbone_bytes));
+                    println!("  sidecar  : {} ({:.2} GiB)", rep.sidecar_path.display(), gib(rep.sidecar_bytes));
+                    if rep.deleted_sources.is_empty() {
+                        println!(
+                            "  total    : {:.2} GiB (original {:.2} GiB untouched; pass --delete-source to remove it after verification)",
+                            gib(rep.backbone_bytes + rep.sidecar_bytes),
+                            gib(rep.src_bytes)
+                        );
+                    } else {
+                        println!(
+                            "  total    : {:.2} GiB (original {:.2} GiB verified & deleted: {} file(s); use --restore to rebuild a standalone GGUF)",
+                            gib(rep.backbone_bytes + rep.sidecar_bytes),
+                            gib(rep.src_bytes),
+                            rep.deleted_sources.len()
+                        );
+                    }
+                }
+                Ok(())
+            })
+            .await??;
         }
         Cmd::Assess {
             model,
@@ -816,6 +885,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     logprobs: None,
                     thinking: None,
                     images: Vec::new(),
+                    hiddens: None,
                 },
                 |_, _| true,
             )?;
@@ -1151,6 +1221,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                             logprobs: None,
                             thinking: None,
                             images: Vec::new(),
+                            hiddens: None,
                         },
                         |_, _| true,
                     )?;
@@ -1266,6 +1337,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                         logprobs: None,
                         thinking: None,
                         images: Vec::new(),
+                        hiddens: None,
                     },
                     |_, _| true,
                 )?;

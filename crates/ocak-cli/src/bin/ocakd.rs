@@ -5,6 +5,10 @@ use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+#[cfg(windows)]
+#[path = "../session_end.rs"]
+mod session_end;
+
 #[derive(Parser)]
 #[command(name = "ocakd", version, about = "Ocak ground-up LLM server daemon")]
 struct Args {
@@ -156,10 +160,17 @@ async fn async_main(args: Args) -> anyhow::Result<()> {
             })
             .into_future(),
     );
+    let save = AppState::saves_on_close();
     let res = tokio::select! {
         r = &mut server => r,
-        _ = shutdown_signal() => {
+        _ = shutdown_signal(save) => {
             tracing::info!("ocakd shutting down");
+            // First of all: Windows gives a closed window about 5 s.
+            if save {
+                state.save_on_close().await;
+                #[cfg(windows)]
+                session_end::saved();
+            }
             let _ = stop_tx.send(());
             let _ = compat_stop_tx.send(true);
             // Long-lived streams (the UI's event stream) never finish on their own.
@@ -192,8 +203,9 @@ fn resolve_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
         .ok_or_else(|| anyhow::anyhow!("--host {host}: no address"))
 }
 
-/// Resolves on SIGINT (Ctrl-C) or SIGTERM.
-async fn shutdown_signal() {
+/// Resolves on SIGINT (Ctrl-C) or SIGTERM. On Windows with `save`, also when the console window is closed or the session
+/// ends; otherwise Windows ends the process there and then, as nothing is to be saved.
+async fn shutdown_signal(save: bool) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -206,8 +218,26 @@ async fn shutdown_signal() {
             Err(_) => std::future::pending::<()>().await,
         }
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let term = async {
+        use tokio::signal::windows::{ctrl_close, ctrl_logoff, ctrl_shutdown};
+        if !save {
+            return std::future::pending::<()>().await;
+        }
+        let (Ok(mut close), Ok(mut logoff), Ok(mut shutdown)) = (ctrl_close(), ctrl_logoff(), ctrl_shutdown()) else {
+            return std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            _ = close.recv() => {}
+            _ = logoff.recv() => {}
+            _ = shutdown.recv() => {}
+            _ = session_end::ending() => {}
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
     let term = std::future::pending::<()>();
+    #[cfg(not(windows))]
+    let _ = save;
     tokio::select! {
         _ = ctrl_c => {}
         _ = term => {}

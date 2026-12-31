@@ -66,6 +66,7 @@ fn is_chat(id: &str, arch: &str) -> bool {
             | "jina-bert-v2"
             | "t5encoder"
     ) && !lower.contains("dflash")
+        && !lower.contains("-dspark")
         && !lower.starts_with("mtp-")
         && !lower.contains("embed")
         && !lower.contains("rerank")

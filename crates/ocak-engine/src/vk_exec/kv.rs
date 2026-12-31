@@ -152,6 +152,27 @@ impl VkExec {
         Ok(())
     }
 
+    /// Where a sequence's KV lies (`SwaPlan::page_runs`), layer by layer: KV layer, byte offset and bytes, at most
+    /// `SEQ_PIECE` each.
+    pub(super) fn ring_sequence_pieces(&self, pages: &[u32], lease: usize) -> Vec<(usize, u64, usize)> {
+        let Some(swa) = &self.swa else { return Vec::new() };
+        let mut out = Vec::new();
+        for (layer, &words) in self.kv_page_words.iter().enumerate() {
+            let page_bytes = words * 4;
+            let most = (crate::qwen4_vk::SEQ_PIECE / page_bytes).max(1);
+            for (first, n) in swa.plan.page_runs(layer, lease, pages) {
+                for at in (0..n).step_by(most) {
+                    out.push((
+                        layer,
+                        (first as usize + at) as u64 * page_bytes as u64,
+                        (n - at).min(most) * page_bytes,
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     /// The page table for a layer with sliding window `window` (0 = global attention).
     pub(super) fn pt_for(&self, window: u32) -> &Buffer {
         match &self.swa {

@@ -8,6 +8,7 @@
 - **Shader compiler**: `glslc` (shaderc) or `glslangValidator`; `build.rs` compiles all kernels to
   SPIR-V in parallel. The packaged ones on Ubuntu 22.04 and 24.04 are too old
   (`GL_EXT_integer_dot_product`): use `glslc` from the [Vulkan SDK](https://vulkan.lunarg.com/).
+  With `glslangValidator` on Windows, have `spirv-opt` (SPIRV-Tools) in the PATH too.
 - *Optional* — HIP backend: the ROCm runtime and HIPRTC (`libamdhip64.so`, `libhiprtc.so` in the
   library path or `/opt/rocm/lib`; on Arch `hip-runtime-amd`). Nothing from ROCm is needed to
   build; it is loaded at run time. Tested on `gfx1031` (RX 6700 XT).
@@ -25,7 +26,8 @@ The engine and the two generic GPU executors are split by topic; the main file h
 
 - `engine.rs` (loading, `NativeEngine`): `engine/generate.rs` (one request, the decode loop), `slots.rs` (several requests at
   once), `prefix.rs` (snapshots, parked sequences, sliding-window leases), `memory.rs` (what fits: expert layers, KV pages,
-  context), `drafts.rs`, `images.rs`, `json.rs`, `kv_file.rs` (prefixes on disk), `canvas.rs` (DiffusionGemma), `tests.rs`.
+  context), `drafts.rs`, `images.rs`, `json.rs`, `kv_file.rs` (prefixes on disk), `seq_file.rs` (a whole
+  conversation on disk), `canvas.rs` (DiffusionGemma), `tests.rs`.
 - `vk_exec.rs` (the `Executor` interface on Vulkan): `vk_exec/load.rs`, `layers.rs` (recording of all layers), `moe.rs`,
   `kv.rs`, `canvas.rs`, `lora.rs`.
 - `hip_exec.rs`: `hip_exec/load.rs`, `decode.rs`, `prefill.rs`, `moe.rs`, `ops.rs`.
@@ -200,10 +202,12 @@ Decided against, or not possible here, with the reason:
   kernel APIs; a shared layer-graph description would remove it but touches every hot path and both
   benchmarks' tuning. Not done.
 - **Published builds have less optimized shaders than local ones** (checked on v0.19.0): the Windows release compiles
-  all shaders with `glslangValidator`, without an optimizer, and the Linux release uses `glslc` from shaderc 2026.1, whose
+  all shaders with `glslangValidator`, without an optimizer (except the `*s_p16` and `*s16_p16` builds of `attention_prefill_rows.comp`,
+  which need `spirv-opt` for AMD's Windows driver), and the Linux release uses `glslc` from shaderc 2026.1, whose
   `-O` fails on the 32 mixed-float-dot shaders, so those stay unoptimized. On RADV this makes no difference (same speed
-  on 7 models, same results within rounding: the driver optimizes them itself). Not measured on AMD's Windows
-  driver, NVIDIA or Intel. If Windows speeds look low, try running `spirv-opt -O` on the shaders in the release build.
+  on 7 models, same results within rounding: the driver optimizes them itself). The effect on the other shaders is
+  not measured with AMD's Windows driver, nor on NVIDIA or Intel. If Windows speeds look low, try running `spirv-opt -O` on
+  the shaders in the release build.
 - **Vision (Qwen3-VL, Qwen3.5 family, Qwen4)**: image requests draft with the MTP head (warmed from the text after the last image; Qwen4: 82% of drafts accepted on a chart question against 87% on text), prompt-lookup speculation and slot batching work, and the GPU vision encoder is built for
   64- and 72-wide attention heads (Qwen3-VL 2B/4B and 8B; other widths fall back to the CPU encoder). See docs/VISION-PLAN.md.
 - **Vision (Gemma 3 / Gemma 4)**: `vision_gemma.rs` (CPU reference for the `gemma4v`, `gemma4uv` and `gemma3`
@@ -251,6 +255,17 @@ Decided against, or not possible here, with the reason:
   and waveforms that differ less than those of llama.cpp with and without its random noise. Qwen3-ASR writes the same words for both.
   MP3 is `chelys-mp3` (MIT, no `unsafe`): at 96 kbit/s closer to the original than LAME (SNR 34 against 22 dB), 80x real time.
   Not done: text in other languages, a GPU version.
+- **MiniCPM-o 5.5's audio input**: `audio/minicpmo/listen.rs` (Whisper's mel and encoder with a chunked attention mask, projector, mean of
+  5 rows). `scripts/minicpmo_audio_reference.py` writes reference values from PyTorch: relative difference below 1e-5 on clips of
+  5, 47 and 142 s, CPU and Vulkan. Tests: `OCAK_TEST_MINICPMO_AUDIO=<audio GGUF> OCAK_TEST_MINICPMO_AUDIO_REF=<its output folder>`.
+- **MiniCPM-o 5.5's video input**: `ocak-server/src/video.rs` gets the pictures and the sound, `MiniCpmVisionEncoder::video` joins
+  them to one group that stands for one `<image>` token, like a picture with slices. Order and positions follow the reference's
+  omni mode (nothing between the pictures, no picture numbers); a test holds positions computed with OpenBMB's `mrope_canvas.py`.
+- **MiniCPM-o 5.5's speech output**: `audio/minicpmo/` (text and hidden states to speech codes, codes to audio; CPU). `GenRequest::hiddens`
+  hands out every token of a reply with its hidden state, and `ocak-server/src/voice.rs` speaks them in pieces of ten while the
+  text is still being written. [PLAN-minicpmo-speech.md](PLAN-minicpmo-speech.md) has the numbers and what is missing.
+- **MiniCPM-o 5.5's live conversation**: `engine/live.rs` and `ocak-server/src/routes/realtime.rs`, with tests on a fake backend that notices
+  a wrong position or recurrent state. The WebSocket is axum's (`tungstenite`).
 - **Text encoders (`bert`, `nomic-bert`)**: `text_encoder.rs` on the matrix products of `audio/conv.rs`, and the WordPiece and
   unigram tokenizers in `ocak_tok::encoder_vocab`. Checked against llama.cpp fd36a77: cosine 1.0000 on F16 files, 0.999 on Q8_0
   (llama.cpp also rounds the activations there). WordPiece gives the same tokens as Hugging Face's `tokenizers` on 455 KB

@@ -172,6 +172,14 @@ fn dest_name(repo: &str, path: &str) -> String {
     }
 }
 
+/// Where `name`, the file `path` of the repository, is saved below `dir`.
+fn dest_path(dir: &Path, path: &str, name: &str) -> PathBuf {
+    match ocak_gguf::catalog::kept_folder(path) {
+        Some(sub) => dir.join(sub).join(name),
+        None => dir.join(name),
+    }
+}
+
 /// A file name that is safe to create in the models directory on every platform: no separators or drive prefixes
 /// (`\evil.gguf`, `C:\evil.gguf`), no control characters, not `.` / `..` or hidden, and not a Windows device name.
 fn safe_file_name(name: &str) -> bool {
@@ -190,7 +198,7 @@ fn safe_file_name(name: &str) -> bool {
         && !((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit())
 }
 
-/// The GGUF files of a repository: name, size, quant, kind (`model`, `mmproj`, `split`), already on disk or not.
+/// The GGUF files of a repository: name, size, quant, kind (`model`, `mmproj`, `audio`, `speech`, `dflash`, `split`), already on disk or not.
 pub(crate) fn files(st: &AppState, repo: &str) -> Result<Value, String> {
     if !valid_repo(repo) {
         return Err("invalid repository name".into());
@@ -225,14 +233,16 @@ pub(crate) fn files(st: &AppState, repo: &str) -> Result<Value, String> {
             continue;
         }
         let lower = name.to_lowercase();
-        let kind = if lower.starts_with("mmproj") {
+        let kind = if let Some(k) = ocak_gguf::catalog::companion_folder(path) {
+            k
+        } else if lower.starts_with("mmproj") {
             "mmproj"
-        } else if lower.contains("dflash") {
+        } else if lower.contains("dflash") || lower.contains("-dspark") {
             "dflash"
         } else {
             "model"
         };
-        let dest = dir.as_ref().map(|d| d.join(dest_name(repo, path)));
+        let dest = dir.as_ref().map(|d| dest_path(d, path, &dest_name(repo, path)));
         let on_disk = dest
             .as_ref()
             .and_then(|d| std::fs::metadata(d).ok())
@@ -390,7 +400,9 @@ pub(crate) fn fit(st: &AppState, repo: &str, ctx: usize, free: ocak_engine::fit:
         .filter_map(|f| {
             let name = f.0.rsplit('/').next().unwrap_or(&f.0);
             let lower = name.to_lowercase();
-            if lower.contains("dflash") || ["mmproj", "mtp-"].iter().any(|p| lower.starts_with(p)) {
+            let companion = ocak_gguf::catalog::companion_folder(&f.0).is_some();
+            if companion || lower.contains("dflash") || lower.contains("-dspark") || ["mmproj", "mtp-"].iter().any(|p| lower.starts_with(p))
+            {
                 return None;
             }
             match ocak_gguf::split_name(Path::new(name)) {
@@ -489,8 +501,8 @@ pub(crate) fn start(st: &Arc<AppState>, repo: &str, paths: &[String]) -> Result<
     if !valid_repo(repo) {
         return Err("invalid repository name".into());
     }
-    if paths.is_empty() || paths.len() > 8 {
-        return Err("choose between 1 and 8 files".into());
+    if paths.is_empty() || paths.len() > 16 {
+        return Err("choose between 1 and 16 files".into());
     }
     let dir = repo_dir(st, repo).ok_or("no models directory configured")?;
     let tree = tree(repo)?;
@@ -519,8 +531,8 @@ pub(crate) fn start(st: &Arc<AppState>, repo: &str, paths: &[String]) -> Result<
                 return Err(format!("{path}: another chosen file would be saved under the same name ({name})"));
             }
             files.push(JobFile {
-                name: name.clone(),
-                dest: dir.join(&name),
+                dest: dest_path(&dir, &path, &name),
+                name,
                 path,
                 size,
                 sha256: sha,
@@ -957,12 +969,13 @@ pub(crate) fn restore(st: &AppState) {
             if !safe_file_name(name) {
                 continue;
             }
+            let path = f["path"].as_str().unwrap_or(name);
             files.push(JobFile {
-                path: f["path"].as_str().unwrap_or(name).to_string(),
+                path: path.to_string(),
                 name: name.to_string(),
                 size,
                 sha256: f["sha256"].as_str().filter(|h| h.len() == 64).map(str::to_string),
-                dest: dir.join(name),
+                dest: dest_path(&dir, path, name),
             });
         }
         if files.is_empty() {
@@ -1067,6 +1080,10 @@ mod tests {
         );
         assert_eq!(dest_name("x/Foo-GGUF", "mmproj-Foo-f16.gguf"), "mmproj-Foo-f16.gguf");
         assert_eq!(enc("a b/ç"), "a%20b%2F%C3%A7");
+        let dest = |path: &str| dest_path(Path::new("m"), path, &dest_name("o/r", path));
+        assert_eq!(dest("vision/x-vision-F16.gguf"), Path::new("m/x-vision-F16.gguf"));
+        assert_eq!(dest("token2wav-gguf/encoder.gguf"), Path::new("m/token2wav-gguf/encoder.gguf"));
+        assert_eq!(dest("../tts/x.gguf"), Path::new("m/x.gguf"));
     }
 
     fn state_in(dir: &Path) -> Arc<AppState> {

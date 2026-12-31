@@ -38,9 +38,9 @@ shared float sgm[CH];   // Gamma_t = prod_{s<=t} g_s
 shared float sqn_[CH];  // raw q.q per token
 shared float sks[CH];   // k scales 1/sqrt(k.k+eps)
 shared float sqs[CH];   // q scales 1/sqrt(q.q+eps)/sqrt(hd)
-shared float gKK[CH * CH];  // raw k-gram, then L (in sT)
+shared float gKK[CH * CH];  // raw k-gram, overwritten by L
 shared float gKQ[CH * CH];  // raw k.q gram, overwritten by B
-shared float sT[CH * CH];   // L, inverted in place to T = (I+L)^-1
+shared float sT[CH * CH];   // T = (I+L)^-1
 shared float sP0[CH * RPW]; // raw S0.k per (t, row)
 shared float sQ0[CH * RPW]; // raw S0.q per (t, row)
 shared float sU[CH * RPW];  // deltas d(t, row)
@@ -125,22 +125,23 @@ void main() {
             sqs[tid] = inversesqrt(sqn_[tid] + pc.eps) * inv_sqrt_hd;
         }
         barrier();
-        // B in place over gKQ; L into sT.
+        // B in place over gKQ, L in place over gKK.
         if (tid < CH * CH) {
             uint t = tid / CH;
             uint u = tid % CH;
             if (t < nt && u < nt) {
                 float ratio = exp(sgl[t] - sgl[u]);
                 if (u <= t) gKQ[t * CH + u] *= ratio * sks[u];
-                sT[t * CH + u] = (u < t) ? sgb[t].y * ratio * gKK[t * CH + u] * sks[t] * sks[u] : 0.0;
+                gKK[t * CH + u] = (u < t) ? sgb[t].y * ratio * gKK[t * CH + u] * sks[t] * sks[u] : 0.0;
             }
         }
         barrier();
-        // Invert (I+L) in place: row t by t, cluster c computes T[t][c].
+        // Invert (I+L) row t by t, cluster c computes T[t][c]. Not in place: the clusters of a row read L[t][w] while
+        // others write T[t][w].
         for (uint t = 0u; t < nt; t++) {
             if (c < nt && c <= t) {
                 float part = 0.0;
-                for (uint w = c + lane; w < t; w += CL) part += sT[t * CH + w] * sT[w * CH + c];
+                for (uint w = c + lane; w < t; w += CL) part += gKK[t * CH + w] * sT[w * CH + c];
                 part = subgroupClusteredAdd(part, CL);
                 if (lane == 0u) sT[t * CH + c] = (c == t) ? 1.0 : -part;
             }

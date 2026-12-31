@@ -7,7 +7,7 @@ use crate::alloc_ahead::AllocAhead;
 use crate::disk_expert_store::DiskExpertStore;
 use crate::draft_window::DraftWindow;
 use crate::exec::{EngineError, Executor, Out, SlotStep};
-use crate::qwen4_exec::{Hc, Mat, Mixer, Qwen4Exec};
+use crate::qwen4_exec::{split_linear_state, Hc, Mat, Mixer, Qwen4Exec};
 use crate::split::Part;
 use crate::vk_exec::{ImageRows, Verified};
 use ocak_gguf::GgufFile;
@@ -463,6 +463,9 @@ struct SeqSet {
     /// Deferred single-row drafter KV gap-fills belonging to this slot (see `pending_mtp_warm`).
     pending_warm: Vec<(Vec<f32>, u32, usize)>,
 }
+
+/// Bytes of a sequence copied at a time between the GPU and the disk (`save_sequence`, `save_ring_sequence`).
+pub(crate) const SEQ_PIECE: usize = 64 << 20;
 
 /// One allocation plan is used both for placement and for creating the buffers.
 #[derive(Clone, Copy)]
@@ -2377,6 +2380,54 @@ impl Qwen4VkExec {
         cp(&self.b.pos3_all, &set.pos3_all);
         cp(&self.b.ple_hist, &set.ple_hist);
         rec.finish_and_wait().map_err(be)
+    }
+
+    /// The buffers of `set`, or of the working sequence (those of `copy_seq`), each with the bytes its first `len` positions
+    /// take.
+    fn seq_parts<'a>(&'a self, set: Option<&'a SeqSet>, len: usize) -> Vec<(&'a Buffer, u64)> {
+        let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
+        let kv_bytes = (len.div_ceil(16) * ocak_vk::kv_page_words(n_kv, hd) * 4) as u64;
+        let mut parts = Vec::new();
+        let (mut fi, mut li) = (0, 0);
+        for l in &self.layers {
+            match &l.mixer {
+                GMixer::Full { kv, idx, .. } => {
+                    let (kv, idx) = match set {
+                        Some(s) => (&s.full[fi].0, s.full[fi].1.as_ref().map(|(raw, pooled)| (raw, pooled))),
+                        None => (kv, idx.as_ref().map(|ix| (&ix.raw, &ix.pooled))),
+                    };
+                    fi += 1;
+                    parts.push((kv, kv_bytes));
+                    if let Some((raw, pooled)) = idx {
+                        parts.push((raw, (len * idx_dim * 4) as u64));
+                        parts.push((pooled, (len.div_ceil(kpool.max(1)) * idx_dim * 4) as u64));
+                    }
+                }
+                GMixer::Linear { conv_state, ssm_state, .. } => {
+                    let (conv, ssm) = set.map_or((conv_state, ssm_state), |s| (&s.lin[li].0, &s.lin[li].1));
+                    li += 1;
+                    parts.push((conv, conv.size()));
+                    parts.push((ssm, ssm.size()));
+                }
+            }
+        }
+        let (pos3, hist) = set.map_or((&self.b.pos3_all, &self.b.ple_hist), |s| (&s.pos3_all, &s.ple_hist));
+        parts.push((pos3, (len * 12) as u64));
+        parts.push((hist, hist.size()));
+        parts
+    }
+
+    /// Values of the PLE conv history and bytes of the DeltaNet states in `export_linear_state`.
+    fn linear_state_sizes(&self) -> (usize, usize) {
+        let (n, streams, _, _, _, _) = self.cpu.dims();
+        let hl = ((self.ple_conv.0 - 1) * self.ple_conv.1) as usize;
+        let hist = if self.ple_layer.is_some() { hl * streams * n } else { 0 };
+        let device = self.layers.iter().map(|l| match &l.mixer {
+            GMixer::Linear { conv_state, ssm_state, .. } => (conv_state.size() + ssm_state.size()) as usize,
+            GMixer::Full { .. } => 0,
+        });
+        (hist, device.sum())
     }
 
     /// A fresh (zeroed) sequence state for `cap` tokens, in VRAM or else in GTT.
@@ -5204,6 +5255,78 @@ impl Executor for Qwen4VkExec {
             .sum()
     }
 
+    /// u64 history tokens, u64 buffer bytes, the history (for the PLE n-gram hash), then the buffers of `seq_parts`.
+    fn save_sequence(&self, parked: Option<usize>, len: usize, out: &mut dyn std::io::Write) -> Result<bool, EngineError> {
+        let io = |e: std::io::Error| EngineError::Backend(e.to_string());
+        if len == 0 {
+            return Ok(true);
+        }
+        let set = match parked {
+            Some(id) => match self.parked.get(id) {
+                Some(Some((_, s))) => Some(s),
+                _ => return Ok(false),
+            },
+            None => None,
+        };
+        if len > set.map_or(self.cap, |s| s.cap) {
+            return Ok(false);
+        }
+        let toks = set.map_or_else(|| self.cpu.cpu_snapshot().0, |s| s.cpu.toks.clone());
+        let parts = self.seq_parts(set, len);
+        let bytes: u64 = parts.iter().map(|p| p.1).sum();
+        out.write_all(&(toks.len() as u64).to_le_bytes()).map_err(io)?;
+        out.write_all(&bytes.to_le_bytes()).map_err(io)?;
+        out.write_all(bytemuck::cast_slice(&toks)).map_err(io)?;
+        let mut piece = vec![0u8; SEQ_PIECE];
+        for (buf, n) in parts {
+            for at in (0..n).step_by(SEQ_PIECE) {
+                let p = &mut piece[..(n - at).min(SEQ_PIECE as u64) as usize];
+                self.ctx.download(buf, at, p).map_err(be)?;
+                out.write_all(p).map_err(io)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn sequence_len(&self, parked: Option<usize>) -> Option<usize> {
+        match parked {
+            Some(id) => self.parked.get(id)?.as_ref().map(|(_, s)| s.cpu.toks.len()),
+            None => Some(self.cpu.cpu_snapshot().0.len()),
+        }
+    }
+
+    fn load_sequence(&mut self, len: usize, from: &mut dyn std::io::Read) -> Result<bool, EngineError> {
+        let io = |e: std::io::Error| EngineError::Backend(e.to_string());
+        let mut head = [0u64; 2];
+        from.read_exact(bytemuck::cast_slice_mut(&mut head)).map_err(io)?;
+        let (n_toks, bytes) = (head[0], head[1]);
+        if len == 0 || n_toks != len as u64 || n_toks > self.max_ctx as u64 {
+            return Ok(false);
+        }
+        if bytes != self.seq_parts(None, len).iter().map(|p| p.1).sum::<u64>() {
+            return Ok(false);
+        }
+        let mut toks = vec![0u32; n_toks as usize];
+        from.read_exact(bytemuck::cast_slice_mut(&mut toks)).map_err(io)?;
+        self.ensure_cap(len + 1)?;
+        if len > self.cap {
+            return Ok(false);
+        }
+        let mut piece = vec![0u8; SEQ_PIECE];
+        for (buf, n) in self.seq_parts(None, len) {
+            for at in (0..n).step_by(SEQ_PIECE) {
+                let p = &mut piece[..(n - at).min(SEQ_PIECE as u64) as usize];
+                from.read_exact(p).map_err(io)?;
+                self.ctx.upload(buf, at, p).map_err(be)?;
+            }
+        }
+        // Only text conversations are kept, so every position's RoPE triple is the plain one, not one of the last sequence.
+        self.cpu.reset_state();
+        self.cpu.cpu_restore(toks, &[]);
+        self.pending_mtp_warm.clear();
+        Ok(true)
+    }
+
     fn slot_state_free(&mut self, id: usize) {
         if let Some(s) = self.slots.get_mut(id) {
             *s = None;
@@ -5534,9 +5657,7 @@ impl Executor for Qwen4VkExec {
     /// Whole-sequence state for prefix reuse: token history, PLE conv history, DeltaNet conv/SSM states.
     fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
         let (toks, _) = self.cpu.cpu_snapshot();
-        let (n, streams, _, _, _, _) = self.cpu.dims();
-        let hl = ((self.ple_conv.0 - 1) * self.ple_conv.1) as usize;
-        let mut hist = vec![0f32; if self.ple_layer.is_some() { hl * streams * n } else { 0 }];
+        let mut hist = vec![0f32; self.linear_state_sizes().0];
         if !hist.is_empty() {
             self.ctx
                 .download(&self.b.ple_hist, 0, bytemuck::cast_slice_mut(&mut hist))
@@ -5576,47 +5697,17 @@ impl Executor for Qwen4VkExec {
 
     fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
         self.pending_mtp_warm.clear();
-        let rd = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap()) as usize;
-        if data.len() < 16 {
+        // Check the sizes before touching anything.
+        let (hist, device) = self.linear_state_sizes();
+        let Some((toks, hist, states)) = split_linear_state(data, hist, device) else {
             return Ok(false);
-        }
-        let n_toks = rd(0);
-        let mut at = 8;
-        if data.len() < at + n_toks * 4 + 8 {
-            return Ok(false);
-        }
-        let toks: Vec<u32> = data[at..at + n_toks * 4]
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        at += n_toks * 4;
-        let n_hist = rd(at);
-        at += 8;
-        if data.len() < at + n_hist * 4 {
-            return Ok(false);
-        }
-        let hist: Vec<f32> = data[at..at + n_hist * 4]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        at += n_hist * 4;
-        // Check the device-state size before touching anything.
-        let need: usize = self
-            .layers
-            .iter()
-            .map(|l| match &l.mixer {
-                GMixer::Linear { conv_state, ssm_state, .. } => (conv_state.size() + ssm_state.size()) as usize,
-                _ => 0,
-            })
-            .sum();
-        if data.len() != at + need {
-            return Ok(false);
-        }
+        };
+        let mut at = 0;
         for l in &self.layers {
             if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
                 for st in [conv_state, ssm_state] {
                     let sz = st.size() as usize;
-                    self.ctx.upload(st, 0, &data[at..at + sz]).map_err(be)?;
+                    self.ctx.upload(st, 0, &states[at..at + sz]).map_err(be)?;
                     at += sz;
                 }
             }
@@ -5626,6 +5717,11 @@ impl Executor for Qwen4VkExec {
         }
         self.cpu.cpu_restore(toks, &[]);
         Ok(true)
+    }
+
+    fn linear_state_fits(&self, data: &[u8], len: usize) -> bool {
+        let (hist, device) = self.linear_state_sizes();
+        split_linear_state(data, hist, device).is_some_and(|(toks, ..)| toks.len() == len)
     }
 
     fn logits(&self) -> &[f32] {

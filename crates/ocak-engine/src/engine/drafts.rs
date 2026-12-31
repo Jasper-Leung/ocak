@@ -88,6 +88,7 @@ impl NativeEngine {
             logprobs: None,
             thinking: None,
             images: Vec::new(),
+            hiddens: None,
         };
         let _ = self.exec.set_rope_delta(0);
         self.generate_impl(&req, Some(ctx), |_, _, _| true, None)

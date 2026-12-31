@@ -61,6 +61,10 @@ pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
 /// Paths that need no API key: the web page itself, which asks for the key, and the liveness check.
 const PUBLIC_PATHS: [&str; 3] = ["/", "/ui", "/health"];
 
+pub(crate) const REALTIME_PATH: &str = "/v1/realtime";
+/// Prefixes of the subprotocols that carry an API key.
+const WS_KEYS: [&str; 2] = ["map-api-key.", "openai-insecure-api-key."];
+
 pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     let (ab, bb) = (a.as_bytes(), b.as_bytes());
     if ab.len() != bb.len() {
@@ -98,7 +102,13 @@ pub(crate) async fn security_middleware(State(st): State<Arc<AppState>>, req: Ax
                 scheme.eq_ignore_ascii_case("bearer").then_some(token)
             });
             let x_api = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
-            let ok = bearer.is_some_and(|k| ct_eq(k, expected)) || x_api.is_some_and(|k| ct_eq(k, expected));
+            // A browser cannot set headers for a WebSocket: OpenAI's and OpenBMB's pages send the key as a subprotocol.
+            let offered = req.headers().get("sec-websocket-protocol").and_then(|v| v.to_str().ok());
+            let in_protocol = offered.filter(|_| req.uri().path() == REALTIME_PATH).is_some_and(|v| {
+                let keys = v.split(',').filter_map(|p| WS_KEYS.iter().find_map(|k| p.trim().strip_prefix(k)));
+                keys.fold(false, |ok, k| ct_eq(k, expected) | ok)
+            });
+            let ok = in_protocol || bearer.is_some_and(|k| ct_eq(k, expected)) || x_api.is_some_and(|k| ct_eq(k, expected));
             if !ok {
                 return oai_error(StatusCode::UNAUTHORIZED, "unauthorized");
             }

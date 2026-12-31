@@ -6,7 +6,7 @@ use crate::state::ActiveNative;
 use crate::AppState;
 use ocak_engine::{ActiveSlot, GenRequest, GenResult, Generated, NativeEngine, PendingSlot, TokenLogprob};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
@@ -18,6 +18,9 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) const TOKEN_CHANNEL_CAP: usize = 1 << 17;
 
 pub const MAX_BATCH_SLOTS: usize = 8;
+
+/// The error of requests that `ocakd` does not get to any more.
+const CLOSING: &str = "ocakd is closing";
 
 pub struct BatchJob {
     pub model_id: String,
@@ -69,14 +72,24 @@ struct LiveJob {
     done_tx: oneshot::Sender<Result<GenResult, String>>,
 }
 
+/// Work on the engine of a loaded model that cannot wait for the replies being written: a second of a live conversation.
+/// Dropped without being run when the model is not loaded any more.
+pub(crate) type EngineStep = Box<dyn FnOnce(&mut NativeEngine) -> Result<(), ocak_engine::EngineError> + Send>;
+
 pub struct BatchCoordinator {
     queue: Mutex<VecDeque<BatchJob>>,
+    /// Steps of live conversations with the model they belong to. They run between the tokens of replies.
+    steps: Mutex<VecDeque<(String, EngineStep)>>,
+    /// Live conversations: while there is one, the context is not given back.
+    conversations: AtomicUsize,
     /// Dropping the sender cancels this idle period, even if the timer has already fired.
     idle_timer: Mutex<Option<oneshot::Sender<()>>>,
     running: AtomicBool,
     /// The batcher is working on a request (from taking it off the queue until its answer is sent). A request that arrives
     /// while `running` but not `job_active` came after the previous one finished: a client sending turns back to back.
     job_active: AtomicBool,
+    /// `ocakd` is closing (`close`).
+    closing: AtomicBool,
     /// When a request last arrived while the batcher was already busy (ms since `epoch`, plus one;
     /// 0 = never). Hybrid models use it to decide between the single-request path and slots.
     last_overlap_ms: AtomicU64,
@@ -95,13 +108,25 @@ impl BatchCoordinator {
     pub fn new() -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
+            steps: Mutex::new(VecDeque::new()),
+            conversations: AtomicUsize::new(0),
             idle_timer: Mutex::new(None),
             running: AtomicBool::new(false),
             job_active: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             last_overlap_ms: AtomicU64::new(0),
             epoch: Instant::now(),
             last_retry_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Ends the running replies at their next token and fails every other request, queued or new.
+    pub(crate) fn close(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
     }
 
     /// After a lost GPU, requests run again at most once in this time.
@@ -170,6 +195,43 @@ impl BatchCoordinator {
             .any(|j| j.model_id == model_id && !(text_only && !j.greq.images.is_empty()))
     }
 
+    fn step_waiting(&self) -> bool {
+        !self.steps.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Runs the waiting steps. True when the GPU was lost: the engine has to go.
+    fn run_steps(&self, st: &AppState, active: Option<&mut ActiveNative>) -> bool {
+        let mut active = active;
+        loop {
+            let next = self.steps.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            let Some((model, step)) = next else { return false };
+            let Some(a) = active.as_deref_mut().filter(|a| a.id == model) else {
+                continue;
+            };
+            let lost = step(&mut a.engine).is_err_and(|e| e.is_device_lost());
+            st.governor.blocking_lock().touch(&model, Instant::now());
+            if lost {
+                return true;
+            }
+        }
+    }
+
+    /// Runs `step` on the engine of `model_id`, between the tokens of the replies that it is writing.
+    pub(crate) fn submit_step(self: &Arc<Self>, st: &Arc<AppState>, model_id: &str, step: EngineStep) {
+        {
+            let mut steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
+            self.cancel_idle_timer();
+            steps.push_back((model_id.to_string(), step));
+        }
+        self.start(Arc::clone(st));
+    }
+
+    /// Notes that a live conversation goes on until the returned value is dropped.
+    pub(crate) fn conversation(self: &Arc<Self>) -> Conversation {
+        self.conversations.fetch_add(1, Ordering::AcqRel);
+        Conversation(Arc::clone(self))
+    }
+
     /// Runs a request on the single-request path, from its prompt or, with `slot`, from where that slot is. Returns it as
     /// a slot again when another request arrived meanwhile (`hand_over`), or `None` when its answer was sent.
     fn run_solo(
@@ -185,6 +247,9 @@ impl BatchCoordinator {
         let mut fresh = token_tx.is_none() || slot.is_none();
         let on_chunk = |_: u32, piece: &str, lps: &[TokenLogprob]| {
             send_logprobs(&lp_tx, lps, &mut lp_sent);
+            if self.closing() {
+                return false;
+            }
             if piece.is_empty() {
                 return !token_tx.as_ref().map_or(done_tx.is_closed(), |tx| tx.is_closed());
             }
@@ -203,7 +268,8 @@ impl BatchCoordinator {
             }
         };
         let text_only = !engine.slots_take_images();
-        let yield_now = || hand_over && self.waiting(model, text_only);
+        // A closing reply ends here, where its conversation stays the live one, and not in a slot.
+        let yield_now = || hand_over && !self.closing() && (self.waiting(model, text_only) || self.step_waiting());
         let res = match slot {
             Some(slot) => engine.resume_solo(slot, &greq, on_chunk, &yield_now),
             None => engine.generate_yielding(&greq, on_chunk, &yield_now),
@@ -261,18 +327,24 @@ impl BatchCoordinator {
             self.cancel_idle_timer();
             q.push_back(job);
         }
-        if self
-            .running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let coord = Arc::clone(self);
-            tokio::task::spawn_blocking(move || coord.run_loop(st));
-        } else if busy {
+        if !self.start(st) && busy {
             // The batcher was already working on a request: this one overlaps with it. (Between requests the loop
             // still runs for a moment after sending an answer; a client's next turn arriving then is not an overlap.)
             self.mark_overlap();
         }
+    }
+
+    /// Starts the loop unless it runs already.
+    fn start(self: &Arc<Self>, st: Arc<AppState>) -> bool {
+        let start = self
+            .running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if start {
+            let coord = Arc::clone(self);
+            tokio::task::spawn_blocking(move || coord.run_loop(st));
+        }
+        start
     }
 
     pub(crate) fn cancel_idle_timer(&self) {
@@ -286,6 +358,9 @@ impl BatchCoordinator {
     }
 
     fn schedule_idle_shrink(&self, st: &Arc<AppState>) {
+        if self.conversations.load(Ordering::Acquire) > 0 {
+            return;
+        }
         let guard = st.native.blocking_lock();
         let Some(active) = guard.as_ref() else { return };
         let Some((_, grace_ms)) = active.engine.idle_shrink_target() else {
@@ -345,7 +420,8 @@ impl BatchCoordinator {
 
     fn claim_idle_timer(&self, cancelled: &mut oneshot::Receiver<()>) -> bool {
         let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if !q.is_empty() || !matches!(cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        let talking = self.conversations.load(Ordering::Acquire) > 0;
+        if talking || !q.is_empty() || !matches!(cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
             return false;
         }
         self.cancel_idle_timer();
@@ -384,6 +460,14 @@ impl BatchCoordinator {
         }
 
         'serve: loop {
+            if self.step_waiting() {
+                let mut guard = st.native.blocking_lock();
+                if self.run_steps(&st, guard.as_mut()) {
+                    if let Some(id) = guard.as_ref().map(|a| a.id.clone()) {
+                        st.forget_native_after_device_loss(&mut guard, &id);
+                    }
+                }
+            }
             let first = {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 q.pop_front()
@@ -393,7 +477,7 @@ impl BatchCoordinator {
                 self.schedule_idle_shrink(&st);
                 self.running.store(false, Ordering::Release);
                 // Double-check against a race between pop_front and store(false)
-                if self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                if self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty() && !self.step_waiting() {
                     break;
                 }
                 if self
@@ -409,6 +493,10 @@ impl BatchCoordinator {
             self.job_active.store(true, Ordering::Release);
             if first_job.done_tx.is_closed() {
                 continue; // the client gave up while the job was queued
+            }
+            if self.closing() {
+                let _ = first_job.done_tx.send(Err(CLOSING.into()));
+                continue;
             }
             let target_model = first_job.model_id.clone();
             // `ensure_native` releases the load lock before this thread takes the engine lock again, so
@@ -503,8 +591,16 @@ impl BatchCoordinator {
             let mut pending: Vec<PendingJob> = Vec::new();
             let mut busy_at: Option<usize> = None;
             while !live.is_empty() || !pending.is_empty() {
+                // After a lost GPU the next decode step fails too and cleans up.
+                self.run_steps(&st, Some(&mut *active));
+                if self.closing() {
+                    for pj in pending.drain(..) {
+                        active.engine.abort_pending(pj.slot);
+                        let _ = pj.done_tx.send(Err(CLOSING.into()));
+                    }
+                }
                 // Admit any queued jobs for the same model up to MAX_BATCH_SLOTS (avoiding HOL blocking)
-                while live.len() + pending.len() < MAX_BATCH_SLOTS {
+                while !self.closing() && live.len() + pending.len() < MAX_BATCH_SLOTS {
                     // No device memory was left for another hybrid sequence: do not re-tokenize the
                     // waiting prompt every decode step, wait until a running slot finishes.
                     if busy_at.is_some_and(|n| live.len() + pending.len() >= n) {
@@ -743,6 +839,9 @@ impl BatchCoordinator {
                 }
 
                 let step_res = active.engine.step_slots(&mut slots_tmp, |idx, _tok, piece| {
+                    if self.closing() {
+                        return false;
+                    }
                     if piece.is_empty() {
                         return !metas[idx].1.is_closed();
                     }
@@ -825,6 +924,15 @@ impl BatchCoordinator {
             st.cache_engine_status(&active.id, &active.engine);
             st.governor.blocking_lock().touch(&target_model, Instant::now());
         }
+    }
+}
+
+/// A live conversation, for as long as this lives.
+pub(crate) struct Conversation(Arc<BatchCoordinator>);
+
+impl Drop for Conversation {
+    fn drop(&mut self) {
+        self.0.conversations.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

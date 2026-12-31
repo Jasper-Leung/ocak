@@ -36,6 +36,32 @@ pub(crate) struct VLin {
     clamp: Option<[f32; 4]>,
 }
 
+impl VLin {
+    /// An empty VRAM twin that `copy_from` fills.
+    pub(crate) fn twin(&self, ctx: &Arc<VkContext>) -> Result<Self, EngineError> {
+        let mk = |b: &Buffer| ctx.create_device_buffer(b.size()).map_err(be);
+        Ok(Self {
+            w: mk(&self.w)?,
+            b: self.b.as_ref().map(mk).transpose()?,
+            ..*self
+        })
+    }
+
+    /// Whether `copy_from(other)` is possible.
+    pub(crate) fn fits(&self, other: &Self) -> bool {
+        let of = |l: &Self| (l.ty, l.k, l.m, l.clamp, l.w.size(), l.b.as_ref().map(|b| b.size()));
+        of(self) == of(other)
+    }
+
+    /// The buffer pairs that make this layer `other`.
+    pub(crate) fn copy_from<'a>(&'a self, other: &'a Self, out: &mut Vec<(&'a Buffer, u64, &'a Buffer, u64, u64)>) {
+        out.push((&other.w, 0, &self.w, 0, other.w.size()));
+        if let (Some(from), Some(to)) = (&other.b, &self.b) {
+            out.push((from, 0, to, 0, from.size()));
+        }
+    }
+}
+
 /// Uploads the raw rows of one or more GGUF matrices stacked (same type and width). Float weights are zero-padded
 /// to a multiple of 32 columns (`pad_cols`) / rows (`pad_rows`) so the batched matmul can tile them.
 pub(crate) fn up_lin(ctx: &Arc<VkContext>, g: &GgufFile, parts: &[&Lin], pad_rows: bool, pad_cols: bool) -> Result<VLin, EngineError> {
