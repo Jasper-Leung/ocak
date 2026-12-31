@@ -41,7 +41,7 @@ fn req_t(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
 
 fn req_f32(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
     let t = req_t(g, name)?;
-    Ok(g.tensor_to_f32(&t))
+    g.try_tensor_to_f32(&t).map_err(|e| EngineError::Gguf(e.to_string()))
 }
 
 /// Discovers a sibling `mtp-*nemochonk*.gguf` file next to `model_path` (or uses `OCAK_MTP_MODEL`).
@@ -80,6 +80,9 @@ pub fn find_mtp_file(model_path: &Path) -> Option<PathBuf> {
 /// On severely NVMe-L3-bound setups (`L1+L2 < 50%` of disk experts), rejected drafts waste scarce SSD read bandwidth
 /// and hurt net tok/s despite 60-69% acceptance, so `auto` skips MTP unless forced via `OCAK_NEMOCHONK_MTP=1` or
 /// `OCAK_MTP_MODEL`.
+///
+/// Off unless asked for: with experts in VRAM and host memory (RX 6700 XT, 12 GB) a verify of 3 tokens takes twice as long
+/// as one token, and replies got 26-42% slower at 68% acceptance. Prompt lookup drafts without this head.
 pub fn should_enable_mtp(disk_expert_bytes: u64, l1_plus_l2_bytes: u64) -> bool {
     if std::env::var("OCAK_DISABLE_MTP").is_ok_and(|v| v != "0") {
         return false;
@@ -90,7 +93,8 @@ pub fn should_enable_mtp(disk_expert_bytes: u64, l1_plus_l2_bytes: u64) -> bool 
     match std::env::var("OCAK_NEMOCHONK_MTP").as_deref() {
         Ok("1") | Ok("on") | Ok("true") | Ok("force") => true,
         Ok("0") | Ok("off") | Ok("false") => false,
-        _ => disk_expert_bytes == 0 || l1_plus_l2_bytes.saturating_mul(2) >= disk_expert_bytes,
+        Ok("auto") => disk_expert_bytes == 0 || l1_plus_l2_bytes.saturating_mul(2) >= disk_expert_bytes,
+        _ => false,
     }
 }
 
@@ -214,6 +218,58 @@ impl NemoChonkMtp {
         let up_shexp = req_t(&g, &p("ffn_up_shexp.weight"))?;
         let down_shexp = req_t(&g, &p("ffn_down_shexp.weight"))?;
         let n_ff_exp = up_exps.ne[1] as usize;
+
+        // A head of another model, or a damaged file, must not reach the kernels.
+        let (ne, ld, heads) = (cfg.n_embd, cfg.moe_latent, cfg.n_head * cfg.head_dim);
+        let idx = cfg.idx_n_head * cfg.idx_head_dim;
+        for (t, k, m) in [
+            (&eh_proj, 2 * ne, ne),
+            (&wq, ne, heads),
+            (&wk, ne, cfg.head_dim),
+            (&wv, ne, cfg.head_dim),
+            (&wo, heads, ne),
+            (&idx_q_b, ne, idx),
+            (&idx_k, ne, cfg.idx_head_dim),
+            (&idx_proj, ne, cfg.idx_n_head),
+            (&gate_inp, ne, cfg.n_expert),
+            (&latent_down, ne, ld),
+            (&latent_up, ld, ne),
+            (&up_shexp, ne, up_shexp.n_rows()),
+            (&down_shexp, up_shexp.n_rows(), ne),
+        ] {
+            if t.n_cols() != k || t.n_rows() != m || m == 0 || !ocak_cpu::gemv::supported(t.ty) {
+                return Err(EngineError::Unsupported(format!(
+                    "{} is {}x{} {}, expected {k}x{m}",
+                    t.name,
+                    t.n_cols(),
+                    t.n_rows(),
+                    t.ty.name()
+                )));
+            }
+        }
+        let n_exp = cfg.n_expert as u64;
+        let (ffe, l) = (n_ff_exp as u64, ld as u64);
+        if ffe == 0 || up_exps.ne[..3] != [l, ffe, n_exp] || down_exps.ne[..3] != [ffe, l, n_exp] {
+            return Err(EngineError::Unsupported("the expert tensors do not fit the model".into()));
+        }
+        for (v, n) in [
+            (&enorm, ne),
+            (&hnorm, ne),
+            (&shared_head_norm, ne),
+            (&attn_norm, ne),
+            (&idx_q_norm, ne),
+            (&idx_q_norm_b, ne),
+            (&idx_k_norm, cfg.idx_head_dim),
+            (&idx_k_norm_b, cfg.idx_head_dim),
+            (&ffn_norm, ne),
+            (&pre_exp_norm, ne),
+            (&exp_probs_b, cfg.n_expert),
+            (&routed_norm, ld),
+        ] {
+            if v.len() != n {
+                return Err(EngineError::Unsupported(format!("a vector has {} values, expected {n}", v.len())));
+            }
+        }
 
         let init_cap = max_ctx.clamp(64, 1024);
         let ne = cfg.n_embd;
@@ -713,11 +769,15 @@ mod tests {
         {
             return;
         }
-        // VRAM/GTT/RAM-resident (0 disk experts) -> enabled automatically.
+        // Off unless asked for.
+        assert!(!should_enable_mtp(0, 0));
+        std::env::set_var("OCAK_NEMOCHONK_MTP", "auto");
+        // VRAM/GTT/RAM-resident (0 disk experts) -> enabled.
         assert!(should_enable_mtp(0, 0));
         // High-RAM workstation: L1 (6 GiB) + L2 (16 GiB) = 22 GiB >= 50% of 27 GiB disk experts -> enabled.
         assert!(should_enable_mtp(27u64 << 30, 22u64 << 30));
         // Zephyrus 8 GiB VRAM + 16 GiB RAM: L1 (2.2 GiB) + L2 (4 GiB) = 6.2 GiB < 50% of 27 GiB -> auto-skipped.
         assert!(!should_enable_mtp(27u64 << 30, 6u64 << 30));
+        std::env::remove_var("OCAK_NEMOCHONK_MTP");
     }
 }

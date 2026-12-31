@@ -1255,9 +1255,13 @@ impl NemoChonkVkExec {
             if let Some((p, _)) = g.tensor("token_embd.weight").and_then(|t| g.tensor_file_location(t)) {
                 if crate::nemochonk_mtp::find_mtp_file(p).is_some() {
                     let cov = (ram_backed_bytes as f64 * 100.0 / off_gpu_expert_bytes.max(1) as f64).min(100.0);
-                    eprintln!(
-                        "ocak: nemochonk MTP auto-skipped on NVMe-bound experts (L1+RAM covers {cov:.0}% of off-GPU experts; set OCAK_NEMOCHONK_MTP=1 to force)"
-                    );
+                    if std::env::var("OCAK_NEMOCHONK_MTP").is_ok() {
+                        eprintln!(
+                            "ocak: nemochonk MTP auto-skipped on NVMe-bound experts (L1+RAM covers {cov:.0}% of off-GPU experts; set OCAK_NEMOCHONK_MTP=1 to force)"
+                        );
+                    } else {
+                        eprintln!("ocak: nemochonk MTP drafter found, not used by default (OCAK_NEMOCHONK_MTP=auto or 1 turns it on)");
+                    }
                 }
             }
             None
@@ -3842,10 +3846,6 @@ impl Executor for NemoChonkVkExec {
             return Err(EngineError::Unsupported("no native MTP".into()));
         };
         m.warm(&self.g, hs, tokens, pos0)
-    }
-
-    fn collects_hiddens(&self) -> bool {
-        true
     }
 
     fn forward_batch_collect_hiddens_tail(
