@@ -311,6 +311,11 @@ impl Talk {
         Ok(())
     }
 
+    /// Codes so far.
+    pub fn n_codes(&self) -> usize {
+        self.codes.len()
+    }
+
     /// Reads what is there and scores the code that follows.
     fn scores(&mut self) -> Result<Vec<f32>, EngineError> {
         let n = self.unread.len();

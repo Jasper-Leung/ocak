@@ -158,6 +158,7 @@ impl Token2WavStream {
         if self.ended {
             return Ok(Vec::new());
         }
+        // At least three codes: those that the last piece only looked at.
         let rest = std::mem::take(&mut self.waiting);
         self.piece(&rest, true)
     }
@@ -165,11 +166,7 @@ impl Token2WavStream {
     fn piece(&mut self, codes: &[u32], last: bool) -> Result<Vec<f32>, EngineError> {
         // After an error the state is of no use.
         self.ended = true;
-        let mel = if codes.is_empty() {
-            Grid::new(MELS, 0)
-        } else {
-            self.model.mel(codes, last, &mut self.state)
-        };
+        let mel = self.model.mel(codes, last, &mut self.state);
         let out = self.model.vocoder.run(&mel, last, &mut self.vocoder)?;
         self.ended = last;
         Ok(out)

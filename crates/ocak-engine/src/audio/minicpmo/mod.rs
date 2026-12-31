@@ -7,6 +7,7 @@
 mod encoder;
 mod flow;
 mod ops;
+pub mod speech;
 pub mod token2wav;
 pub mod tts;
 mod vocoder;
