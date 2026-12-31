@@ -249,6 +249,8 @@ pub enum Verdict {
     LayersInHost,
     /// Runs on the CPU from system RAM.
     Cpu,
+    /// The routed experts exceed the RAM too: they are read from the model file while it runs (slow, but it works).
+    ExpertsOnDisk,
     /// The part outside VRAM exceeds system RAM as well: a load fails, or (CPU) pages weights from disk all the time.
     TooBig,
 }
@@ -301,6 +303,8 @@ pub struct FreeMem {
     pub vram_total: Option<u64>,
     /// Free system RAM.
     pub host: Option<u64>,
+    /// All system RAM, free or not.
+    pub host_total: Option<u64>,
     /// System RAM the GPU may still map (amdgpu's GTT limit, by default half the RAM).
     pub gtt: Option<u64>,
     /// True when GPU memory and host RAM are the same physical pool (APU / integrated GPU).
@@ -321,6 +325,7 @@ impl FreeMem {
             vram: load_free_vram(backend),
             vram_total: selected.map(|d| d.vram_bytes),
             host: host_available(),
+            host_total: Some(ocak_sysfs::amdgpu::host_memory().total_bytes).filter(|&b| b > 0),
             gtt,
             uma,
             shared: selected.is_some_and(|d| !d.discrete),
@@ -446,7 +451,21 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     };
     let uma_over = gpu && free.uma && host.is_some_and(|h| uma_total_bytes > h);
     let over = uma_over || room.is_some_and(|r| host_bytes > r);
-    let verdict = if over && (pinned || !has_experts) {
+    // `vk_exec::disk`: a model with experts larger than all of the RAM reads them from the file, if each layer can keep
+    // the experts of one token in VRAM.
+    let on_disk = over
+        && pinned
+        && !uma_over
+        && matches!(backend, BackendKind::Vulkan)
+        && cfg.canvas.is_none()
+        && free.host_total.is_some_and(|r| host_bytes > r)
+        && cfg.moe.is_some_and(|m| {
+            let in_vram = moe.saturating_sub(plan.n_cpu_moe) * m.n_expert;
+            moe > 0 && in_vram.saturating_sub(m.n_expert / 2) >= moe * m.n_used
+        });
+    let verdict = if on_disk {
+        Verdict::ExpertsOnDisk
+    } else if over && (pinned || !has_experts) {
         Verdict::TooBig
     } else if !gpu {
         Verdict::Cpu
@@ -465,6 +484,10 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
             fmt_gib(uma_total_bytes),
             fmt_gib(host.unwrap_or(0))
         ));
+    } else if on_disk {
+        notes.push(
+            "expect a few tokens per second: slower at first, faster once the experts in use are in RAM. A fast SSD matters most".into(),
+        );
     } else if over && pinned {
         notes.push(format!(
             "{} would have to stay in system RAM, but the GPU can use only {} of it: pick a smaller quantization",
@@ -615,6 +638,7 @@ mod tests {
             vram: Some(2),
             vram_total: None,
             host: Some(20),
+            host_total: None,
             gtt: None,
             uma: false,
             shared: false,
@@ -645,6 +669,7 @@ mod tests {
                         vram: Some(gib << 30),
                         vram_total: Some(gib << 30),
                         host: Some(32 << 30),
+                        host_total: Some(32 << 30),
                         gtt: Some(16 << 30),
                         uma: false,
                         shared: false,

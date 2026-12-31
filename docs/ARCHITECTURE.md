@@ -107,7 +107,7 @@ one state per request instead, for the next chat turn to resume from: Qwen4, Nem
 prompt's final turn (`<|im_start|>`, or after GigaChat's last `<|message_sep|>`) (the next turn re-renders the generation header) once the text before it reaches
 `OCAK_LINEAR_SNAP_MIN` tokens, Inkling and NemoChonk at the end of
 the prompt (`[/INST]` prompts are a prefix of the next turn's). Xing's per-position KV resumes any common prefix of the
-previous sequence. Inkling does the same for chats about pictures. Qwen4, Nemotron-H, NemoChonk, Dory, ZAYA1, GigaChat 4, Raon-1 and Ling 3.0 also park up to `OCAK_PARK_SEQS` earlier sequences in host memory (their whole caches and
+previous sequence. Inkling does the same for chats about pictures, and so does Qwen4 from any point outside a picture (a new picture costs only itself and the text around it). Qwen4, Nemotron-H, NemoChonk, Dory, ZAYA1, GigaChat 4, Raon-1 and Ling 3.0 also park up to `OCAK_PARK_SEQS` earlier sequences in host memory (their whole caches and
 state, with their resume points): a request that cannot continue the live sequence parks it first, and one that extends
 a parked sequence copies it back, so an agent's side requests or a switch between chats do not cost a full prefill.
 
@@ -168,6 +168,13 @@ At load time Ocak measures free VRAM and sizes the KV cache to fit, shrinking th
 necessary. MoE models place as many expert layers as fit in VRAM and keep the rest in host
 memory (GTT, read over PCIe) or, for Xing, compute them on the CPU. Inkling prioritizes its
 looped middle layers for VRAM because they run three times per token.
+
+When the experts of a MoE model do not fit in RAM either, `VkExec` reads them from the model file (`vk_exec/disk.rs`,
+`OCAK_EXPERT_DISK_CACHE`). Every layer keeps a cache of experts in VRAM, `DiskExpertStore` keeps recently used ones in RAM, and
+the rest is read when a token needs it. The CPU has to know the routed experts first, so each such layer cuts the command
+buffer in two (`Recorder::flush`). Prompt batches of 512 rows or more read whole layers, one ahead of the GPU; each batch
+reads the whole file once, so the plan gives up a little expert cache for 2048-row batches. The experts a prompt used most
+stay in RAM for the answer.
 
 ## Power management
 

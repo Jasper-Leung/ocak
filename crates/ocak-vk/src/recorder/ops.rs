@@ -450,9 +450,39 @@ impl<'a> Recorder<'a> {
         }
     }
 
+    /// Copies to a buffer that the CPU reads once the recording up to here has run.
+    pub fn copy_to_host(&mut self, src: &Buffer, src_off: u64, dst: &crate::SharedBuffer, dst_off: u64, bytes: u64) {
+        self.copy_buf_region(src, src_off, &dst.buf, dst_off, bytes);
+        let bar = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)];
+        unsafe {
+            self.ctx.device.cmd_pipeline_barrier(
+                self.exec.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &bar,
+                &[],
+                &[],
+            );
+        }
+    }
+
+    /// Fills `dst` with zeros (after a `flush`: nothing before it may still use the buffer).
+    pub fn fill_zero(&mut self, dst: &Buffer) {
+        unsafe { self.ctx.device.cmd_fill_buffer(self.exec.cmd_buf, dst.buf, 0, vk::WHOLE_SIZE, 0) };
+    }
+
     pub fn copy_buf_region(&mut self, src: &Buffer, src_off: u64, dst: &Buffer, dst_off: u64, bytes: u64) {
-        if bytes == 0 {
-            return; // a zero-size vkCmdCopyBuffer region is invalid (VUID-VkBufferCopy-size-01988)
+        self.copy_buf_regions(&[(src, src_off, dst, dst_off, bytes)]);
+    }
+
+    /// Batches multiple `vkCmdCopyBuffer` regions under a single pre- and post-transfer barrier,
+    /// avoiding per-slice GPU pipeline stalls when uploading several missed experts into VRAM.
+    pub fn copy_buf_regions(&mut self, copies: &[(&Buffer, u64, &Buffer, u64, u64)]) {
+        if !copies.iter().any(|c| c.4 > 0) {
+            return;
         }
         self.q8_cache.clear();
         unsafe {
@@ -468,8 +498,13 @@ impl<'a> Recorder<'a> {
                 &[],
                 &[],
             );
-            let reg = [vk::BufferCopy::default().src_offset(src_off).dst_offset(dst_off).size(bytes)];
-            self.ctx.device.cmd_copy_buffer(self.exec.cmd_buf, src.buf, dst.buf, &reg);
+            for &(src, src_off, dst, dst_off, bytes) in copies {
+                if bytes == 0 {
+                    continue;
+                }
+                let reg = [vk::BufferCopy::default().src_offset(src_off).dst_offset(dst_off).size(bytes)];
+                self.ctx.device.cmd_copy_buffer(self.exec.cmd_buf, src.buf, dst.buf, &reg);
+            }
             let post = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];

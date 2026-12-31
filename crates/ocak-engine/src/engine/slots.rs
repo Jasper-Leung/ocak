@@ -323,7 +323,7 @@ impl NativeEngine {
         }
         let t_prefill = Instant::now();
         if prep.has_images {
-            if let Err(e) = self.prefill_with_images(&prep.tokens, &prep.spans, &req.images, &prep.pages, cache_n, false) {
+            if let Err(e) = self.prefill_with_images(&prep.tokens, &prep.spans, &req.images, &prep.pages, cache_n, false, None) {
                 self.pager.release(&prep.pages);
                 if let Some(id) = rec_slot {
                     self.release_rec_slot(id);

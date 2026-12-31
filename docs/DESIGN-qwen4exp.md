@@ -72,8 +72,12 @@ an image continues at `position + rope_delta` (`set_rope_delta`, as for Qwen3-VL
 interleaved multimodal rotary (`rope_imrope_batch`) whenever a chunk contains image positions, the indexer rotates its
 queries the same way and rotates each pooled block by the triple of its first member (the `idx_pool` shader reads a
 per-position triple buffer), and the PLE n-gram hash sees the model's image stand-in token (`ple.image_token_id`) at
-image positions. A hybrid executor holds one sequence, so an image prompt resets it, never reuses the page cache and
-invalidates the text prefix snapshot.
+image positions. A hybrid executor holds one sequence and never reuses the page cache. A chat that contains
+images, new ones included, resumes like one of text (from its end, its last-turn snapshot or host memory), but never
+inside an image: the kept tokens are then the prompt's cache keys, whose image positions hold ids made from the picture's content,
+and `prefill_with_images` sets `rope_delta` for the resume point from all images before it. The positions below that point
+stay in the triple buffer. An image after that point is evaluated as in a full read. A full read itself keeps its batches, so
+that its rounding does not change: its snapshot is the state at the last batch boundary before the final turn (`keep_linear_state`).
 
 Memory: the Vulkan encoder allocates about 0.8 GB after the model loads. With less than about 1.5 GB of VRAM left it is
 squeezed into spill memory and returns garbage embeddings, so the expert placement reserves 1 GB (plus the usual margin)

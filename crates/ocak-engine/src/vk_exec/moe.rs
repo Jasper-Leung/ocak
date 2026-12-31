@@ -43,11 +43,11 @@ impl VkExec {
 
     /// Routed-experts FFN of one layer: `o = sum_i w_i * down_i(swiglu(gate_i(xn), up_i(xn)))` for the `n_used`
     /// experts picked per token by the softmax router. Reads `self.xn`, writes `self.o` (`batch` rows).
-    pub(super) fn record_moe_ffn(&self, rec: &mut ocak_vk::Recorder<'_>, l: &VkLayer, moe: &VkMoe, batch: u32) {
+    pub(super) fn record_moe_ffn(&self, rec: &mut ocak_vk::Recorder<'_>, li: usize, moe: &VkMoe, batch: u32) -> Result<(), EngineError> {
         if let Some(g4) = &moe.g4 {
-            self.record_gemma4_moe_ffn(rec, l, moe, g4, batch);
-            return;
+            return self.record_gemma4_moe_ffn(rec, li, moe, g4, batch);
         }
+        let l = &self.layers[li];
         let c = &self.cfg;
         let m = c.moe.as_ref().expect("moe layer without moe config");
         let (ne, n_used, n_exp, n_ffe) = (c.n_embd as u32, m.n_used as u32, m.n_expert as u32, m.n_ff_exp as u32);
@@ -57,6 +57,7 @@ impl VkExec {
         let side = moe.shexp.as_ref().filter(|[sg, _, sd]| {
             let fits = |b: &Buffer, end: u64| end * 4 <= b.size();
             batch < self.moe_grouped_min().min(2)
+                && !moe.on_disk
                 && moe.shexp_gate_inp.is_none()
                 && !(sg.hadamard || sd.hadamard)
                 && [&self.gate, &self.up, &self.act].iter().all(|b| fits(b, ff_off + sg.m as u64))
@@ -69,7 +70,7 @@ impl VkExec {
                 rec.qmv(su.ty, &su.buf, 0, &self.xn, 0, &self.up, ff_off, su.k, su.m);
             }
             rec.prequantize_for_experts(&self.xn, 0, vg.k, vg.m, vg.ty, n_used, moe.g_slice);
-            xn_q8 = rec.q8_keep(&self.xn, 0, ne, 1);
+            xn_q8 = rec.q8_keep(&self.xn, 0, ne, 1).filter(|_| !moe.on_disk);
             rec.qmv(
                 moe.router.ty,
                 &moe.router.buf,
@@ -143,7 +144,15 @@ impl VkExec {
             && vd.k.is_multiple_of(32);
         // Host-resident experts: one DMA copy per tensor into VRAM so the grouped matmuls read each expert once.
         let stage_min = if n_exp >= 256 { STAGE_MIN_ROWS_256 } else { STAGE_MIN_ROWS };
+        if grouped {
+            rec.moe_group(&self.top_ids, &self.moe_list, batch * n_used, n_exp, batch);
+            rec.barrier();
+        }
         let staged = match &self.moe_stage {
+            Some(st) if grouped && moe.on_disk => {
+                self.disk_stage(rec, li, batch, &[&st[0], &st[1], &st[2]], &[moe.g_slice, moe.u_slice, moe.d_slice])?;
+                Some(st)
+            }
             Some(st) if grouped && moe.in_gtt && copy_experts_first(&self.ctx, batch, stage_min, &[vg.ty, vu.ty, vd.ty]) => {
                 rec.copy_buf_bytes(&vg.buf, &st[0], moe.g_slice * n_exp as u64);
                 rec.copy_buf_bytes(&vu.buf, &st[1], moe.u_slice * n_exp as u64);
@@ -167,17 +176,17 @@ impl VkExec {
             let gt = cache.group_tokens(n_used);
             for t0 in (0..batch).step_by(gt as usize) {
                 let t1 = (t0 + gt).min(batch);
-                cache.record_at(
+                let slices = [moe.g_slice, moe.u_slice, moe.d_slice];
+                self.record_cached(
                     rec,
-                    &self.top_ids,
+                    li,
+                    moe,
+                    cache,
                     t0 * n_used,
-                    &self.cache_slot_ids,
-                    &self.cache_misses,
                     (t1 - t0) * n_used,
-                    n_exp,
                     &[&vg.buf, &vu.buf, &vd.buf],
-                    &[moe.g_slice, moe.u_slice, moe.d_slice],
-                );
+                    &slices,
+                )?;
                 for t in t0..t1 {
                     let (x_off, y_off) = ((t * ne) as u64, (t * n_used * n_ffe) as u64);
                     rec.qmv_id_batch(
@@ -258,11 +267,9 @@ impl VkExec {
             if let Some(shexp) = &moe.shexp {
                 self.record_shexp_add(rec, shexp, moe.shexp_gate_inp.as_ref(), batch);
             }
-            return;
+            return Ok(());
         }
         if grouped {
-            rec.moe_group(&self.top_ids, &self.moe_list, batch * n_used, n_exp, batch);
-            rec.barrier();
             rec.qmm_grouped(
                 vg.ty,
                 wg,
@@ -301,16 +308,8 @@ impl VkExec {
             );
         } else {
             if let Some(cache) = cached {
-                cache.record(
-                    rec,
-                    &self.top_ids,
-                    &self.cache_slot_ids,
-                    &self.cache_misses,
-                    batch * n_used,
-                    n_exp,
-                    &[&vg.buf, &vu.buf, &vd.buf],
-                    &[moe.g_slice, moe.u_slice, moe.d_slice],
-                );
+                let slices = [moe.g_slice, moe.u_slice, moe.d_slice];
+                self.record_cached(rec, li, moe, cache, 0, batch * n_used, &[&vg.buf, &vu.buf, &vd.buf], &slices)?;
             }
             let (ids, wg, wu) = match cached {
                 Some(c) => (&self.cache_slot_ids, &c.bufs[0], &c.bufs[1]),
@@ -432,6 +431,36 @@ impl VkExec {
         } else if let Some(shexp) = &moe.shexp {
             self.record_shexp_add(rec, shexp, moe.shexp_gate_inp.as_ref(), batch);
         }
+        Ok(())
+    }
+
+    /// The lookup of `count` routed ids from `id_off` on in a layer's cache, and the copies of the missing experts from host
+    /// memory (`srcs`) or the model file.
+    #[allow(clippy::too_many_arguments)]
+    fn record_cached(
+        &self,
+        rec: &mut ocak_vk::Recorder<'_>,
+        li: usize,
+        moe: &VkMoe,
+        cache: &crate::expert_cache::ExpertCache,
+        id_off: u32,
+        count: u32,
+        srcs: &[&Buffer],
+        slices: &[u64],
+    ) -> Result<(), EngineError> {
+        let n_exp = self.cfg.moe.as_ref().map_or(0, |m| m.n_expert as u32);
+        let (ids, slots, misses) = (&self.top_ids, &self.cache_slot_ids, &self.cache_misses);
+        if moe.on_disk {
+            rec.moe_cache_resolve_at(ids, id_off, &cache.state, slots, misses, count, n_exp, cache.slots);
+            rec.barrier();
+            return self.disk_fill(rec, li, cache, count, slices);
+        }
+        if id_off == 0 {
+            cache.record(rec, ids, slots, misses, count, n_exp, srcs, slices);
+        } else {
+            cache.record_at(rec, ids, id_off, slots, misses, count, n_exp, srcs, slices);
+        }
+        Ok(())
     }
 
     /// Shared expert SwiGLU FFN (`o += [sigmoid(gate_inp . xn) *] down(swiglu(gate(xn), up(xn)))`).
@@ -478,8 +507,15 @@ impl VkExec {
     /// Gemma 4 routed layer: `o = post1(dense_mlp(xn)) + post2(sum_i w_i * down_i(geglu(gate_up_i(pre2(x)))))`, with the
     /// router fed by `rms_norm(x) * scale / sqrt(n_embd)` and the per-expert scales folded into the weights `w_i`.
     /// Reads `self.x` (attention output) and `self.xn` (its `ffn_norm`), writes `self.o`.
-    fn record_gemma4_moe_ffn(&self, rec: &mut ocak_vk::Recorder<'_>, l: &VkLayer, moe: &VkMoe, g4: &VkG4Moe, batch: u32) {
-        let c = &self.cfg;
+    fn record_gemma4_moe_ffn(
+        &self,
+        rec: &mut ocak_vk::Recorder<'_>,
+        li: usize,
+        moe: &VkMoe,
+        g4: &VkG4Moe,
+        batch: u32,
+    ) -> Result<(), EngineError> {
+        let (c, l) = (&self.cfg, &self.layers[li]);
         let m = c.moe.as_ref().expect("moe config");
         let (ne, n_used, n_exp, n_ffe) = (c.n_embd as u32, m.n_used as u32, m.n_expert as u32, m.n_ff_exp as u32);
         // Dense MLP branch.
@@ -554,6 +590,10 @@ impl VkExec {
         }
         let slices = [g4.gu_slice, g4.d_slice];
         let staged = match &self.moe_stage {
+            Some(st) if grouped && moe.on_disk => {
+                self.disk_stage(rec, li, batch, &[&st[0], &st[1]], &slices)?;
+                Some(st)
+            }
             // The tokens of a canvas agree on their experts more than those of a text, so many are not needed.
             Some(st) if grouped && moe.in_gtt && self.denoising && slices.iter().all(|s| s.is_multiple_of(16)) => {
                 rec.moe_stage_listed(&self.moe_list, [&vgu.buf, &vd.buf], [&st[0], &st[1]], slices, n_exp);
@@ -582,17 +622,7 @@ impl VkExec {
             let gt = cache.group_tokens(n_used);
             for t0 in (0..batch).step_by(gt as usize) {
                 let t1 = (t0 + gt).min(batch);
-                cache.record_at(
-                    rec,
-                    &self.top_ids,
-                    t0 * n_used,
-                    &self.cache_slot_ids,
-                    &self.cache_misses,
-                    (t1 - t0) * n_used,
-                    n_exp,
-                    &[&vgu.buf, &vd.buf],
-                    &[g4.gu_slice, g4.d_slice],
-                );
+                self.record_cached(rec, li, moe, cache, t0 * n_used, (t1 - t0) * n_used, &[&vgu.buf, &vd.buf], &slices)?;
                 for t in t0..t1 {
                     let (x_off, y_off) = ((t * ne) as u64, (t * n_used * 2 * n_ffe) as u64);
                     rec.qmv_id_batch(
@@ -637,16 +667,7 @@ impl VkExec {
             }
         } else {
             if let Some(cache) = cached {
-                cache.record(
-                    rec,
-                    &self.top_ids,
-                    &self.cache_slot_ids,
-                    &self.cache_misses,
-                    batch * n_used,
-                    n_exp,
-                    &[&vgu.buf, &vd.buf],
-                    &[g4.gu_slice, g4.d_slice],
-                );
+                self.record_cached(rec, li, moe, cache, 0, batch * n_used, &[&vgu.buf, &vd.buf], &slices)?;
             }
             if grouped {
                 rec.qmm_grouped(
@@ -735,5 +756,6 @@ impl VkExec {
         rec.barrier();
         rec.add(&self.o, 0, &self.attn, 0, batch * ne);
         rec.barrier();
+        Ok(())
     }
 }

@@ -311,7 +311,7 @@ impl VkExec {
         }
         rec.barrier();
         if let Some(moe) = &l.moe {
-            self.record_moe_ffn(rec, l, moe, rows as u32);
+            self.record_moe_ffn(rec, li, moe, rows as u32)?;
             if let (Some(tr), 1) = (&self.expert_trace, rows) {
                 let nb = (tr.n_used * 4) as u64;
                 rec.copy_buf_region(&self.top_ids, 0, &tr.buf, li as u64 * nb, nb);
@@ -510,6 +510,7 @@ impl VkExec {
             && self.step_taps().is_none()
             && self.expert_trace.is_none()
             && self.o_host.is_none()
+            && self.disk.lock().unwrap_or_else(|e| e.into_inner()).is_none()
             && self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner()).is_none()
             && rec.can_split()
             && rec.reads_fit(&reads);
@@ -1519,7 +1520,7 @@ impl VkExec {
             rec.barrier();
             let batch = rows;
             if let Some(moe) = &l.moe {
-                self.record_moe_ffn(rec, l, moe, batch);
+                self.record_moe_ffn(rec, l_start + li, moe, batch)?;
             } else if l.cpu_ffn.is_some() && chunk.len() == 1 && rec.can_split() {
                 self.cpu_dense_ffn(rec, l_start + li, l)?;
             } else {

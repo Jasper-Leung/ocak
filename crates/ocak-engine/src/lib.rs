@@ -54,7 +54,7 @@ mod safetensors;
 pub mod sampler;
 #[cfg(feature = "vulkan")]
 mod seq_store;
-#[cfg(feature = "vulkan")]
+mod source;
 #[cfg(feature = "vulkan")]
 pub mod split;
 pub mod stop;

@@ -590,6 +590,9 @@ pub struct Qwen4VkExec {
     trace: Option<(Buffer, std::io::BufWriter<std::fs::File>)>,
     chunk_mrope: bool,
     chunk_rope0: i64,
+    /// `keep_linear_state`: the position asked for, then what was kept.
+    keep_at: Option<usize>,
+    kept: Option<(usize, Vec<u8>)>,
     logits: Vec<f32>,
     hidden: Vec<f32>,
     ple_layer: Option<usize>,
@@ -1712,6 +1715,8 @@ impl Qwen4VkExec {
             trace,
             chunk_mrope: false,
             chunk_rope0: 0,
+            keep_at: None,
+            kept: None,
             logits: vec![0.0; n_vocab],
             hidden: vec![0.0; n],
             ple_layer,
@@ -4457,6 +4462,15 @@ impl Qwen4VkExec {
         Ok(rec)
     }
 
+    /// Before the prefill chunk `chunk` (positions): exports the state for `keep_linear_state` if the chunk holds its position.
+    fn keep_before(&mut self, chunk: std::ops::Range<usize>) -> Result<(), EngineError> {
+        if self.keep_at.is_some_and(|k| chunk.contains(&k)) {
+            self.keep_at = None;
+            self.kept = self.export_linear_state()?.map(|b| (chunk.start, b));
+        }
+        Ok(())
+    }
+
     /// Runs `tokens` (at most `PB`) starting at position `pos0` through all layers; the logits and the final hidden
     /// state of the last token are produced when `want_logits`.
     fn run(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
@@ -5207,7 +5221,9 @@ impl Executor for Qwen4VkExec {
             let end = (at + self.pb).min(tokens.len());
             let last = end == tokens.len();
             self.want_h = last && out.hidden && out.logits;
-            r = self.run(&tokens[at..end], pos0 + at, last && out.logits);
+            r = self
+                .keep_before(pos0 + at..pos0 + end)
+                .and_then(|()| self.run(&tokens[at..end], pos0 + at, last && out.logits));
             self.want_h = false;
             if r.is_err() {
                 break;
@@ -5411,7 +5427,9 @@ impl Executor for Qwen4VkExec {
             let last = end == total;
             self.collect_from = (end > from).then(|| from.max(at) - at);
             self.want_h = last;
-            r = self.run(&tokens[at..end], pos0 + at, last);
+            r = self
+                .keep_before(pos0 + at..pos0 + end)
+                .and_then(|()| self.run(&tokens[at..end], pos0 + at, last));
             let f = self.collect_from.take();
             self.want_h = false;
             if r.is_err() {
@@ -5498,6 +5516,11 @@ impl Executor for Qwen4VkExec {
             }
         }
         Ok(Some(out))
+    }
+
+    fn keep_linear_state(&mut self, at: Option<usize>) -> Option<(usize, Vec<u8>)> {
+        self.keep_at = at;
+        self.kept.take()
     }
 
     fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {

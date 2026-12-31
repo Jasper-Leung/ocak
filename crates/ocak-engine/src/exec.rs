@@ -397,6 +397,12 @@ pub trait Executor: Send {
     fn import_linear_state(&mut self, _data: &[u8]) -> Result<bool, EngineError> {
         Ok(false)
     }
+    /// Has the next text prefill export the linear state on its way, at the last start of one of its own batches that is
+    /// not past `at`: the batches stay as they are. Returns the position and state kept since the call before, if any; an
+    /// executor that cannot do this keeps none.
+    fn keep_linear_state(&mut self, _at: Option<usize>) -> Option<(usize, Vec<u8>)> {
+        None
+    }
     /// Optional shared Vulkan context + lm_head weight for GPU-accelerated MTP drafting.
     #[cfg(feature = "vulkan")]
     fn mtp_gpu_shared(

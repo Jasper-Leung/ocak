@@ -10,10 +10,23 @@ permissions:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    # An old runner on purpose: the binaries need at least the glibc of the system that linked them.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - run: sudo apt-get update && sudo apt-get install -y glslc libvulkan-dev
+      - run: sudo apt-get update && sudo apt-get install -y libvulkan-dev
+      # Ubuntu 22.04 has no glslc package. This SDK has shaderc 2026.1, the version in Ubuntu 26.04.
+      - name: Install glslc from the Vulkan SDK
+        env:
+          SDK_VERSION: 1.4.341.1
+          SDK_SHA256: 3bf0f762afb6c79bc6a9d9fb5998745ccff928800a29619b501ed9de7fd9789b
+        run: |
+          archive="$RUNNER_TEMP/vulkan-sdk.tar.xz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://sdk.lunarg.com/sdk/download/$SDK_VERSION/linux/vulkansdk-linux-x86_64-$SDK_VERSION.tar.xz"
+          echo "$SDK_SHA256  $archive" | sha256sum -c -
+          tar -xJf "$archive" -C "$RUNNER_TEMP" "$SDK_VERSION/x86_64/bin/glslc"
+          echo "$RUNNER_TEMP/$SDK_VERSION/x86_64/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
         with:
           toolchain: 1.97.1

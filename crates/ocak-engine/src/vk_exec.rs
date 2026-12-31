@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod canvas;
+mod disk;
 mod kv;
 mod layers;
 mod load;
@@ -251,6 +252,8 @@ struct VkMoe {
     d_slice: u64,
     /// Expert tensors live in host-visible system memory (VRAM ran out).
     in_gtt: bool,
+    /// They are read from the model file instead (`disk`); the expert buffers are empty stand-ins.
+    on_disk: bool,
     /// VRAM LRU cache of this layer's experts (gate, up, down) used for decoding when they live in host memory.
     cache: Option<crate::expert_cache::ExpertCache>,
 }
@@ -439,6 +442,8 @@ pub struct VkExec {
     tap_accum: Vec<f32>,
     tap_steps: bool,
     cpu_ffn_io: std::sync::Mutex<Option<CpuFfnIo>>,
+    /// Experts read from the model file, for the layers `VkMoe::on_disk`.
+    disk: std::sync::Mutex<Option<disk::DiskIo>>,
     o_host: Option<Buffer>,
     /// Maximum number of recent token rows kept in `tap_accum` (0 = unbounded).
     tap_max_rows: usize,
@@ -581,6 +586,13 @@ impl Executor for VkExec {
             any = true;
         }
         any.then_some(t)
+    }
+
+    fn adapt_memory_pressure(&mut self) -> Result<(), EngineError> {
+        if let Some(io) = self.disk.get_mut().unwrap_or_else(|e| e.into_inner()) {
+            io.adapt_memory();
+        }
+        Ok(())
     }
 
     fn name(&self) -> String {

@@ -25,7 +25,9 @@
 use crate::exec::EngineError;
 use ocak_gguf::{GgufFile, TensorInfo};
 use ocak_vk::{SharedBuffer, VkContext};
+use rayon::prelude::*;
 use std::alloc::{alloc, dealloc, Layout};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -45,11 +47,11 @@ pub const DEFAULT_EXPERT_RAM_MAX_MB: u64 = 3072;
 /// Minimum free system RAM safety margin kept for the OS and other apps (MiB).
 pub const DEFAULT_EXPERT_RAM_RESERVE_MB: u64 = 3072;
 /// Extra free RAM headroom above reserve required before expanding L2 (anti-oscillation hysteresis).
-const DEFAULT_HYSTERESIS_BYTES: u64 = 512 << 20;
+const DEFAULT_HYSTERESIS_BYTES: u64 = 384 << 20;
 /// Minimum interval between routine host-RAM polls inside the hot fetch path.
-const ADAPT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+const ADAPT_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// Minimum interval between lazy L2 chunk expansions.
-const GROW_COOLDOWN: Duration = Duration::from_millis(1000);
+const GROW_COOLDOWN: Duration = Duration::from_millis(250);
 
 /// Backwards-compatible default constant (2048 MiB) for callers using fixed budgets.
 pub const DEFAULT_EXPERT_RAM_MB: u64 = 2048;
@@ -102,7 +104,7 @@ impl RamBudgetPolicy {
     }
 }
 
-/// Running L2/L3 diagnostics for `OCAK_QWEN4_PROF=1`.
+/// Running L2/L3 diagnostics for `OCAK_QWEN4_PROF=1` / `OCAK_NEMOCHONK_PROF=1`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DiskStoreStats {
     pub l2_hits: u64,
@@ -113,11 +115,14 @@ pub struct DiskStoreStats {
     pub prefill_time_s: f64,
     pub l2_grows: u64,
     pub l2_shrinks: u64,
+    pub l2_prewarms: u64,
 }
 
-/// On-disk layout of one MoE layer's 3 stacked expert tensors (`gate`, `up`, `down`).
+/// On-disk layout of one MoE layer's stacked expert tensors (`[gate, up, down]` for 3-tensor SwiGLU MoE,
+/// or `[up, down]` for 2-tensor MoE such as NemoChonk). Entries at index `>= n_tensors` are zero.
 #[derive(Clone, Copy, Debug)]
 pub struct LayerDiskDesc {
+    pub n_tensors: usize,
     pub shard_idx: [usize; 3],
     pub base_off: [u64; 3],
     pub slice_bytes: [u64; 3],
@@ -127,7 +132,7 @@ pub struct LayerDiskDesc {
 
 impl LayerDiskDesc {
     pub fn expert_bytes(&self) -> usize {
-        (self.slice_bytes[0] + self.slice_bytes[1] + self.slice_bytes[2]) as usize
+        (0..self.n_tensors).map(|k| self.slice_bytes[k] as usize).sum()
     }
 }
 
@@ -179,8 +184,9 @@ struct OsChunk {
     len: usize,
 }
 
-// SAFETY: `OsChunk` exclusively owns its virtual memory region.
+// SAFETY: `OsChunk` exclusively owns its virtual memory region; `&OsChunk` only exposes immutable slices.
 unsafe impl Send for OsChunk {}
+unsafe impl Sync for OsChunk {}
 
 #[cfg(windows)]
 mod win_mem {
@@ -398,6 +404,13 @@ fn prefill_async_enabled() -> bool {
     std::env::var("OCAK_EXPERT_PREFILL_ASYNC").as_deref() != Ok("0")
 }
 
+fn l3_max_threads() -> usize {
+    std::env::var("OCAK_EXPERT_L3_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(6, |n| n.clamp(1, 16))
+}
+
 fn open_prefill_shard(path: &Path, want_direct: bool) -> Result<ShardFile, EngineError> {
     if want_direct {
         #[cfg(windows)]
@@ -574,15 +587,49 @@ fn read_shard_slice(shard: &ShardFile, offset: u64, dst: &mut [u8], bounce: &mut
     Ok(())
 }
 
-/// Reads a large sequential byte range in 16 MiB chunks so `bounce` stays bounded while saturating NVMe bandwidth.
-fn read_shard_chunked(shard: &ShardFile, mut offset: u64, mut dst: &mut [u8], bounce: &mut AlignedBuf) -> Result<(), EngineError> {
-    const STEP: usize = 16 << 20;
-    while !dst.is_empty() {
-        let take = dst.len().min(STEP);
-        let (head, tail) = dst.split_at_mut(take);
-        read_shard_slice(shard, offset, head, bounce)?;
-        offset += take as u64;
-        dst = tail;
+thread_local! {
+    /// Per-worker reusable page-aligned bounce buffer for parallel L3 NVMe reads (zero alloc/free per token).
+    static WORKER_BOUNCE: RefCell<AlignedBuf> = RefCell::new(AlignedBuf::new(4 << 20));
+}
+
+/// Reads a large sequential byte range while saturating NVMe bandwidth with bounded bounce memory.
+/// On Unix, lock-free `pread` (`read_at`) across up to 4 contiguous bands saturates PCIe Gen4 `O_DIRECT`
+/// queue depth (~4.7 GB/s on SN770); on Windows, a single sequential 16 MiB stream preserves
+/// `FILE_FLAG_SEQUENTIAL_SCAN` throughput (~2.3 GB/s) without contending on the synchronous handle lock.
+fn read_shard_chunked(shard: &ShardFile, offset: u64, dst: &mut [u8], bounce: &mut AlignedBuf) -> Result<(), EngineError> {
+    #[cfg(unix)]
+    {
+        const STEP: usize = 4 << 20;
+        let n_threads = l3_max_threads().min(4);
+        if n_threads >= 2 && dst.len() >= 4 * STEP {
+            let band_sz = dst.len().div_ceil(n_threads).next_multiple_of(ALIGN);
+            return dst
+                .par_chunks_mut(band_sz)
+                .enumerate()
+                .try_for_each(|(bi, mut band)| -> Result<(), EngineError> {
+                    let mut cur_off = offset + (bi as u64) * (band_sz as u64);
+                    WORKER_BOUNCE.with(|cell| {
+                        let mut local_bounce = cell.borrow_mut();
+                        while !band.is_empty() {
+                            let take = band.len().min(STEP);
+                            let (head, tail) = band.split_at_mut(take);
+                            read_shard_slice(shard, cur_off, head, &mut local_bounce)?;
+                            cur_off += take as u64;
+                            band = tail;
+                        }
+                        Ok(())
+                    })
+                });
+        }
+    }
+    let mut cur_off = offset;
+    let mut rem = dst;
+    while !rem.is_empty() {
+        let take = rem.len().min(16 << 20);
+        let (head, tail) = rem.split_at_mut(take);
+        read_shard_slice(shard, cur_off, head, bounce)?;
+        cur_off += take as u64;
+        rem = tail;
     }
     Ok(())
 }
@@ -628,6 +675,57 @@ impl PrefillPrefetcher {
 }
 
 impl Drop for PrefillPrefetcher {
+    fn drop(&mut self) {
+        self.work_tx.take();
+        while self.ready_rx.recv().is_ok() {}
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Asynchronous per-tensor NVMe -> `SharedBuffer` prefetcher: prefetches `(layer, tensor_idx)` one tensor at a time
+/// (~500 MiB per buffer on NemoChonk IQ2_S instead of 1 GiB/layer), keeping double-buffering active even on 16 GiB RAM
+/// and overlapping GPU compute on `up` with NVMe reads of `down` (and `down` with next layer's `up`).
+pub struct TensorPrefillPrefetcher {
+    work_tx: Option<mpsc::Sender<(SharedBuffer, usize, usize)>>,
+    ready_rx: mpsc::Receiver<Result<(SharedBuffer, usize, usize, u64, f64), EngineError>>,
+    pending: VecDeque<(usize, usize)>,
+    n_bufs: usize,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl TensorPrefillPrefetcher {
+    pub fn is_double_buffered(&self) -> bool {
+        self.n_bufs >= 2
+    }
+
+    /// Waits for the prefetched `SharedBuffer` of `(expected_il, expected_k)` and returns `(sb, len_bytes, read_s)`.
+    pub fn take_tensor(&mut self, expected_il: usize, expected_k: usize) -> Result<(SharedBuffer, u64, f64), EngineError> {
+        let res = self
+            .ready_rx
+            .recv()
+            .map_err(|_| EngineError::Backend("tensor prefill NVMe prefetch worker exited unexpectedly".into()))??;
+        let (sb, got_il, got_k, len, read_s) = res;
+        if got_il != expected_il || got_k != expected_k {
+            return Err(EngineError::Backend(format!(
+                "tensor prefill prefetcher mismatch: expected ({expected_il}, {expected_k}), got ({got_il}, {got_k})"
+            )));
+        }
+        Ok((sb, len, read_s))
+    }
+
+    /// Returns `sb` to the background worker to prefetch the next queued `(layer, tensor_idx)`.
+    pub fn recycle(&mut self, sb: SharedBuffer) {
+        if let Some((next_il, next_k)) = self.pending.pop_front() {
+            if let Some(tx) = &self.work_tx {
+                let _ = tx.send((sb, next_il, next_k));
+            }
+        }
+    }
+}
+
+impl Drop for TensorPrefillPrefetcher {
     fn drop(&mut self) {
         self.work_tx.take();
         while self.ready_rx.recv().is_ok() {}
@@ -894,9 +992,20 @@ impl ExpertRamCache {
         Some(self.slot_slice(slot))
     }
 
-    /// Allocates or evicts an LRU slot for `key` and returns its mutable byte slice (`slot_stride` bytes).
-    /// Returns `None` if capacity is 0.
-    fn alloc_slot(&mut self, key: (u16, u16)) -> Option<&mut [u8]> {
+    /// Touches `key` to MRU and returns its slot id without copying data (so copies can run in parallel).
+    #[inline]
+    fn get_slot_touch(&mut self, key: (u16, u16)) -> Option<u32> {
+        let &slot = self.index.get(&key)?;
+        self.touch(slot);
+        Some(slot)
+    }
+
+    /// Allocates or evicts a slot id for `key` using O(1) sampled LFU-LRU eviction without writing data yet.
+    fn alloc_slot_id_lfu<F>(&mut self, key: (u16, u16), mut freq_of: F) -> Option<u32>
+    where
+        F: FnMut(u16, u16) -> u16,
+    {
+        const SAMPLE_K: usize = 4;
         if self.capacity_slots() == 0 {
             return None;
         }
@@ -909,9 +1018,25 @@ impl ExpertRamCache {
             self.push_front(s);
             s
         } else {
-            let victim = self.tail;
-            if victim == SENTINEL {
+            let mut cur = self.tail;
+            if cur == SENTINEL {
                 return None;
+            }
+            let mut victim = cur;
+            let mut best_freq = u16::MAX;
+            for _ in 0..SAMPLE_K {
+                if cur == SENTINEL {
+                    break;
+                }
+                let f = self.owners[cur as usize].map_or(0, |(l, e)| freq_of(l, e));
+                if f < best_freq {
+                    best_freq = f;
+                    victim = cur;
+                    if f == 0 {
+                        break;
+                    }
+                }
+                cur = self.prev[cur as usize];
             }
             if let Some(old_key) = self.owners[victim as usize].take() {
                 self.index.remove(&old_key);
@@ -922,23 +1047,101 @@ impl ExpertRamCache {
             self.push_front(victim);
             victim
         };
+        Some(slot)
+    }
+
+    /// Copies multiple `(slot_id, src)` payloads into `OsChunk` memory in parallel when all slot ids are distinct.
+    fn write_slots_parallel(&mut self, writes: &[(u32, &[u8])]) {
+        if writes.is_empty() {
+            return;
+        }
+        if writes.len() == 1 {
+            let (slot, src) = writes[0];
+            self.slot_slice_mut(slot)[..src.len()].copy_from_slice(src);
+            return;
+        }
+        // Check pairwise distinctness (`writes.len() <= 24` -> <300 u32 compares, ~20 ns) before parallel raw writes.
+        let mut distinct = true;
+        'chk: for i in 0..writes.len() {
+            for j in (i + 1)..writes.len() {
+                if writes[i].0 == writes[j].0 {
+                    distinct = false;
+                    break 'chk;
+                }
+            }
+        }
+        if !distinct {
+            for &(slot, src) in writes {
+                self.slot_slice_mut(slot)[..src.len()].copy_from_slice(src);
+            }
+            return;
+        }
+        #[derive(Clone, Copy)]
+        struct SendMutPtr(*mut u8);
+        // SAFETY: all destination slot ranges below are non-overlapping (`distinct == true`) and within valid chunks.
+        unsafe impl Send for SendMutPtr {}
+        unsafe impl Sync for SendMutPtr {}
+
+        let spc = self.slots_per_chunk;
+        let stride = self.slot_stride;
+        let tasks: Vec<(SendMutPtr, &[u8])> = writes
+            .iter()
+            .map(|&(slot, src)| {
+                let s = slot as usize;
+                let c = s / spc;
+                let off = (s % spc) * stride;
+                debug_assert!(src.len() <= stride && off + src.len() <= self.chunks[c].len);
+                // SAFETY: `off + src.len() <= self.chunks[c].len`.
+                let dst = unsafe { self.chunks[c].ptr.add(off) };
+                (SendMutPtr(dst), src)
+            })
+            .collect();
+        tasks.par_iter().for_each(|&(dst, src)| {
+            // SAFETY: non-overlapping destination slot owned exclusively by `&mut self`, disjoint from `src`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dst.0, src.len());
+            }
+        });
+    }
+
+    /// Allocates or evicts a slot for `key` using O(1) sampled LFU-LRU eviction (inspects up to `SAMPLE_K` oldest
+    /// entries at the LRU tail and evicts the one with lowest decayed frequency) so structural hot experts survive
+    /// transient bursts. Returns `None` if capacity is 0.
+    fn alloc_slot_lfu<F>(&mut self, key: (u16, u16), freq_of: F) -> Option<&mut [u8]>
+    where
+        F: FnMut(u16, u16) -> u16,
+    {
+        let slot = self.alloc_slot_id_lfu(key, freq_of)?;
         Some(self.slot_slice_mut(slot))
+    }
+
+    /// Allocates or evicts an LRU slot for `key` and returns its mutable byte slice (`slot_stride` bytes).
+    /// Returns `None` if capacity is 0.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn alloc_slot(&mut self, key: (u16, u16)) -> Option<&mut [u8]> {
+        self.alloc_slot_lfu(key, |_, _| 0)
     }
 }
 
+/// Decay interval for L2 expert frequencies (~15 tokens on NemoChonk): multiplies non-zero frequencies by 255/256.
+const LFU_DECAY_PERIOD: u64 = 4096;
+
 /// Elastic L2 RAM + L3 direct-file store for `Place::DiskCached` MoE layers.
 pub struct DiskExpertStore {
-    shards: Vec<ShardFile>,
+    shards: Arc<Vec<ShardFile>>,
     prefill_shards: Arc<Vec<ShardFile>>,
     layers: Arc<Vec<Option<LayerDiskDesc>>>,
-    /// Per `(layer, expert)` L1-miss counter (saturating `u8`): L2 admits an expert once seen >= 2 times
-    /// so one-shot rare experts do not evict genuinely warm experts from a bounded L2 pool.
-    seen: Vec<Vec<u8>>,
+    /// Per `(layer, expert)` decayed access frequency (`u16`): L2 admits experts once `freq >= 2` and uses sampled
+    /// LFU-LRU eviction so hot structural experts survive domain shifts and transient bursts.
+    freq: Vec<Vec<u16>>,
+    access_ticks: u64,
     cache: ExpertRamCache,
     policy: RamBudgetPolicy,
     low_mem: LowMemWatcher,
     last_check: Instant,
     last_grow: Instant,
+    /// The size of the RAM cache when its growth was last reported.
+    logged_bytes: u64,
     bounce: AlignedBuf,
     stats: DiskStoreStats,
     direct_io: bool,
@@ -961,16 +1164,41 @@ impl DiskExpertStore {
         Self::from_gguf_with_policy(g, layer_tensors, RamBudgetPolicy::fixed(ram_budget_bytes))
     }
 
-    /// Builds a store for the layers where `layer_tensors[il]` is `Some(...)`, using `policy`.
+    /// Builds a store for 3-tensor MoE layers (`[gate, up, down]`) where `layer_tensors[il]` is `Some(...)`, using `policy`.
     pub fn from_gguf_with_policy(
         g: &GgufFile,
         layer_tensors: &[Option<[&TensorInfo; 3]>],
         policy: RamBudgetPolicy,
     ) -> Result<Self, EngineError> {
+        let specs: Vec<Option<(usize, [Option<&TensorInfo>; 3])>> = layer_tensors
+            .iter()
+            .map(|opt| opt.map(|[a, b, c]| (3, [Some(a), Some(b), Some(c)])))
+            .collect();
+        Self::from_gguf_specs_with_policy(g, &specs, policy)
+    }
+
+    /// Builds a store for 2-tensor MoE layers (`[up, down]`, e.g. NemoChonk) where `layer_tensors[il]` is `Some(...)`, using `policy`.
+    pub fn from_gguf_pairs_with_policy(
+        g: &GgufFile,
+        layer_tensors: &[Option<[&TensorInfo; 2]>],
+        policy: RamBudgetPolicy,
+    ) -> Result<Self, EngineError> {
+        let specs: Vec<Option<(usize, [Option<&TensorInfo>; 3])>> = layer_tensors
+            .iter()
+            .map(|opt| opt.map(|[a, b]| (2, [Some(a), Some(b), None])))
+            .collect();
+        Self::from_gguf_specs_with_policy(g, &specs, policy)
+    }
+
+    fn from_gguf_specs_with_policy(
+        g: &GgufFile,
+        layer_tensors: &[Option<(usize, [Option<&TensorInfo>; 3])>],
+        policy: RamBudgetPolicy,
+    ) -> Result<Self, EngineError> {
         let total_expert_bytes: u64 = layer_tensors
             .iter()
             .flatten()
-            .map(|ts| ts[0].n_bytes + ts[1].n_bytes + ts[2].n_bytes)
+            .map(|(n, ts)| (0..*n).map(|k| ts[k].expect("present tensor").n_bytes).sum::<u64>())
             .sum();
         let avail_bytes = ocak_sysfs::amdgpu::host_memory().available_bytes;
         let want_direct = resolve_direct_io(
@@ -993,16 +1221,18 @@ impl DiskExpertStore {
         let mut max_slice_bytes = 0usize;
 
         for (il, entry) in layer_tensors.iter().enumerate() {
-            let Some(ts) = entry else { continue };
+            let Some((n_tensors, ts)) = entry else { continue };
+            let n_tensors = *n_tensors;
             let mut shard_idx = [0usize; 3];
             let mut base_off = [0u64; 3];
             let mut slice_bytes = [0u64; 3];
             let mut total_bytes = [0u64; 3];
-            let n_expert = ts[0].ne[2].max(1) as usize;
-            for k in 0..3 {
+            let n_expert = ts[0].expect("first tensor").ne[2].max(1) as usize;
+            for k in 0..n_tensors {
+                let ti = ts[k].expect("present tensor");
                 let (path, off) = g
-                    .tensor_file_location(ts[k])
-                    .ok_or_else(|| EngineError::Backend(format!("tensor {} has no local file location for DiskCached", ts[k].name)))?;
+                    .tensor_file_location(ti)
+                    .ok_or_else(|| EngineError::Backend(format!("tensor {} has no local file location for DiskCached", ti.name)))?;
                 let idx = if let Some(&i) = path_to_idx.get(path) {
                     i
                 } else {
@@ -1014,11 +1244,12 @@ impl DiskExpertStore {
                 };
                 shard_idx[k] = idx;
                 base_off[k] = off;
-                total_bytes[k] = ts[k].n_bytes;
-                slice_bytes[k] = ts[k].n_bytes / n_expert as u64;
+                total_bytes[k] = ti.n_bytes;
+                slice_bytes[k] = ti.n_bytes / n_expert as u64;
                 max_slice_bytes = max_slice_bytes.max(slice_bytes[k] as usize);
             }
             let desc = LayerDiskDesc {
+                n_tensors,
                 shard_idx,
                 base_off,
                 slice_bytes,
@@ -1043,18 +1274,20 @@ impl DiskExpertStore {
         };
         let cache = ExpertRamCache::new_chunked(initial_bytes, max_expert_bytes, chunk_target);
         let bounce = AlignedBuf::new(max_slice_bytes.max(4 << 20) + 2 * ALIGN);
-        let seen = layers.iter().map(|d| vec![0u8; d.map_or(0, |desc| desc.n_expert)]).collect();
+        let freq = layers.iter().map(|d| vec![0u16; d.map_or(0, |desc| desc.n_expert)]).collect();
         let now = Instant::now();
         Ok(Self {
-            shards,
+            shards: Arc::new(shards),
             prefill_shards: Arc::new(prefill_shards),
             layers: Arc::new(layers),
-            seen,
+            freq,
+            access_ticks: 0,
             cache,
             policy,
             low_mem: LowMemWatcher::new(),
             last_check: now - ADAPT_CHECK_INTERVAL,
             last_grow: now - GROW_COOLDOWN,
+            logged_bytes: initial_bytes,
             bounce,
             stats: DiskStoreStats::default(),
             direct_io,
@@ -1096,9 +1329,7 @@ impl DiskExpertStore {
         let max_packed = layers_to_fetch
             .iter()
             .filter_map(|&il| self.layers.get(il)?.as_ref())
-            .map(|d| {
-                d.total_bytes[0].next_multiple_of(256) + d.total_bytes[1].next_multiple_of(256) + d.total_bytes[2].next_multiple_of(256)
-            })
+            .map(|d| (0..d.n_tensors).map(|k| d.total_bytes[k].next_multiple_of(256)).sum::<u64>())
             .max()?;
         if max_packed == 0 {
             return None;
@@ -1138,12 +1369,14 @@ impl DiskExpertStore {
                         .ok_or_else(|| EngineError::Backend(format!("layer {il} is not DiskCached")))?;
                     let t0 = Instant::now();
                     let lens = desc.total_bytes;
-                    let off0 = 0u64;
-                    let off1 = lens[0].next_multiple_of(256);
-                    let off2 = (off1 + lens[1]).next_multiple_of(256);
-                    let offs = [off0, off1, off2];
+                    let mut offs = [0u64; 3];
+                    let mut cur = 0u64;
+                    for k in 0..desc.n_tensors {
+                        offs[k] = cur;
+                        cur = (cur + lens[k]).next_multiple_of(256);
+                    }
                     let dst = sb.bytes_mut();
-                    for k in 0..3 {
+                    for k in 0..desc.n_tensors {
                         let start = offs[k] as usize;
                         let end = start + lens[k] as usize;
                         read_shard_chunked(&shards[desc.shard_idx[k]], desc.base_off[k], &mut dst[start..end], &mut bounce)?;
@@ -1165,6 +1398,111 @@ impl DiskExpertStore {
             work_tx: Some(work_tx),
             ready_rx,
             pending,
+            n_bufs,
+            worker: Some(worker),
+        })
+    }
+
+    /// Launches a per-tensor background NVMe prefetch thread (`(layer, tensor_k)` tasks) using `min_bufs..=3`
+    /// persistently mapped `SharedBuffer`s sized to the largest single expert tensor (~500-620 MiB on NemoChonk).
+    /// Returns `None` if fewer than `min_bufs` buffers fit within safe host RAM headroom (preventing deadlock when
+    /// multi-sub-batch prefill `bt > 1024` requires holding `up` and `down` simultaneously).
+    pub fn start_prefill_prefetch_tensors(
+        &self,
+        ctx: &Arc<VkContext>,
+        layers_to_fetch: Vec<usize>,
+        min_bufs: usize,
+    ) -> Option<TensorPrefillPrefetcher> {
+        if !prefill_async_enabled() || layers_to_fetch.is_empty() {
+            return None;
+        }
+        let min_bufs = min_bufs.clamp(1, 3);
+        let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+        let mut max_tensor = 0u64;
+        for &il in &layers_to_fetch {
+            let Some(desc) = self.layers.get(il).and_then(|d| d.as_ref()) else {
+                continue;
+            };
+            for k in 0..desc.n_tensors {
+                if desc.total_bytes[k] > 0 {
+                    max_tensor = max_tensor.max(desc.total_bytes[k]);
+                    queue.push_back((il, k));
+                }
+            }
+        }
+        if max_tensor == 0 || queue.len() < min_bufs {
+            return None;
+        }
+        let avail = ocak_sysfs::amdgpu::host_memory().available_bytes;
+        // Keep safe free host RAM headroom while prefill runs (buffers are dropped immediately after prefill):
+        // Windows (no zram, WDDM commit) defaults to 1024 MiB; Linux/Unix defaults to 512 MiB so both 16 GiB
+        // Windows laptops with warm L2 and 7.45 GiB Linux APUs reliably activate 2-buffer single-pass prefill.
+        let default_safety_mb: u64 = if cfg!(windows) { 1024 } else { 512 };
+        let safety = std::env::var("OCAK_EXPERT_PREFILL_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(default_safety_mb << 20, |mb| mb << 20);
+        // Allocate up to 3 buffers so multi-sub-batch prefill (`bt > 1024`), which holds both `up` and `down`
+        // simultaneously, still overlaps GPU compute with the next layer's NVMe read when ample RAM is free.
+        let want_bufs = if queue.len() >= 3 && (avail == 0 || avail >= 3 * max_tensor + safety) {
+            3usize
+        } else if queue.len() >= 2 && (avail == 0 || avail >= 2 * max_tensor + safety) {
+            2usize
+        } else if avail == 0 || avail >= max_tensor + safety {
+            1usize
+        } else {
+            return None;
+        };
+        if want_bufs < min_bufs {
+            return None;
+        }
+        let mut bufs = Vec::with_capacity(want_bufs);
+        for _ in 0..want_bufs {
+            match ctx.create_shared_buffer(max_tensor) {
+                Ok(sb) => bufs.push(sb),
+                Err(_) => break,
+            }
+        }
+        if bufs.len() < min_bufs {
+            return None;
+        }
+        let n_bufs = bufs.len();
+        let (work_tx, work_rx) = mpsc::channel::<(SharedBuffer, usize, usize)>();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let shards = Arc::clone(&self.prefill_shards);
+        let layers = Arc::clone(&self.layers);
+        let worker = std::thread::spawn(move || {
+            let mut bounce = AlignedBuf::new((16 << 20) + 2 * ALIGN);
+            while let Ok((mut sb, il, k)) = work_rx.recv() {
+                let res = (|| -> Result<(SharedBuffer, usize, usize, u64, f64), EngineError> {
+                    let desc = layers
+                        .get(il)
+                        .and_then(|d| d.as_ref())
+                        .ok_or_else(|| EngineError::Backend(format!("layer {il} is not DiskCached")))?;
+                    let len = desc.total_bytes[k];
+                    let t0 = Instant::now();
+                    read_shard_chunked(
+                        &shards[desc.shard_idx[k]],
+                        desc.base_off[k],
+                        &mut sb.bytes_mut()[..len as usize],
+                        &mut bounce,
+                    )?;
+                    Ok((sb, il, k, len, t0.elapsed().as_secs_f64()))
+                })();
+                if ready_tx.send(res).is_err() {
+                    break;
+                }
+            }
+        });
+        for sb in bufs {
+            if let Some((il, k)) = queue.pop_front() {
+                let _ = work_tx.send((sb, il, k));
+            }
+        }
+        Some(TensorPrefillPrefetcher {
+            work_tx: Some(work_tx),
+            ready_rx,
+            pending: queue,
             n_bufs,
             worker: Some(worker),
         })
@@ -1253,15 +1591,20 @@ impl DiskExpertStore {
         let (before, after) = self.adapt_step(avail, low, can_grow);
         if after > before {
             self.last_grow = now;
-            eprintln!(
-                "ocak: L2 expert RAM cache expanded {} -> {} MiB ({} slots; avail RAM {} MiB, reserve {} MiB)",
-                before >> 20,
-                after >> 20,
-                self.cache.capacity_slots(),
-                avail >> 20,
-                self.policy.reserve_bytes >> 20
-            );
+            // It grows in many small steps: say so when it has doubled.
+            if after >= 2 * self.logged_bytes {
+                eprintln!(
+                    "ocak: L2 expert RAM cache expanded {} -> {} MiB ({} slots; avail RAM {} MiB, reserve {} MiB)",
+                    self.logged_bytes >> 20,
+                    after >> 20,
+                    self.cache.capacity_slots(),
+                    avail >> 20,
+                    self.policy.reserve_bytes >> 20
+                );
+                self.logged_bytes = after;
+            }
         } else if after < before {
+            self.logged_bytes = after;
             eprintln!(
                 "ocak: L2 expert RAM cache shrunk {} -> {} MiB ({} slots; avail RAM {} MiB, reserve {} MiB, low_mem={})",
                 before >> 20,
@@ -1271,6 +1614,190 @@ impl DiskExpertStore {
                 self.policy.reserve_bytes >> 20,
                 low
             );
+        }
+    }
+
+    fn bump_freq(&mut self, il: usize, expert: usize) -> u16 {
+        self.access_ticks += 1;
+        if self.access_ticks.is_multiple_of(LFU_DECAY_PERIOD) {
+            for layer_f in &mut self.freq {
+                for f in layer_f.iter_mut() {
+                    if *f > 0 {
+                        *f = ((*f as u32 * 255) >> 8) as u16;
+                    }
+                }
+            }
+        }
+        self.freq
+            .get_mut(il)
+            .and_then(|v| v.get_mut(expert))
+            .map(|c| {
+                *c = c.saturating_add(1);
+                *c
+            })
+            .unwrap_or(2)
+    }
+
+    /// Seeds per-expert LFU frequency counters for layer `il` from prefill routing `counts`
+    /// so L2 admission and eviction immediately recognize experts that were active in the prompt.
+    pub fn seed_frequencies(&mut self, il: usize, counts: &[u32]) {
+        let Some(layer_f) = self.freq.get_mut(il) else {
+            return;
+        };
+        for (e, &c) in counts.iter().enumerate().take(layer_f.len()) {
+            if c > 0 {
+                layer_f[e] = layer_f[e].saturating_add(c.min(64) as u16);
+            }
+        }
+    }
+
+    /// Announces `hot` (expert, rows) of layer `il` before `fetch_experts_batch` reads them: they get room in L2 and stay.
+    pub fn keep_used(&mut self, il: usize, hot: &[(usize, u32)]) {
+        let Some(layer_f) = self.freq.get_mut(il) else {
+            return;
+        };
+        for &(e, c) in hot {
+            if let Some(f) = layer_f.get_mut(e) {
+                *f = f.saturating_add(c.min(64) as u16);
+            }
+        }
+        let new = hot
+            .iter()
+            .filter(|h| !self.cache.index.contains_key(&(il as u16, h.0 as u16)))
+            .count();
+        self.grow_for_prewarm(new);
+    }
+
+    /// Expands elastic L2 across multiple chunks when pre-warming if ample host RAM is available
+    /// above `reserve + hysteresis`, bypassing the decode-path `GROW_COOLDOWN` timer.
+    fn grow_for_prewarm(&mut self, want_extra_slots: usize) {
+        if !self.policy.dynamic || want_extra_slots == 0 {
+            return;
+        }
+        let chunk_b = self.cache.chunk_bytes().max(1);
+        let max_chunks = if self.policy.max_bytes == 0 {
+            0
+        } else {
+            (self.policy.max_bytes / chunk_b) as usize
+        };
+        if self.cache.num_chunks() >= max_chunks || self.low_mem.is_low() {
+            return;
+        }
+        let mut avail = ocak_sysfs::amdgpu::host_memory().available_bytes;
+        let mut grown_bytes = 0u64;
+        while self.cache.free_slots.len() < want_extra_slots && self.cache.num_chunks() < max_chunks {
+            let need_free = self
+                .policy
+                .reserve_bytes
+                .saturating_add(self.policy.hysteresis_bytes)
+                .saturating_add(chunk_b);
+            if avail < need_free || !self.cache.grow_one_chunk() {
+                break;
+            }
+            avail = avail.saturating_sub(chunk_b);
+            grown_bytes += chunk_b;
+            self.stats.l2_grows += 1;
+        }
+        if grown_bytes > 0 {
+            let now = Instant::now();
+            self.last_check = now;
+            self.last_grow = now;
+        }
+    }
+
+    /// Pre-warms the elastic L2 RAM cache from full-layer prefill buffers already in RAM (`tensor_slices[k]` holds
+    /// all `n_expert` slices of tensor `k`) using an explicit sorted `hot` list of `(expert_id, count)`.
+    /// Allows callers to exclude ranks already placed in L1 VRAM (exclusive L1/L2 hierarchy).
+    pub fn prewarm_pairs_from_slices(&mut self, il: usize, hot: &[(usize, u32)], tensor_slices: &[&[u8]]) {
+        let Some(desc) = self.layers.get(il).and_then(|d| *d) else {
+            return;
+        };
+        if hot.is_empty() || tensor_slices.len() < desc.n_tensors {
+            return;
+        }
+        self.grow_for_prewarm(hot.len());
+        let freq_ref = &mut self.freq;
+        for &(e, c) in hot {
+            if e >= desc.n_expert {
+                continue;
+            }
+            if let Some(slot_f) = freq_ref.get_mut(il).and_then(|v| v.get_mut(e)) {
+                *slot_f = slot_f.saturating_add(c.min(64) as u16);
+            }
+            let key = (il as u16, e as u16);
+            if self.cache.get(key).is_some() {
+                continue;
+            }
+            let maybe_slot = self.cache.alloc_slot_lfu(key, |l, ex| {
+                freq_ref.get(l as usize).and_then(|v| v.get(ex as usize)).copied().unwrap_or(0)
+            });
+            if let Some(dst) = maybe_slot {
+                let mut off = 0usize;
+                for k in 0..desc.n_tensors {
+                    let sl = desc.slice_bytes[k] as usize;
+                    let src_off = e * sl;
+                    dst[off..off + sl].copy_from_slice(&tensor_slices[k][src_off..src_off + sl]);
+                    off += sl;
+                }
+                self.stats.l2_prewarms += 1;
+            }
+        }
+    }
+
+    /// Pre-warms the elastic L2 RAM cache from full-layer prefill buffers already in RAM (`tensor_slices[k]` holds
+    /// all `n_expert` slices of tensor `k`, e.g. `up` and `down`) using the prompt's per-expert routing `counts`.
+    /// Zero extra disk I/O: injects up to `max_experts` hottest experts (`count >= 2`) for layer `il` so decode
+    /// starts warm on token 1.
+    pub fn prewarm_from_counts(&mut self, il: usize, counts: &[u32], tensor_slices: &[&[u8]], max_experts: usize) {
+        if max_experts == 0 {
+            return;
+        }
+        let Some(desc) = self.layers.get(il).and_then(|d| *d) else {
+            return;
+        };
+        let mut hot: Vec<(usize, u32)> = counts
+            .iter()
+            .enumerate()
+            .take(desc.n_expert)
+            .filter_map(|(e, &c)| (c >= 2).then_some((e, c)))
+            .collect();
+        if hot.is_empty() {
+            return;
+        }
+        hot.sort_unstable_by_key(|&(_, c)| std::cmp::Reverse(c));
+        hot.truncate(max_experts);
+        self.prewarm_pairs_from_slices(il, &hot, tensor_slices);
+    }
+
+    /// Pre-warms 2-tensor L2 entries directly from a compact list of `(expert_id, count)` with packed `up` slices
+    /// (`packed_up[idx * u_slice ..]`) and the full `down_all` tensor slice (zero 500 MiB temporary allocation).
+    pub fn prewarm_compact_pairs(&mut self, il: usize, hot: &[(usize, u32)], packed_up: &[u8], down_all: &[u8]) {
+        let Some(desc) = self.layers.get(il).and_then(|d| *d) else {
+            return;
+        };
+        if hot.is_empty() || desc.n_tensors != 2 {
+            return;
+        }
+        let us = desc.slice_bytes[0] as usize;
+        let ds = desc.slice_bytes[1] as usize;
+        self.grow_for_prewarm(hot.len());
+        let freq_ref = &mut self.freq;
+        for (idx, &(e, c)) in hot.iter().enumerate() {
+            if let Some(slot_f) = freq_ref.get_mut(il).and_then(|v| v.get_mut(e)) {
+                *slot_f = slot_f.saturating_add(c.min(64) as u16);
+            }
+            let key = (il as u16, e as u16);
+            if self.cache.get(key).is_some() {
+                continue;
+            }
+            let maybe_slot = self.cache.alloc_slot_lfu(key, |l, ex| {
+                freq_ref.get(l as usize).and_then(|v| v.get(ex as usize)).copied().unwrap_or(0)
+            });
+            if let Some(dst) = maybe_slot {
+                dst[..us].copy_from_slice(&packed_up[idx * us..(idx + 1) * us]);
+                dst[us..us + ds].copy_from_slice(&down_all[e * ds..(e + 1) * ds]);
+                self.stats.l2_prewarms += 1;
+            }
         }
     }
 
@@ -1295,6 +1822,7 @@ impl DiskExpertStore {
         debug_assert_eq!(dst_d.len(), ds);
         let key = (il as u16, expert as u16);
 
+        let seen_cnt = self.bump_freq(il, expert);
         if let Some(rec) = self.cache.get(key) {
             dst_g.copy_from_slice(&rec[..gs]);
             dst_u.copy_from_slice(&rec[gs..gs + us]);
@@ -1306,15 +1834,6 @@ impl DiskExpertStore {
         // L2 miss -> read directly from the GGUF shard file (L3 NVMe).
         let t0 = Instant::now();
         let e = expert as u64;
-        let seen_cnt = self
-            .seen
-            .get_mut(il)
-            .and_then(|v| v.get_mut(expert))
-            .map(|c| {
-                *c = c.saturating_add(1);
-                *c
-            })
-            .unwrap_or(2);
         let admit = seen_cnt >= 2;
         if admit {
             self.maybe_adapt(false, true);
@@ -1341,7 +1860,10 @@ impl DiskExpertStore {
             &mut self.bounce,
         )?;
         if admit {
-            if let Some(slot_buf) = self.cache.alloc_slot(key) {
+            let freq_ref = &self.freq;
+            if let Some(slot_buf) = self.cache.alloc_slot_lfu(key, |l, ex| {
+                freq_ref.get(l as usize).and_then(|v| v.get(ex as usize)).copied().unwrap_or(0)
+            }) {
                 slot_buf[..gs].copy_from_slice(dst_g);
                 slot_buf[gs..gs + us].copy_from_slice(dst_u);
                 slot_buf[gs + us..gs + us + ds].copy_from_slice(dst_d);
@@ -1354,145 +1876,103 @@ impl DiskExpertStore {
     }
 
     /// Fetches a batch of missed experts for layer `il` into strided records of `dst` (`stride` bytes per expert).
-    /// Serves L2 RAM hits immediately and reads all L2 misses from L3 NVMe in parallel across up to 4 threads
-    /// to saturate NVMe queue depth, then admits `seen >= 2` experts into the elastic L2 LRU cache.
+    /// Supports both 2-tensor (`[up | down]`) and 3-tensor (`[gate | up | down]`) MoE layers.
+    /// Serves L2 RAM hits immediately, reads remaining L2 misses from L3 NVMe in parallel via `rayon` with
+    /// reusable thread-local aligned bounce buffers, and admits `freq >= 2` (or free-slot) experts into L2.
     pub fn fetch_experts_batch(&mut self, il: usize, expert_ids: &[usize], dst: &mut [u8], stride: usize) -> Result<(), EngineError> {
-        let desc = self.layers[il].ok_or_else(|| EngineError::Backend(format!("layer {il} is not DiskCached")))?;
-        let (gs, us, ds) = (
-            desc.slice_bytes[0] as usize,
-            desc.slice_bytes[1] as usize,
-            desc.slice_bytes[2] as usize,
-        );
-        let exp_bytes = gs + us + ds;
-        if expert_ids.len() <= 1 {
-            if let Some(&e_id) = expert_ids.first() {
-                let (dst_g, rest) = dst[..exp_bytes].split_at_mut(gs);
-                let (dst_u, dst_d) = rest.split_at_mut(us);
-                self.fetch_expert(il, e_id, dst_g, dst_u, dst_d)?;
-            }
+        if expert_ids.is_empty() {
             return Ok(());
         }
+        let desc = self.layers[il].ok_or_else(|| EngineError::Backend(format!("layer {il} is not DiskCached")))?;
+        let exp_bytes = desc.expert_bytes();
 
-        // First satisfy all L2 RAM hits and collect L2 misses with their destination slices.
-        let mut jobs: Vec<(usize, usize, bool, &mut [u8])> = Vec::with_capacity(expert_ids.len());
+        let mut l2_copy_jobs: Vec<(u32, &mut [u8])> = Vec::with_capacity(expert_ids.len());
+        let mut l3_jobs: Vec<(usize, bool, &mut [u8])> = Vec::with_capacity(expert_ids.len());
         let mut rest = dst;
-        for (j, &e_id) in expert_ids.iter().enumerate() {
+        for &e_id in expert_ids {
             let take = stride.min(rest.len());
             let (rec_dst, tail) = rest.split_at_mut(take);
             rest = tail;
             let key = (il as u16, e_id as u16);
-            if let Some(cached) = self.cache.get(key) {
-                rec_dst[..exp_bytes].copy_from_slice(&cached[..exp_bytes]);
+            let f = self.bump_freq(il, e_id);
+            if let Some(slot_id) = self.cache.get_slot_touch(key) {
+                l2_copy_jobs.push((slot_id, &mut rec_dst[..exp_bytes]));
                 self.stats.l2_hits += 1;
             } else {
-                let admit = self
-                    .seen
-                    .get_mut(il)
-                    .and_then(|v| v.get_mut(e_id))
-                    .map(|c| {
-                        *c = c.saturating_add(1);
-                        *c >= 2
-                    })
-                    .unwrap_or(true);
-                jobs.push((j, e_id, admit, &mut rec_dst[..exp_bytes]));
+                l3_jobs.push((e_id, f >= 2, &mut rec_dst[..exp_bytes]));
             }
         }
-        if jobs.is_empty() {
+
+        if !l2_copy_jobs.is_empty() {
+            let cache_ro = &self.cache;
+            if l2_copy_jobs.len() == 1 {
+                let (slot_id, rec_dst) = &mut l2_copy_jobs[0];
+                rec_dst.copy_from_slice(&cache_ro.slot_slice(*slot_id)[..exp_bytes]);
+            } else {
+                l2_copy_jobs.par_iter_mut().for_each(|(slot_id, rec_dst)| {
+                    rec_dst.copy_from_slice(&cache_ro.slot_slice(*slot_id)[..exp_bytes]);
+                });
+            }
+        }
+
+        if l3_jobs.is_empty() {
             return Ok(());
         }
 
         let t0 = Instant::now();
-        let shards = &self.shards;
-        let max_slice = gs.max(us).max(ds);
-        if jobs.len() == 1 {
-            let (_, e_id, _, out) = &mut jobs[0];
+        let shards = &*self.shards;
+        let mut slice_tasks: Vec<(usize, u64, &mut [u8])> = Vec::with_capacity(l3_jobs.len() * desc.n_tensors);
+        for (e_id, _, out) in l3_jobs.iter_mut() {
             let e = *e_id as u64;
-            let (g_dst, r) = out.split_at_mut(gs);
-            let (u_dst, d_dst) = r.split_at_mut(us);
-            read_shard_slice(
-                &shards[desc.shard_idx[0]],
-                desc.base_off[0] + e * desc.slice_bytes[0],
-                g_dst,
-                &mut self.bounce,
-            )?;
-            read_shard_slice(
-                &shards[desc.shard_idx[1]],
-                desc.base_off[1] + e * desc.slice_bytes[1],
-                u_dst,
-                &mut self.bounce,
-            )?;
-            read_shard_slice(
-                &shards[desc.shard_idx[2]],
-                desc.base_off[2] + e * desc.slice_bytes[2],
-                d_dst,
-                &mut self.bounce,
-            )?;
+            let mut rem = &mut **out;
+            for k in 0..desc.n_tensors {
+                let len = desc.slice_bytes[k] as usize;
+                let (dst_k, tail) = rem.split_at_mut(len);
+                rem = tail;
+                slice_tasks.push((desc.shard_idx[k], desc.base_off[k] + e * desc.slice_bytes[k], dst_k));
+            }
+        }
+        if slice_tasks.len() == 1 {
+            let (s_idx, off, dst_k) = &mut slice_tasks[0];
+            read_shard_slice(&shards[*s_idx], *off, dst_k, &mut self.bounce)?;
         } else {
-            // Parallel NVMe reads across up to 4 worker threads (FileExt::seek_read / read_at is thread-safe).
-            let n_threads = jobs.len().min(4);
-            let chunk_sz = jobs.len().div_ceil(n_threads);
-            let err: std::sync::Mutex<Option<EngineError>> = std::sync::Mutex::new(None);
-            std::thread::scope(|s| {
-                for part in jobs.chunks_mut(chunk_sz) {
-                    let err = &err;
-                    s.spawn(move || {
-                        let mut local_bounce = AlignedBuf::new(max_slice + 2 * ALIGN);
-                        for (_, e_id, _, out) in part.iter_mut() {
-                            let e = *e_id as u64;
-                            let (g_dst, r) = out.split_at_mut(gs);
-                            let (u_dst, d_dst) = r.split_at_mut(us);
-                            let res = read_shard_slice(
-                                &shards[desc.shard_idx[0]],
-                                desc.base_off[0] + e * desc.slice_bytes[0],
-                                g_dst,
-                                &mut local_bounce,
-                            )
-                            .and_then(|()| {
-                                read_shard_slice(
-                                    &shards[desc.shard_idx[1]],
-                                    desc.base_off[1] + e * desc.slice_bytes[1],
-                                    u_dst,
-                                    &mut local_bounce,
-                                )
-                            })
-                            .and_then(|()| {
-                                read_shard_slice(
-                                    &shards[desc.shard_idx[2]],
-                                    desc.base_off[2] + e * desc.slice_bytes[2],
-                                    d_dst,
-                                    &mut local_bounce,
-                                )
-                            });
-                            if let Err(e) = res {
-                                let mut g = err.lock().unwrap_or_else(|p| p.into_inner());
-                                if g.is_none() {
-                                    *g = Some(e);
-                                }
-                                return;
-                            }
+            let n_threads = slice_tasks.len().min(l3_max_threads());
+            let chunk_sz = slice_tasks.len().div_ceil(n_threads);
+            slice_tasks
+                .par_chunks_mut(chunk_sz)
+                .try_for_each(|part| -> Result<(), EngineError> {
+                    WORKER_BOUNCE.with(|cell| {
+                        let mut local_bounce = cell.borrow_mut();
+                        for (s_idx, off, dst_k) in part.iter_mut() {
+                            read_shard_slice(&shards[*s_idx], *off, dst_k, &mut local_bounce)?;
                         }
-                    });
-                }
-            });
-            if let Some(e) = err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-                return Err(e);
-            }
+                        Ok(())
+                    })
+                })?;
         }
-        let elapsed = t0.elapsed().as_secs_f64();
-        let n_reads = jobs.len() as u64;
-        let any_admit = jobs.iter().any(|(_, _, admit, _)| *admit);
+        let l3_elapsed = t0.elapsed().as_secs_f64();
+
+        let any_admit = l3_jobs.iter().any(|&(_, a, _)| a);
         self.maybe_adapt(false, any_admit);
-        // Admit recurring experts into the elastic L2 RAM LRU pool.
-        for (_, e_id, admit, out) in jobs {
-            if admit {
-                if let Some(slot_buf) = self.cache.alloc_slot((il as u16, e_id as u16)) {
-                    slot_buf[..exp_bytes].copy_from_slice(out);
+        let mut admit_writes: Vec<(u32, &[u8])> = Vec::with_capacity(l3_jobs.len());
+        {
+            let freq_ref = &self.freq;
+            for &(e_id, admit, ref out) in &l3_jobs {
+                if admit || !self.cache.is_full() {
+                    if let Some(slot_id) = self.cache.alloc_slot_id_lfu((il as u16, e_id as u16), |l, ex| {
+                        freq_ref.get(l as usize).and_then(|v| v.get(ex as usize)).copied().unwrap_or(0)
+                    }) {
+                        admit_writes.push((slot_id, &out[..exp_bytes]));
+                    }
                 }
             }
         }
-        self.stats.l3_reads += n_reads;
-        self.stats.l3_bytes += n_reads * exp_bytes as u64;
-        self.stats.l3_time_s += elapsed;
+        self.cache.write_slots_parallel(&admit_writes);
+
+        let n_l3_reads = l3_jobs.len() as u64;
+        self.stats.l3_time_s += l3_elapsed;
+        self.stats.l3_reads += n_l3_reads;
+        self.stats.l3_bytes += n_l3_reads * exp_bytes as u64;
         Ok(())
     }
 
@@ -1508,6 +1988,7 @@ impl DiskExpertStore {
         mut on_chunk: impl FnMut(u64, &[u8]) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         let desc = self.layers[il].ok_or_else(|| EngineError::Backend(format!("layer {il} is not DiskCached")))?;
+        debug_assert!(which < desc.n_tensors);
         let total = desc.total_bytes[which];
         let base = desc.base_off[which];
         let shard = &self.prefill_shards[desc.shard_idx[which]];
@@ -1519,7 +2000,7 @@ impl DiskExpertStore {
         let mut off = 0u64;
         while off < total {
             let n = ((total - off) as usize).min(step);
-            read_shard_slice(shard, base + off, &mut buf[..n], &mut self.bounce)?;
+            read_shard_chunked(shard, base + off, &mut buf[..n], &mut self.bounce)?;
             on_chunk(off, &buf[..n])?;
             off += n as u64;
         }
@@ -1605,15 +2086,17 @@ mod tests {
             hysteresis_bytes: 128,
         };
         let mut store = DiskExpertStore {
-            shards: Vec::new(),
+            shards: Arc::new(Vec::new()),
             prefill_shards: Arc::new(Vec::new()),
             layers: Arc::new(Vec::new()),
-            seen: Vec::new(),
+            freq: Vec::new(),
+            access_ticks: 0,
             cache: ExpertRamCache::new_chunked(64, 16, 64),
             policy,
             low_mem: LowMemWatcher::new(),
             last_check: Instant::now(),
             last_grow: Instant::now(),
+            logged_bytes: 0,
             bounce: AlignedBuf::new(4096),
             stats: DiskStoreStats::default(),
             direct_io: false,
@@ -1696,15 +2179,17 @@ mod tests {
     #[test]
     fn l2_min_zero_low_mem_unknown_avail_and_fixed_mode() {
         let mk_store = |policy: RamBudgetPolicy, init_bytes: u64| DiskExpertStore {
-            shards: Vec::new(),
+            shards: Arc::new(Vec::new()),
             prefill_shards: Arc::new(Vec::new()),
             layers: Arc::new(Vec::new()),
-            seen: Vec::new(),
+            freq: Vec::new(),
+            access_ticks: 0,
             cache: ExpertRamCache::new_chunked(init_bytes, 16, 64),
             policy,
             low_mem: LowMemWatcher::new(),
             last_check: Instant::now(),
             last_grow: Instant::now(),
+            logged_bytes: 0,
             bounce: AlignedBuf::new(4096),
             stats: DiskStoreStats::default(),
             direct_io: false,
@@ -1797,5 +2282,134 @@ mod tests {
         let fixed_2g = RamBudgetPolicy::fixed(2 * gib);
         assert!(resolve_direct_io(DirectIoMode::Auto, 20 * gib - 1, experts_15g, fixed_2g));
         assert!(!resolve_direct_io(DirectIoMode::Auto, 20 * gib, experts_15g, fixed_2g));
+    }
+
+    #[test]
+    fn two_tensor_batch_fetch_and_l2_cache_roundtrip() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("ocak_disk_store_2t_test_{}.bin", std::process::id()));
+        // 4 experts x (up=512 B, down=768 B) at non-aligned file offsets.
+        let n_exp = 4usize;
+        let u_sl = 512usize;
+        let d_sl = 768usize;
+        let u_off = 137u64;
+        let d_off = u_off + (n_exp * u_sl) as u64 + 77;
+        let total_len = d_off as usize + n_exp * d_sl + 4096;
+        let mut file_data = vec![0u8; total_len];
+        for e in 0..n_exp {
+            file_data[u_off as usize + e * u_sl..u_off as usize + (e + 1) * u_sl].fill((e as u8 + 1) * 11);
+            file_data[d_off as usize + e * d_sl..d_off as usize + (e + 1) * d_sl].fill((e as u8 + 1) * 33);
+        }
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&file_data).unwrap();
+        }
+        let shard = open_shard(&path, true).unwrap();
+        let prefill_shard = open_prefill_shard(&path, true).unwrap();
+        let desc = LayerDiskDesc {
+            n_tensors: 2,
+            shard_idx: [0, 0, 0],
+            base_off: [u_off, d_off, 0],
+            slice_bytes: [u_sl as u64, d_sl as u64, 0],
+            total_bytes: [(n_exp * u_sl) as u64, (n_exp * d_sl) as u64, 0],
+            n_expert: n_exp,
+        };
+        assert_eq!(desc.expert_bytes(), u_sl + d_sl);
+        let now = Instant::now();
+        let mut store = DiskExpertStore {
+            shards: Arc::new(vec![shard]),
+            prefill_shards: Arc::new(vec![prefill_shard]),
+            layers: Arc::new(vec![Some(desc)]),
+            freq: vec![vec![0u16; n_exp]],
+            access_ticks: 0,
+            cache: ExpertRamCache::new_chunked(((u_sl + d_sl) * 4) as u64, u_sl + d_sl, (u_sl + d_sl) * 4),
+            policy: RamBudgetPolicy::fixed(((u_sl + d_sl) * 4) as u64),
+            low_mem: LowMemWatcher::new(),
+            last_check: now,
+            last_grow: now,
+            logged_bytes: 0,
+            bounce: AlignedBuf::new(16 * 1024),
+            stats: DiskStoreStats::default(),
+            direct_io: true,
+            prefill_direct_io: true,
+        };
+        let stride = u_sl + d_sl;
+        let mut out = vec![0u8; 2 * stride];
+        // First fetch when L2 has empty slots: reads from L3 (slice-level parallel) and admits immediately into free L2 slots.
+        store.fetch_experts_batch(0, &[1, 3], &mut out, stride).unwrap();
+        assert_eq!(&out[..u_sl], &vec![22u8; u_sl][..]);
+        assert_eq!(&out[u_sl..stride], &vec![66u8; d_sl][..]);
+        assert_eq!(&out[stride..stride + u_sl], &vec![44u8; u_sl][..]);
+        assert_eq!(&out[stride + u_sl..2 * stride], &vec![132u8; d_sl][..]);
+        assert_eq!(store.stats().l2_hits, 0);
+        assert_eq!(store.stats().l3_reads, 2);
+        // Second fetch of expert 1: immediately served from L2 RAM hit (no redundant L3 read)!
+        out.fill(0);
+        store.fetch_experts_batch(0, &[1], &mut out[..stride], stride).unwrap();
+        assert_eq!(&out[..u_sl], &vec![22u8; u_sl][..]);
+        assert_eq!(&out[u_sl..stride], &vec![66u8; d_sl][..]);
+        assert_eq!(store.stats().l2_hits, 1);
+        assert_eq!(store.stats().l3_reads, 2);
+
+        // Verify seed_frequencies + exclusive prewarm_from_counts populate L2 directly without L3 reads.
+        store.seed_frequencies(0, &[1, 0, 5, 0]);
+        let up_slice_all = &file_data[u_off as usize..u_off as usize + n_exp * u_sl];
+        let dn_slice_all = &file_data[d_off as usize..d_off as usize + n_exp * d_sl];
+        store.prewarm_from_counts(0, &[0, 0, 5, 0], &[up_slice_all, dn_slice_all], 2);
+        assert_eq!(store.stats().l2_prewarms, 1);
+        out.fill(0);
+        store.fetch_experts_batch(0, &[2], &mut out[..stride], stride).unwrap();
+        assert_eq!(&out[..u_sl], &vec![33u8; u_sl][..]);
+        assert_eq!(&out[u_sl..stride], &vec![99u8; d_sl][..]);
+        assert_eq!(store.stats().l2_hits, 2);
+        assert_eq!(store.stats().l3_reads, 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn l2_lfu_eviction_protects_hot_expert_against_burst() {
+        // 3 slots x 16 bytes. Insert hot key (0, 1) with freq=50, then cold (0, 2) freq=2, (0, 3) freq=3.
+        let mut c = ExpertRamCache::new_chunked(48, 16, 48);
+        let freqs = |l: u16, e: u16| -> u16 {
+            match (l, e) {
+                (0, 1) => 50,
+                (0, 2) => 2,
+                (0, 3) => 3,
+                _ => 1,
+            }
+        };
+        c.alloc_slot_lfu((0, 1), freqs).unwrap().fill(11);
+        c.alloc_slot_lfu((0, 2), freqs).unwrap().fill(22);
+        c.alloc_slot_lfu((0, 3), freqs).unwrap().fill(33);
+        // LRU tail is (0, 1), which pure LRU would evict — sampled LFU-LRU must evict (0, 2) (lowest freq=2)!
+        c.alloc_slot_lfu((0, 4), freqs).unwrap().fill(44);
+        assert!(c.get((0, 2)).is_none(), "cold key (0,2) should have been evicted");
+        assert_eq!(c.get((0, 1)).unwrap(), &[11u8; 16], "hot key (0,1) must survive burst");
+        assert_eq!(c.get((0, 3)).unwrap(), &[33u8; 16]);
+        assert_eq!(c.get((0, 4)).unwrap(), &[44u8; 16]);
+    }
+
+    #[test]
+    fn read_shard_chunked_parallel_bands_match_exact_unaligned_bytes() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("ocak_chunked_par_test_{}.bin", std::process::id()));
+        // 18 MiB (> 4 * 4 MiB threshold) starting at an unaligned offset (777 bytes) exercises all parallel bands.
+        let unaligned_off = 777usize;
+        let payload_len = (18 << 20) + 12345;
+        let mut file_data = vec![0u8; unaligned_off + payload_len + 4096];
+        for (i, b) in file_data[unaligned_off..unaligned_off + payload_len].iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (i >> 11)) & 0xff) as u8;
+        }
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&file_data).unwrap();
+            f.sync_all().unwrap();
+        }
+        let shard = open_prefill_shard(&path, true).unwrap();
+        let mut got = vec![0u8; payload_len];
+        let mut bounce = AlignedBuf::new(4 << 20);
+        read_shard_chunked(&shard, unaligned_off as u64, &mut got, &mut bounce).unwrap();
+        assert_eq!(got, &file_data[unaligned_off..unaligned_off + payload_len]);
+        let _ = std::fs::remove_file(&path);
     }
 }

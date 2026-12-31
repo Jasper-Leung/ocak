@@ -153,7 +153,8 @@ Models go into `/var/lib/ocak/models`; restart `ocakd` after copying files there
 ### Build from source
 
 Requirements: Rust (stable), a Vulkan 1.3 driver, and `glslc` or `glslangValidator` (see
-[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for details and the optional HIP backend).
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for details and the optional HIP backend). On Ubuntu 22.04 and 24.04
+the packaged shader compilers are too old: use `glslc` from the [Vulkan SDK](https://vulkan.lunarg.com/).
 
 ```bash
 git clone https://github.com/Mechres/ocak.git

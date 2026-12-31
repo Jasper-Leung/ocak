@@ -6,7 +6,8 @@
 - **Vulkan 1.3** loader and driver with `shaderInt8`, `storageBuffer8BitAccess`
   and integer dot products. `shaderFloat16` is optional: without it prompts are slower and Qwen4 is not supported. Developed on Mesa RADV (RDNA 2); users run it on NVIDIA, Intel and AMD's Windows driver.
 - **Shader compiler**: `glslc` (shaderc) or `glslangValidator`; `build.rs` compiles all kernels to
-  SPIR-V in parallel.
+  SPIR-V in parallel. The packaged ones on Ubuntu 22.04 and 24.04 are too old
+  (`GL_EXT_integer_dot_product`): use `glslc` from the [Vulkan SDK](https://vulkan.lunarg.com/).
 - *Optional* — HIP backend: the ROCm runtime and HIPRTC (`libamdhip64.so`, `libhiprtc.so` in the
   library path or `/opt/rocm/lib`; on Arch `hip-runtime-amd`). Nothing from ROCm is needed to
   build; it is loaded at run time. Tested on `gfx1031` (RX 6700 XT).
@@ -199,7 +200,7 @@ Decided against, or not possible here, with the reason:
   kernel APIs; a shared layer-graph description would remove it but touches every hot path and both
   benchmarks' tuning. Not done.
 - **Published builds have less optimized shaders than local ones** (checked on v0.19.0): the Windows release compiles
-  all shaders with `glslangValidator`, without an optimizer, and the Linux release uses Ubuntu's older `glslc`, whose
+  all shaders with `glslangValidator`, without an optimizer, and the Linux release uses `glslc` from shaderc 2026.1, whose
   `-O` fails on the 32 mixed-float-dot shaders, so those stay unoptimized. On RADV this makes no difference (same speed
   on 7 models, same results within rounding: the driver optimizes them itself). Not measured on AMD's Windows
   driver, NVIDIA or Intel. If Windows speeds look low, try running `spirv-opt -O` on the shaders in the release build.
