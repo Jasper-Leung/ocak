@@ -696,6 +696,15 @@ impl HipStream {
     where
         F: FnOnce(&HipStream) -> Result<(), HipError>,
     {
+        self.capture_graph_labeled("hipGraph", f)
+    }
+
+    /// Like [`capture_graph`](Self::capture_graph), but the replay is reported under `label` in the
+    /// `OCAK_HIP_PROFILE=1` report (e.g. `hipGraph:draft` vs `hipGraph:verify_batch`).
+    pub fn capture_graph_labeled<F>(&self, label: &str, f: F) -> Result<HipGraphExec, HipError>
+    where
+        F: FnOnce(&HipStream) -> Result<(), HipError>,
+    {
         let (Some(begin), Some(end), Some(inst), Some(gdestroy), Some(_launch), Some(_exec_destroy)) = (
             self.ctx.api.stream_begin_capture,
             self.ctx.api.stream_end_capture,
@@ -777,6 +786,7 @@ impl HipStream {
         Ok(HipGraphExec {
             ctx: Arc::clone(&self.ctx),
             raw: exec,
+            label: label.to_string(),
         })
     }
 }
@@ -831,6 +841,7 @@ impl Drop for HipEvent {
 pub struct HipGraphExec {
     ctx: Arc<HipContext>,
     raw: *mut c_void,
+    label: String,
 }
 
 unsafe impl Send for HipGraphExec {}
@@ -852,7 +863,7 @@ impl HipGraphExec {
         if prof {
             let _ = stream.synchronize();
             if let Some(t0) = t0 {
-                hip_profile_add("hipGraph", t0.elapsed().as_secs_f64());
+                hip_profile_add(&self.label, t0.elapsed().as_secs_f64());
             }
         }
         rc

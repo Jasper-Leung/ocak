@@ -974,3 +974,32 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   `hc_combine_norm_q8`/`add_scaled_id`, ~230 ms eager) then `qwen4_ffn_prep`/`qwen4_sh_down_dotsig`;
   (4) sparse attention prefill ~955 ms at 6.2k; (5) DeltaNet inversion barriers; then step 6
   planner/cache rebalance and step 7 final validation.
+
+## Decode graph attribution (2026-12-31)
+
+- **`HipGraphExec` labels**: `crates/ocak-hip/src/runtime.rs` adds `HipStream::capture_graph_labeled`
+  (label stored in `HipGraphExec`, reported by `OCAK_HIP_PROFILE=1`); `capture_graph` keeps the old
+  `hipGraph` label. `crates/ocak-engine/src/qwen4_hip.rs` labels the captured graphs
+  `hipGraph:draft`, `hipGraph:verify_batch{n}`, `hipGraph:verify_step{n}`, `hipGraph:layers`.
+  `OCAK_MTP_PROFILE=1` gives the same draft/v2 split for both HIP and Vulkan.
+- **IQ3 512/128 (`OCAK_HIP_PROFILE=1`, 52 verify calls n=2/3 + 74 draft calls, 74/74 MTP)**:
+  - `hipGraph:verify_batch2`: 621.1 ms / 30 calls (20.7 ms/call)
+  - `hipGraph:verify_batch3`: 578.8 ms / 22 calls (26.3 ms/call)
+  - `hipGraph:draft`: 117.0 ms / 74 calls (1.58 ms/call)
+  - verify = 91% of graphed decode (1200 of 1317 ms); draft = 9%.
+  - Verify scales as ~9.5 ms fixed per call + ~5.6 ms/token (n=2 20.7, n=3 26.3). Matches MTP-off
+    single-token decode 15.4 ms/token (64.7 tok/s) and the 97.6 tok/s graphed baseline.
+- **IQ4 512/128**: verify_batch2 24.2 ms/call (30), verify_batch3 28.4 ms/call (22), draft 1.60
+  ms/call (74): same split (~92% verify).
+- **Cross-backend (`OCAK_MTP_PROFILE=1`, 3 interleaved IQ3 512/128 runs, medians)**:
+  - HIP draft 122.1 ms / verify(v2) 1370.2 ms (runs: 1727.2, 1370.2, 1241.3)
+  - VK draft 92.8 ms / verify(v2) 843.4 ms (runs: 957.4, 842.4, 843.4)
+  - Gap is ~89% verify (+330-530 ms) and ~11% draft (+29 ms, mostly output-head `qmv1_q6_k`).
+- **Why HIP verify is slower**: Vulkan's `rec_routed` (`qwen4_vk.rs`) dedups expert ids across
+  verify rows (`qmv_id_dedup_batch` for gate/up), does one cache-head/fill over `bt*n_used` ids and
+  `add_scaled_id_tokens` across rows. HIP's `ffn_batch_dev` for `batch < 8` loops per token through
+  `routed_experts_gpu_launch_overlap_at` (separate resolve/fill, `qmv_id_q8_batch` gate/up/down,
+  swiglu and add per token) => for n=2/3 it launches 6-9 routed matvecs per layer and ~2-3x the
+  cache resolve/fill kernels. This is the next decode target after the attribution.
+- **Gates** after the label change: fmt/clippy/no-default clean; `ocak-hip` 61 passed/9 ignored;
+  engine qwen4 15 passed/10 ignored.

@@ -3415,7 +3415,9 @@ impl Qwen4HipExec {
             if m.dev.as_ref().unwrap().graph.is_none() {
                 let exec = self
                     .stream
-                    .capture_graph(|_s| self.mtp_draft_enqueue(m, pos).map_err(|e| HipError::InvalidArg(e.to_string())))
+                    .capture_graph_labeled("hipGraph:draft", |_s| {
+                        self.mtp_draft_enqueue(m, pos).map_err(|e| HipError::InvalidArg(e.to_string()))
+                    })
                     .map_err(be)?;
                 m.dev.as_mut().unwrap().graph = Some(exec);
             }
@@ -5771,7 +5773,7 @@ impl Qwen4HipExec {
         if self.graph_exec.is_none() {
             let exec = self
                 .stream
-                .capture_graph(|_s| {
+                .capture_graph_labeled("hipGraph:layers", |_s| {
                     let mape = |e: EngineError| HipError::InvalidArg(e.to_string());
                     let mut pending_ffn = false;
                     for il in 0..self.layers.len() {
@@ -9533,18 +9535,22 @@ impl Qwen4HipExec {
             if prof_batch {
                 eager_batch = true;
             } else {
+                let label = format!("hipGraph:verify_batch{n}");
                 let exec = self
                     .stream
-                    .capture_graph(|_s| self.verify_batch_enqueue(pos0, n).map_err(|e| HipError::InvalidArg(e.to_string())))
+                    .capture_graph_labeled(&label, |_s| {
+                        self.verify_batch_enqueue(pos0, n).map_err(|e| HipError::InvalidArg(e.to_string()))
+                    })
                     .map_err(be)?;
                 self.verify_graph = Some((n, exec));
             }
         }
         if need_capture && !batch_path {
             let n_vocab = n_vocab as u32;
+            let label = format!("hipGraph:verify_step{n}");
             let exec = self
                 .stream
-                .capture_graph(|_s| {
+                .capture_graph_labeled(&label, |_s| {
                     let mape = |e: EngineError| HipError::InvalidArg(e.to_string());
                     let maph = |e: HipError| e;
                     for i in 0..n {
