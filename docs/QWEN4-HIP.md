@@ -817,7 +817,7 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   10 ignored (2 more than pre-merge); IQ3+IQ4 parity `PARITY OK (text match)`; IQ3+IQ4 MTP check
   `HIP MTP CHECK OK` (`maxdiff 0.0000`, draft acceptance 36/60); 512/128 bench (one warm run each)
   IQ3 891.8 prefill / 87.6 decode tok/s, IQ4 600.8 / 63.1, both MTP 74/74 — within prior noise.
-- **Decode tiny-kernel fusion (2026-12-31, uncommitted)**: fused adjacent decode chains:
+- **Decode tiny-kernel fusion (2026-12-31, commit `9ba01ec`)**: fused adjacent decode chains:
   routed `swiglu_f32`+`quant_q8` replaced by the bit-identical `swiglu_q8` (all routed launch paths);
   FFN epilogue `hc_scaled_add_combine` + next layer `rms_norm_strided_q8` fused into
   `hc_ffn_combine_norm_q8` (also `hc_mix_dev_after_norm` tail shared with `hc_mix_dev` /
@@ -828,7 +828,13 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   -4.6%). Gates: fmt/CI clippy clean; `ocak-hip` 58 passed/9 ignored; `ocak-engine qwen4` 14 passed/
   10 ignored; IQ3+IQ4 parity `PARITY OK`; IQ3+IQ4 MTP `HIP MTP CHECK OK` (36/60); 512/128 bench
   noisy on this session (IQ3 ~801-1051 prefill / 76-92 decode, IQ4 494-670 / 56-76; MTP 74/74),
-  use kernel profiles for the comparison. Remaining tiny kernels: `hc_reduce_q8` 79 ms, `hc_lo_q8`
+  use kernel profiles for the comparison. `swiglu_q8`, `hc_ffn_combine_norm_q8` and `moe_topk_swiglu_q8`
+  are pinned bit-identical to their unfused sequences by `hip_qwen4_hc_ffn_combine_norm_matches_unfused`
+  and `hip_qwen4_moe_topk_swiglu_q8_matches_unfused`; `OCAK_QWEN4_DECODE_FUSE=0` restores the exact
+  unfused launches (`hc_scaled_add_combine` + `rms_norm_strided_q8`, `moe_topk_softmax` + separate SwiGLU).
+  Note the kernel profile is the eager path (per-kernel profiling disables graph capture); the graphed
+  decode path run-to-run cost of these fusions still needs a 512/128 comparison against `DECODE_FUSE=0`.
+  Remaining tiny kernels: `hc_reduce_q8` 79 ms, `hc_lo_q8`
   66 ms, `qwen4_ffn_prep` 69 ms, `qwen4_sh_down_dotsig` 52 ms, `hc_combine_norm_q8` 49 ms,
   `add_scaled_id` 37 ms (IQ3 profile).
 - **Policy**: default non-bitwise kernels allowed after user approval, with tolerance/parity
@@ -842,13 +848,17 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
     dumps byte-identical and prefill wall 9.49→8.68 s.
   - 6.2k prompt profiles (after GQA, before DeltaNet): IQ3 7223 ms / 686.5 tok/s; IQ4 10367 ms /
     584.5 tok/s with `qmmg_iq4_xs` 3279 ms + `qmmg_q4_k` 1862 ms (~50%, GTT/PCIe bound).
-  - Decode 16/64 profiles: IQ3 2011.5 ms, IQ4 2145.9 ms; qmv kernels + MoE cache fill + small
-    fused/norm/quant/swiglu/topk kernels dominate; tiny-kernel fusion is the next decode lever.
+  - Decode 16/64 profiles (pre-fusion `5a8ea5d`; eager, graph capture off): IQ3 2011.5 ms,
+    IQ4 2145.9 ms — post-fusion `9ba01ec` is 1887.9 / 2045.6 ms. qmv kernels + MoE cache fill +
+    small norm/quant/swiglu/topk kernels dominate.
 - **Gates at `7239c04`**: fmt/CI clippy/no-default clean; `ocak-hip` 58 passed/9 ignored; engine
   qwen4 12 passed/10 ignored; IQ3+IQ4 parity `PARITY OK`; IQ3+IQ4 MTP check `HIP MTP CHECK OK`
   (`maxdiff 0.0000`, draft acceptance 36/60; 512/128 MTP 74/74). Non-bitwise long-context logits
   shift is expected under the relaxed policy.
-- **Next**: (1) IQ4 grouped expert prefill is PCIe-bandwidth-bound; larger prefill chunks
-  (`BATCH_MAX>512`) is the big approval-gated lever; (2) sparse attention prefill ~955 ms at
-  6.2k; (3) decode tiny-kernel fusion (~500 ms of ~2 s); (4) DeltaNet inversion barriers; then
-  step 6 planner/cache rebalance and step 7 final validation.
+- **Next**: (1) comparable-width check of the decode fusions on the graphed path (512/128 median vs
+  `OCAK_QWEN4_DECODE_FUSE=0`) before more tiny-kernel work; (2) IQ4 grouped expert prefill is
+  PCIe-bandwidth-bound; larger prefill chunks (`BATCH_MAX>512`, runtime-configurable) is the big
+  approval-gated lever; (3) remaining decode chain: HC family (`hc_reduce_q8`/`hc_lo_q8`/
+  `hc_combine_norm_q8`/`add_scaled_id`, ~230 ms eager) then `qwen4_ffn_prep`/`qwen4_sh_down_dotsig`;
+  (4) sparse attention prefill ~955 ms at 6.2k; (5) DeltaNet inversion barriers; then step 6
+  planner/cache rebalance and step 7 final validation.

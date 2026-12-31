@@ -5959,8 +5959,6 @@ impl HipMoeOps {
         unsafe { self.hc_combine_norm_q8_f32.launch(stream, (hc, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
-    /// Hyper-connection reduce that also writes the Q8 form of `mixed` (bit-identical to `hc_reduce_f32`
-    /// followed by `quant_q8`), so sublayer matmuls can consume it without a separate quantization launch.
     /// `hc_scaled_add_combine_f32` + `rms_norm_strided_q8_f32` fused: routed/shared/scalar-gate epilogue
     /// into `res`, then per-stream RMSNorm + Q8 into `out`/`xq`/`xsc`. Bit-identical to the two kernels.
     #[allow(clippy::too_many_arguments)]
@@ -6015,6 +6013,8 @@ impl HipMoeOps {
         }
     }
 
+    /// Hyper-connection reduce that also writes the Q8 form of `mixed` (bit-identical to `hc_reduce_f32`
+    /// followed by `quant_q8`), so sublayer matmuls can consume it without a separate quantization launch.
     pub fn hc_reduce_q8(
         &self,
         stream: &HipStream,

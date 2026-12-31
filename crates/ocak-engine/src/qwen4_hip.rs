@@ -582,6 +582,14 @@ fn hip_profile_kernels_only() -> bool {
     std::env::var_os("OCAK_HIP_PROFILE").is_some() && std::env::var_os("OCAK_HIP_PROFILE_KERNELS").is_some()
 }
 
+/// True when adjacent decode kernels may be fused into one launch (`hc_ffn_combine_norm_q8` for the FFN
+/// epilogue+norm, `moe_topk_swiglu_q8` for top-k+shared SwiGLU). `OCAK_QWEN4_DECODE_FUSE=0` runs the exact
+/// unfused sequence instead.
+fn decode_fuse_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("OCAK_QWEN4_DECODE_FUSE").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
+}
+
 /// True when small-K Q8_0/Q6_K decode matvecs use the subwarp-specialized kernels (`OCAK_QWEN4_QMV_SW=0`
 /// falls back to the generic `qmv1_q8_0`).
 fn qmv_subwarp_enabled() -> bool {
@@ -4699,6 +4707,10 @@ impl Qwen4HipExec {
         cur_dev: &HipBuffer,
     ) -> Result<(), EngineError> {
         let (n, hc) = (self.n_embd, self.hc);
+        if !decode_fuse_enabled() {
+            self.flush_ffn_combine()?;
+            return self.hc_mix_dev(hcw, with_inject, res_dev, cur_dev, &self.inject_dev);
+        }
         let moe = self
             .moe_ops
             .as_ref()
@@ -5936,7 +5948,8 @@ impl Qwen4HipExec {
             self.mv_from_dev(&f.gate_sh, x_dev, &self.lo)?;
             self.mv_from_dev(&f.up_sh, x_dev, &self.xn)?;
         }
-        let shared_done = prep_fused && f.down_sh.ty == HipWType::Q8_0;
+        let q8_shared = prep_fused && f.down_sh.ty == HipWType::Q8_0;
+        let shared_done = q8_shared && decode_fuse_enabled();
         if shared_done {
             moe.moe_topk_swiglu_q8(
                 &self.stream,
