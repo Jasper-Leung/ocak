@@ -544,53 +544,6 @@ impl GemmaAudioEncoder {
     }
 }
 
-/// The audio encoder of a Gemma 4 mmproj: the Vulkan conformer when asked for and available (E2B / E4B), else the CPU
-/// reference (the 12B raw-frame embedder always runs on the CPU, in well under 0.1 s).
-pub enum AudioEncoder {
-    Cpu(GemmaAudioEncoder),
-    #[cfg(feature = "vulkan")]
-    Vk(crate::audio::gemma_vk::GemmaAudioVk),
-}
-
-impl AudioEncoder {
-    /// None when the mmproj has no Gemma 4 audio encoder.
-    pub fn load(path: impl AsRef<Path>, gpu: bool) -> Result<Option<Self>, EngineError> {
-        let g = Arc::new(GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?);
-        let Some(kind) = GemmaAudioEncoder::kind_of(&g) else {
-            return Ok(None);
-        };
-        let cpu = GemmaAudioEncoder::from_gguf(Arc::clone(&g))?;
-        #[cfg(feature = "vulkan")]
-        if gpu && kind == GemmaAudioKind::Conformer {
-            match crate::audio::gemma_vk::GemmaAudioVk::from_cpu(cpu) {
-                Ok(v) => return Ok(Some(Self::Vk(v))),
-                Err(e) => {
-                    eprintln!("ocak: Vulkan audio encoder unavailable ({e}); using the CPU encoder");
-                    return Ok(Some(Self::Cpu(GemmaAudioEncoder::from_gguf(g)?)));
-                }
-            }
-        }
-        let _ = (gpu, kind);
-        Ok(Some(Self::Cpu(cpu)))
-    }
-
-    pub fn encode(&self, samples: &[f32]) -> Result<VisionEmbeds, EngineError> {
-        match self {
-            Self::Cpu(e) => e.encode(samples),
-            #[cfg(feature = "vulkan")]
-            Self::Vk(e) => e.encode(samples),
-        }
-    }
-
-    pub fn backend_name(&self) -> &'static str {
-        match self {
-            Self::Cpu(_) => "cpu",
-            #[cfg(feature = "vulkan")]
-            Self::Vk(_) => "vulkan",
-        }
-    }
-}
-
 /// Mel frames of a segment of `n` samples (PyTorch `unfold(size=321, step=160)` over the left-padded waveform).
 fn mel_frames(n: usize) -> usize {
     let with_left = (n + WINDOW / 2) as i64;

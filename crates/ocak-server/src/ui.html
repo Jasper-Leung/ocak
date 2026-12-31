@@ -2369,8 +2369,10 @@ async function showRepo(repo) {
   const models = r.files.filter(r.files.some(isModel) ? isModel : f => f.kind !== 'mmproj').sort((x, y) => x.size - y.size);
   const projs = r.files.filter(f => f.kind === 'mmproj');
   const pick = ['F16', 'BF16', 'Q8_0', 'F32'].map(q => projs.find(p => p.quant === q)).find(Boolean) || projs[0];
+  // MiniCPM-o's audio encoder is a file of its own.
+  const hear = r.files.find(f => f.kind === 'audio');
   const out = [head];
-  let projBox = null;
+  let projBox = null, hearBox = null;
   const fitCells = new Map();
   let drafter = null, draftBox = null;
   const draftLab = el('label', 'proj'); draftLab.hidden = true;
@@ -2402,6 +2404,14 @@ async function showRepo(repo) {
       : 'Also download the vision projector (' + pick.name + ', ' + fmtGB(pick.size) + '): needed for images, and audio on Gemma 4.'));
     out.push(lab);
   }
+  if (hear) {
+    const lab = el('label', 'proj');
+    hearBox = el('input'); hearBox.type = 'checkbox'; hearBox.checked = !hear.downloaded; hearBox.disabled = hear.downloaded;
+    lab.append(hearBox, el('span', null, hear.downloaded
+      ? 'Audio encoder ' + hear.name + ' already downloaded.'
+      : 'Also download the audio encoder (' + hear.name + ', ' + fmtGB(hear.size) + '): needed for audio clips.'));
+    out.push(lab);
+  }
   out.push(draftLab);
   if (!models.length) out.push(el('div', 'hint4', 'This repository has no GGUF model files.'));
   else {
@@ -2427,6 +2437,7 @@ async function showRepo(repo) {
         b.onclick = () => {
           const files = [f.path];
           if (pick && projBox && projBox.checked && !pick.downloaded) files.push(pick.path);
+          if (hearBox && hearBox.checked && !hear.downloaded) files.push(hear.path);
           if (drafter && draftBox.checked) files.push(drafter.path);
           download(b, files);
         };

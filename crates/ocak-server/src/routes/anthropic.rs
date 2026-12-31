@@ -166,7 +166,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
     // Muse Glimmer & OpenAI Harmony (gpt-oss): the reply is a series of addressed/channel messages; a prompt ending in `<|message|>` already opened one.
     let muse_opened = (dialect == tools::ToolDialect::Atem).then(|| prompt.trim_end().ends_with("<|message|>"));
     let harmony_opened = (dialect == tools::ToolDialect::Harmony).then(|| prompt.trim_end().ends_with("<|message|>"));
-    let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
+    let vision_model = !images.is_empty() || st.takes_media(&entry);
     // Image markers counted as placeholders (one per image part), before they become marker text: a client's literal
     // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
     let n_image_markers = prompt

@@ -103,7 +103,12 @@ pub fn pick_file<'a>(files: &'a [RepoFile], quant: Option<&str>) -> Result<Vec<&
         .iter()
         .filter(|f| {
             let b = base(f);
-            b.ends_with(".gguf") && !b.contains("mmproj") && !b.contains("dflash") && !b.contains("-dspark") && !b.starts_with("mtp-")
+            b.ends_with(".gguf")
+                && ocak_gguf::catalog::companion_folder(&f.path).is_none()
+                && !b.contains("mmproj")
+                && !b.contains("dflash")
+                && !b.contains("-dspark")
+                && !b.starts_with("mtp-")
         })
         .collect();
     if ggufs.is_empty() {
@@ -619,6 +624,21 @@ mod tests {
         let paths = |v: Vec<&RepoFile>| v.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
         assert_eq!(paths(pick_file(&files, None).unwrap()), ["m-Q4_K_M.gguf"]);
         assert_eq!(paths(pick_file(&files, Some("q8_0")).unwrap()), ["m-Q8_0.gguf"]);
+        let parts = [
+            "audio/o-audio-F16.gguf",
+            "vision/o-vision-F16.gguf",
+            "tts/o-tts-F16.gguf",
+            "sub/o-F16.gguf",
+        ];
+        let parts: Vec<RepoFile> = parts
+            .iter()
+            .map(|p| RepoFile {
+                path: p.to_string(),
+                size: 1,
+                sha256: None,
+            })
+            .collect();
+        assert_eq!(paths(pick_file(&parts, Some("F16")).unwrap()), ["sub/o-F16.gguf"]);
         assert!(pick_file(&files, Some("Q2_K")).is_err());
         // A split model comes with every part, first part first, even when the listing has them out of order.
         let split = [

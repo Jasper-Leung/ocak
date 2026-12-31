@@ -210,6 +210,7 @@ pub(crate) struct Pipelines {
     pub(crate) attention_bidir_128: PipelineBundle,
     pub(crate) attention_bidir_160: PipelineBundle,
     pub(crate) attention_bidir_64: PipelineBundle,
+    pub(crate) attention_chunk50_64: PipelineBundle,
     pub(crate) attention_bidir_72: PipelineBundle,
     pub(crate) attention_bidir_80: PipelineBundle,
     pub(crate) attention_bidir_96: PipelineBundle,
@@ -465,6 +466,7 @@ impl Pipelines {
             &self.attention_bidir_128,
             &self.attention_bidir_160,
             &self.attention_bidir_64,
+            &self.attention_chunk50_64,
             &self.attention_bidir_72,
             &self.attention_bidir_80,
             &self.attention_bidir_96,
@@ -1055,6 +1057,12 @@ impl Pipelines {
             attention_bidir_64: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_bidir_64.spv")),
                 "attention_bidir_64",
+                2,
+                36,
+            )?,
+            attention_chunk50_64: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/attention_chunk50_64.spv")),
+                "attention_chunk50_64",
                 2,
                 36,
             )?,

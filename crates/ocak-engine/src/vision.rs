@@ -86,7 +86,7 @@ pub struct VisionEmbeds {
     pub deepstack: Vec<Vec<Vec<f32>>>,
     /// Hash of the embeddings (and grid): identifies the image content in the KV prefix cache.
     pub key: u64,
-    /// Audio clip (Gemma 4): stands for the model's audio placeholder token, attends causally.
+    /// Audio clip: stands for the model's audio placeholder token, attends causally.
     pub audio: bool,
     pub canvas: Option<Canvas>,
 }
@@ -131,15 +131,19 @@ impl VisionEmbeds {
 
     /// (t, h, w) of row `i` in a picture that starts at position `start`.
     pub fn rope_at(&self, start: i64, i: usize) -> [i32; 3] {
+        let s = start as i32;
+        if self.audio {
+            // Like text: one position per row.
+            return [s + i as i32; 3];
+        }
         let [h, w] = match &self.canvas {
             Some(c) => c.at[i],
             None => [(i / self.grid.1) as i32, (i % self.grid.1) as i32],
         };
-        let s = start as i32;
         [s, (s + h).max(0), (s + w).max(0)]
     }
 
-    /// Embeddings of an audio clip: one row per 40 ms, no grid.
+    /// Embeddings of an audio clip: rows in time order, no grid.
     pub fn new_audio(main: Vec<Vec<f32>>) -> Self {
         let mut e = Self::new((1, main.len()), main, Vec::new());
         e.key = !e.key;

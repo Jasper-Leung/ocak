@@ -96,6 +96,8 @@ pub(crate) struct AudioEncoder {
     pub n_head: usize,
     pub eps: f32,
     pub blocks: Vec<Block>,
+    /// A row sees the rows up to the end of its own chunk of this many; 0: every row sees all.
+    pub chunk: usize,
 }
 
 /// Tensor names of one block, in the order ln1, q, k, v, out, ln2, up, down.
@@ -132,7 +134,14 @@ impl AudioEncoder {
                 })
             })
             .collect::<Result<_, EngineError>>()?;
-        Ok(Self { g, d, n_head, eps, blocks })
+        Ok(Self {
+            g,
+            d,
+            n_head,
+            eps,
+            blocks,
+            chunk: 0,
+        })
     }
 
     /// Runs all blocks over `n` rows (`hid`: `[n][d]`).
@@ -144,7 +153,7 @@ impl AudioEncoder {
                 apply(&b.k, &self.g, &xn, n),
                 apply(&b.v, &self.g, &xn, n),
             );
-            let o = apply(&b.o, &self.g, &attention(&q, &k, &v, n, self.d, self.n_head), n);
+            let o = apply(&b.o, &self.g, &attention(&q, &k, &v, n, self.d, self.n_head, self.chunk), n);
             add(&mut hid, &o);
             let mut up = apply(&b.up, &self.g, &b.ln2.rows(&hid, self.eps), n);
             up.par_iter_mut().for_each(|x| *x = gelu_erf(*x));
@@ -251,8 +260,8 @@ pub(crate) fn exp_scaled(avx2: bool, x: &mut [f32], scale: f32) -> f32 {
     exp_scaled_impl(x, scale)
 }
 
-/// Bidirectional multi-head attention over `n` rows, heads of up to 64 channels.
-fn attention(q: &[f32], k: &[f32], v: &[f32], n: usize, d: usize, n_head: usize) -> Vec<f32> {
+/// Multi-head attention over `n` rows, heads of up to 64 channels; `chunk` as in `AudioEncoder`.
+fn attention(q: &[f32], k: &[f32], v: &[f32], n: usize, d: usize, n_head: usize, chunk: usize) -> Vec<f32> {
     let hd = d / n_head;
     let scale = 1.0 / (hd as f32).sqrt();
     let avx2 = has_avx2();
@@ -277,9 +286,11 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], n: usize, d: usize, n_head: usize)
     out.par_chunks_mut(d).enumerate().for_each_init(
         || vec![0f32; np * W],
         |sc, (t, row)| {
+            // The keys this row sees.
+            let n = if chunk == 0 { n } else { ((t / chunk + 1) * chunk).min(n) };
             for (h, (kp, vp)) in packed.iter().enumerate() {
                 let qh = &q[t * d + h * hd..t * d + (h + 1) * hd];
-                for (p, o) in sc.chunks_exact_mut(W).enumerate() {
+                for (p, o) in sc[..n.div_ceil(W) * W].chunks_exact_mut(W).enumerate() {
                     let o: &mut [f32; W] = o.try_into().unwrap();
                     *o = [0.0; W];
                     combine(avx2, qh, &kp[p * hd * W..(p + 1) * hd * W], o);
@@ -386,6 +397,7 @@ pub(crate) mod vk {
         n_head: usize,
         eps: f32,
         blocks: Vec<VBlock>,
+        chunked: bool,
     }
 
     impl AudioEncoderVk {
@@ -393,6 +405,9 @@ pub(crate) mod vk {
             let hd = e.d / e.n_head;
             if !matches!(hd, 64 | 72 | 96) {
                 return Err(EngineError::Unsupported(format!("GPU audio encoder: head width {hd}")));
+            }
+            if e.chunk != 0 && (e.chunk != Recorder::ATTENTION_CHUNK || hd != 64) {
+                return Err(EngineError::Unsupported(format!("GPU audio encoder: chunks of {} rows", e.chunk)));
             }
             let blocks = e
                 .blocks
@@ -417,6 +432,7 @@ pub(crate) mod vk {
                 n_head: e.n_head,
                 eps: e.eps,
                 blocks,
+                chunked: e.chunk != 0,
             })
         }
 
@@ -440,7 +456,12 @@ pub(crate) mod vk {
                 for b in chunk {
                     b.ln1.run(&mut rec, &hid, &xn, dd, nn, self.eps);
                     lin(&mut rec, &b.qkv, &xn, &qkv, 0, nn, false);
-                    rec.attention_bidir(&qkv, &attn, nn, self.n_head as u32, hd as u32, dd, 1.0 / (hd as f32).sqrt());
+                    let (heads, scale) = (self.n_head as u32, 1.0 / (hd as f32).sqrt());
+                    if self.chunked {
+                        rec.attention_chunked(&qkv, &attn, nn, heads, dd, scale);
+                    } else {
+                        rec.attention_bidir(&qkv, &attn, nn, heads, hd as u32, dd, scale);
+                    }
                     rec.barrier();
                     lin(&mut rec, &b.o, &attn, &o, 0, nn, false);
                     rec.add(&hid, 0, &o, 0, nn * dd);
@@ -478,11 +499,18 @@ mod tests {
                 })
                 .collect()
         };
-        for (n, heads, hd) in [(1usize, 2usize, 64usize), (65, 3, 64), (130, 2, 40)] {
+        for (n, heads, hd, chunk) in [
+            (1usize, 2usize, 64usize, 0usize),
+            (65, 3, 64, 0),
+            (130, 2, 40, 0),
+            (130, 2, 64, 50),
+            (100, 2, 64, 50),
+        ] {
             let d = heads * hd;
             let (q, k, v) = (rand(n * d), rand(n * d), rand(n * d));
-            let got = attention(&q, &k, &v, n, d, heads);
+            let got = attention(&q, &k, &v, n, d, heads, chunk);
             for t in 0..n {
+                let n = if chunk == 0 { n } else { ((t / chunk + 1) * chunk).min(n) };
                 for h in 0..heads {
                     let c = h * hd..(h + 1) * hd;
                     let mut w: Vec<f32> = (0..n)

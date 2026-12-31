@@ -32,7 +32,7 @@ pub(super) fn inside_image(spans: &[ImageSpan], images: &[std::sync::Arc<crate::
 /// `<end_of_image>`), Qwen-VL `<|image_pad|>` (between `<|vision_start|>` and `<|vision_end|>`),
 /// Inkling-2 `<|unused_200054|>` (a message of its own, `<|content_image|>`).
 /// The audio placeholder token (expanded to one token per 40 ms of audio): Gemma 4 `<|audio|>` (between `<|audio>`
-/// and `<audio|>`). None for models without audio input.
+/// and `<audio|>`), MiniCPM-o `<|audio_pad|>` (one token per 0.1 s). None for models without audio input.
 pub fn audio_pad_token(arch: &str) -> Option<&'static str> {
     crate::arch::arch_spec(arch).and_then(|s| s.audio_pad_token)
 }

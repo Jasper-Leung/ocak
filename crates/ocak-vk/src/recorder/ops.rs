@@ -2388,6 +2388,14 @@ impl<'a> Recorder<'a> {
     pub fn attention_bidir(&mut self, qkv: &Buffer, out: &Buffer, n: u32, n_heads: u32, head_dim: u32, d: u32, scale: f32) {
         self.attention_bidir_strided(qkv, out, n, n_heads, head_dim, d, scale, 3 * d, d, 2 * d);
     }
+    /// `attention_bidir` for heads of 64 channels where row `q` sees only the rows before the end of its chunk of
+    /// `ATTENTION_CHUNK` rows.
+    pub fn attention_chunked(&mut self, qkv: &Buffer, out: &Buffer, n: u32, n_heads: u32, d: u32, scale: f32) {
+        let pc = [n, n_heads, 64, d, scale.to_bits(), 3 * d, d, 2 * d, 0];
+        let pipe = &self.ctx.pipelines.attention_chunk50_64;
+        self.dispatch_raw(pipe, &[qkv.buf, out.buf], bytemuck::cast_slice(&pc), n_heads, n.div_ceil(16), 1);
+    }
+    pub const ATTENTION_CHUNK: usize = 50;
     /// `attention_bidir` with explicit addressing: row `s` of q / k / v starts at `s * rs` (+ `k_off` / `v_off`),
     /// e.g. planar `[3][n][d]` blocks: `rs = d`, `k_off = n * d`, `v_off = 2 * n * d`.
     #[allow(clippy::too_many_arguments)]

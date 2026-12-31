@@ -13,6 +13,12 @@ layout(push_constant) uniform PC { uint n; uint n_heads; uint head_dim; uint d; 
 #define HD 64
 #endif
 const uint HDM = HD;
+// CHUNK: query row q sees the keys up to the end of its own chunk of that many rows, and everything before.
+#ifdef CHUNK
+#define KEYS(q) min(((q) / CHUNK + 1u) * CHUNK, pc.n)
+#else
+#define KEYS(q) pc.n
+#endif
 // NO_QS (devices with 32 KB of shared memory, HD 96): the score phase reads the queries from the buffer.
 #ifndef NO_QS
 shared float Qs[16][HDM];
@@ -41,7 +47,7 @@ void main() {
     for (uint e = 0u; e < cw; ++e) acc[e] = 0.0;
     float m = -1.0e30;
     float l = 0.0;
-    uint n_tiles = (pc.n + 63u) >> 6;
+    uint n_tiles = (KEYS(q0 + 15u) + 63u) >> 6;
     for (uint kt = 0u; kt < n_tiles; ++kt) {
         barrier();
         for (uint idx = t; idx < 64u * hd; idx += 128u) {
@@ -63,8 +69,12 @@ void main() {
             for (uint b = 0u; b < 8u; ++b) sc[b] += Qs[qg * 8u + b][di] * kv;
 #endif
         }
+#ifdef CHUNK
+        for (uint b = 0u; b < 8u; ++b) S[qg * 8u + b][kc] = kt * 64u + kc < KEYS(q0 + qg * 8u + b) ? sc[b] : -1.0e30;
+#else
         bool valid = kt * 64u + kc < pc.n;
         for (uint b = 0u; b < 8u; ++b) S[qg * 8u + b][kc] = valid ? sc[b] : -1.0e30;
+#endif
         barrier();
         float rowmax = -1.0e30;
         for (uint j = 0u; j < 64u; ++j) rowmax = max(rowmax, S[row][j]);

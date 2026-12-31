@@ -72,7 +72,7 @@ pub(crate) fn has_image_parts(messages: &[Value]) -> bool {
 }
 
 pub(crate) const IMAGE_UNSUPPORTED: &str =
-    "this model takes no image or audio input: images need Qwen3-VL, Qwen3.5, Qwen4, Gemma 3, Gemma 4, Muse Glimmer, Inkling-2-Mini, Neutrino-2 or MiniCPM-o 5.5 with its mmproj in the same folder (audio: Gemma 4 E2B, E4B or 12B); remove those parts or use a bridged model";
+    "this model takes no image or audio input: images need Qwen3-VL, Qwen3.5, Qwen4, Gemma 3, Gemma 4, Muse Glimmer, Inkling-2-Mini, Neutrino-2 or MiniCPM-o 5.5 with its mmproj in the same folder (audio: Gemma 4 E2B, E4B or 12B, or MiniCPM-o 5.5 with its audio encoder file); remove those parts or use a bridged model";
 
 pub(crate) fn def_max_tok() -> usize {
     256
@@ -459,7 +459,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let enable_thinking = enable_thinking && !direct || (tools::always_thinks(&entry.arch) && !json_mode);
     let mut prompt = st.render_prompt_effort(&entry.id, fam, &chat_msgs, enable_thinking, effort.as_deref());
     prompt = crate::vision::splice_tool_tags(&prompt);
-    let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
+    let vision_model = !images.is_empty() || st.takes_media(&entry);
     // Image markers counted as placeholders (one per image part), before they become marker text: a client's literal
     // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
     let n_image_markers = prompt

@@ -5141,6 +5141,42 @@ fn vk_attention_bidir_matches_cpu() {
     }
 }
 
+/// Every row sees the rows up to the end of its own chunk: the values equal plain attention over just those rows.
+#[test]
+fn vk_attention_chunked_matches_plain_attention_per_chunk() {
+    let c = ctx();
+    let mut rng = Lcg(78);
+    let (nh, hd, chunk) = (3usize, 64usize, Recorder::ATTENTION_CHUNK);
+    let d = nh * hd;
+    let scale = 1.0 / (hd as f32).sqrt();
+    for n in [7usize, 50, 233] {
+        let qkv: Vec<f32> = (0..n * 3 * d).map(|_| 3.0 * rng.f()).collect();
+        let bi = c.create_device_buffer((qkv.len() * 4) as u64).unwrap();
+        c.upload(&bi, 0, bytemuck::cast_slice(&qkv)).unwrap();
+        let run = |rows: usize, chunked: bool| -> Vec<f32> {
+            let bo = c.create_device_buffer((n * d * 4) as u64).unwrap();
+            let mut rec = c.begin();
+            if chunked {
+                rec.attention_chunked(&bi, &bo, rows as u32, nh as u32, d as u32, scale);
+            } else {
+                rec.attention_bidir(&bi, &bo, rows as u32, nh as u32, hd as u32, d as u32, scale);
+            }
+            rec.finish_and_wait().unwrap();
+            let mut got = vec![0f32; rows * d];
+            c.download(&bo, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
+            got
+        };
+        let got = run(n, true);
+        for from in (0..n).step_by(chunk) {
+            let end = (from + chunk).min(n);
+            let want = run(end, false);
+            for i in from * d..end * d {
+                assert!((got[i] - want[i]).abs() < 1e-5, "n={n} row={}: {} {}", i / d, got[i], want[i]);
+            }
+        }
+    }
+}
+
 /// A driver may compute tanh from exp(x), which overflows past 88 and gives NaN (AMD on Windows). Activations reach that, so
 /// their shaders clamp the argument. Attention scores and the gates listed here stay far below it.
 #[test]

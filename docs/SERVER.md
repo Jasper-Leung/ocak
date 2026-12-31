@@ -156,6 +156,12 @@ clip) and greedy replies match llama-server. E4B transcribes speech word for wor
 this audio."; the 12B tends to comment on what it hears instead (llama-server does the same). The 26B-A4B and 31B
 have no audio encoder (400).
 
+**Audio (MiniCPM-o 5.5; native).** The same `input_audio` parts, formats and 300 s limit. The encoder is a file of its own,
+`audio/MiniCPM-o-5_5-audio-F16.gguf` in OpenBMB's repository: put it next to the model (or anywhere in the models folders, with its
+name unchanged). `vision/MiniCPM-o-5_5-vision-F16.gguf` is only needed for pictures. One second of audio becomes 10 decoder tokens. The encoder,
+Whisper medium's with a view of one second ahead, takes about 0.4 s per 30 s of audio on Vulkan (RX 6700 XT) and 7 s on the CPU
+(Ryzen 5 5600). Clips and pictures can be mixed in any order. The model writes text; its speech output is not connected yet.
+
 **Documents (every model).** Chat messages can carry documents: OpenAI `file` parts
 (`{"type": "file", "file": {"filename": "report.pdf", "file_data": "data:application/pdf;base64,..."}}`), Responses-style
 `input_file` parts, and Anthropic `document` blocks (`base64` or `text` sources). The server extracts their text and puts

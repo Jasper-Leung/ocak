@@ -216,6 +216,7 @@ fn main() {
         ("embed_soft", "shaders/embed.comp", &["-DSOFT"]),
         ("moe_stage_listed", "shaders/moe_cache_fill.comp", &["-DLISTED"]),
         ("attention_bidir_64", "shaders/attention_bidir.comp", &["-DHD=64"]),
+        ("attention_chunk50_64", "shaders/attention_bidir.comp", &["-DHD=64", "-DCHUNK=50u"]),
         ("attention_bidir_72", "shaders/attention_bidir.comp", &["-DHD=72"]),
         ("rope_mrope", "shaders/rope_imrope.comp", &["-DIN_ORDER"]),
         ("rope_mrope_batch", "shaders/rope_imrope_batch.comp", &["-DIN_ORDER"]),

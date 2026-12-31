@@ -330,6 +330,7 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ffn_norm_suffix: "post_attention_norm.weight",
         use_rope_sections: true,
         supports_mtp_drafter: true,
+        audio_pad_token: Some("<|audio_pad|>"),
         ..ArchSpec::base("qwen35")
     },
     ArchSpec {
@@ -351,6 +352,7 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         supports_mtp_drafter: true,
         hip_spills_experts: true,
         moe_vram_reserve_mb: 2048,
+        audio_pad_token: Some("<|audio_pad|>"),
         ..ArchSpec::base("qwen35moe")
     },
     ArchSpec {

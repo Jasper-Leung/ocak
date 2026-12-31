@@ -1,4 +1,4 @@
-//! Speech output of MiniCPM-o 5.5. Its text model writes text only; a small second model turns that text, with the hidden
+//! Audio of MiniCPM-o 5.5. `listen` is the input: audio clips in chat messages. The rest is speech output. The text model writes text only; a small second model turns that text, with the hidden
 //! states behind it, into speech codes (25 per second), and `token2wav` turns the codes into 24 kHz audio with a ready-made
 //! voice. Everything runs on the CPU, piece by piece, so that the speech can start before the text is complete.
 //!
@@ -6,6 +6,7 @@
 
 mod encoder;
 mod flow;
+pub mod listen;
 mod ops;
 pub mod speech;
 pub mod token2wav;

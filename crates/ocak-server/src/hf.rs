@@ -190,7 +190,7 @@ fn safe_file_name(name: &str) -> bool {
         && !((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit())
 }
 
-/// The GGUF files of a repository: name, size, quant, kind (`model`, `mmproj`, `split`), already on disk or not.
+/// The GGUF files of a repository: name, size, quant, kind (`model`, `mmproj`, `audio`, `speech`, `dflash`, `split`), already on disk or not.
 pub(crate) fn files(st: &AppState, repo: &str) -> Result<Value, String> {
     if !valid_repo(repo) {
         return Err("invalid repository name".into());
@@ -225,7 +225,9 @@ pub(crate) fn files(st: &AppState, repo: &str) -> Result<Value, String> {
             continue;
         }
         let lower = name.to_lowercase();
-        let kind = if lower.starts_with("mmproj") {
+        let kind = if let Some(k) = ocak_gguf::catalog::companion_folder(path) {
+            k
+        } else if lower.starts_with("mmproj") {
             "mmproj"
         } else if lower.contains("dflash") || lower.contains("-dspark") {
             "dflash"
@@ -390,7 +392,9 @@ pub(crate) fn fit(st: &AppState, repo: &str, ctx: usize, free: ocak_engine::fit:
         .filter_map(|f| {
             let name = f.0.rsplit('/').next().unwrap_or(&f.0);
             let lower = name.to_lowercase();
-            if lower.contains("dflash") || lower.contains("-dspark") || ["mmproj", "mtp-"].iter().any(|p| lower.starts_with(p)) {
+            let companion = ocak_gguf::catalog::companion_folder(&f.0).is_some();
+            if companion || lower.contains("dflash") || lower.contains("-dspark") || ["mmproj", "mtp-"].iter().any(|p| lower.starts_with(p))
+            {
                 return None;
             }
             match ocak_gguf::split_name(Path::new(name)) {
