@@ -35,6 +35,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## MiniCPM-o (speech output)
+
+The speech output (`crates/ocak-engine/src/audio/minicpmo/`) follows `modeling_minicpmo.py` and `utils.py` of
+https://huggingface.co/openbmb/MiniCPM-o-5_5 and the package `minicpmo-utils` (https://pypi.org/project/minicpmo-utils/), both
+Copyright 2026 The OpenBMB Team, under the Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+
 ## llama.cpp (text to speech, text encoders, decision models)
 
 The Kokoro text-to-speech model (`crates/ocak-engine/src/audio/kokoro.rs`) and the text functions of `tts` templates

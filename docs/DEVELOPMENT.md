@@ -252,6 +252,9 @@ Decided against, or not possible here, with the reason:
   and waveforms that differ less than those of llama.cpp with and without its random noise. Qwen3-ASR writes the same words for both.
   MP3 is `chelys-mp3` (MIT, no `unsafe`): at 96 kbit/s closer to the original than LAME (SNR 34 against 22 dB), 80x real time.
   Not done: text in other languages, a GPU version.
+- **MiniCPM-o 5.5's speech output**: `audio/minicpmo/` (text and hidden states to speech codes, codes to audio; CPU). Not connected
+  to the server or the main model yet: `speech.rs` is the interface, [PLAN-minicpmo-speech.md](PLAN-minicpmo-speech.md) has the
+  numbers and what is missing.
 - **Text encoders (`bert`, `nomic-bert`)**: `text_encoder.rs` on the matrix products of `audio/conv.rs`, and the WordPiece and
   unigram tokenizers in `ocak_tok::encoder_vocab`. Checked against llama.cpp fd36a77: cosine 1.0000 on F16 files, 0.999 on Q8_0
   (llama.cpp also rounds the activations there). WordPiece gives the same tokens as Hugging Face's `tokenizers` on 455 KB
