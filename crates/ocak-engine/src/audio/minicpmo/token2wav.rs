@@ -227,7 +227,9 @@ mod tests {
                     std::os::unix::fs::symlink(&from, &to).unwrap();
                 }
             }
-            Token2Wav::load(&tmp).err()
+            let error = Token2Wav::load(&tmp).err();
+            assert_eq!(Token2Wav::load_as(&tmp, true).is_err(), error.is_some());
+            error
         };
         let swap = |b: &mut Vec<u8>, a: &str, z: &str| {
             assert_eq!(a.len(), z.len());

@@ -188,6 +188,20 @@ mod tests {
         voice
     }
 
+    #[test]
+    fn the_smaller_file_is_only_for_the_fast_way() {
+        let dir = std::env::temp_dir().join(format!("ocak-tts-file-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tts")).unwrap();
+        let name = |fast| tts_file(&dir, fast).map(|p| p.file_name().unwrap().to_string_lossy().into_owned());
+        assert!(name(false).is_err() && name(true).is_err());
+        for (add, plain, fast) in [("F16", "F16", "F16"), ("Q8_0", "F16", "Q8_0")] {
+            std::fs::write(dir.join(format!("tts/x-tts-{add}.gguf")), b"").unwrap();
+            assert_eq!(name(false).unwrap(), format!("x-tts-{plain}.gguf"));
+            assert_eq!(name(true).unwrap(), format!("x-tts-{fast}.gguf"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Longer texts, five times each, to be written down by a speech recognizer (scripts/minicpmo_speech_check.py):
     /// `OCAK_TEST_MINICPMO_TEXTS=<file with a name and pieces of token numbers in each line> OCAK_TEST_MINICPMO_OUT=<folder>`.
     #[test]
