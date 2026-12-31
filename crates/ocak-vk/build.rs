@@ -1010,5 +1010,74 @@ fn compile(c: &Compiler, name: &str, src: &str, defs: &[String], dst: &Path) {
         }
     };
     assert!(status.success(), "shader compilation failed on {src} ({name})");
+    if matches!(c, Compiler::Glslang) && unroll_for_windows(src, defs) {
+        unroll(name, dst);
+    }
     let _ = fs::metadata(dst).expect("spv missing");
+}
+
+/// AMD's Windows driver keeps the local arrays of these shaders in scratch memory (attn_sparse: 1152 bytes per lane) as
+/// long as loops index them. Not the mixed-float dot builds: spirv-opt of the 1.4.309 SDK does not know that extension.
+fn unroll_for_windows(src: &str, defs: &[String]) -> bool {
+    for_windows() && src.ends_with("attn_sparse.comp") && !defs.iter().any(|d| d == "-DFDOT2")
+}
+
+/// What it takes to unroll the loops and split the arrays into values, and nothing that rewrites floating-point
+/// expressions: not `-O`, whose simplify-instructions does.
+const UNROLL_PASSES: [&str; 13] = [
+    // Loop counters and constants out of memory: the unroller needs to see them.
+    "--inline-entry-points-exhaustive",
+    "--eliminate-local-single-block",
+    "--eliminate-local-single-store",
+    "--ssa-rewrite",
+    // Without it, copies of its counter hide the last loop from the unroller, and `acc` stays an array.
+    "--redundancy-elimination",
+    "--loop-unroll",
+    // The array indices become constants, then each element a variable, then a value.
+    "--ccp",
+    "--eliminate-dead-branches",
+    "--scalar-replacement=0",
+    "--convert-local-access-chains",
+    "--eliminate-local-single-block",
+    "--ssa-rewrite",
+    "--eliminate-dead-code-aggressive",
+];
+
+/// Unrolls every loop of a module that has a constant count. Keeps the module as it is when spirv-opt is missing or fails.
+fn unroll(name: &str, spv: &Path) {
+    // Not *.spv: `shader_limits` reads all of those.
+    let (marked, done) = (spv.with_extension("marked"), spv.with_extension("unrolled"));
+    // spirv-opt unrolls only the loops that ask for it, and the source has no [[unroll]].
+    fs::write(&marked, set_loop_control(&fs::read(spv).expect("spv missing"), 0, 1)).expect("cannot write the module");
+    let st = Command::new("spirv-opt")
+        .arg("--target-env=vulkan1.3")
+        .args(UNROLL_PASSES)
+        .arg(&marked)
+        .arg("-o")
+        .arg(&done)
+        .status();
+    if st.is_ok_and(|s| s.success()) {
+        // The loop over the keys is still there: the driver must not take the mark for a wish.
+        fs::write(spv, set_loop_control(&fs::read(&done).expect("spv missing"), 1, 0)).expect("cannot write the module");
+    } else {
+        println!("cargo:warning=spirv-opt missing or failed on {name}: this shader will be slow with AMD's Windows driver");
+    }
+    let _ = fs::remove_file(&marked);
+    let _ = fs::remove_file(&done);
+}
+
+/// Replaces the loop control `from` by `to` in every OpLoopMerge of a SPIR-V module (0: none, 1: unroll).
+fn set_loop_control(spv: &[u8], from: u32, to: u32) -> Vec<u8> {
+    const OP_LOOP_MERGE: u32 = 246;
+    let mut w: Vec<u32> = spv.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+    let mut i = 5; // after the header
+    while i < w.len() {
+        let len = (w[i] >> 16) as usize;
+        assert!(len > 0, "malformed SPIR-V");
+        if w[i] & 0xffff == OP_LOOP_MERGE && w[i + 3] == from {
+            w[i + 3] = to;
+        }
+        i += len;
+    }
+    w.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
