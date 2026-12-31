@@ -694,7 +694,7 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   `STAGE_AB_MATCH`; MTP check variants OK (default / `OVERLAP=0` / `VERIFY_BATCH=0` / `MTP_CACHE=0`).
 
 
-## Dense decode qmv tuning (2026-12-30, master `7be3e93`)
+## Dense decode qmv tuning (2026-12-30, `qwen4-hip` `a8d3d1c`)
 
 - **Q8_0 block decoder**: replaced the per-block alignment branch (`34`-byte blocks alternate
   `0/2 mod 4`, so every warp diverged) with a branchless `__funnelshift_r` over the two aligned
@@ -729,7 +729,7 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   rows/rollback `maxdiff 0.0000`, 40/60, `HIP MTP CHECK OK`.
 
 
-## Tiled sparse prefill attention (2026-12-30, master `a8d3d1c` + step 5)
+## Tiled sparse prefill attention (2026-12-30, `qwen4-hip` `1d8f3c6`)
 
 - **Sparse block-split attention for prefill**: `qwen4_attn_sparse_split_f32` gained a `token_off`
   parameter (`tg = blockIdx.y + token_off`) and all call sites pass it; `qwen4_attn_sparse_dev`
@@ -760,7 +760,7 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   66-89).
 
 
-## Dense prefill GQA attention (2026-12-30, step 6 WIP)
+## Dense prefill GQA attention (2026-12-30, `qwen4-hip` `94a89ad`)
 
 - **Non-bitwise exception approved by user** ("relax bitwise, try non-bitwise defaults"): default
   arithmetic-equivalent kernels may differ in rounding/reduction order; keep parity, tolerance tests
@@ -785,7 +785,7 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   nt=512) and were dropped.
 
 
-## DeltaNet chunk fast exp / state update (2026-12-30)
+## DeltaNet chunk fast exp / state update (2026-12-30, `qwen4-hip` `7239c04`)
 
 - `deltanet_chunk_f32` (`crates/ocak-hip/src/hybrid_ops.rs`): hoisted per-chunk exponentials
   (`sgam[t] = exp(gamma_t)`, `sew[u] = exp(gamma_last - gamma_u) * ks_u`) into shared arrays and
@@ -803,3 +803,31 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   matrix products was slower (1963 → 2031 us) and reverted to the row-by-row solve.
 - **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 58 passed / 9 ignored; engine qwen4
   12 passed / 10 ignored; IQ3+IQ4 parity OK; MTP check OK `maxdiff 0.0000` (acceptance 36/60).
+
+
+## Latest status (2026-12-30, `qwen4-hip`)
+
+- Branch `qwen4-hip` is 4 commits ahead of `origin/master` (`7be3e93`), not pushed; local `master`
+  equals `origin/master`. Commits: `a8d3d1c` dense decode qmv, `1d8f3c6` tiled sparse prefill
+  attention, `94a89ad` grouped GQA dense prefill attention, `7239c04` DeltaNet chunk speedups.
+- **Policy**: default non-bitwise kernels allowed after user approval, with tolerance/parity
+  checks and exact old paths kept behind env switches where practical (`OCAK_QWEN4_DENSE_GQA=0`);
+  `BATCH_MAX`, VRAM reserve floors and placement changes still require explicit approval.
+- **Measured snapshot** (RX 6700 XT):
+  - 512/128: IQ3 ~841-847 prefill / 79-82 decode (MTP 74/74); IQ4 ~628-636 / 58-76 (74/74);
+    run-to-run host noise dominates.
+  - IQ3 long IQ3 n=5200 profile: total ~5364 ms; DeltaNet chunk 503 ms (was 839), dense GQA
+    attention 257 ms (was 604), sparse split attention 685 ms; sparse prefill split-vs-single
+    dumps byte-identical and prefill wall 9.49→8.68 s.
+  - 6.2k prompt profiles (after GQA, before DeltaNet): IQ3 7223 ms / 686.5 tok/s; IQ4 10367 ms /
+    584.5 tok/s with `qmmg_iq4_xs` 3279 ms + `qmmg_q4_k` 1862 ms (~50%, GTT/PCIe bound).
+  - Decode 16/64 profiles: IQ3 2011.5 ms, IQ4 2145.9 ms; qmv kernels + MoE cache fill + small
+    fused/norm/quant/swiglu/topk kernels dominate; tiny-kernel fusion is the next decode lever.
+- **Gates at `7239c04`**: fmt/CI clippy/no-default clean; `ocak-hip` 58 passed/9 ignored; engine
+  qwen4 12 passed/10 ignored; IQ3+IQ4 parity `PARITY OK`; IQ3+IQ4 MTP check `HIP MTP CHECK OK`
+  (`maxdiff 0.0000`, draft acceptance 36/60; 512/128 MTP 74/74). Non-bitwise long-context logits
+  shift is expected under the relaxed policy.
+- **Next**: (1) IQ4 grouped expert prefill is PCIe-bandwidth-bound; larger prefill chunks
+  (`BATCH_MAX>512`) is the big approval-gated lever; (2) sparse attention prefill ~955 ms at
+  6.2k; (3) decode tiny-kernel fusion (~500 ms of ~2 s); (4) DeltaNet inversion barriers; then
+  step 6 planner/cache rebalance and step 7 final validation.
