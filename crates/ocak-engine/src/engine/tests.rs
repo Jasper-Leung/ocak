@@ -1766,8 +1766,11 @@ fn drafts_of_two_slots_keep_their_replies() {
     }
 }
 
+/// The words of `tiny_model`.
+const TINY_WORDS: [&str; 8] = ["<unk>", "<s>", "</s>", "a", "b", "c", "d", "e"];
+
 /// A one-layer llama.
-fn tiny_model() -> Vec<u8> {
+pub(super) fn tiny_model(more_words: &[&str]) -> Vec<u8> {
     fn string(b: &mut Vec<u8>, s: &str) {
         b.extend((s.len() as u64).to_le_bytes());
         b.extend(s.as_bytes());
@@ -1779,10 +1782,12 @@ fn tiny_model() -> Vec<u8> {
         ("feed_forward_length", 8),
         ("attention.head_count", 1),
     ];
+    let words = [&TINY_WORDS, more_words].concat();
+    let n = words.len() as u64;
     let tensors: [(&str, &[u64]); 12] = [
-        ("token_embd.weight", &[8, 8]),
+        ("token_embd.weight", &[8, n]),
         ("output_norm.weight", &[8]),
-        ("output.weight", &[8, 8]),
+        ("output.weight", &[8, n]),
         ("blk.0.attn_norm.weight", &[8]),
         ("blk.0.attn_q.weight", &[8, 8]),
         ("blk.0.attn_k.weight", &[8, 8]),
@@ -1814,8 +1819,8 @@ fn tiny_model() -> Vec<u8> {
         string(&mut b, &format!("tokenizer.ggml.{k}"));
         b.extend(9u32.to_le_bytes());
         b.extend(ty.to_le_bytes());
-        b.extend(8u64.to_le_bytes());
-        for t in ["<unk>", "<s>", "</s>", "a", "b", "c", "d", "e"] {
+        b.extend(n.to_le_bytes());
+        for t in &words {
             match ty {
                 8 => string(&mut b, t),
                 _ => b.extend(0f32.to_le_bytes()),
@@ -1915,7 +1920,7 @@ fn linear_snaps_follow_a_conversation_that_is_parked() {
         return; // short of RAM, the engine drops what is parked
     }
     let path = std::env::temp_dir().join(format!("ocak-linear-snaps-{}.gguf", std::process::id()));
-    std::fs::write(&path, tiny_model()).unwrap();
+    std::fs::write(&path, tiny_model(&[])).unwrap();
     let opts = EngineOptions {
         backend: BackendKind::CpuAvx2,
         max_ctx: 64,

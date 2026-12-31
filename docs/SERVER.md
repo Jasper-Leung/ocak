@@ -30,6 +30,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `POST` | `/v1/systemone` | Typed answers of a [decision model](#decisions) about a text: a choice, a score or yes/no, with probabilities |
 | `POST` | `/v1/audio/transcriptions` | Speech to text with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR (multipart `file` or a raw body of up to 64 MB and 2 hours; WAV, MP3, FLAC, Ogg Vorbis / Opus, M4A / AAC, ALAC, WebM). Fields: `model` (`whisper-1` picks an installed Whisper), `language` (two-letter code, Whisper and Cohere Transcribe; detected when missing) and `response_format`: `json`, `text`, `verbose_json`, `srt` or `vtt`. Gemma 4 takes audio in chat messages instead |
 | `POST` | `/v1/audio/speech` | Text to speech with Kokoro, as in the OpenAI API: `input` (up to 100,000 characters), `voice` (`af_heart` when missing; `heart` and OpenAI's names work too), `speed` (0.25 to 4), `response_format` `wav` (default), `mp3` (96 kbit/s) or `pcm` (16-bit mono, 24 kHz). There is no Opus, AAC or FLAC encoder: requests for those get WAV, with `Content-Type: audio/wav`. `pcm` and `mp3` are sent while they are made (first sound after about 0.5 s), WAV with `"stream": true`. `model` can be `tts-1` |
+| `GET` | `/v1/realtime` | WebSocket: a [live conversation](#live-conversation) with MiniCPM-o 5.5, which listens and speaks at the same time |
 | `GET` | `/v1/audio/voices` | Voices of the text-to-speech model, the default first |
 | `POST` | `/v1/messages` | Anthropic Messages API (streaming, tools, thinking) |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token counting |
@@ -160,7 +161,8 @@ have no audio encoder (400).
 `audio/MiniCPM-o-5_5-audio-F16.gguf` in OpenBMB's repository: put it next to the model (or anywhere in the models folders, with its
 name unchanged). `vision/MiniCPM-o-5_5-vision-F16.gguf` is only needed for pictures. One second of audio becomes 10 decoder tokens. The encoder,
 Whisper medium's with a view of one second ahead, takes about 0.4 s per 30 s of audio on Vulkan (RX 6700 XT) and 7 s on the CPU
-(Ryzen 5 5600). Clips and pictures can be mixed in any order. 
+(Ryzen 5 5600). Clips and pictures can be mixed in any order.
+
 **Spoken replies (MiniCPM-o 5.5; native).** The model can answer with its own voice, as in OpenAI's API:
 
 ```bash
@@ -187,6 +189,37 @@ curl http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/jso
 - **Limits**: a spoken reply does not think first, takes no `n` above 1 and no `response_format`, and its text is written without drafts
   and not next to other replies. A tool call is not spoken, only the text before it. `/v1/responses` and `/v1/messages` have no spoken
   replies.
+
+<a id="live-conversation"></a>
+**Live conversation (MiniCPM-o 5.5; native).** Over a WebSocket at `/v1/realtime` the model hears the microphone all the time and
+decides every second whether it listens or speaks. It waits until a question is finished, and stops when it is interrupted.
+[`examples/live_conversation.py`](../examples/live_conversation.py) is a complete client for microphone and speakers.
+
+It needs the files for audio input and for spoken replies (above). The messages are JSON text, the ones of OpenBMB's own server for
+MiniCPM-o 5.5 (the part for sound; started with `--disable-fc`):
+
+| From | Message | |
+| :--- | :--- | :--- |
+| server | `session.queue_done` | Ready. |
+| client | `session.init` | `payload`: `system_prompt` (default `Streaming Omni Conversation.`, as in training), `generate_audio` (default true; false: text only, no voice files needed), `voice` (`normal` or `fast`). |
+| server | `session.created` | `model`, `session_config` with the sample rates. Loading the model comes before it. |
+| client | `input.append` | `input`: `audio` (base64 of 32-bit float samples, 16 kHz, one channel; or a WAV file), `input_id` (comes back in the answers), `force_listen` (true: do not start to speak). Send sound all the time, also silence, best a second at a time. |
+| server | `response.output.delta` | What the model did in a second. `kind` `listen`; `text` with `text`; or `audio` with `audio` (base64 of 32-bit float samples, 24 kHz). `end_of_turn` is true with the last sound of what it had to say (with the last text without a voice). `metrics`: `wall_clock_ms`, `audio_encode_ms`, `p_speak`, `kv_cache_length`. |
+| client | `session.close` | |
+| server | `error` | `error`: `code`, `message`, `type`. The conversation is over. |
+| server | `session.closed` | `reason`. |
+
+- **Model**: `?model=NAME`; an unknown name or none takes the loaded MiniCPM-o, else the first one in the models folders.
+- **API key**: the usual headers, or from a browser the subprotocols `["map.realtime", "map-api-key.KEY"]`. As for all routes, a web page
+  that `ocakd` does not serve itself can only connect when `--host` is not a loopback address; set an API key then.
+- **Speed**: on an RX 6700 XT with a Ryzen 5 5600 a second of conversation takes 0.2 to 0.3 s, and the first sound comes about 1.7 s after the
+  model decided to speak. The voice runs on the CPU (0.65 s for a second of sound, `fast` 0.4 s). With the audio encoder on the CPU it does
+  not keep up. When more than a minute of sound is waiting, the conversation ends with `too_slow`.
+- **Memory**: up to 16384 tokens of context, about 15 minutes; then the oldest part is forgotten, which takes up to 2.5 s.
+- **Together with other requests**: chats with the same model go on at the same time. A request for another model ends the conversation
+  (`model_unloaded`).
+- **Limits**: one conversation at a time; no pictures (`mode=omni`), no tools; only on the Vulkan backend. Use headphones, or a
+  client that removes the echo: otherwise the model hears itself.
 
 **Video (MiniCPM-o 5.5; native).** A video is one picture per second, each followed by its second of sound. Send either
 

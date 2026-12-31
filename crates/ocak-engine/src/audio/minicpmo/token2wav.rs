@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 /// Codes turned into sound together: a second.
 const PIECE: usize = 25;
+/// Codes with which `push_early` starts.
+const EARLY: usize = 10;
 /// Codes of silence in front of the first word, as the model was trained.
 const SILENCE: [u32; 3] = [4218; 3];
 /// Longest voice recording in frames, and most steps, that a file may ask for.
@@ -156,6 +158,17 @@ impl Token2WavStream {
             out.extend(self.piece(&piece, false)?);
         }
         Ok(out)
+    }
+
+    /// The sound of what is there, though the usual amount has not come together: for a start without a wait. Needs at least
+    /// ten codes, the three of silence at the start included.
+    pub fn push_early(&mut self) -> Result<Vec<f32>, EngineError> {
+        if self.ended || self.waiting.len() < EARLY {
+            return Ok(Vec::new());
+        }
+        let piece: Vec<u32> = self.waiting[..self.waiting.len().min(PIECE + AHEAD)].to_vec();
+        self.waiting.drain(..piece.len() - AHEAD);
+        self.piece(&piece, false)
     }
 
     /// The rest of the sound. Nothing can follow.

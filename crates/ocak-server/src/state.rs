@@ -41,6 +41,8 @@ pub struct AppState {
     pub(crate) vision: Mutex<Option<(String, Arc<ocak_engine::vision::VisionEncoder>)>>,
     /// Hugging Face downloads started from the web UI.
     pub(crate) downloads: crate::hf::Downloads,
+    /// The place for the one live conversation.
+    pub(crate) live_seat: Arc<tokio::sync::Semaphore>,
     /// Gemma 4 audio encoder of the model last asked for audio (Vulkan conformer on E2B / E4B, else CPU).
     pub(crate) audio: Mutex<Option<(String, Arc<ocak_engine::audio::input::ChatAudioEncoder>)>>,
     /// The voice of a chat model that speaks. Runs on the CPU.
@@ -232,6 +234,13 @@ pub(crate) fn not_an_embedding_model(entry: &CatalogEntry) -> Option<String> {
     None
 }
 
+/// See `AppState::live_model`.
+pub(crate) struct LiveModel {
+    pub(crate) entry: CatalogEntry,
+    pub(crate) audio: std::path::PathBuf,
+    pub(crate) voice: Option<std::path::PathBuf>,
+}
+
 /// What `probe_vision_mmproj` found for a decoder.
 #[derive(Clone, Default)]
 struct Projector {
@@ -256,6 +265,29 @@ impl AppState {
     pub(crate) fn takes_media(&self, e: &CatalogEntry) -> bool {
         let p = self.projector(e);
         p.path.is_some() || p.audio.is_some()
+    }
+
+    /// The model for a live conversation, with its audio encoder and its voice: the one called `name`, else (clients send names
+    /// of their own) the loaded one, else the first there is.
+    pub(crate) fn live_model(&self, name: Option<&str>) -> Result<LiveModel, String> {
+        let live = |e: CatalogEntry| {
+            let p = self.projector(&e);
+            let audio = p.audio.filter(|_| p.minicpm)?;
+            Some(LiveModel {
+                entry: e,
+                audio,
+                voice: p.voice,
+            })
+        };
+        if let Some(e) = name.and_then(|n| self.find_model_exact(n)) {
+            let id = e.id.clone();
+            return live(e).ok_or_else(|| format!("`{id}` cannot hold a live conversation; MiniCPM-o 5.5 with its audio encoder can"));
+        }
+        let loaded = self.active_meta.read().unwrap().as_ref().map(|m| m.0.clone());
+        let loaded = loaded.and_then(|id| self.find_model_exact(&id)).and_then(live);
+        loaded.or_else(|| self.catalog().iter().cloned().find_map(live)).ok_or_else(|| {
+            "a live conversation needs MiniCPM-o 5.5 with MiniCPM-o-5_5-audio-F16.gguf next to it, on the Vulkan backend".into()
+        })
     }
 
     /// The architecture whose picture markers go into `e`'s prompts.
@@ -501,7 +533,7 @@ impl AppState {
     }
 
     /// The audio encoder in `mmproj`, None when the file has none.
-    async fn ensure_audio(
+    pub(crate) async fn ensure_audio(
         &self,
         entry: &CatalogEntry,
         mmproj: &std::path::Path,
@@ -765,6 +797,7 @@ impl AppState {
             tts: Mutex::new(None),
             encoder: Mutex::new(None),
             vision: Mutex::new(None),
+            live_seat: Arc::new(tokio::sync::Semaphore::new(1)),
             audio: Mutex::new(None),
             voices: Default::default(),
             downloads: Default::default(),

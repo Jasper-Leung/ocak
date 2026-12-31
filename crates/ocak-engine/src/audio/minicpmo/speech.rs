@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 /// Codes handed on together, a fifth of a second. The sound of a second is made as soon as its codes are there.
 const CODES_AT_ONCE: usize = 5;
+/// Codes for a second of a live conversation: one more than it takes, so that the sound never runs out.
+const LIVE_CODES: usize = 26;
 
 /// The two models and the voice, shared by all speeches.
 pub struct SpeechOutput {
@@ -157,6 +159,39 @@ impl Speech {
                 return Ok(Some(audio));
             }
         }
+    }
+
+    /// The text of a second of a live conversation in, about a second of sound out. The voice keeps the pace: what does not fit
+    /// into this second is said in the next one, and `last` says all that is left. `tokens` may be empty.
+    pub fn live(&mut self, tokens: &[u32], hidden: &[f32], last: bool) -> Result<Vec<f32>, EngineError> {
+        if self.state != State::Waiting {
+            return Err(bad("this speech has ended"));
+        }
+        let first = self.talk.n_codes() == 0;
+        if first && tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.state = State::Ended;
+        match last {
+            true => self.talk.text(tokens, hidden, true)?,
+            false => self
+                .talk
+                .text_with(tokens, hidden, false, if first { 0 } else { LIVE_CODES }, LIVE_CODES)?,
+        }
+        let mut codes = Vec::with_capacity(LIVE_CODES);
+        while let Some(c) = self.talk.next_code()? {
+            codes.push(c);
+        }
+        let mut audio = self.sound.push(&codes)?;
+        if last {
+            audio.extend(self.sound.finish()?);
+        } else {
+            if first && audio.is_empty() {
+                audio = self.sound.push_early()?;
+            }
+            self.state = State::Waiting;
+        }
+        Ok(audio)
     }
 
     /// Whether all audio is out.

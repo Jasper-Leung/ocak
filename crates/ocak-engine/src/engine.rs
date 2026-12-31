@@ -33,6 +33,7 @@ mod generate;
 mod images;
 mod json;
 mod kv_file;
+pub mod live;
 mod memory;
 mod prefix;
 mod seq_file;
@@ -291,6 +292,9 @@ fn ensure_page(pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize) -> Resu
     }
     Ok(())
 }
+
+/// Engines made so far: the upper half of `NativeEngine::pager_epoch`, which so is never the same in two of them.
+static ENGINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub struct NativeEngine {
     pub cfg: ModelConfig,
@@ -825,7 +829,7 @@ impl NativeEngine {
             mtp,
             native_mtp,
             pager: RadixPager::new(n_pages),
-            pager_epoch: 0,
+            pager_epoch: ENGINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32,
             rec_ok,
             rec: RecSnapCache::new(rec_budget),
             rec_every: rec_every_tokens(),

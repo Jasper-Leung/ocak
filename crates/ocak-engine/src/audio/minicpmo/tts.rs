@@ -276,6 +276,8 @@ pub struct Talk {
     pos: usize,
     /// Codes that may still come for the text so far.
     left: usize,
+    /// Codes that have to come before the model may stop.
+    least: usize,
     codes: Vec<u32>,
 }
 
@@ -291,6 +293,7 @@ impl Talk {
             unread: Vec::new(),
             pos: 0,
             left: 0,
+            least: 0,
             codes: Vec::new(),
             model,
         })
@@ -299,6 +302,11 @@ impl Talk {
     /// The next piece of text, with the hidden states after the main model's last norm, one after another. `last`: the text
     /// ends here. The codes of the piece before have to be fetched first.
     pub fn text(&mut self, tokens: &[u32], hidden: &[f32], last: bool) -> Result<(), EngineError> {
+        self.text_with(tokens, hidden, last, 0, (tokens.len() * PER_TOKEN).clamp(LEAST, MOST))
+    }
+
+    /// `text` for at least `least` and at most `left` codes. What the codes did not get to say comes with the next piece.
+    pub(super) fn text_with(&mut self, tokens: &[u32], hidden: &[f32], last: bool, least: usize, left: usize) -> Result<(), EngineError> {
         if self.left > 0 {
             return Err(bad("the text before is not spoken yet"));
         }
@@ -312,7 +320,6 @@ impl Talk {
         if let Some(t) = tokens.iter().find(|t| **t as usize >= self.model.n_text()) {
             return Err(bad(format!("there is no text token {t}")));
         }
-        let left = (tokens.len() * PER_TOKEN).clamp(LEAST, MOST);
         let room = self.pages.len() * PAGE;
         let need = self.unread.len() + tokens.len() + 2 + left;
         if need > room {
@@ -330,7 +337,7 @@ impl Talk {
             self.unread.push(self.model.row(&self.model.text, TEXT_END));
         }
         self.unread.push(self.model.row(&self.model.text, SPEECH));
-        self.left = left;
+        (self.left, self.least) = (left, least);
         Ok(())
     }
 
@@ -365,6 +372,7 @@ impl Talk {
             return None;
         }
         self.left -= 1;
+        self.least = self.least.saturating_sub(1);
         self.codes.push(code);
         self.unread.push(self.model.row(&self.model.codes, code));
         Some(code)
@@ -375,7 +383,10 @@ impl Talk {
         if self.left == 0 {
             return Ok(None);
         }
-        let scores = self.scores()?;
+        let mut scores = self.scores()?;
+        if self.least > 0 {
+            scores[END as usize] = f32::NEG_INFINITY;
+        }
         let c = self.sampling.candidates(&scores, &self.codes);
         let mut u = self.random.unit();
         let drawn = c.iter().find(|(_, p)| {

@@ -113,6 +113,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/audio/transcriptions", post(audio_transcriptions))
         .route("/v1/audio/speech", post(audio_speech))
         .route("/v1/audio/voices", get(audio_voices))
+        .route(REALTIME_PATH, get(realtime))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/ocak/status", get(ocak_status))

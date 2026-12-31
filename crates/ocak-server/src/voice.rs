@@ -24,7 +24,7 @@ const REMEMBERED_SECS: u64 = 3600;
 
 /// A loaded voice.
 pub(crate) struct Voice {
-    speech: SpeechOutput,
+    pub(crate) speech: SpeechOutput,
     fast: bool,
     /// `<tool_call>`: from there on the reply is not meant to be heard.
     tool_call: Option<u32>,
@@ -82,6 +82,11 @@ impl Voices {
         let voice = Arc::new(voice);
         *slot = Some((entry.id.clone(), Arc::clone(&voice)));
         Ok(voice)
+    }
+
+    /// A place among the voices that speak at the same time; None when all are taken.
+    pub(crate) fn seat(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.seats).try_acquire_owned().ok()
     }
 
     /// Frees the voice, of any model or of `id`. A speech that is going on keeps it until its end.

@@ -264,6 +264,8 @@ Decided against, or not possible here, with the reason:
 - **MiniCPM-o 5.5's speech output**: `audio/minicpmo/` (text and hidden states to speech codes, codes to audio; CPU). `GenRequest::hiddens`
   hands out every token of a reply with its hidden state, and `ocak-server/src/voice.rs` speaks them in pieces of ten while the
   text is still being written. [PLAN-minicpmo-speech.md](PLAN-minicpmo-speech.md) has the numbers and what is missing.
+- **MiniCPM-o 5.5's live conversation**: `engine/live.rs` and `ocak-server/src/routes/realtime.rs`, with tests on a fake backend that notices
+  a wrong position or recurrent state. The WebSocket is axum's (`tungstenite`).
 - **Text encoders (`bert`, `nomic-bert`)**: `text_encoder.rs` on the matrix products of `audio/conv.rs`, and the WordPiece and
   unigram tokenizers in `ocak_tok::encoder_vocab`. Checked against llama.cpp fd36a77: cosine 1.0000 on F16 files, 0.999 on Q8_0
   (llama.cpp also rounds the activations there). WordPiece gives the same tokens as Hugging Face's `tokenizers` on 455 KB

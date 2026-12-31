@@ -162,10 +162,27 @@ The attention of the TTS model ran on one thread, because `CpuExec` saw itself i
 for its codes at first and 0.90 s after a minute. With `ocak_cpu::pool::install` it is 0.30 and 0.42 s, with the same bits: a reply of
 61 s went from 1.05 to 1.42 times real time, one of 193 s makes 1.33.
 
+## Live conversation
+
+`engine/live.rs` holds the protocol of the model (one unit per second, as in OpenBMB's `cap_duplex.py`), `ocak-server/src/routes/realtime.rs`
+the WebSocket. A step runs between the tokens of other replies (`BatchCoordinator::submit_step`), on the conversation's own pages and
+recurrent state.
+
+- The published GGUF files name the tokens of the slots `[PAD248146]` and so on; they are found by their place after `<|turn_eos|>`.
+- The model speaks when it finds that at least 30 % likely, as in the reference. Sampling as there: temperature 0.7, top-k 100, top-p 0.8,
+  and the end of a second's words is drawn before all that.
+- The encoder gets the last 8 s of sound for each new second. With 28 s the answers were the same and a step took a quarter longer.
+- 26 speech codes per second, one more than a second needs, so that the sound does not run out.
+
+Measured with questions as recordings, sent in real time (RX 6700 XT, Ryzen 5 5600): steps 0.2 s on average and 0.29 s at most, also after 15 minutes;
+gaps between pieces of sound up to 0.36 s, most of them near the start of an answer. It waited for the end of each question, and an
+interruption ("Stop, stop! What is two plus three?") ended a story. With one or two chats next to it a step took 0.32 s at most, and
+the chats wrote the same text as alone. Forgetting the oldest part of a full context (16384 tokens) took 2.5 s.
+
 ## What is missing
 
 1. **A faster normal voice** for slower CPUs: by ear, both forms are easy to understand, but the normal one sounds clearly better, so it is
    the default and 8 bits a choice (`"voice": "fast"`).
 2. **Other voices**: needs the speaker model, the speech tokenizer and the state after a recording.
 3. **More than one reply at a time**: a spoken reply's text runs alone (`needs_solo`), as slots do not give hidden states.
-4. Full-duplex conversation.
+4. **Live conversation**: pictures, tools, OpenAI's Realtime messages, a button on the web page.
