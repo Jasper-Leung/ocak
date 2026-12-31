@@ -599,6 +599,13 @@ fn hip_profile_kernels_only() -> bool {
     std::env::var_os("OCAK_HIP_PROFILE").is_some() && std::env::var_os("OCAK_HIP_PROFILE_KERNELS").is_some()
 }
 
+/// Profiling aid: keep the batched verify path (same kernels as the captured verify graph) while
+/// graph capture is off for per-kernel profiling. Without this the verify profile falls back to the
+/// per-token step path and does not match production decode.
+fn profile_batch_enabled() -> bool {
+    std::env::var("OCAK_HIP_PROFILE_BATCH").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 /// True when adjacent decode kernels may be fused into one launch (`hc_ffn_combine_norm_q8` for the FFN
 /// epilogue+norm, `moe_topk_swiglu_q8` for top-k+shared SwiGLU). `OCAK_QWEN4_DECODE_FUSE=0` runs the exact
 /// unfused sequence instead.
@@ -9448,7 +9455,8 @@ impl Qwen4HipExec {
         if !(2..=4).contains(&n) || n > self.ver_cap + 1 {
             return Ok(false);
         }
-        if hip_profile_kernels_only()
+        let prof_batch = hip_profile_kernels_only() && profile_batch_enabled();
+        if (hip_profile_kernels_only() && !prof_batch)
             || res_dev_host_mask() != 0
             || self.rope_delta != 0
             || self.moe_ops.is_none()
@@ -9518,12 +9526,17 @@ impl Qwen4HipExec {
             self.verify_pos.upload(bytemuck::cast_slice(&pos_all)).map_err(be)?;
         }
         let n_vocab = self.logit_buf.size() / 4;
+        let mut eager_batch = false;
         if need_capture && batch_path {
-            let exec = self
-                .stream
-                .capture_graph(|_s| self.verify_batch_enqueue(pos0, n).map_err(|e| HipError::InvalidArg(e.to_string())))
-                .map_err(be)?;
-            self.verify_graph = Some((n, exec));
+            if prof_batch {
+                eager_batch = true;
+            } else {
+                let exec = self
+                    .stream
+                    .capture_graph(|_s| self.verify_batch_enqueue(pos0, n).map_err(|e| HipError::InvalidArg(e.to_string())))
+                    .map_err(be)?;
+                self.verify_graph = Some((n, exec));
+            }
         }
         if need_capture && !batch_path {
             let n_vocab = n_vocab as u32;
@@ -9612,7 +9625,11 @@ impl Qwen4HipExec {
                 .map_err(be)?;
             self.verify_graph = Some((n, exec));
         }
-        self.verify_graph.as_ref().unwrap().1.launch(&self.stream).map_err(be)?;
+        if eager_batch {
+            self.verify_batch_enqueue(pos0, n)?;
+        } else {
+            self.verify_graph.as_ref().unwrap().1.launch(&self.stream).map_err(be)?;
+        }
         self.sync()?;
         if self.ple_hash.is_some() && self.layers.iter().any(|l| l.ple_key_dev.is_some()) {
             self.ple_dev_hist_dirty = false;

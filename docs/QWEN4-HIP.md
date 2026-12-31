@@ -91,7 +91,9 @@ detailed sections at the end.
   `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_QWEN4_BATCH_MAX=N` (prefill chunk rows, 64..=2048, default 512),
   `OCAK_HIP_QMMG_X2=0`, `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_QMM_FLOAT_TILED=0`, `OCAK_QWEN4_GDN_CHUNK=1`
   (opt into the WY chunkwise GDN prefill; default is the batched step kernel), `OCAK_HIP_PROFILE=1`,
-  `OCAK_HIP_PROFILE_KERNELS=1`, `HIP_AUDIT=1`.
+  `OCAK_HIP_PROFILE_KERNELS=1`, `OCAK_HIP_PROFILE_EVENTS=1`, `OCAK_HIP_PROFILE_BATCH=1` (keep the
+  batched verify path while per-kernel profiling; without it the profile falls back to per-token
+  verify), `HIP_AUDIT=1`.
 
 ## Progress on this project
 
