@@ -832,8 +832,11 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   are pinned bit-identical to their unfused sequences by `hip_qwen4_hc_ffn_combine_norm_matches_unfused`
   and `hip_qwen4_moe_topk_swiglu_q8_matches_unfused`; `OCAK_QWEN4_DECODE_FUSE=0` restores the exact
   unfused launches (`hc_scaled_add_combine` + `rms_norm_strided_q8`, `moe_topk_softmax` + separate SwiGLU).
-  Note the kernel profile is the eager path (per-kernel profiling disables graph capture); the graphed
-  decode path run-to-run cost of these fusions still needs a 512/128 comparison against `DECODE_FUSE=0`.
+  Note the kernel profile is the eager path (per-kernel profiling disables graph capture). Graphed-path
+  check (IQ4, `OCAK_HIP_PROFILE=1`, 512/32, `hipGraph` replay time): fuse-on 13.97 ms/call vs
+  fuse-off 14.13 / 14.84 ms/call across interleaved runs — no regression, but process-to-process
+  spread (14.0-15.9 ms) swamps the expected ~5% delta, so the graphed win is not resolved by wall
+  clock; one run was lost to a host-side outlier (40 s graph time). MTP unchanged (74/74).
   Remaining tiny kernels: `hc_reduce_q8` 79 ms, `hc_lo_q8`
   66 ms, `qwen4_ffn_prep` 69 ms, `qwen4_sh_down_dotsig` 52 ms, `hc_combine_norm_q8` 49 ms,
   `add_scaled_id` 37 ms (IQ3 profile).
