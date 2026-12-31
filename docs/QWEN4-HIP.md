@@ -89,7 +89,8 @@ detailed sections at the end.
   `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=N` (staging from N tokens; off by default for IQ4_XS),
   `OCAK_QWEN4_NO_STAGE=1`, `OCAK_QWEN4_EXPERT_CACHE_MB=640..1536`,
   `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_QWEN4_BATCH_MAX=N` (prefill chunk rows, 64..=2048, default 512),
-  `OCAK_HIP_QMMG_X2=0`, `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_QMM_FLOAT_TILED=0`, `OCAK_HIP_PROFILE=1`,
+  `OCAK_HIP_QMMG_X2=0`, `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_QMM_FLOAT_TILED=0`, `OCAK_QWEN4_GDN_CHUNK=1`
+  (opt into the WY chunkwise GDN prefill; default is the batched step kernel), `OCAK_HIP_PROFILE=1`,
   `OCAK_HIP_PROFILE_KERNELS=1`, `HIP_AUDIT=1`.
 
 ## Progress on this project
@@ -914,6 +915,18 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   sparse attention 919 vs 461 ms, DeltaNet 602 vs 195 ms, decode qmv kernels 2-3× slower across
   formats and MTP verify `qmmg_iq3_s` 1064 vs 281 µs/call. Decode profile totals: HIP eager 1904 ms
   vs VK serialized 608 ms for 16/64 (wall 85-98 vs 120-160 tok/s).
+- **DeltaNet prefill default switched to the batched step kernel (2026-12-31)**: 
+  `gdn_batch_dev` used the WY chunkwise kernel (`deltanet_chunk_f32`, 16-token chunks) for any
+  batch >= 256, but on real long prompts the batched step kernel (`deltanet_step_f32`, TC=16 staged,
+  zero barriers in the token loop) is ~2× faster. IQ3 6.2k at `BATCH_MAX=1024`: `deltanet_chunk`
+  599.9 ms vs `deltanet_step` 291.1 ms (-51%), kernel total 5643→5353 ms (-5.1%), wall
+  5.86→5.49 s (1069→1140 tok/s). IQ4 6.2k at default 512: 602.8→290.4 ms, kernel total
+  9270→8809 ms, wall 9.99→9.50 s (627→660 tok/s). 512/128 IQ3 prefill 1094→1136 tok/s, MTP 74/74.
+  Default is now the step kernel; `OCAK_QWEN4_GDN_CHUNK=1` opts back into chunkwise (env semantics
+  changed: it previously defaulted on). Non-bitwise vs the old default, but the existing tolerance
+  test `hip_deltanet_chunk_matches_step` passes (<1e-2 rel), parity `PARITY OK` for IQ3+IQ4, MTP
+  check 36/60 unchanged; 4096-token logits: argmax unchanged, top-20 overlap 18/20, and HIP step is
+  closer to Vulkan than HIP chunk was (rel maxdiff 0.049 vs 0.072).
 - **Policy**: default non-bitwise kernels allowed after user approval, with tolerance/parity
   checks and exact old paths kept behind env switches where practical (`OCAK_QWEN4_DENSE_GQA=0`);
   `BATCH_MAX`, VRAM reserve floors and placement changes still require explicit approval.

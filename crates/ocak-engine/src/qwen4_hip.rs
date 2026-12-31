@@ -628,11 +628,19 @@ fn mtp_dev_enabled() -> bool {
     *V.get_or_init(|| !std::env::var("OCAK_QWEN4_MTP_DEV").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
 }
 
-/// True when the chunkwise GDN prefill kernel is used (`OCAK_QWEN4_GDN_CHUNK=0` disables it). It is
-/// the default: pp512 203.0 vs 185.9 with the step path, parity OK.
+/// True when the chunkwise WY GDN prefill kernel is forced (`OCAK_QWEN4_GDN_CHUNK=1`). Default off:
+/// the batched step kernel is ~2x faster on long prefill (IQ3 6.2k: 291 vs 600 ms; wall 5.49 vs
+/// 5.86 s) and still ahead on 512/128 (1136 vs 1094 tok/s); both agree within the tolerance test
+/// `hip_deltanet_chunk_matches_step` and the parity gate, and `OCAK_QWEN4_GDN_CHUNK=1` restores the
+/// WY chunkwise path.
 fn gdn_chunk_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| !std::env::var("OCAK_QWEN4_GDN_CHUNK").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
+    *V.get_or_init(|| {
+        matches!(
+            std::env::var("OCAK_QWEN4_GDN_CHUNK").ok().as_deref(),
+            Some("1") | Some("true") | Some("TRUE")
+        )
+    })
 }
 
 fn argmax_f32(v: &[f32]) -> u32 {
