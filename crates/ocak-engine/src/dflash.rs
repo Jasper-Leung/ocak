@@ -254,6 +254,7 @@ impl DFlashDrafter {
             }
         };
         if g.architecture() != Some("dflash") {
+            eprintln!("ocak: {} is not a DFlash drafter", dflash_path.display());
             return None;
         }
         let shared = match gpu {

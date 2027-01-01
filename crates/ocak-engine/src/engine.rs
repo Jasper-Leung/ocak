@@ -462,7 +462,13 @@ impl NativeEngine {
         #[cfg(feature = "vulkan")]
         let draft_gpu = crate::draft_gpu(split.as_ref().map(|s| s.last_card())).map_err(EngineError::Backend)?;
         #[cfg(feature = "vulkan")]
-        let has_dflash = draft.is_none() && crate::drafter::supported(&cfg, opts.backend) && crate::dflash::has_dflash_for(&model_path);
+        let can_dflash = draft.is_none() && crate::drafter::supported(&cfg, opts.backend);
+        #[cfg(feature = "vulkan")]
+        let has_dflash = can_dflash && crate::dflash::has_dflash_for(&model_path);
+        #[cfg(feature = "vulkan")]
+        if can_dflash && !has_dflash {
+            crate::drafter::note_missing(&cfg);
+        }
         #[cfg(not(feature = "vulkan"))]
         let has_dflash = false;
         #[cfg(feature = "vulkan")]
