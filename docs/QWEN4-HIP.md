@@ -1171,3 +1171,38 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
 - **Do not repeat**: grouped-MoE BN=64 column tiles (neutral, compute-bound), qmv row-tile RT=2
   kernels (regressed twice), VK `OCAK_MOE_DEDUP=gu` (slows VK), sparse BT=2/4 shared/prefetch
   variants, `launch_bounds(256,2)` on DeltaNet HD128 (neutral), pre-staging `staged` changes.
+
+### Follow-up (2026-12-31, uncommitted working tree): grouped q8 X2 scheduling + word-load unpack
+
+- **Changes** (`crates/ocak-hip/src/moe_ops.rs` only):
+  - `dqi8_moe_q4_k` / `dqi8_moe_iq4_xs`: aligned 32-bit header/scale/qs word loads instead of
+    byte loads (callers always pass `k0` a multiple of 8; block and row bytes are 4-byte aligned).
+    Bitwise identical.
+  - `DEFINE_QMMG_MIN_X2` (`qmmg_q4_k_x2`) and `DEFINE_QMMG_NOMIN_X2` (`qmmg_iq4_xs_x2`,
+    `qmmg_iq3_s_x2`, `qmmg_iq3_xxs_x2`, `qmmg_iq2_xxs_x2`): compute per 32-element block in
+    `i32 s[2][4]` accumulators loaded one shared `u32x4` word at a time (replaces `wv[4][8]`;
+    same integer sum, same float fixup order -> bitwise identical), and stride over 32-column
+    tiles inside the block (`blockIdx.z * 32`, step `gridDim.z * 32`) instead of launching one
+    block per z tile. Host launches `gz = min(cols/32, max(1, 32768 / (m/64 * n_groups)))`
+    (Q4_K down m=2048 -> gz=4; gate/up m=512 -> gz=16), avoiding tens of thousands of empty
+    256-thread blocks while keeping tile parallelism for skewed expert counts. X1 kernels still
+    use `grid.z = cols/32`.
+  - `NOMIN_X2` also loads `xq`/`xsc` per k-block just before the shared write instead of holding
+    x prefetch registers across compute: `qmmg_iq4_xs_x2` VGPR 86 -> **60**. `MIN_X2` keeps its
+    x prefetch (dropping it raised VGPR 80 -> 88 and regressed ~11%).
+- **Measured (event kernel profile, single runs; ±5% run noise)**:
+  - IQ4 6200: `qmmg_q4_k_x2` **596.1 -> 442.1 ms** (-25.8%; VK `qmmqg_q4_k` 370.4 ms, gap ~72 ms
+    / 1.19x), `qmmg_iq4_xs_x2` **767.8 -> 720.6 ms** (-6.1%), kernel profile total 4610 -> 4474 ms;
+    wall ~5.40-5.62 s (1115-1160 tok/s) vs 5.52 s / 1134.6 baseline.
+  - IQ3 6200: `qmmg_iq3_s_x2` **852.7 -> 710.9-750.3 ms** (-12..-17%), kernel profile total
+    4775 -> 4606-4648 ms; wall ~5.35-5.39 s (run noise).
+  - Isolated temporary microbench (removed): Q4K k=512,m=2048 2.723 -> **1.935 ms/call** (-29%),
+    IQ4_XS k=2048,m=512 1.797 -> **1.620 ms/call** (-10%).
+- **Verification**: `hip_qmmg_skips_dead_columns_bitwise` passes (x1 vs x2 and dead-column gate
+  bitwise, all formats incl. Q4K/IQ4XS/IQ3S/IQ3XXS/IQ2XXS); fmt / CI clippy / no-default clean;
+  `ocak-hip` 65 passed / 9 ignored; `ocak-engine` qwen4 15 passed / 10 ignored; parity `PARITY OK`
+  IQ3 + IQ4; `qwen4_hip_mtp_check` OK (`maxdiff 0.0000`, 45/60); 512/128 MTP 74/74 both.
+- **Rejected in this pass**: `__launch_bounds__(256, 6)` / `amdgpu_waves_per_eu(6)` on NOMIN_X2
+  (VGPR stayed 86 before the x-prefetch removal); grid-z budget 65536/131072 (worse than 32768);
+  `grid.z = 1` (skewed expert counts serialize tiles; IQ4 XS +21%); dropping MIN_X2 x prefetch
+  (VGPR 88, +11%).
