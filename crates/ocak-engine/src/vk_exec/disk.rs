@@ -108,7 +108,7 @@ impl DiskIo {
         let m = cfg.moe.as_ref().expect("disk mode without MoE");
         let mut policy = DiskExpertStore::configured_policy();
         if std::env::var_os("OCAK_EXPERT_RAM_MAX_MB").is_none() {
-            policy = with_free_ram(policy, ocak_sysfs::amdgpu::host_memory().available_bytes);
+            policy = with_free_ram(policy, ocak_sysfs::amdgpu::own_memory().available_bytes);
         }
         let mut stride = 0;
         let (store, disk_layers) = if let Some(manifest) = split {
