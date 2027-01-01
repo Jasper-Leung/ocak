@@ -7277,151 +7277,77 @@ impl Qwen4HipExec {
             .map_err(be)?;
         self.cache_down.record(&self.cache_stream).map_err(be)?;
         self.shared_ffn_batch_dev(f, batch, gs_buf, us_buf, gin)?;
-        let (e, nu) = (self.n_embd as u32, self.n_used as u32);
-        let xsc_bytes = (k_gu as usize / 32) * 16;
-        let d_elems = count as usize * k_d as usize;
-        let d_sc_bytes = (k_d as usize / 32) * 16;
         self.stream.wait_event(&self.cache_gateup).map_err(be)?;
-        for t in 0..batch {
-            let row_off = t as u32 * e;
-            let id_off = t as u32 * nu;
-            let y_off = (t * nu as usize * rows_gu as usize) as u32;
-            let xq_t = self.bxq.sub_buffer(t * k_gu as usize, k_gu as usize).map_err(be)?;
-            let xsc_t = self.bxsc.sub_buffer(t * xsc_bytes, xsc_bytes).map_err(be)?;
-            let mut done = moe
-                .qmv_id_q8_batch(
+        for (ty, w, y, slice) in [(ty_g, &cache.bufs[0], &sc.gate, g_slice), (ty_u, &cache.bufs[1], &sc.up, u_slice)] {
+            if !moe
+                .qmv_id_q8_batch_grouped(
                     &self.stream,
-                    ty_g,
-                    &cache.bufs[0],
-                    &xq_t,
-                    &xsc_t,
+                    ty,
+                    w,
+                    &self.bxq,
+                    &self.bxsc,
                     &self.iq_tbl,
                     &self.cache_slot_ids,
-                    id_off,
-                    count,
-                    &sc.gate,
-                    y_off,
+                    0,
+                    total_ids,
+                    y,
+                    0,
                     k_gu,
                     rows_gu,
-                    g_slice,
-                    0,
-                )
-                .map_err(be)?;
-            if !done {
-                moe.qmv_id_batch(
-                    &self.stream,
-                    ty_g,
-                    &cache.bufs[0],
-                    &self.iq_tbl,
-                    &self.cache_slot_ids,
-                    id_off,
+                    slice,
+                    k_gu / 32,
                     count,
-                    &self.bx,
-                    row_off,
-                    0,
-                    &sc.gate,
-                    y_off,
-                    k_gu,
-                    rows_gu,
-                    g_slice,
                 )
-                .map_err(be)?;
-            }
-            done = moe
-                .qmv_id_q8_batch(
-                    &self.stream,
-                    ty_u,
-                    &cache.bufs[1],
-                    &xq_t,
-                    &xsc_t,
-                    &self.iq_tbl,
-                    &self.cache_slot_ids,
-                    id_off,
-                    count,
-                    &sc.up,
-                    y_off,
-                    k_gu,
-                    rows_gu,
-                    u_slice,
-                    0,
-                )
-                .map_err(be)?;
-            if !done {
-                moe.qmv_id_batch(
-                    &self.stream,
-                    ty_u,
-                    &cache.bufs[1],
-                    &self.iq_tbl,
-                    &self.cache_slot_ids,
-                    id_off,
-                    count,
-                    &self.bx,
-                    row_off,
-                    0,
-                    &sc.up,
-                    y_off,
-                    k_gu,
-                    rows_gu,
-                    u_slice,
-                )
-                .map_err(be)?;
+                .map_err(be)?
+            {
+                return Err(EngineError::Backend(format!(
+                    "qwen4exp: qmv_id_q8_batch_grouped unavailable for {ty:?}"
+                )));
             }
         }
         self.ops
             .swiglu_q8(&self.stream, &sc.gate, &sc.up, &sc.act, &sc.qbuf, &sc.qsc, total_ids * rows_gu)
             .map_err(be)?;
         self.stream.wait_event(&self.cache_down).map_err(be)?;
-        for t in 0..batch {
-            let id_off = t as u32 * nu;
-            let y_off = (t * nu as usize * rows_d as usize) as u32;
-            let a_off = (t * count as usize * k_d as usize) as u32;
-            let xq_t = sc.qbuf.sub_buffer(t * d_elems, d_elems).map_err(be)?;
-            let xsc_t = sc
-                .qsc
-                .sub_buffer(t * count as usize * d_sc_bytes, count as usize * d_sc_bytes)
-                .map_err(be)?;
-            let done = moe
-                .qmv_id_q8_batch(
-                    &self.stream,
-                    ty_d,
-                    &cache.bufs[2],
-                    &xq_t,
-                    &xsc_t,
-                    &self.iq_tbl,
-                    &self.cache_slot_ids,
-                    id_off,
-                    count,
-                    &sc.down,
-                    y_off,
-                    k_d,
-                    rows_d,
-                    d_slice,
-                    k_d / 32,
-                )
-                .map_err(be)?;
-            if !done {
-                moe.qmv_id_batch(
-                    &self.stream,
-                    ty_d,
-                    &cache.bufs[2],
-                    &self.iq_tbl,
-                    &self.cache_slot_ids,
-                    id_off,
-                    count,
-                    &sc.act,
-                    a_off,
-                    k_d,
-                    &sc.down,
-                    y_off,
-                    k_d,
-                    rows_d,
-                    d_slice,
-                )
-                .map_err(be)?;
-            }
+        if !moe
+            .qmv_id_q8_batch_grouped(
+                &self.stream,
+                ty_d,
+                &cache.bufs[2],
+                &sc.qbuf,
+                &sc.qsc,
+                &self.iq_tbl,
+                &self.cache_slot_ids,
+                0,
+                total_ids,
+                &sc.down,
+                0,
+                k_d,
+                rows_d,
+                d_slice,
+                k_d / 32,
+                1,
+            )
+            .map_err(be)?
+        {
+            return Err(EngineError::Backend(format!(
+                "qwen4exp: qmv_id_q8_batch_grouped unavailable for {ty_d:?}"
+            )));
         }
-        moe.add_scaled_id(&self.stream, &sc.out, 0, &sc.down, 0, &sc.wts, e, 0, count, true, batch as u32)
-            .map_err(be)?;
+        moe.add_scaled_id(
+            &self.stream,
+            &sc.out,
+            0,
+            &sc.down,
+            0,
+            &sc.wts,
+            self.n_embd as u32,
+            0,
+            count,
+            true,
+            batch as u32,
+        )
+        .map_err(be)?;
         Ok(())
     }
 
@@ -8947,80 +8873,62 @@ impl Qwen4HipExec {
         );
         let count = self.n_used as u32;
         let total_ids = batch as u32 * count;
-        let xsc_bytes = (k_gu as usize / 32) * 16;
-        for t in 0..batch {
-            let id_off = t as u32 * count;
-            let y_off = (t * count as usize * rows_gu as usize) as u32;
-            let xq_t = self.bxq.sub_buffer(t * k_gu as usize, k_gu as usize).map_err(be)?;
-            let xsc_t = self.bxsc.sub_buffer(t * xsc_bytes, xsc_bytes).map_err(be)?;
-            moe.qmv_id_q8_batch(
-                &self.stream,
-                ty_g,
-                gb,
-                &xq_t,
-                &xsc_t,
-                &self.iq_tbl,
-                &sc.ids,
-                id_off,
-                count,
-                &sc.gate,
-                y_off,
-                k_gu,
-                rows_gu,
-                g_slice,
-                0,
-            )
-            .map_err(be)?;
-            moe.qmv_id_q8_batch(
-                &self.stream,
-                ty_u,
-                ub,
-                &xq_t,
-                &xsc_t,
-                &self.iq_tbl,
-                &sc.ids,
-                id_off,
-                count,
-                &sc.up,
-                y_off,
-                k_gu,
-                rows_gu,
-                u_slice,
-                0,
-            )
-            .map_err(be)?;
+        // One launch per matrix over all (token, expert) slots: gate/up share each token's
+        // activation row (slot_group = n_used), down reads one row per slot.
+        for (ty, w, y, slice) in [(ty_g, gb, &sc.gate, g_slice), (ty_u, ub, &sc.up, u_slice)] {
+            if !moe
+                .qmv_id_q8_batch_grouped(
+                    &self.stream,
+                    ty,
+                    w,
+                    &self.bxq,
+                    &self.bxsc,
+                    &self.iq_tbl,
+                    &sc.ids,
+                    0,
+                    total_ids,
+                    y,
+                    0,
+                    k_gu,
+                    rows_gu,
+                    slice,
+                    k_gu / 32,
+                    count,
+                )
+                .map_err(be)?
+            {
+                return Err(EngineError::Backend(format!(
+                    "qwen4exp: qmv_id_q8_batch_grouped unavailable for {ty:?}"
+                )));
+            }
         }
         self.ops
             .swiglu_q8(&self.stream, &sc.gate, &sc.up, &sc.act, &sc.qbuf, &sc.qsc, total_ids * rows_gu)
             .map_err(be)?;
-        let d_elems = count as usize * k_d as usize;
-        let d_sc_bytes = (k_d as usize / 32) * 16;
-        for t in 0..batch {
-            let id_off = t as u32 * count;
-            let y_off = (t * count as usize * rows_d as usize) as u32;
-            let xq_t = sc.qbuf.sub_buffer(t * d_elems, d_elems).map_err(be)?;
-            let xsc_t = sc
-                .qsc
-                .sub_buffer(t * count as usize * d_sc_bytes, count as usize * d_sc_bytes)
-                .map_err(be)?;
-            moe.qmv_id_q8_batch(
+        if !moe
+            .qmv_id_q8_batch_grouped(
                 &self.stream,
                 ty_d,
                 db,
-                &xq_t,
-                &xsc_t,
+                &sc.qbuf,
+                &sc.qsc,
                 &self.iq_tbl,
                 &sc.ids,
-                id_off,
-                count,
+                0,
+                total_ids,
                 &sc.down,
-                y_off,
+                0,
                 k_d,
                 rows_d,
                 d_slice,
                 k_d / 32,
+                1,
             )
-            .map_err(be)?;
+            .map_err(be)?
+        {
+            return Err(EngineError::Backend(format!(
+                "qwen4exp: qmv_id_q8_batch_grouped unavailable for {ty_d:?}"
+            )));
         }
         moe.add_scaled_id(
             &self.stream,

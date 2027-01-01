@@ -1062,3 +1062,24 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
 - **Again rejected**: row-tiled qmv kernels (`RT=2, MAXB=4`, VK `qmv_q8r` loop order included)
   still regress HIP verify (581→652 ms batch2, 528→565 ms batch3); HIP's per-row `qmv2`/`qmv3`
   kernels stay.
+
+## Grouped multi-token routed `qmv_id` (2026-12-31, working tree on top of `d7f66c1`)
+
+- **Kernel change**: all `qmvid_q8_*` kernels (`moe_ops.rs`, macro and `_b32` variants) now derive
+  `xb0` via `qmvid_xb0(s, x_stride_blk)`: the high 16 bits of `x_stride_blk` carry a token group
+  size (slot `s` reads activation row `s / group`; 0 behaves as 1). Existing single-token callers
+  are unchanged (upper bits 0 ⇒ group 1).
+- **API**: `HipMoeOps::qmv_id_q8_batch_grouped` packs `slot_group << 16 | x_stride_blk` and launches
+  one grid with `grid.y = batch * n_used` over all verify token-expert slots.
+- **Engine**: GTT-cached (`routed_experts_batch_gpu_launch_overlap`) and VRAM-resident
+  (`routed_experts_vram_batch_preloaded`) short-batch FFN paths now issue one `qmv_id` launch per
+  matrix per layer instead of one per token: gate/up use `slot_group = n_used` with `x_stride_blk =
+  k_gu/32` over the shared per-token quantized `bxq`/`bxsc`; down uses `slot_group = 1` with
+  `x_stride_blk = k_d/32` over the per-slot `qbuf`/`qsc`. Removes ~9k graph nodes per 128-token
+  decode and enlarges tiny grids from `gy=8` to `gy≈20`.
+- **Measured (IQ3 512/128 graph labels, 2 runs)**: `hipGraph:verify_batch2` 578.0→**566.5 ms**
+  (-2.0%), `verify_batch3` 526.1→**507.6 ms** (-3.5%), draft 116.8→117.1 ms. Verify total ~**1074 ms**
+  (from 1200 ms at `6ad6d0c`, -10.5%); clean `OCAK_MTP_PROFILE=1` decode last-32 **105.6-107.7
+  tok/s**, MTP 74/74.
+- **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 64/9; `ocak-engine` qwen4 15/10;
+  `qwen4_hip_mtp_check` rows/rollback `maxdiff 0.0000`, 36/60; parity `PARITY OK` on IQ3 and IQ4.

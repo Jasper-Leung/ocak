@@ -2257,6 +2257,14 @@ void NAME( \
     } \
 }
 
+// Indexed matvec activation row: low 16 bits are the 32-element block stride, high 16 bits a
+// token group size (slot s maps to activation row s / group; 0 = one row per slot).
+__device__ __forceinline__ u32 qmvid_xb0(u32 s, u32 x_stride_blk) {
+    u32 g = (x_stride_blk >> 16) & 0xFFFFu;
+    if (g == 0u) g = 1u;
+    return (s / g) * (x_stride_blk & 0xFFFFu);
+}
+
 // Two 32-element blocks per barrier pair with min-subtraction scales (as DEFINE_QMMG_MIN).
 #define DEFINE_QMMG_MIN_X2(NAME, UNPACK) \
 extern "C" __global__ __launch_bounds__(256, 2) \
@@ -2384,7 +2392,7 @@ void NAME( \
     float acc = 0.0f; \
     if (row < m) { \
         const u8* wr = w + (u64)ids[slot_base + s] * slice_bytes + (u64)row * row_bytes; \
-        u32 xb0 = s * x_stride_blk; \
+        u32 xb0 = qmvid_xb0(s, x_stride_blk); \
         for (u32 k0 = tid * 8u; k0 < k; k0 += 256u) { \
             u32 q0, q1; float d; \
             UNPACK(wr, tbl, k0, q0, q1, d); \
@@ -2412,7 +2420,7 @@ void NAME( \
     float acc = 0.0f; \
     if (row < m) { \
         const u8* wr = w + (u64)ids[slot_base + s] * slice_bytes + (u64)row * row_bytes; \
-        u32 xb0 = s * x_stride_blk; \
+        u32 xb0 = qmvid_xb0(s, x_stride_blk); \
         for (u32 k0 = tid * 8u; k0 < k; k0 += 256u) { \
             u32 q0, q1; float d, mn; \
             UNPACK(wr, tbl, k0, q0, q1, d, mn); \
@@ -2477,7 +2485,7 @@ void qmvid_q8_iq3_xxs_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = slane; blk < kblocks; blk += 16u) {
                 u32 q[8]; float d;
                 dqi32_moe_iq3_xxs(w32, stab, rb, blk, q, d);
@@ -2500,7 +2508,7 @@ void qmvid_q8_iq3_xxs_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = tid; blk < kblocks; blk += 32u) {
                 u32 q[8]; float d;
                 dqi32_moe_iq3_xxs(w32, stab, rb, blk, q, d);
@@ -2568,7 +2576,7 @@ void qmvid_q8_iq3_s_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = slane; blk < kblocks; blk += 16u) {
                 u32 q[8]; float d;
                 dqi32_moe_iq3_s(w32, stab, rb, blk, q, d);
@@ -2591,7 +2599,7 @@ void qmvid_q8_iq3_s_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = tid; blk < kblocks; blk += 32u) {
                 u32 q[8]; float d;
                 dqi32_moe_iq3_s(w32, stab, rb, blk, q, d);
@@ -2646,7 +2654,7 @@ void qmvid_q8_iq4_xs_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = slane; blk < kblocks; blk += 16u) {
                 u32 q[8]; float d;
                 dqi32_moe_iq4_xs(w32, rb, blk, q, d);
@@ -2669,7 +2677,7 @@ void qmvid_q8_iq4_xs_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = tid; blk < kblocks; blk += 32u) {
                 u32 q[8]; float d;
                 dqi32_moe_iq4_xs(w32, rb, blk, q, d);
@@ -2909,7 +2917,7 @@ void qmvid_q8_q8_0_b32(
         const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
         u32 rb = row * row_bytes;
         u32 kblocks = k >> 5;
-        u32 xb0 = s * x_stride_blk;
+        u32 xb0 = qmvid_xb0(s, x_stride_blk);
         for (u32 blk = tid; blk < kblocks; blk += 32u) {
             u32 q[8]; float d;
             dqi32_moe_q8_0(w32, rb, blk, q, d);
@@ -2940,7 +2948,7 @@ void qmvid_q8_mxfp4_b32(
     if (row < m) {
         const u8* wr = w + (u64)ids[slot_base + s] * slice_bytes + (u64)row * row_bytes;
         u32 kblocks = k >> 5;
-        u32 xb0 = s * x_stride_blk;
+        u32 xb0 = qmvid_xb0(s, x_stride_blk);
         for (u32 blk = tid; blk < kblocks; blk += 32u) {
             const u8* bp = wr + (u64)blk * 17u;
             float d = e8m0_half_f32(bp[0]);
@@ -2991,7 +2999,7 @@ void qmvid_q8_nvfp4_b32(
         const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
         u32 rb = row * row_bytes;
         u32 kblocks = k >> 5;
-        u32 xb0 = s * x_stride_blk;
+        u32 xb0 = qmvid_xb0(s, x_stride_blk);
         for (u32 blk = tid; blk < kblocks; blk += 32u) {
             u32 q[8]; float d0, d1;
             dqi32_moe_nvfp4(w32, rb, blk, q, d0, d1);
@@ -3119,7 +3127,7 @@ void qmvid_q8_q4_k_b32(
         const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
         u32 rb = row * row_bytes;
         u32 kblocks = k >> 5;
-        u32 xb0 = s * x_stride_blk;
+        u32 xb0 = qmvid_xb0(s, x_stride_blk);
         for (u32 blk = tid; blk < kblocks; blk += 32u) {
             u32 q[8]; float d, mn;
             dqi32_moe_q4_k(w32, rb, blk, q, d, mn);
@@ -3190,7 +3198,7 @@ void qmvid_q8_q5_k_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = slane; blk < kblocks; blk += 16u) {
                 u32 q[8]; float d, mn;
                 dqi32_moe_q5_k(w32, rb, blk, q, d, mn);
@@ -3215,7 +3223,7 @@ void qmvid_q8_q5_k_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = tid; blk < kblocks; blk += 32u) {
                 u32 q[8]; float d, mn;
                 dqi32_moe_q5_k(w32, rb, blk, q, d, mn);
@@ -3249,7 +3257,7 @@ void qmvid_q8_q6_k_b32(
         const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
         u32 rb = row * row_bytes;
         u32 kblocks = k >> 5;
-        u32 xb0 = s * x_stride_blk;
+        u32 xb0 = qmvid_xb0(s, x_stride_blk);
         for (u32 blk = tid; blk < kblocks; blk += 32u) {
             u32 q[8]; float d0, d1;
             dqi32_moe_q6_k(w32, rb, blk, q, d0, d1);
@@ -7643,6 +7651,55 @@ impl HipMoeOps {
             m,
             slice_bytes,
             x_stride_blk,
+            false,
+        )
+    }
+
+    /// `qmv_id_q8_batch` over several tokens at once: `count` slots are `(token, expert)` pairs in
+    /// `ids`, and each group of `slot_group` slots shares one activation row in `xq`/`xsc`
+    /// (`x_stride_blk` = blocks per activation row; `slot_group = 1` for one row per slot).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qmv_id_q8_batch_grouped(
+        &self,
+        stream: &HipStream,
+        ty: HipWType,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        tbl: &HipBuffer,
+        ids: &HipBuffer,
+        slot_base: u32,
+        count: u32,
+        y: &HipBuffer,
+        y_off: u32,
+        k: u32,
+        m: u32,
+        slice_bytes: u64,
+        x_stride_blk: u32,
+        slot_group: u32,
+    ) -> Result<bool, HipError> {
+        if x_stride_blk >= (1 << 16) || slot_group >= (1 << 16) {
+            return Err(HipError::InvalidArg(format!(
+                "qmv_id_q8_batch_grouped stride={x_stride_blk} group={slot_group} out of 16-bit range"
+            )));
+        }
+        let packed = x_stride_blk | (slot_group << 16);
+        self.qmv_id_q8_batch_impl(
+            stream,
+            ty,
+            w,
+            xq,
+            xsc,
+            tbl,
+            ids,
+            slot_base,
+            count,
+            y,
+            y_off,
+            k,
+            m,
+            slice_bytes,
+            packed,
             false,
         )
     }
