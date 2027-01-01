@@ -2739,34 +2739,39 @@ impl Qwen4VkExec {
             }
             self.gs.place[il] = eff;
         }
-        // The staging buffers hold one host/disk layer; pure DiskCached manages `self.stage` on demand for prefill.
+        // Layers that are on disk for the first time: the store has to know them.
+        let on_disk = |l: &GLayer| l.exp.as_ref().is_some_and(|e| e.is_disk());
+        let known = |il: usize| self.disk_store.as_ref().is_some_and(|d| d.has_layer(il));
+        if (0..self.layers.len()).any(|il| on_disk(&self.layers[il]) && !known(il)) {
+            (self.disk_store, self.miss_stage) = (None, None);
+            let (store, ms, stage_cap, max_exp) = build_disk_store(&ctx, &g, lw, &self.layers)?;
+            (self.disk_store, self.miss_stage) = (Some(store), Some(ms));
+            (self.miss_stage_cap, self.miss_stage_stride) = (stage_cap, max_exp);
+            let mut need = self.disk_stage_need;
+            for (_, w) in self.layers.iter().zip(lw).filter(|(l, _)| on_disk(l)) {
+                for (m, t) in need.iter_mut().zip([&w.ffn.gate_exps, &w.ffn.up_exps, &w.ffn.down_exps]) {
+                    *m = (*m).max(t.info.n_bytes);
+                }
+            }
+            self.disk_stage_need = need;
+            // One that was made for host layers can be too small; `ensure_disk_stage` makes the next one.
+            if self.stage.as_ref().is_some_and(|s| s.iter().zip(need).any(|(b, n)| b.size() < n)) {
+                self.stage = None;
+            }
+        }
+        // The staging buffers hold one host layer; pure DiskCached manages `self.stage` on demand for prefill.
         let mut need = [0u64; 3];
         let mut any_gtt = false;
-        let mut any_disk = false;
         for (il, l) in self.layers.iter().enumerate() {
-            if let Some(e) = l.exp.as_ref() {
-                if (!self.direct_host && e.in_gtt()) || e.is_disk() {
-                    if !self.direct_host && e.in_gtt() {
-                        any_gtt = true;
-                    }
-                    if e.is_disk() {
-                        any_disk = true;
-                    }
-                    let f = &lw[il].ffn;
-                    for (m, t) in need.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
-                        *m = (*m).max(t.info.n_bytes);
-                    }
+            if !self.direct_host && l.exp.as_ref().is_some_and(|e| e.in_gtt()) {
+                any_gtt = true;
+                let f = &lw[il].ffn;
+                for (m, t) in need.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
+                    *m = (*m).max(t.info.n_bytes);
                 }
             }
         }
-        if any_disk && self.disk_store.is_none() {
-            let (store, ms, stage_cap, max_exp) = build_disk_store(&ctx, &g, lw, &self.layers)?;
-            self.disk_store = Some(store);
-            self.miss_stage = Some(ms);
-            self.miss_stage_cap = stage_cap;
-            self.miss_stage_stride = max_exp;
-        }
-        let fits = (!any_gtt && !any_disk)
+        let fits = !any_gtt
             || need.iter().all(|&n| n == 0)
             || self
                 .stage

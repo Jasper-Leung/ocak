@@ -3323,6 +3323,11 @@ impl DiskExpertStore {
         self.cache.capacity_slots()
     }
 
+    /// Whether the store was made with layer `il`.
+    pub fn has_layer(&self, il: usize) -> bool {
+        self.layers.get(il).is_some_and(Option::is_some)
+    }
+
     pub fn is_direct_io(&self) -> bool {
         self.direct_io
     }
