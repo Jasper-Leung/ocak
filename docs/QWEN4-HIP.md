@@ -1036,3 +1036,29 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
 - **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 62 passed/9 ignored (new epilogue test);
   `ocak-engine` qwen4 15 passed/10 ignored; `qwen4_hip_mtp_check` rows/rollback maxdiff 0.0000,
   36/60; parity `PARITY OK` on IQ3 and IQ4.
+
+## HC batch op fusion / launch reduction (2026-12-31, working tree on top of `f4baa08`)
+
+- **`hc_combine_norm_batch_q8_f32`** (`moe_ops.rs`): batched equivalent of the existing single-token
+  `hc_combine_norm_q8`; applies `res[t][s*n+d] += 2*sigmoid(inject[t*hc+s])*y[t*n+d]` and writes
+  the per-stream RMSNorm + Q8 of the updated residual in one kernel. `hc_mix_batch_dev_after_combine`
+  now replaces the per-layer `hc_combine_batch_dev` + `hc_mix_batch_dev(hc_ffn)` launch pair in both
+  the prefill batch loop and `verify_batch_enqueue`. Bitwise test
+  `hip_hc_combine_norm_batch_q8_matches_unfused`.
+- **`hc_ffn_combine_norm_batch_q8_f32`** (`moe_ops.rs`): batch equivalent of single-token
+  `hc_ffn_combine_norm_q8`; folds the FFN epilogue (routed + gated shared FFN) into the *next* layer's
+  attn-mix RMSNorm + Q8. `ffn_batch_dev` now leaves the epilogue pending (`ffn_epilogue_batch_dev`
+  flushes it at PLE boundaries and before verify snapshots); `hc_mix_batch_dev_after_ffn_epilogue`
+  consumes it at the next layer's `hc_attn` mix (or the prefill head mix). Bitwise test
+  `hip_hc_ffn_combine_norm_batch_q8_matches_unfused`.
+- Removes one HC RMSNorm kernel + combine kernel per layer (and one FFN epilogue kernel for non-PLE
+  layers), shrinking the HC chain while keeping the exact arithmetic order.
+- **Measured (IQ3 512/128 graph labels)**: `hipGraph:verify_batch2` 581.4→578.0 ms,
+  `verify_batch3` 529.0→526.1 ms, draft unchanged 116.8 ms; verify total ~1104 ms (from 1200 ms at
+  `6ad6d0c`, -8.0%). Decode last-32 clean run **104.3 tok/s** (MTP 74/74).
+- **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 64 passed / 9 ignored (3 new bitwise
+  kernel tests); `ocak-engine` qwen4 15/10; `qwen4_hip_mtp_check` rows/rollback maxdiff 0.0000,
+  36/60; parity `PARITY OK` on IQ3 and IQ4.
+- **Again rejected**: row-tiled qmv kernels (`RT=2, MAXB=4`, VK `qmv_q8r` loop order included)
+  still regress HIP verify (581→652 ms batch2, 528→565 ms batch3); HIP's per-row `qmv2`/`qmv3`
+  kernels stay.

@@ -686,6 +686,119 @@ void rms_norm_hc_batch_q8_f32(
     }
 }
 
+// Batched hc_combine_f32 + rms_norm_hc_batch_q8_f32: res[t][s*n+d] += 2*sigmoid(inject[t*hc+s])*y[t*n+d],
+// then per-stream RMSNorm of the updated res into out[t][s*n..] with its Q8 form. Bit-identical to
+// `hc_combine_batch_f32` then `rms_norm_hc_batch_q8_f32`.
+// Grid: (batch*hc, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void hc_combine_norm_batch_q8_f32(
+    float* __restrict__ res,
+    const float* __restrict__ y,
+    const float* __restrict__ inject,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n,
+    u32 hc,
+    u32 batch,
+    float eps
+) {
+    __shared__ float smem[8];
+    u32 lid = threadIdx.x;
+    u32 idx = blockIdx.x;
+    u32 t = idx / hc;
+    u32 s = idx % hc;
+    if (t >= batch) return;
+    u32 ch = hc * n;
+    float* rr = res + (u64)t * ch + (u64)s * n;
+    const float* yr = y + (u64)t * n;
+    const float* wr = w + (u64)s * n;
+    float* orow = out + (u64)t * ch + (u64)s * n;
+    float gw = 2.0f / (1.0f + __expf(-inject[(u64)t * hc + s]));
+    float ss = 0.0f;
+    for (u32 i = lid; i < n; i += 256u) {
+        float v = __fmaf_rn(gw, yr[i], rr[i]);
+        rr[i] = v;
+        ss = __fmaf_rn(v, v, ss);
+    }
+    ss = wave32_sum_f32(ss);
+    if ((lid & 31u) == 0u) smem[lid >> 5] = ss;
+    lds_barrier();
+    if (lid < 8u) {
+        float v = smem[lid];
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_xor(v, off, 8);
+        smem[lid] = v;
+    }
+    lds_barrier();
+    float scale = rsqrtf(smem[0] / (float)n + eps);
+    u32 yoff = s * n + t * ch;
+    for (u32 i = lid; i < n; i += 256u) {
+        float v = rr[i] * scale * wr[i];
+        orow[i] = v;
+        warp_quant_q8_block(v, lid & 31u, (yoff + i) >> 5, xq, xsc);
+    }
+}
+
+// Batched FFN epilogue + rms_norm_hc_batch_q8: res[t][s*n+d] += 2*sigmoid(inject[t*hc+s]) *
+// (routed[t][d] + sg[t]*shared[t][d]), then per-stream RMSNorm of updated res into out (+Q8).
+// Bit-identical to `hc_combine_scaled_add_batch_f32` then `rms_norm_hc_batch_q8_f32`.
+// Grid: (batch*hc, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void hc_ffn_combine_norm_batch_q8_f32(
+    float* __restrict__ res,
+    const float* __restrict__ routed,
+    const float* __restrict__ shared,
+    const float* __restrict__ sg,
+    const float* __restrict__ inject,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n,
+    u32 hc,
+    u32 batch,
+    float eps
+) {
+    __shared__ float smem[8];
+    u32 lid = threadIdx.x;
+    u32 idx = blockIdx.x;
+    u32 t = idx / hc;
+    u32 s = idx % hc;
+    if (t >= batch) return;
+    u32 ch = hc * n;
+    float* rr = res + (u64)t * ch + (u64)s * n;
+    const float* rout = routed + (u64)t * n;
+    const float* sh = shared + (u64)t * n;
+    const float* wr = w + (u64)s * n;
+    float* orow = out + (u64)t * ch + (u64)s * n;
+    float gw = 2.0f / (1.0f + __expf(-inject[(u64)t * hc + s]));
+    float sgv = sg[t];
+    float ss = 0.0f;
+    for (u32 i = lid; i < n; i += 256u) {
+        float val = __fmaf_rn(sgv, sh[i], rout[i]);
+        float v = __fmaf_rn(gw, val, rr[i]);
+        rr[i] = v;
+        ss = __fmaf_rn(v, v, ss);
+    }
+    ss = wave32_sum_f32(ss);
+    if ((lid & 31u) == 0u) smem[lid >> 5] = ss;
+    lds_barrier();
+    if (lid < 8u) {
+        float v = smem[lid];
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_xor(v, off, 8);
+        smem[lid] = v;
+    }
+    lds_barrier();
+    float scale = rsqrtf(smem[0] / (float)n + eps);
+    u32 yoff = s * n + t * ch;
+    for (u32 i = lid; i < n; i += 256u) {
+        float v = rr[i] * scale * wr[i];
+        orow[i] = v;
+        warp_quant_q8_block(v, lid & 31u, (yoff + i) >> 5, xq, xsc);
+    }
+}
+
 // Combined hc_combine_f32 + rms_norm_strided_q8_f32.
 // res[s*n+d] += 2/(1+exp(-inject[s])) * y[d], then RMSNorm(res[s*n..]) * norm_w[s*n+d] with the Q8
 // form written in the same launch (bit-identical to hc_combine then rms_norm_strided_q8).
@@ -5327,6 +5440,8 @@ pub struct HipMoeOps {
     hc_ffn_combine_norm_q8_f32: HipFunction,
     rms_norm_strided_q8_f32: HipFunction,
     rms_norm_hc_batch_q8_f32: HipFunction,
+    hc_combine_norm_batch_q8_f32: HipFunction,
+    hc_ffn_combine_norm_batch_q8_f32: HipFunction,
     hc_reduce_q8_f32: HipFunction,
     hc_reduce_batch_q8_f32: HipFunction,
     hc_lo_batch_q8_f32: HipFunction,
@@ -5443,6 +5558,8 @@ impl HipMoeOps {
             hc_ffn_combine_norm_q8_f32: module.function("hc_ffn_combine_norm_q8_f32")?,
             rms_norm_strided_q8_f32: module.function("rms_norm_strided_q8_f32")?,
             rms_norm_hc_batch_q8_f32: module.function("rms_norm_hc_batch_q8_f32")?,
+            hc_combine_norm_batch_q8_f32: module.function("hc_combine_norm_batch_q8_f32")?,
+            hc_ffn_combine_norm_batch_q8_f32: module.function("hc_ffn_combine_norm_batch_q8_f32")?,
             hc_reduce_q8_f32: module.function("hc_reduce_q8_f32")?,
             hc_reduce_batch_q8_f32: module.function("hc_reduce_batch_q8_f32")?,
             hc_lo_batch_q8_f32: module.function("hc_lo_batch_q8_f32")?,
@@ -6125,6 +6242,114 @@ impl HipMoeOps {
         ];
         unsafe {
             self.rms_norm_hc_batch_q8_f32
+                .launch(stream, (batch * hc, 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Batched `hc_combine_batch` + `rms_norm_hc_batch_q8`: update `res[t][s*n+d]` with the combined
+    /// sublayer output `y[t]` and write the per-stream RMSNorm + Q8 into `out`/`xq`/`xsc` in one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_norm_batch_q8(
+        &self,
+        stream: &HipStream,
+        res: &HipBuffer,
+        y: &HipBuffer,
+        inject: &HipBuffer,
+        w: &HipBuffer,
+        out: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n: u32,
+        hc: u32,
+        batch: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        if hc == 0 || batch == 0 {
+            return Ok(());
+        }
+        let mut rp = res.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut jp = inject.as_device_ptr();
+        let mut wp = w.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut b = batch;
+        let mut ep = eps;
+        let mut params: [*mut c_void; 11] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.hc_combine_norm_batch_q8_f32
+                .launch(stream, (batch * hc, 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Batched FFN epilogue + next HC mix's `rms_norm_hc_batch_q8`: update `res[t][s*n+d]` with the
+    /// routed/shared FFN output and write the per-stream RMSNorm + Q8 into `out`/`xq`/`xsc`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_ffn_combine_norm_batch_q8(
+        &self,
+        stream: &HipStream,
+        res: &HipBuffer,
+        routed: &HipBuffer,
+        shared: &HipBuffer,
+        sg: &HipBuffer,
+        inject: &HipBuffer,
+        w: &HipBuffer,
+        out: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n: u32,
+        hc: u32,
+        batch: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        if hc == 0 || batch == 0 {
+            return Ok(());
+        }
+        let mut rp = res.as_device_ptr();
+        let mut ap = routed.as_device_ptr();
+        let mut bp = shared.as_device_ptr();
+        let mut gp = sg.as_device_ptr();
+        let mut jp = inject.as_device_ptr();
+        let mut wp = w.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut b = batch;
+        let mut ep = eps;
+        let mut params: [*mut c_void; 13] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut ap as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.hc_ffn_combine_norm_batch_q8_f32
                 .launch(stream, (batch * hc, 1, 1), (256, 1, 1), 0, &mut params)
         }
     }

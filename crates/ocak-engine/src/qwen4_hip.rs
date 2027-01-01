@@ -4869,25 +4869,116 @@ impl Qwen4HipExec {
         write_q8: bool,
         exact_proj: bool,
     ) -> Result<(), EngineError> {
+        self.hc_mix_batch_dev_pre(hcw, with_inject, res, cur, inject, batch, write_q8, exact_proj, None, false)
+    }
+
+    /// `hc_mix_batch_dev` with the preceding sublayer combine folded into the leading RMSNorm:
+    /// `res += 2*sigmoid(inject)*y` then normalize into `bx`/`bxq`/`bxsc` in one launch.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix_batch_dev_after_combine(
+        &self,
+        hcw: &HipHc,
+        with_inject: bool,
+        res: &HipBuffer,
+        y: &HipBuffer,
+        cur: &HipBuffer,
+        inject: &HipBuffer,
+        batch: usize,
+        write_q8: bool,
+        exact_proj: bool,
+    ) -> Result<(), EngineError> {
+        self.hc_mix_batch_dev_pre(hcw, with_inject, res, cur, inject, batch, write_q8, exact_proj, Some(y), false)
+    }
+
+    /// `hc_mix_batch_dev` with the previous layer's FFN epilogue folded into the leading RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix_batch_dev_after_ffn_epilogue(
+        &self,
+        hcw: &HipHc,
+        with_inject: bool,
+        res: &HipBuffer,
+        cur: &HipBuffer,
+        inject: &HipBuffer,
+        batch: usize,
+        write_q8: bool,
+        exact_proj: bool,
+    ) -> Result<(), EngineError> {
+        self.hc_mix_batch_dev_pre(hcw, with_inject, res, cur, inject, batch, write_q8, exact_proj, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix_batch_dev_pre(
+        &self,
+        hcw: &HipHc,
+        with_inject: bool,
+        res: &HipBuffer,
+        cur: &HipBuffer,
+        inject: &HipBuffer,
+        batch: usize,
+        write_q8: bool,
+        exact_proj: bool,
+        combine_y: Option<&HipBuffer>,
+        ffn_epilogue: bool,
+    ) -> Result<(), EngineError> {
         let _p = phase::begin(phase::HC);
         let (n_embd, hc) = (self.n_embd, self.hc);
         let moe = self
             .moe_ops
             .as_ref()
             .ok_or_else(|| unsupported("qwen4exp: batch_dev needs the MoE kernels"))?;
-        moe.rms_norm_hc_batch_q8(
-            &self.stream,
-            res,
-            &hcw.norm_dev,
-            &self.bx,
-            &self.bxq,
-            &self.bxsc,
-            n_embd as u32,
-            hc as u32,
-            batch as u32,
-            self.eps,
-        )
-        .map_err(be)?;
+        if ffn_epilogue {
+            let sc = self
+                .ex
+                .as_ref()
+                .ok_or_else(|| unsupported("qwen4exp: batch_dev needs MoE scratch"))?;
+            moe.hc_ffn_combine_norm_batch_q8(
+                &self.stream,
+                res,
+                &sc.out,
+                &self.by,
+                &self.sg_batch,
+                inject,
+                &hcw.norm_dev,
+                &self.bx,
+                &self.bxq,
+                &self.bxsc,
+                n_embd as u32,
+                hc as u32,
+                batch as u32,
+                self.eps,
+            )
+            .map_err(be)?;
+        } else if let Some(y) = combine_y {
+            moe.hc_combine_norm_batch_q8(
+                &self.stream,
+                res,
+                y,
+                inject,
+                &hcw.norm_dev,
+                &self.bx,
+                &self.bxq,
+                &self.bxsc,
+                n_embd as u32,
+                hc as u32,
+                batch as u32,
+                self.eps,
+            )
+            .map_err(be)?;
+        } else {
+            moe.rms_norm_hc_batch_q8(
+                &self.stream,
+                res,
+                &hcw.norm_dev,
+                &self.bx,
+                &self.bxq,
+                &self.bxsc,
+                n_embd as u32,
+                hc as u32,
+                batch as u32,
+                self.eps,
+            )
+            .map_err(be)?;
+        }
         let down = match (hcw.down_inject.as_ref(), hcw.down.as_ref()) {
             (Some(di), _) => di,
             (None, Some(d)) => d,
@@ -4964,13 +5055,6 @@ impl Qwen4HipExec {
                 .map_err(be)?;
         }
         Ok(())
-    }
-
-    /// Batched hyper-connection combine on the device: `res[t][s*n+d] += y[t][d] * 2*sigmoid(inject[t][s])`.
-    fn hc_combine_batch_dev(&self, res: &HipBuffer, y: &HipBuffer, inject: &HipBuffer, batch: usize) -> Result<(), EngineError> {
-        self.kernels
-            .hc_combine_batch(&self.stream, res, y, inject, self.n_embd as u32, self.hc as u32, batch as u32)
-            .map_err(be)
     }
 
     /// Batched device PLE for one layer: the per-token n-gram embeddings are already in `ple_emb_batch`;
@@ -5758,8 +5842,17 @@ impl Qwen4HipExec {
                 .dot_sig(&self.stream, &self.cur_batch, gin, &self.sg_batch, self.n_embd as u32, batch as u32)
                 .map_err(be)?;
         }
-        // FFN epilogue: routed sum (`sc.out`) + gated shared FFN (`self.by`) folded straight into the
-        // residual update, matching the separate add_scaled_id x2 + copy + hc_combine sequence bitwise.
+        // The FFN epilogue is left in `sc.out`/`self.by`/`sg_batch` (and the inject in `hc_inject`):
+        // the next batch consumer folds the residual update into its leading HC norm.
+        Ok(())
+    }
+
+    /// Apply a deferred FFN epilogue to `res_batch` (used before PLE layers and at the end of verify).
+    fn ffn_epilogue_batch_dev(&self, batch: usize) -> Result<(), EngineError> {
+        let sc = self
+            .ex
+            .as_ref()
+            .ok_or_else(|| unsupported("qwen4exp: batch_dev needs MoE scratch"))?;
         self.kernels
             .hc_combine_scaled_add_batch(
                 &self.stream,
@@ -5772,8 +5865,7 @@ impl Qwen4HipExec {
                 self.hc as u32,
                 batch as u32,
             )
-            .map_err(be)?;
-        Ok(())
+            .map_err(be)
     }
 
     /// Every layer has its experts and (for full attention) its KV cache on the device: a captured graph cannot
@@ -9245,31 +9337,49 @@ impl Qwen4HipExec {
                 self.stage_fill(s, 1)?;
             }
         }
+        let mut pending_ffn = false;
         for il in 0..self.layers.len() {
             if self.layers[il].ple_key.is_some() {
+                if pending_ffn {
+                    self.ffn_epilogue_batch_dev(n)?;
+                    pending_ffn = false;
+                }
                 self.ple_batch_dev(il, n, false)?;
             }
             let is_recr = self.layers[il].mixer.qkvz.is_some();
-            self.hc_mix_batch_dev(
-                &self.layers[il].hc_attn,
-                true,
-                &self.res_batch,
-                &self.cur_batch,
-                &self.hc_inject,
-                n,
-                true,
-                false,
-            )?;
+            if pending_ffn {
+                self.hc_mix_batch_dev_after_ffn_epilogue(
+                    &self.layers[il].hc_attn,
+                    true,
+                    &self.res_batch,
+                    &self.cur_batch,
+                    &self.hc_inject,
+                    n,
+                    true,
+                    false,
+                )?;
+            } else {
+                self.hc_mix_batch_dev(
+                    &self.layers[il].hc_attn,
+                    true,
+                    &self.res_batch,
+                    &self.cur_batch,
+                    &self.hc_inject,
+                    n,
+                    true,
+                    false,
+                )?;
+            }
             if is_recr {
                 self.gdn_batch_dev(il, n, false)?;
             } else {
                 self.attn_batch_dev(il, pos0, n, false)?;
             }
-            self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
-            self.hc_mix_batch_dev(
+            self.hc_mix_batch_dev_after_combine(
                 &self.layers[il].hc_ffn,
                 true,
                 &self.res_batch,
+                &self.y_batch,
                 &self.cur_batch,
                 &self.hc_inject,
                 n,
@@ -9277,6 +9387,7 @@ impl Qwen4HipExec {
                 false,
             )?;
             self.ffn_batch_dev(il, n, stage)?;
+            pending_ffn = true;
         }
         // Stage 2B: drain the copy stream once per chunk, then invalidate each staged GTT layer's decode
         // cache (staging overwrote the shared-arena region its slots live in); zeroing the state resets the
@@ -9294,16 +9405,29 @@ impl Qwen4HipExec {
             self.ple_dev_hist_dirty = false;
             self.ple_host_hist_dirty = true;
         }
-        self.hc_mix_batch_dev(
-            &self.head,
-            false,
-            &self.res_batch,
-            &self.cur_batch,
-            &self.hc_inject,
-            n,
-            false,
-            false,
-        )?;
+        if pending_ffn {
+            self.hc_mix_batch_dev_after_ffn_epilogue(
+                &self.head,
+                false,
+                &self.res_batch,
+                &self.cur_batch,
+                &self.hc_inject,
+                n,
+                false,
+                false,
+            )?;
+        } else {
+            self.hc_mix_batch_dev(
+                &self.head,
+                false,
+                &self.res_batch,
+                &self.cur_batch,
+                &self.hc_inject,
+                n,
+                false,
+                false,
+            )?;
+        }
         self.sync()?;
         if self.h_last.len() != ch {
             self.h_last.resize(ch, 0.0);
@@ -9540,31 +9664,49 @@ impl Qwen4HipExec {
     /// rows), with GDN/PLE state updated in token order and per-token rollback snapshots recorded.
     fn verify_batch_enqueue(&self, pos0: usize, n: usize) -> Result<(), EngineError> {
         let hc_n = self.hc * self.n_embd;
+        let mut pending_ffn = false;
         for il in 0..self.layers.len() {
             if self.layers[il].ple_key.is_some() {
+                if pending_ffn {
+                    self.ffn_epilogue_batch_dev(n)?;
+                    pending_ffn = false;
+                }
                 self.ple_batch_dev(il, n, true)?;
             }
             let is_recr = self.layers[il].mixer.qkvz.is_some();
-            self.hc_mix_batch_dev(
-                &self.layers[il].hc_attn,
-                true,
-                &self.res_batch,
-                &self.cur_batch,
-                &self.hc_inject,
-                n,
-                true,
-                false,
-            )?;
+            if pending_ffn {
+                self.hc_mix_batch_dev_after_ffn_epilogue(
+                    &self.layers[il].hc_attn,
+                    true,
+                    &self.res_batch,
+                    &self.cur_batch,
+                    &self.hc_inject,
+                    n,
+                    true,
+                    false,
+                )?;
+            } else {
+                self.hc_mix_batch_dev(
+                    &self.layers[il].hc_attn,
+                    true,
+                    &self.res_batch,
+                    &self.cur_batch,
+                    &self.hc_inject,
+                    n,
+                    true,
+                    false,
+                )?;
+            }
             if is_recr {
                 self.gdn_batch_dev(il, n, true)?;
             } else {
                 self.attn_batch_dev(il, pos0, n, true)?;
             }
-            self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
-            self.hc_mix_batch_dev(
+            self.hc_mix_batch_dev_after_combine(
                 &self.layers[il].hc_ffn,
                 true,
                 &self.res_batch,
+                &self.y_batch,
                 &self.cur_batch,
                 &self.hc_inject,
                 n,
@@ -9572,6 +9714,10 @@ impl Qwen4HipExec {
                 false,
             )?;
             self.ffn_batch_dev(il, n, None)?;
+            pending_ffn = true;
+        }
+        if pending_ffn {
+            self.ffn_epilogue_batch_dev(n)?;
         }
         for i in 0..n - 1 {
             self.ver_snap_res[i]
