@@ -1,6 +1,7 @@
 //! Multi-protocol HTTP/SSE server: OpenAI, Anthropic `/v1/messages`, Embeddings, Audio/ASR,
 //! Prometheus `/metrics`, Admin SSE, embedded `/ui`, and RX 6700 XT WarmSleep watchdog.
 pub mod batch;
+mod body;
 mod documents;
 mod hf;
 pub mod oneshot;
@@ -105,6 +106,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/responses", post(responses))
         .route("/v1/completions", post(completions))
+        .route("/infill", post(infill))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))
         .route("/v2/rerank", post(rerank))

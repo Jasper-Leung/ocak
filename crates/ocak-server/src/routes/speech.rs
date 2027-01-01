@@ -68,7 +68,7 @@ pub(crate) async fn audio_voices(State(st): State<Arc<AppState>>) -> Response {
     Json(json!({ "voices": voices })).into_response()
 }
 
-pub(crate) async fn audio_speech(State(st): State<Arc<AppState>>, Json(req): Json<SpeechRequest>) -> Response {
+pub(crate) async fn audio_speech(State(st): State<Arc<AppState>>, crate::body::Body(req): crate::body::Body<SpeechRequest>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let bad = |m: String| oai_error(StatusCode::BAD_REQUEST, m);
     let entry = match tts_model(&st, req.model.as_deref()) {

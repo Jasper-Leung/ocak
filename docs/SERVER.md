@@ -24,7 +24,8 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `POST` | `/models/unload` | `{"model": NAME}`: unload a model and release the GPU, after a reply that is still being written. 400 if it is unknown or not loaded |
 | `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
 | `POST` | `/v1/responses` | OpenAI Responses API (streaming, function tools, `text.format`, reasoning as summaries), see [below](#request-features) |
-| `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
+| `POST` | `/v1/completions` | OpenAI legacy completions (raw prompts, streaming, fill-in-the-middle), see [below](#request-features) |
+| `POST` | `/infill` | Fill-in-the-middle as in llama.cpp, for its editor plugins (llama.vim, llama.vscode), see [below](#request-features) |
 | `POST` | `/v1/embeddings` | L2-normalised embeddings, pooled as the model file says (Qwen3-Embedding: the last token; chat models: the mean over the text). `input` is a text, a list of the model's own token ids, or an array of up to 256 of them, each cut to the model's context. Token ids are read as they are, without added BOS, EOS or other marks; `dimensions` and `encoding_format` (`float`, `base64`) work as in the OpenAI API |
 | `POST` | `/v1/rerank` | Scores documents for a query, best first (also at `/rerank` and `/v2/rerank`), as in the Jina and Cohere APIs: `query`, `documents` (up to 1000 texts, or objects with a `text`), `top_n`, `return_documents`; without `model` the first reranker is used. Scores go from 0 to 1; `raw_scores: true` gives the number a `bert` model makes itself. With `texts` in place of `documents` the reply is that of text-embeddings-inference (`[{index, score}]`, `return_text`) |
 | `POST` | `/v1/systemone` | Typed answers of a [decision model](#decisions) about a text: a choice, a score or yes/no, with probabilities |
@@ -96,9 +97,15 @@ thinking off. Function tools work, tools that OpenAI runs itself (`web_search`, 
 `{"type": "json_schema", "json_schema": {"schema": {...}}}` the reply is constrained to the schema
 (properties are emitted in declared order, only declared properties, `required` honoured). Supported:
 `type` (also as a list), `enum`, `const`, `anyOf` / `oneOf`, `properties` / `required`, `items` with
-`minItems` / `maxItems` (up to 64), local `$ref` (bounded depth) and `nullable`; keywords such as
-`pattern`, `minLength` or numeric bounds are ignored, and an object schema without `properties` accepts
-any JSON object. A schema using something else (`allOf`, an unknown `type`, a `$ref` that recurses
+`minItems` / `maxItems` (up to 64), local `$ref` (bounded depth), `nullable`, `allOf` with one schema in it, and
+
+- for strings: `pattern`, `format` (`date`, `time`, `date-time`, `email`, `ipv4`, `uuid`), or `minLength` / `maxLength` (up to
+  256). A pattern with look-around, back-references or `\b` is ignored, and so are other formats.
+- for numbers: `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`. For the type `number`, bounds are taken to the next
+  whole number outside (0.5 to 2.5 allows 0 to 3), and a number with bounds has no exponent.
+
+Other keywords are ignored. An object schema without `properties` accepts any JSON object, or one whose values are as
+`additionalProperties` says. A schema using something else (`allOf`, an unknown `type`, a `$ref` that recurses
 too deeply, ...) is rejected with a 400 naming the construct.
 
 **Log-probabilities.** `logprobs: true` with `top_logprobs` (0-20) returns, per generated token, its
@@ -107,6 +114,22 @@ alternatives, in the OpenAI `choices[].logprobs.content` shape. With `stream: tr
 empty `delta` and `logprobs.content`, sent as tokens are decoded (slightly ahead of the text a stop filter may
 hold back). Drafts stay on. The values come from the verify pass, so where drafts change the rounding (Inkling), they can
 differ slightly from a run without drafts.
+
+**`logit_bias`** (chat and text completions): `{"TOKEN_ID": NUMBER}` with numbers from -100 (the token never comes) to 100, for up to
+1024 tokens. Drafts that need the plain best token are checked the slower way then. Diffusion models ignore it.
+
+**Fields.** A field of `null` counts as missing. `max_tokens: -1` means no limit, and `top_k` of 0 or -1 turns it off. A body that
+cannot be read is a 400 with the usual error object.
+
+**Text completions.** `/v1/completions` takes a string, a list of token ids, or a list of them as `prompt`, and answers each (with `n`, each several
+times; up to 128 replies). Token ids are turned back into text first. `echo` puts the prompt before the reply, `logprobs` (0-20)
+returns the legacy `tokens` / `token_logprobs` / `top_logprobs` / `text_offset` lists for the reply; both together are a 400,
+as there are none for the prompt. Without `temperature`, the replies are greedy.
+
+With `suffix`, the model writes what belongs between `prompt` and `suffix`. This needs a model with fill-in-the-middle tokens that was
+trained for it, such as Qwen2.5-Coder, Mellum or StarCoder 2; others get a 400, or write something else when they only have the
+tokens (Qwen3). `/infill` does the same with llama.cpp's fields: `input_prefix`, `input_suffix`, `input_extra` (other files, `filename` and
+`text`), `prompt` (the beginning of the line), `n_predict`. Without `model` it uses the loaded one. It does not stream.
 
 **Bridged models** (llama.cpp): `stream: true` is relayed live from llama-server's own SSE, token by token.
 

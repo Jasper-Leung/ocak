@@ -32,7 +32,7 @@ pub(crate) struct RerankRequest {
     raw_scores: bool,
 }
 
-pub(crate) async fn rerank(State(st): State<Arc<AppState>>, Json(req): Json<RerankRequest>) -> Response {
+pub(crate) async fn rerank(State(st): State<Arc<AppState>>, crate::body::Body(req): crate::body::Body<RerankRequest>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let bad = |m: String| oai_error(StatusCode::BAD_REQUEST, m);
     let entry = match &req.model {

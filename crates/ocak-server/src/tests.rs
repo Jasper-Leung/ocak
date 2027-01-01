@@ -737,7 +737,7 @@ async fn openai_json_schema_is_enforced() {
         &app,
         "POST",
         "/v1/chat/completions",
-        Some(body(json!({ "allOf": [ { "type": "string" } ] }))),
+        Some(body(json!({ "allOf": [ { "type": "string" }, { "minLength": 1 } ] }))),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{b}");
@@ -1391,7 +1391,7 @@ async fn invalid_embeddings_input_is_rejected() {
 
     let invalid = "non-empty string";
     let cases = [
-        (json!(null), invalid),
+        (json!(null), "missing field `input`"),
         (json!({"text": "hi"}), invalid),
         (json!(""), invalid),
         (json!([]), invalid),
@@ -1805,7 +1805,7 @@ async fn invalid_json_schema_is_rejected_before_model_loading() {
     assert!(body.contains("json_schema.schema"), "{body}");
     let (status, body) = send(json!({
         "type": "json_schema",
-        "json_schema": { "schema": { "allOf": [{ "type": "string" }] } }
+        "json_schema": { "schema": { "allOf": [{ "type": "string" }, { "minLength": 1 }] } }
     }))
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -2336,5 +2336,86 @@ async fn transcription_rejects_missing_or_bad_audio_for_asr_decoder_models() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("unreadable audio"), "{body}");
     assert!(!body.contains("cannot chat"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Clients write every field that they know, -1 for "no limit", and read errors as JSON.
+#[tokio::test]
+async fn requests_are_read_the_way_clients_write_them() {
+    let dir = std::env::temp_dir().join(format!("ocak-bodies-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    let user = json!([{ "role": "user", "content": "hi" }]);
+    // Read well: the fake model then fails to load.
+    let nulls = json!({ "model": "tiny", "messages": user, "tools": null, "stream": null, "logprobs": null, "stop": null,
+        "logit_bias": null, "max_tokens": -1, "top_k": -1 });
+    let good = [
+        ("/v1/chat/completions", nulls),
+        (
+            "/v1/chat/completions",
+            json!({ "model": "tiny", "messages": user, "max_tokens": 5.0, "logit_bias": { "1": -100 } }),
+        ),
+        (
+            "/v1/completions",
+            json!({ "model": "tiny", "prompt": ["a", "b"], "max_tokens": -1, "n": 2 }),
+        ),
+    ];
+    for (path, body) in good {
+        let (status, text) = call(&app, "POST", path, Some(body)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}: {text}");
+        assert!(text.contains("block_count"), "{path}: {text}");
+    }
+    let bad = [
+        (
+            "/v1/chat/completions",
+            json!({ "model": "tiny", "messages": [] }),
+            "must not be empty",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({ "model": "tiny", "messages": "hi" }),
+            "expected a sequence",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({ "model": "tiny", "messages": user, "max_tokens": 1.5 }),
+            "whole number",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({ "model": "tiny", "messages": user, "logit_bias": { "a": 1 } }),
+            "logit_bias",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({ "model": "tiny", "messages": user, "logit_bias": { "1": 101 } }),
+            "logit_bias",
+        ),
+        ("/v1/completions", json!({ "model": "tiny", "prompt": [1, "a"] }), "prompt must be"),
+        (
+            "/v1/completions",
+            json!({ "model": "tiny", "prompt": "a", "n": 129 }),
+            "between 1 and 128",
+        ),
+        (
+            "/v1/completions",
+            json!({ "model": "tiny", "prompt": "a", "echo": true, "logprobs": 1 }),
+            "echo",
+        ),
+        ("/infill", json!({ "input_prefix": "a" }), "no model is loaded"),
+        ("/v1/messages", json!({ "messages": user }), "missing field `model`"),
+    ];
+    for (path, body, message) in bad {
+        let (status, text) = call(&app, "POST", path, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert!(v["error"]["message"].as_str().unwrap().contains(message), "{path}: {text}");
+        assert_eq!(v["type"] == "error", path == "/v1/messages", "{text}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

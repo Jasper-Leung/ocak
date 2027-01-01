@@ -1,4 +1,5 @@
 //! OpenAI-compatible chat / text completions and embeddings.
+use crate::body::Body;
 use crate::*;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -21,11 +22,14 @@ pub(crate) struct ChatReq {
     pub(crate) messages: Vec<Value>,
     #[serde(default)]
     pub(crate) stream: bool,
+    #[serde(default, deserialize_with = "crate::body::limit")]
     pub(crate) max_tokens: Option<usize>,
     /// OpenAI's newer name for `max_tokens` (takes precedence).
+    #[serde(default, deserialize_with = "crate::body::limit")]
     pub(crate) max_completion_tokens: Option<usize>,
     pub(crate) temperature: Option<f32>,
     pub(crate) top_p: Option<f32>,
+    #[serde(default, deserialize_with = "crate::body::top_k")]
     pub(crate) top_k: Option<usize>,
     pub(crate) min_p: Option<f32>,
     pub(crate) repeat_penalty: Option<f32>,
@@ -54,6 +58,8 @@ pub(crate) struct ChatReq {
     /// `["text", "audio"]`: the reply is spoken too, as `audio: {"voice", "format"}` says (`crate::voice`).
     pub(crate) modalities: Option<Value>,
     pub(crate) audio: Option<Value>,
+    #[serde(default, deserialize_with = "crate::body::logit_bias")]
+    pub(crate) logit_bias: Vec<(u32, f32)>,
 }
 
 /// Maps a request seed to the sampler's (0 = random).
@@ -128,6 +134,7 @@ pub(crate) fn build_sampler(st: &AppState, model_id: &str, req: &ChatReq) -> Sam
         presence_penalty: req.presence_penalty.unwrap_or_else(|| f("presence-penalty", 0.0)),
         frequency_penalty: req.frequency_penalty.unwrap_or_else(|| f("frequency-penalty", 0.0)),
         seed: sampler_seed(req.seed),
+        logit_bias: req.logit_bias.as_slice().into(),
         ..preset_sampler(st, model_id, req.temperature, req.top_p, req.top_k)
     }
 }
@@ -190,6 +197,12 @@ pub(crate) fn upstream_chat_body_with(req: &ChatReq, model: &str, stream: bool) 
     put("repeat_penalty", json!(req.repeat_penalty));
     put("presence_penalty", json!(req.presence_penalty));
     put("frequency_penalty", json!(req.frequency_penalty));
+    if !req.logit_bias.is_empty() {
+        put(
+            "logit_bias",
+            req.logit_bias.iter().map(|(t, b)| (t.to_string(), json!(b))).collect(),
+        );
+    }
     if !req.stop.is_empty() {
         put("stop", json!(req.stop));
     }
@@ -271,7 +284,7 @@ pub(crate) fn upstream_chat_response(code: u16, body: Vec<u8>, stream: bool, inc
     Sse::new(stream).into_response()
 }
 
-pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(mut req): Json<ChatReq>) -> Response {
+pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMap, Body(mut req): Body<ChatReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     // Attached documents (PDF, DOCX, text) become text parts, for every model and route.
     let images_ok = crate::documents::takes_images(&st, &req.model);
@@ -341,6 +354,9 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     }
 
     // Request checks first: an invalid request must not load (and so swap out) a model before its 400.
+    if req.messages.is_empty() {
+        return oai_error(StatusCode::BAD_REQUEST, "messages must not be empty");
+    }
     let n_choices = req.n.unwrap_or(1);
     if n_choices == 0 || n_choices > 16 {
         return oai_error(StatusCode::BAD_REQUEST, "n must be between 1 and 16");
@@ -948,161 +964,6 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct CompReq {
-    pub(crate) model: String,
-    /// A string, or a list whose first string is used (n > 1 prompts are not batched).
-    pub(crate) prompt: Value,
-    #[serde(default = "def_max_tok")]
-    pub(crate) max_tokens: usize,
-    pub(crate) temperature: Option<f32>,
-    pub(crate) top_p: Option<f32>,
-    pub(crate) top_k: Option<usize>,
-    #[serde(default, deserialize_with = "de_stop")]
-    pub(crate) stop: Vec<String>,
-    #[serde(default)]
-    pub(crate) stream: bool,
-    pub(crate) seed: Option<i64>,
-}
-
-pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<CompReq>) -> Response {
-    st.requests_total.fetch_add(1, Ordering::Relaxed);
-    let Some(entry) = st.find_model(&req.model) else {
-        return oai_error(StatusCode::NOT_FOUND, "model not found");
-    };
-    if let Some(e) = not_a_chat_model(&entry) {
-        return oai_error(StatusCode::BAD_REQUEST, e);
-    }
-    let prompt = match &req.prompt {
-        Value::String(s) => s.clone(),
-        Value::Array(a) => match a.first() {
-            Some(Value::String(s)) => s.clone(),
-            None => String::new(),
-            _ => return oai_error(StatusCode::BAD_REQUEST, "prompt must be a string or a list of strings"),
-        },
-        _ => return oai_error(StatusCode::BAD_REQUEST, "prompt must be a string or a list of strings"),
-    };
-    if st.engine_kind(&entry) != "native-vulkan" {
-        return oai_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "this endpoint needs the native engine; the model is served by a llama-server bridge",
-        );
-    }
-    if let Err(e) = crate::tools::check_stop_sequences(&req.stop) {
-        return oai_error(StatusCode::BAD_REQUEST, e);
-    }
-    if let Err(e) = st.ensure_native(&entry).await {
-        return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
-    }
-    let greq = GenRequest {
-        prompt: prompt.into(),
-        parse_special: false,
-        max_tokens: req.max_tokens,
-        // Plain completions keep their historical greedy default when no temperature is given.
-        sampler: SamplerParams {
-            seed: sampler_seed(req.seed),
-            ..preset_sampler(&st, &entry.id, Some(req.temperature.unwrap_or(0.0)), req.top_p, req.top_k)
-        },
-        stop: req.stop,
-        json_mode: false,
-        json_schema: None,
-        forced_call: None,
-        logprobs: None,
-        thinking: None,
-        images: Vec::new(),
-        hiddens: None,
-    };
-    let id = format!("cmpl-{}", Uuid::new_v4());
-    let created = unix_now();
-    let model_id = entry.id.clone();
-    let finish = |f: FinishReason| match f {
-        FinishReason::Length => "length",
-        FinishReason::Stop | FinishReason::Cancelled => "stop",
-    };
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    if req.stream {
-        let (tok_tx, mut tok_rx) = mpsc::channel::<String>(batch::TOKEN_CHANNEL_CAP);
-        st.batcher.submit(
-            Arc::clone(&st),
-            batch::BatchJob {
-                model_id: model_id.clone(),
-                greq,
-                token_tx: Some(tok_tx),
-                lp_tx: None,
-                done_tx,
-            },
-        );
-        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(1024);
-        tokio::spawn(async move {
-            let chunk = |text: &str, fr: Option<&str>| {
-                json!({ "id": id, "object": "text_completion", "created": created, "model": model_id,
-                        "choices": [{ "index": 0, "text": text, "logprobs": null, "finish_reason": fr }] })
-                .to_string()
-            };
-            loop {
-                // Watch the client too: returning drops the receivers, which cancels the job.
-                let piece = tokio::select! {
-                    p = tok_rx.recv() => match p { Some(p) => p, None => break },
-                    _ = tx.closed() => return,
-                };
-                if piece.is_empty() {
-                    continue;
-                }
-                if tx.send(Ok(Event::default().data(chunk(&piece, None)))).await.is_err() {
-                    return;
-                }
-            }
-            match done_rx.await {
-                Ok(Ok(gr)) if gr.finish_reason != FinishReason::Cancelled => {
-                    let _ = tx.send(Ok(Event::default().data(chunk("", Some(finish(gr.finish_reason)))))).await;
-                }
-                other => {
-                    let msg = match other {
-                        Ok(Err(e)) => e,
-                        Ok(Ok(_)) => "generation was cancelled before it finished".to_string(),
-                        Err(_) => "generation failed or model swapped".to_string(),
-                    };
-                    let err = json!({ "error": { "message": msg, "type": "server_error", "code": null } });
-                    let _ = tx.send(Ok(Event::default().data(err.to_string()))).await;
-                }
-            }
-            let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
-        });
-        return Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()).into_response();
-    }
-    st.batcher.submit(
-        Arc::clone(&st),
-        batch::BatchJob {
-            model_id: model_id.clone(),
-            greq,
-            token_tx: None,
-            lp_tx: None,
-            done_tx,
-        },
-    );
-    match done_rx.await {
-        Ok(Ok(gr)) => Json(json!({
-            "id": id,
-            "object": "text_completion",
-            "created": created,
-            "model": model_id,
-            "choices": [{ "index": 0, "text": gr.text, "logprobs": null, "finish_reason": finish(gr.finish_reason) }],
-            "usage": {
-                "prompt_tokens": gr.timings.prompt_n,
-                "completion_tokens": gr.timings.predicted_n,
-                "total_tokens": gr.timings.prompt_n + gr.timings.predicted_n,
-                "prompt_tokens_details": {
-                    "cached_tokens": gr.timings.cache_n.min(gr.timings.prompt_n)
-                }
-            },
-            "timings": gr.timings
-        }))
-        .into_response(),
-        Ok(Err(e)) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
-}
-
-#[derive(Debug, Deserialize)]
 pub(crate) struct EmbReq {
     pub(crate) model: String,
     pub(crate) input: Value,
@@ -1143,7 +1004,7 @@ fn embedding_base64(v: &[f32]) -> Value {
     json!(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<EmbReq>) -> Response {
+pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Body(req): Body<EmbReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let Some(entry) = st.find_model(&req.model) else {
         return oai_error(StatusCode::NOT_FOUND, "model not found");

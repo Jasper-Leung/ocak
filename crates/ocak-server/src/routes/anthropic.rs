@@ -6,6 +6,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ocak_engine::{FinishReason, GenRequest, ThinkingCfg};
+use ocak_gguf::catalog::CatalogEntry;
 use ocak_tok::template::ChatMessage;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -65,7 +66,82 @@ pub(crate) fn anthropic_to_chat(
     msgs
 }
 
-pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut req): Json<AnthropicReq>) -> Response {
+/// A request as the text that the model reads.
+struct Rendered {
+    prompt: String,
+    /// The start of a forced call, which `prompt` ends with.
+    call_prefix: String,
+    started_in_think: bool,
+    /// Muse Glimmer and OpenAI Harmony (gpt-oss): the reply is a series of messages; whether the prompt opened one.
+    muse_opened: Option<bool>,
+    harmony_opened: Option<bool>,
+    n_image_markers: usize,
+}
+
+fn render(
+    st: &AppState,
+    entry: &CatalogEntry,
+    fam: ocak_tok::TemplateFamily,
+    req: &AnthropicReq,
+    tool_choice: &tools::ToolChoice,
+    tool_defs: &[tools::ToolDef],
+    vision_model: bool,
+) -> Rendered {
+    let dialect = st.tool_dialect_for(&entry.id, fam, &entry.arch);
+    let has_tools = !tool_defs.is_empty();
+    let enable_thinking = req
+        .thinking
+        .as_ref()
+        .and_then(|v| v.get("type"))
+        .and_then(|v| v.as_str())
+        .map(|t| t != "disabled")
+        .unwrap_or_else(|| st.thinks_by_default(&entry.id));
+    let chat_msgs = anthropic_to_chat(req, dialect, tool_choice, tool_defs);
+    // A template that only thinks when asked (Qwen3.5) gets its reasoning block opened whenever thinking is on (the
+    // default; same rule as /v1/chat/completions), except when a forced call must be prefilled at the reply's start.
+    let think_on_request = fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&entry.id);
+    let forced_call = has_tools && tool_choice.prefill_for(dialect).is_some();
+    let enable_thinking = enable_thinking && !(forced_call && think_on_request) || tools::always_thinks(&entry.arch);
+    let think_opened = enable_thinking && think_on_request;
+    let mut prompt = st.render_prompt(&entry.id, fam, &chat_msgs, enable_thinking);
+    prompt = crate::vision::splice_tool_tags(&prompt);
+    // A template that ends the prompt inside an open reasoning block: `<think>` (DeepSeek-R1 distills) or
+    // Gemma 4's `<|channel>thought` (after a tool result with thinking on).
+    let jinja_opened = fam == ocak_tok::TemplateFamily::Jinja
+        && (prompt.trim_end().ends_with("<think>") || prompt.trim_end().ends_with("<|channel>thought"));
+    let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened || jinja_opened;
+    let muse_opened = (dialect == tools::ToolDialect::Atem).then(|| prompt.trim_end().ends_with("<|message|>"));
+    let harmony_opened = (dialect == tools::ToolDialect::Harmony).then(|| prompt.trim_end().ends_with("<|message|>"));
+    // Image markers counted as placeholders (one per image part), before they become marker text: a client's literal
+    // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
+    let n_image_markers = crate::vision::count_placeholders(&prompt);
+    if vision_model {
+        prompt = crate::vision::splice_markers(&prompt, st.marker_arch(entry));
+    }
+    if think_opened {
+        prompt.push_str("<think>\n");
+    }
+    // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
+    let call_prefix = if has_tools && !started_in_think {
+        tool_choice.prefill_for(dialect).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    prompt.push_str(&call_prefix);
+    Rendered {
+        prompt,
+        call_prefix,
+        started_in_think,
+        muse_opened,
+        harmony_opened,
+        n_image_markers,
+    }
+}
+
+pub(crate) async fn anthropic_messages(
+    State(st): State<Arc<AppState>>,
+    crate::body::Body(mut req): crate::body::Body<AnthropicReq>,
+) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let images_ok = crate::documents::takes_images(&st, &req.model);
     if let Err(e) = crate::documents::expand_documents_async(&mut req.messages, images_ok).await {
@@ -141,47 +217,15 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
         .and_then(|v| v.get("budget_tokens"))
         .and_then(|v| v.as_u64())
         .map(|n| n as usize);
-    let enable_thinking = req
-        .thinking
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(|v| v.as_str())
-        .map(|t| t != "disabled")
-        .unwrap_or_else(|| st.thinks_by_default(&entry.id));
-    let chat_msgs = anthropic_to_chat(&req, dialect, &tool_choice, &tool_defs);
-    // A template that only thinks when asked (Qwen3.5) gets its reasoning block opened whenever thinking is on (the
-    // default; same rule as /v1/chat/completions), except when a forced call must be prefilled at the reply's start.
-    let think_on_request = fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&entry.id);
-    let forced_call = has_tools && tool_choice.prefill_for(dialect).is_some();
-    let enable_thinking = enable_thinking && !(forced_call && think_on_request) || tools::always_thinks(&entry.arch);
-    let think_opened = enable_thinking && think_on_request;
-    let mut prompt = st.render_prompt(&entry.id, fam, &chat_msgs, enable_thinking);
-    prompt = crate::vision::splice_tool_tags(&prompt);
-    // A model's own Jinja template may already end the prompt inside an open `<think>` (DeepSeek-R1 distills).
-    // A template that ends the prompt inside an open reasoning block: `<think>` (DeepSeek-R1 distills) or
-    // Gemma 4's `<|channel>thought` (after a tool result with thinking on).
-    let jinja_opened = fam == ocak_tok::TemplateFamily::Jinja
-        && (prompt.trim_end().ends_with("<think>") || prompt.trim_end().ends_with("<|channel>thought"));
-    let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened || jinja_opened;
-    // Muse Glimmer & OpenAI Harmony (gpt-oss): the reply is a series of addressed/channel messages; a prompt ending in `<|message|>` already opened one.
-    let muse_opened = (dialect == tools::ToolDialect::Atem).then(|| prompt.trim_end().ends_with("<|message|>"));
-    let harmony_opened = (dialect == tools::ToolDialect::Harmony).then(|| prompt.trim_end().ends_with("<|message|>"));
     let vision_model = !images.is_empty() || st.takes_media(&entry);
-    // Image markers counted as placeholders (one per image part), before they become marker text: a client's literal
-    // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
-    let n_image_markers = crate::vision::count_placeholders(&prompt);
-    if vision_model {
-        prompt = crate::vision::splice_markers(&prompt, st.marker_arch(&entry));
-    }
-    if think_opened {
-        prompt.push_str("<think>\n");
-    }
-    // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
-    let call_prefix = if has_tools && !started_in_think {
-        tool_choice.prefill_for(dialect).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let Rendered {
+        prompt,
+        call_prefix,
+        started_in_think,
+        muse_opened,
+        harmony_opened,
+        n_image_markers,
+    } = render(&st, &entry, fam, &req, &tool_choice, &tool_defs, vision_model);
     let strict_schema = if !call_prefix.is_empty() {
         tools::strict_forced_schema(dialect, &tool_choice, &tool_defs)
     } else {
@@ -192,7 +236,6 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
     } else {
         None
     };
-    prompt.push_str(&call_prefix);
     let internal_stop = tools::forced_call_stop(dialect, &call_prefix, &req.stop_sequences);
     // From here on the prefill is reply text: it is prepended to the generated text before parsing.
     let call_prefix = tools::prefill_text(&call_prefix);
@@ -579,7 +622,10 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
     }
 }
 
-pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json(mut req): Json<AnthropicReq>) -> Response {
+pub(crate) async fn anthropic_count_tokens(
+    State(st): State<Arc<AppState>>,
+    crate::body::Body(mut req): crate::body::Body<AnthropicReq>,
+) -> Response {
     let images_ok = crate::documents::takes_images(&st, &req.model);
     if let Err(e) = crate::documents::expand_documents_async(&mut req.messages, images_ok).await {
         return (
@@ -599,45 +645,54 @@ pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json
         Ok(v) => v,
         Err(e) => return invalid_request(e),
     };
-    let chat_msgs = anthropic_to_chat(&req, tools::ToolDialect::Hermes, &tool_choice, &tool_defs);
-    let text: String = chat_msgs
-        .iter()
-        .map(|m| crate::vision::plain_tool_tags(&m.content))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = match cached_tokenizer(entry.path.clone()).await {
+        // The prompt of the same request to /v1/messages.
+        Some(tok) => {
+            let fam = st.template_of(&entry.id, &tok);
+            render(&st, &entry, fam, &req, &tool_choice, &tool_defs, st.takes_media(&entry)).prompt
+        }
+        None => anthropic_to_chat(&req, tools::ToolDialect::Hermes, &tool_choice, &tool_defs)
+            .iter()
+            .map(|m| crate::vision::plain_tool_tags(&m.content))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
     let fallback = text.len() / 4;
-    // Opening the GGUF and building the tokenizer is blocking work: off the async workers, and
-    // cached per model file.
-    let n = cached_token_count(entry.path.clone(), text, false).await.unwrap_or(fallback);
+    let n = cached_token_count(entry.path.clone(), text, true).await.unwrap_or(fallback);
     Json(json!({ "input_tokens": n })).into_response()
 }
 
-/// Token count of `text` with the tokenizer of the GGUF at `path`. Opening the GGUF and building
-/// the tokenizer is blocking work, so it runs off the async workers and is cached per model file.
-pub(crate) async fn cached_token_count(path: std::path::PathBuf, text: String, parse_special: bool) -> Option<usize> {
+/// The tokenizer of the GGUF at `path`. Opening the GGUF and building the tokenizer is blocking work, so it runs off the
+/// async workers and is cached per model file.
+pub(crate) async fn cached_tokenizer(path: std::path::PathBuf) -> Option<Arc<ocak_tok::Tokenizer>> {
     tokio::task::spawn_blocking(move || {
         static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Arc<ocak_tok::Tokenizer>>>> =
             std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(Default::default);
         let cached = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path).cloned();
-        let tok = match cached {
-            Some(t) => t,
-            None => {
-                let gf = ocak_gguf::GgufFile::open(&path).ok()?;
-                let t = Arc::new(ocak_tok::Tokenizer::from_gguf(&gf).ok()?);
-                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.len() >= 16 {
-                    guard.clear();
-                }
-                guard.insert(path, Arc::clone(&t));
-                t
-            }
-        };
-        Some(tok.encode(&text, true, parse_special).len())
+        if cached.is_some() {
+            return cached;
+        }
+        let gf = ocak_gguf::GgufFile::open(&path).ok()?;
+        let t = Arc::new(ocak_tok::Tokenizer::from_gguf(&gf).ok()?);
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(path, Arc::clone(&t));
+        Some(t)
     })
     .await
     .ok()
     .flatten()
+}
+
+/// Token count of `text` with the tokenizer of the GGUF at `path`.
+pub(crate) async fn cached_token_count(path: std::path::PathBuf, text: String, parse_special: bool) -> Option<usize> {
+    let tok = cached_tokenizer(path).await?;
+    tokio::task::spawn_blocking(move || tok.encode(&text, true, parse_special).len())
+        .await
+        .ok()
 }
 
 // Per-token SSE events are built from typed structs instead of `json!` Value trees

@@ -89,6 +89,20 @@ pub(crate) struct ModelTemplate {
     pub(crate) max_ctx: usize,
 }
 
+impl ModelTemplate {
+    fn of(tok: &ocak_tok::Tokenizer, jinja: Option<std::sync::Arc<ocak_tok::template::JinjaTemplate>>, max_ctx: usize) -> Self {
+        let text = tok.chat_template();
+        Self {
+            jinja,
+            opens_think: ocak_tok::template::opens_think_on_request(text),
+            can_skip_think: ocak_tok::template::can_skip_think(text),
+            empty_think_block: ocak_tok::template::empty_think_block(text),
+            tool_dialect: crate::tools::ToolDialect::from_template(text),
+            max_ctx,
+        }
+    }
+}
+
 pub(crate) fn resolve_for(
     tok: &ocak_tok::Tokenizer,
 ) -> (ocak_tok::TemplateFamily, Option<std::sync::Arc<ocak_tok::template::JinjaTemplate>>) {
@@ -1212,6 +1226,14 @@ impl AppState {
         was_short
     }
 
+    /// The template family of a model that need not be loaded; its template is ready for `render_prompt` then.
+    pub(crate) fn template_of(&self, id: &str, tok: &ocak_tok::Tokenizer) -> ocak_tok::TemplateFamily {
+        let (fam, jinja) = resolve_for(tok);
+        let mut all = self.templates.write().unwrap();
+        all.entry(id.to_string()).or_insert_with(|| ModelTemplate::of(tok, jinja, 0));
+        fam
+    }
+
     /// Renders `msgs` with the loaded model's chat template.
     pub(crate) fn render_prompt(
         &self,
@@ -1343,21 +1365,9 @@ impl AppState {
                 if a.id == entry.id {
                     let (fam, jinja) = resolve_for(&a.engine.tokenizer);
                     let multi = a.engine.supports_multi_slot();
-                    let opens = ocak_tok::template::opens_think_on_request(a.engine.tokenizer.chat_template());
-                    let skips = ocak_tok::template::can_skip_think(a.engine.tokenizer.chat_template());
-                    let empty_think_block = ocak_tok::template::empty_think_block(a.engine.tokenizer.chat_template());
-                    let tool_dialect = crate::tools::ToolDialect::from_template(a.engine.tokenizer.chat_template());
-                    self.templates.write().unwrap().insert(
-                        entry.id.clone(),
-                        ModelTemplate {
-                            jinja,
-                            opens_think: opens,
-                            can_skip_think: skips,
-                            empty_think_block,
-                            tool_dialect,
-                            max_ctx: a.engine.max_ctx(),
-                        },
-                    );
+                    let template = ModelTemplate::of(&a.engine.tokenizer, jinja, a.engine.max_ctx());
+                    let opens = template.opens_think;
+                    self.templates.write().unwrap().insert(entry.id.clone(), template);
                     self.active_max_ctx.store(a.engine.max_ctx() as u64, Ordering::Relaxed);
                     *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
                     self.governor.lock().await.touch(&entry.id, Instant::now());
@@ -1438,21 +1448,9 @@ impl AppState {
         };
         let vram = eng.estimated_vram_bytes();
         let (fam, jinja) = resolve_for(&eng.tokenizer);
-        let opens = ocak_tok::template::opens_think_on_request(eng.tokenizer.chat_template());
-        let skips = ocak_tok::template::can_skip_think(eng.tokenizer.chat_template());
-        let empty_think_block = ocak_tok::template::empty_think_block(eng.tokenizer.chat_template());
-        let tool_dialect = crate::tools::ToolDialect::from_template(eng.tokenizer.chat_template());
-        self.templates.write().unwrap().insert(
-            entry.id.clone(),
-            ModelTemplate {
-                jinja,
-                opens_think: opens,
-                can_skip_think: skips,
-                empty_think_block,
-                tool_dialect,
-                max_ctx: eng.max_ctx(),
-            },
-        );
+        let template = ModelTemplate::of(&eng.tokenizer, jinja, eng.max_ctx());
+        let opens = template.opens_think;
+        self.templates.write().unwrap().insert(entry.id.clone(), template);
         let multi = eng.supports_multi_slot();
         self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);
         self.cache_engine_status(&entry.id, &eng);

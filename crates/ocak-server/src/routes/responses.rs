@@ -575,7 +575,7 @@ pub(crate) async fn responses(State(st): State<Arc<AppState>>, headers: HeaderMa
     let stream = req.stream;
     let model = st.find_model(&req.model).map_or_else(|| req.model.clone(), |e| e.id);
     let w = Writer::new(&Uuid::new_v4().simple().to_string(), unix_now(), &model, &body);
-    let chat = chat_completions(State(st), headers, Json(req)).await;
+    let chat = chat_completions(State(st), headers, crate::body::Body(req)).await;
     if !chat.status().is_success() {
         return chat;
     }
