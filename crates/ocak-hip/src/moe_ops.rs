@@ -686,6 +686,119 @@ void rms_norm_hc_batch_q8_f32(
     }
 }
 
+// Batched hc_combine_f32 + rms_norm_hc_batch_q8_f32: res[t][s*n+d] += 2*sigmoid(inject[t*hc+s])*y[t*n+d],
+// then per-stream RMSNorm of the updated res into out[t][s*n..] with its Q8 form. Bit-identical to
+// `hc_combine_batch_f32` then `rms_norm_hc_batch_q8_f32`.
+// Grid: (batch*hc, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void hc_combine_norm_batch_q8_f32(
+    float* __restrict__ res,
+    const float* __restrict__ y,
+    const float* __restrict__ inject,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n,
+    u32 hc,
+    u32 batch,
+    float eps
+) {
+    __shared__ float smem[8];
+    u32 lid = threadIdx.x;
+    u32 idx = blockIdx.x;
+    u32 t = idx / hc;
+    u32 s = idx % hc;
+    if (t >= batch) return;
+    u32 ch = hc * n;
+    float* rr = res + (u64)t * ch + (u64)s * n;
+    const float* yr = y + (u64)t * n;
+    const float* wr = w + (u64)s * n;
+    float* orow = out + (u64)t * ch + (u64)s * n;
+    float gw = 2.0f / (1.0f + __expf(-inject[(u64)t * hc + s]));
+    float ss = 0.0f;
+    for (u32 i = lid; i < n; i += 256u) {
+        float v = __fmaf_rn(gw, yr[i], rr[i]);
+        rr[i] = v;
+        ss = __fmaf_rn(v, v, ss);
+    }
+    ss = wave32_sum_f32(ss);
+    if ((lid & 31u) == 0u) smem[lid >> 5] = ss;
+    lds_barrier();
+    if (lid < 8u) {
+        float v = smem[lid];
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_xor(v, off, 8);
+        smem[lid] = v;
+    }
+    lds_barrier();
+    float scale = rsqrtf(smem[0] / (float)n + eps);
+    u32 yoff = s * n + t * ch;
+    for (u32 i = lid; i < n; i += 256u) {
+        float v = rr[i] * scale * wr[i];
+        orow[i] = v;
+        warp_quant_q8_block(v, lid & 31u, (yoff + i) >> 5, xq, xsc);
+    }
+}
+
+// Batched FFN epilogue + rms_norm_hc_batch_q8: res[t][s*n+d] += 2*sigmoid(inject[t*hc+s]) *
+// (routed[t][d] + sg[t]*shared[t][d]), then per-stream RMSNorm of updated res into out (+Q8).
+// Bit-identical to `hc_combine_scaled_add_batch_f32` then `rms_norm_hc_batch_q8_f32`.
+// Grid: (batch*hc, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void hc_ffn_combine_norm_batch_q8_f32(
+    float* __restrict__ res,
+    const float* __restrict__ routed,
+    const float* __restrict__ shared,
+    const float* __restrict__ sg,
+    const float* __restrict__ inject,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n,
+    u32 hc,
+    u32 batch,
+    float eps
+) {
+    __shared__ float smem[8];
+    u32 lid = threadIdx.x;
+    u32 idx = blockIdx.x;
+    u32 t = idx / hc;
+    u32 s = idx % hc;
+    if (t >= batch) return;
+    u32 ch = hc * n;
+    float* rr = res + (u64)t * ch + (u64)s * n;
+    const float* rout = routed + (u64)t * n;
+    const float* sh = shared + (u64)t * n;
+    const float* wr = w + (u64)s * n;
+    float* orow = out + (u64)t * ch + (u64)s * n;
+    float gw = 2.0f / (1.0f + __expf(-inject[(u64)t * hc + s]));
+    float sgv = sg[t];
+    float ss = 0.0f;
+    for (u32 i = lid; i < n; i += 256u) {
+        float val = __fmaf_rn(sgv, sh[i], rout[i]);
+        float v = __fmaf_rn(gw, val, rr[i]);
+        rr[i] = v;
+        ss = __fmaf_rn(v, v, ss);
+    }
+    ss = wave32_sum_f32(ss);
+    if ((lid & 31u) == 0u) smem[lid >> 5] = ss;
+    lds_barrier();
+    if (lid < 8u) {
+        float v = smem[lid];
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_xor(v, off, 8);
+        smem[lid] = v;
+    }
+    lds_barrier();
+    float scale = rsqrtf(smem[0] / (float)n + eps);
+    u32 yoff = s * n + t * ch;
+    for (u32 i = lid; i < n; i += 256u) {
+        float v = rr[i] * scale * wr[i];
+        orow[i] = v;
+        warp_quant_q8_block(v, lid & 31u, (yoff + i) >> 5, xq, xsc);
+    }
+}
+
 // Combined hc_combine_f32 + rms_norm_strided_q8_f32.
 // res[s*n+d] += 2/(1+exp(-inject[s])) * y[d], then RMSNorm(res[s*n..]) * norm_w[s*n+d] with the Q8
 // form written in the same launch (bit-identical to hc_combine then rms_norm_strided_q8).
@@ -1613,22 +1726,28 @@ __device__ __forceinline__ void dqi8_moe_q4_k(
     const u8* __restrict__ wr, const u32* __restrict__ tbl, u32 k0, u32& q0, u32& q1, float& d, float& mn
 ) {
     (void)tbl;
-    const u8* bp = wr + (k0 >> 8) * 144u;
+    // 144-byte blocks and row_bytes are 4-byte aligned; caller's k0 is a multiple of 8, so the
+    // scale words and qs words are aligned: four word loads instead of ~14 byte loads.
+    const u32* bp = (const u32*)(wr + (k0 >> 8) * 144u);
     u32 j = (k0 >> 5) & 7u;
     u32 l = k0 & 31u;
     u32 sc, m;
-    if (j < 4u) { sc = bp[4u + j] & 63u; m = bp[8u + j] & 63u; }
+    u32 s03 = bp[1], s47 = bp[2];
+    if (j < 4u) { sc = (s03 >> (j * 8u)) & 63u; m = (s47 >> (j * 8u)) & 63u; }
     else {
-        u32 b2 = bp[12u + (j - 4u)];
-        sc = (b2 & 0xFu) | (((bp[4u + (j - 4u)] >> 6) & 3u) << 4);
-        m  = (b2 >> 4)   | (((bp[8u + (j - 4u)] >> 6) & 3u) << 4);
+        u32 jj = (j - 4u) * 8u;
+        u32 b2 = bp[3];
+        u32 lo = (b2 >> jj) & 0xFFu;
+        sc = (lo & 0xFu) | (((s03 >> jj) >> 6) & 3u) << 4;
+        m  = (lo >> 4)   | (((s47 >> jj) >> 6) & 3u) << 4;
     }
-    d = f16at_u8(bp, 0u) * (float)sc;
-    mn = f16at_u8(bp, 2u) * (float)m;
+    u32 dm = bp[0];
+    d = f16_to_f32((u16)dm) * (float)sc;
+    mn = f16_to_f32((u16)(dm >> 16)) * (float)m;
     u32 sh = (j & 1u) * 4u;
-    const u8* qp = bp + 16u + (j >> 1) * 32u + l;
-    q0 = (load_u32_u8(qp) >> sh) & 0x0F0F0F0Fu;
-    q1 = (load_u32_u8(qp + 4u) >> sh) & 0x0F0F0F0Fu;
+    const u32* qp = (const u32*)((const u8*)bp + 16u + (j >> 1) * 32u + l);
+    q0 = (qp[0] >> sh) & 0x0F0F0F0Fu;
+    q1 = (qp[1] >> sh) & 0x0F0F0F0Fu;
 }
 
 __device__ __forceinline__ void dqi8_moe_q5_k(
@@ -1662,20 +1781,20 @@ __device__ __forceinline__ void dqi8_moe_q5_k(
 __device__ __forceinline__ void dqi8_moe_iq4_xs(
     const u8* __restrict__ wr, const u32* __restrict__ tbl, u32 k0, u32& q0, u32& q1, float& d
 ) {
-    const u8* bp = wr + (k0 >> 8) * 136u;
-    u32 ib = (k0 >> 5) & 7u;
-    u32 shb = (u32)bp[2u] | ((u32)bp[3u] << 8u);
-    u32 sl = bp[4u + (ib >> 1)];
-    i32 ls = (i32)((sl >> (4u * (ib & 1u))) & 0xFu) | (i32)(((shb >> (2u * ib)) & 3u) << 4u);
-    d = f16at_u8(bp, 0u) * (float)(ls - 32);
-    u32 p = k0 & 31u;
-    const u8* qp = bp + 8u + ib * 16u + (p & 15u);
-    u32 nsh = (p >> 4) * 4u;
+    // 136-byte blocks and row_bytes are 4-byte aligned; caller's k0 is a multiple of 8, so the
+    // header and qs loads are aligned words (four word loads instead of ~11 byte loads).
     (void)tbl;
-    u32 w0 = load_u32_u8(qp);
-    u32 w1 = load_u32_u8(qp + 4u);
-    q0 = pack4_iq4(w0 >> nsh);
-    q1 = pack4_iq4(w1 >> nsh);
+    const u32* bp = (const u32*)(wr + (k0 >> 8) * 136u);
+    u32 ib = (k0 >> 5) & 7u;
+    u32 w0 = bp[0];
+    u32 w1 = bp[1];
+    i32 ls = (i32)((w1 >> (8u * (ib >> 1) + 4u * (ib & 1u))) & 0xFu) | (i32)(((w0 >> (16u + 2u * ib)) & 3u) << 4u);
+    d = f16_to_f32((u16)w0) * (float)(ls - 32);
+    u32 p = k0 & 31u;
+    const u32* qp = (const u32*)((const u8*)bp + 8u + ib * 16u + (p & 15u));
+    u32 nsh = (p >> 4) * 4u;
+    q0 = pack4_iq4(qp[0] >> nsh);
+    q1 = pack4_iq4(qp[1] >> nsh);
 }
 
 // Tiled sdot4 grouped prefill matmul: BM=64, BN=32, BK=32, TM=4, TN=2, 256 threads (<4 KB LDS).
@@ -2050,6 +2169,9 @@ void NAME( \
 // Two 32-element blocks per barrier pair (same shape as DEFINE_QMMG_S16X2): both blocks' global
 // loads are issued one iteration ahead, so the GTT load latency is amortized over two k steps.
 // Per-output summation order is unchanged (kb, then kb+1). Requires an even kblock count.
+// Two 32-element blocks per barrier pair (same shape as DEFINE_QMMG_S16X2): both blocks' global
+// loads are issued one iteration ahead, so the GTT load latency is amortized over two k steps.
+// Per-output summation order is unchanged (kb, then kb+1). Requires an even kblock count.
 #define DEFINE_QMMG_NOMIN_X2(NAME, UNPACK) \
 extern "C" __global__ __launch_bounds__(256, 2) \
 void NAME( \
@@ -2063,10 +2185,8 @@ void NAME( \
     __shared__ float wsd[2][64]; \
     __shared__ float xsd[2][32]; \
     u32 g = blockIdx.y; \
-    u32 col0 = blockIdx.z * 32u; \
     u32 cnt = (use_list != 0u) ? list[g] : cols; \
-    if (col0 >= cnt) return; \
-    u32 ncol = min(cnt - col0, 32u); \
+    if (cnt == 0u) return; \
     u32 lid = threadIdx.x; \
     u32 row0 = blockIdx.x * 64u; \
     u32 ld_row = lid >> 2; u32 ld_part = lid & 3u; \
@@ -2074,74 +2194,84 @@ void NAME( \
     const u8* wr = wg + (u64)min(row0 + ld_row, m - 1u) * row_bytes; \
     u32 x_col = lid >> 3; u32 x_word = lid & 7u; \
     u32 kblocks = k >> 5; \
-    u32 c_clamped = min(col0 + x_col, cnt - 1u); \
-    u32 entry_ld = (use_list != 0u) ? list[n_groups + g * cap + c_clamped] : (c_clamped * n_groups + g); \
-    u32 xblk0 = (entry_ld / x_div) * kblocks; \
     u32 tx = lid & 15u; u32 ty = lid >> 4; \
-    bool active = (skip_dead == 0u) || ((ty * 2u) < ncol); \
-    float acc[2][4]; \
-    _Pragma("unroll") \
-    for (u32 j = 0u; j < 2u; j++) for (u32 i = 0u; i < 4u; i++) acc[j][i] = 0.0f; \
-    u32 qa0, qa1, qb0, qb1; float pda, pdb; \
-    u32 xwa = 0u, xwb = 0u; float xda = 0.0f, xdb = 0.0f; \
-    UNPACK(wr, tbl, ld_part * 8u, qa0, qa1, pda); \
-    UNPACK(wr, tbl, 32u + ld_part * 8u, qb0, qb1, pdb); \
-    xwa = xq[xblk0 * 8u + x_word]; xda = xsc[xblk0].x; \
-    xwb = xq[(xblk0 + 1u) * 8u + x_word]; xdb = xsc[xblk0 + 1u].x; \
-    for (u32 kb = 0u; kb < kblocks; kb += 2u) { \
-        ws[0][(ld_part * 2u) * 68u + ld_row] = qa0; \
-        ws[0][(ld_part * 2u + 1u) * 68u + ld_row] = qa1; \
-        ws[1][(ld_part * 2u) * 68u + ld_row] = qb0; \
-        ws[1][(ld_part * 2u + 1u) * 68u + ld_row] = qb1; \
-        if (ld_part == 0u) { wsd[0][ld_row] = pda; wsd[1][ld_row] = pdb; } \
-        xs[0][x_col * 9u + x_word] = xwa; xs[1][x_col * 9u + x_word] = xwb; \
-        if (x_word == 0u) { xsd[0][x_col] = xda; xsd[1][x_col] = xdb; } \
-        if (kb + 2u < kblocks) { \
-            UNPACK(wr, tbl, ((kb + 2u) << 5) + ld_part * 8u, qa0, qa1, pda); \
-            UNPACK(wr, tbl, ((kb + 3u) << 5) + ld_part * 8u, qb0, qb1, pdb); \
-            xwa = xq[(xblk0 + kb + 2u) * 8u + x_word]; xda = xsc[xblk0 + kb + 2u].x; \
-            xwb = xq[(xblk0 + kb + 3u) * 8u + x_word]; xdb = xsc[xblk0 + kb + 3u].x; \
-        } \
-        lds_barrier(); \
-        if (active) { \
-            _Pragma("unroll") \
-            for (u32 h_ = 0u; h_ < 2u; h_++) { \
-                u32 wv[4][8]; \
+    for (u32 col0 = blockIdx.z * 32u; col0 < cnt; col0 += gridDim.z * 32u) { \
+        u32 ncol = min(cnt - col0, 32u); \
+        u32 c_clamped = min(col0 + x_col, cnt - 1u); \
+        u32 entry_ld = (use_list != 0u) ? list[n_groups + g * cap + c_clamped] : (c_clamped * n_groups + g); \
+        u32 xblk0 = (entry_ld / x_div) * kblocks; \
+        bool active = (skip_dead == 0u) || ((ty * 2u) < ncol); \
+        float acc[2][4]; \
+        _Pragma("unroll") \
+        for (u32 j = 0u; j < 2u; j++) for (u32 i = 0u; i < 4u; i++) acc[j][i] = 0.0f; \
+        u32 qa0, qa1, qb0, qb1; float pda, pdb; \
+        UNPACK(wr, tbl, ld_part * 8u, qa0, qa1, pda); \
+        UNPACK(wr, tbl, 32u + ld_part * 8u, qb0, qb1, pdb); \
+        for (u32 kb = 0u; kb < kblocks; kb += 2u) { \
+            ws[0][(ld_part * 2u) * 68u + ld_row] = qa0; \
+            ws[0][(ld_part * 2u + 1u) * 68u + ld_row] = qa1; \
+            ws[1][(ld_part * 2u) * 68u + ld_row] = qb0; \
+            ws[1][(ld_part * 2u + 1u) * 68u + ld_row] = qb1; \
+            if (ld_part == 0u) { wsd[0][ld_row] = pda; wsd[1][ld_row] = pdb; } \
+            u32 xwa = xq[(xblk0 + kb) * 8u + x_word]; \
+            u32 xwb = xq[(xblk0 + kb + 1u) * 8u + x_word]; \
+            f32x4 sca = xsc[xblk0 + kb]; f32x4 scb = xsc[xblk0 + kb + 1u]; \
+            xs[0][x_col * 9u + x_word] = xwa; xs[1][x_col * 9u + x_word] = xwb; \
+            if (x_word == 0u) { xsd[0][x_col] = sca.x; xsd[1][x_col] = scb.x; } \
+            if (kb + 2u < kblocks) { \
+                UNPACK(wr, tbl, ((kb + 2u) << 5) + ld_part * 8u, qa0, qa1, pda); \
+                UNPACK(wr, tbl, ((kb + 3u) << 5) + ld_part * 8u, qb0, qb1, pdb); \
+            } \
+            lds_barrier(); \
+            if (active) { \
                 _Pragma("unroll") \
-                for (u32 w_ = 0u; w_ < 8u; w_++) { \
-                    u32x4 t_ = *(const u32x4*)&ws[h_][w_ * 68u + tx * 4u]; \
-                    wv[0][w_] = t_.x; wv[1][w_] = t_.y; wv[2][w_] = t_.z; wv[3][w_] = t_.w; \
-                } \
-                _Pragma("unroll") \
-                for (u32 j = 0u; j < 2u; j++) { \
-                    const u32* xp = &xs[h_][(ty * 2u + j) * 9u]; \
-                    float dx = xsd[h_][ty * 2u + j]; \
+                for (u32 h_ = 0u; h_ < 2u; h_++) { \
+                    i32 s[2][4]; \
                     _Pragma("unroll") \
-                    for (u32 i = 0u; i < 4u; i++) { \
-                        const u32* wp = wv[i]; \
-                        i32 s = sdot4_zero(wp[0], xp[0]); \
-                        s = sdot4(wp[1], xp[1], s); s = sdot4(wp[2], xp[2], s); s = sdot4(wp[3], xp[3], s); \
-                        s = sdot4(wp[4], xp[4], s); s = sdot4(wp[5], xp[5], s); s = sdot4(wp[6], xp[6], s); \
-                        s = sdot4(wp[7], xp[7], s); \
-                        acc[j][i] = __fmaf_rn(wsd[h_][tx * 4u + i] * dx, (float)s, acc[j][i]); \
+                    for (u32 j = 0u; j < 2u; j++) for (u32 i = 0u; i < 4u; i++) s[j][i] = 0; \
+                    _Pragma("unroll") \
+                    for (u32 w_ = 0u; w_ < 8u; w_++) { \
+                        u32x4 t_ = *(const u32x4*)&ws[h_][w_ * 68u + tx * 4u]; \
+                        u32 x0_ = xs[h_][(ty * 2u) * 9u + w_]; \
+                        u32 x1_ = xs[h_][(ty * 2u + 1u) * 9u + w_]; \
+                        s[0][0] = sdot4(t_.x, x0_, s[0][0]); s[0][1] = sdot4(t_.y, x0_, s[0][1]); \
+                        s[0][2] = sdot4(t_.z, x0_, s[0][2]); s[0][3] = sdot4(t_.w, x0_, s[0][3]); \
+                        s[1][0] = sdot4(t_.x, x1_, s[1][0]); s[1][1] = sdot4(t_.y, x1_, s[1][1]); \
+                        s[1][2] = sdot4(t_.z, x1_, s[1][2]); s[1][3] = sdot4(t_.w, x1_, s[1][3]); \
+                    } \
+                    _Pragma("unroll") \
+                    for (u32 j = 0u; j < 2u; j++) { \
+                        float dx = xsd[h_][ty * 2u + j]; \
+                        _Pragma("unroll") \
+                        for (u32 i = 0u; i < 4u; i++) { \
+                            acc[j][i] = __fmaf_rn(wsd[h_][tx * 4u + i] * dx, (float)s[j][i], acc[j][i]); \
+                        } \
                     } \
                 } \
             } \
+            lds_barrier(); \
         } \
-        lds_barrier(); \
-    } \
-    _Pragma("unroll") \
-    for (u32 j = 0u; j < 2u; j++) { \
-        u32 c = col0 + ty * 2u + j; \
-        if (c < cnt) { \
-            u32 entry = (use_list != 0u) ? list[n_groups + g * cap + c] : (c * n_groups + g); \
-            _Pragma("unroll") \
-            for (u32 i = 0u; i < 4u; i++) { \
-                u32 r = row0 + tx * 4u + i; \
-                if (r < m) y[(u64)y_off + (u64)entry * m + r] = acc[j][i]; \
+        _Pragma("unroll") \
+        for (u32 j = 0u; j < 2u; j++) { \
+            u32 c = col0 + ty * 2u + j; \
+            if (c < cnt) { \
+                u32 entry = (use_list != 0u) ? list[n_groups + g * cap + c] : (c * n_groups + g); \
+                _Pragma("unroll") \
+                for (u32 i = 0u; i < 4u; i++) { \
+                    u32 r = row0 + tx * 4u + i; \
+                    if (r < m) y[(u64)y_off + (u64)entry * m + r] = acc[j][i]; \
+                } \
             } \
         } \
     } \
+}
+
+// Indexed matvec activation row: low 16 bits are the 32-element block stride, high 16 bits a
+// token group size (slot s maps to activation row s / group; 0 = one row per slot).
+__device__ __forceinline__ u32 qmvid_xb0(u32 s, u32 x_stride_blk) {
+    u32 g = (x_stride_blk >> 16) & 0xFFFFu;
+    if (g == 0u) g = 1u;
+    return (s / g) * (x_stride_blk & 0xFFFFu);
 }
 
 // Two 32-element blocks per barrier pair with min-subtraction scales (as DEFINE_QMMG_MIN).
@@ -2160,10 +2290,8 @@ void NAME( \
     __shared__ float xsd[2][32]; \
     __shared__ float xsm[2][32]; \
     u32 g = blockIdx.y; \
-    u32 col0 = blockIdx.z * 32u; \
     u32 cnt = (use_list != 0u) ? list[g] : cols; \
-    if (col0 >= cnt) return; \
-    u32 ncol = min(cnt - col0, 32u); \
+    if (cnt == 0u) return; \
     u32 lid = threadIdx.x; \
     u32 row0 = blockIdx.x * 64u; \
     u32 ld_row = lid >> 2; u32 ld_part = lid & 3u; \
@@ -2171,71 +2299,75 @@ void NAME( \
     const u8* wr = wg + (u64)min(row0 + ld_row, m - 1u) * row_bytes; \
     u32 x_col = lid >> 3; u32 x_word = lid & 7u; \
     u32 kblocks = k >> 5; \
-    u32 c_clamped = min(col0 + x_col, cnt - 1u); \
-    u32 entry_ld = (use_list != 0u) ? list[n_groups + g * cap + c_clamped] : (c_clamped * n_groups + g); \
-    u32 xblk0 = (entry_ld / x_div) * kblocks; \
     u32 tx = lid & 15u; u32 ty = lid >> 4; \
-    bool active = (skip_dead == 0u) || ((ty * 2u) < ncol); \
-    float acc[2][4]; \
-    _Pragma("unroll") \
-    for (u32 j = 0u; j < 2u; j++) for (u32 i = 0u; i < 4u; i++) acc[j][i] = 0.0f; \
-    u32 qa0, qa1, qb0, qb1; float pda, pdb, pma, pmb; \
-    u32 xwa = 0u, xwb = 0u; float xda = 0.0f, xdb = 0.0f, xsa = 0.0f, xsb = 0.0f; \
-    UNPACK(wr, tbl, ld_part * 8u, qa0, qa1, pda, pma); \
-    UNPACK(wr, tbl, 32u + ld_part * 8u, qb0, qb1, pdb, pmb); \
-    { f32x4 sc = xsc[xblk0]; xwa = xq[xblk0 * 8u + x_word]; xda = sc.x; xsa = -(sc.y + sc.z); } \
-    { f32x4 sc = xsc[xblk0 + 1u]; xwb = xq[(xblk0 + 1u) * 8u + x_word]; xdb = sc.x; xsb = -(sc.y + sc.z); } \
-    for (u32 kb = 0u; kb < kblocks; kb += 2u) { \
-        ws[0][(ld_part * 2u) * 68u + ld_row] = qa0; \
-        ws[0][(ld_part * 2u + 1u) * 68u + ld_row] = qa1; \
-        ws[1][(ld_part * 2u) * 68u + ld_row] = qb0; \
-        ws[1][(ld_part * 2u + 1u) * 68u + ld_row] = qb1; \
-        if (ld_part == 0u) { wsd[0][ld_row] = pda; wsm[0][ld_row] = pma; wsd[1][ld_row] = pdb; wsm[1][ld_row] = pmb; } \
-        xs[0][x_col * 9u + x_word] = xwa; xs[1][x_col * 9u + x_word] = xwb; \
-        if (x_word == 0u) { xsd[0][x_col] = xda; xsm[0][x_col] = xsa; xsd[1][x_col] = xdb; xsm[1][x_col] = xsb; } \
-        if (kb + 2u < kblocks) { \
-            UNPACK(wr, tbl, ((kb + 2u) << 5) + ld_part * 8u, qa0, qa1, pda, pma); \
-            UNPACK(wr, tbl, ((kb + 3u) << 5) + ld_part * 8u, qb0, qb1, pdb, pmb); \
-            { f32x4 sc = xsc[xblk0 + kb + 2u]; xwa = xq[(xblk0 + kb + 2u) * 8u + x_word]; xda = sc.x; xsa = -(sc.y + sc.z); } \
-            { f32x4 sc = xsc[xblk0 + kb + 3u]; xwb = xq[(xblk0 + kb + 3u) * 8u + x_word]; xdb = sc.x; xsb = -(sc.y + sc.z); } \
-        } \
-        lds_barrier(); \
-        if (active) { \
-            _Pragma("unroll") \
-            for (u32 h_ = 0u; h_ < 2u; h_++) { \
-                u32 wv[4][8]; \
+    for (u32 col0 = blockIdx.z * 32u; col0 < cnt; col0 += gridDim.z * 32u) { \
+        u32 ncol = min(cnt - col0, 32u); \
+        u32 c_clamped = min(col0 + x_col, cnt - 1u); \
+        u32 entry_ld = (use_list != 0u) ? list[n_groups + g * cap + c_clamped] : (c_clamped * n_groups + g); \
+        u32 xblk0 = (entry_ld / x_div) * kblocks; \
+        bool active = (skip_dead == 0u) || ((ty * 2u) < ncol); \
+        float acc[2][4]; \
+        _Pragma("unroll") \
+        for (u32 j = 0u; j < 2u; j++) for (u32 i = 0u; i < 4u; i++) acc[j][i] = 0.0f; \
+        u32 qa0, qa1, qb0, qb1; float pda, pdb, pma, pmb; \
+        u32 xwa = 0u, xwb = 0u; float xda = 0.0f, xdb = 0.0f, xsa = 0.0f, xsb = 0.0f; \
+        UNPACK(wr, tbl, ld_part * 8u, qa0, qa1, pda, pma); \
+        UNPACK(wr, tbl, 32u + ld_part * 8u, qb0, qb1, pdb, pmb); \
+        { f32x4 sc = xsc[xblk0]; xwa = xq[xblk0 * 8u + x_word]; xda = sc.x; xsa = -(sc.y + sc.z); } \
+        { f32x4 sc = xsc[xblk0 + 1u]; xwb = xq[(xblk0 + 1u) * 8u + x_word]; xdb = sc.x; xsb = -(sc.y + sc.z); } \
+        for (u32 kb = 0u; kb < kblocks; kb += 2u) { \
+            ws[0][(ld_part * 2u) * 68u + ld_row] = qa0; \
+            ws[0][(ld_part * 2u + 1u) * 68u + ld_row] = qa1; \
+            ws[1][(ld_part * 2u) * 68u + ld_row] = qb0; \
+            ws[1][(ld_part * 2u + 1u) * 68u + ld_row] = qb1; \
+            if (ld_part == 0u) { wsd[0][ld_row] = pda; wsm[0][ld_row] = pma; wsd[1][ld_row] = pdb; wsm[1][ld_row] = pmb; } \
+            xs[0][x_col * 9u + x_word] = xwa; xs[1][x_col * 9u + x_word] = xwb; \
+            if (x_word == 0u) { xsd[0][x_col] = xda; xsm[0][x_col] = xsa; xsd[1][x_col] = xdb; xsm[1][x_col] = xsb; } \
+            if (kb + 2u < kblocks) { \
+                UNPACK(wr, tbl, ((kb + 2u) << 5) + ld_part * 8u, qa0, qa1, pda, pma); \
+                UNPACK(wr, tbl, ((kb + 3u) << 5) + ld_part * 8u, qb0, qb1, pdb, pmb); \
+                { f32x4 sc = xsc[xblk0 + kb + 2u]; xwa = xq[(xblk0 + kb + 2u) * 8u + x_word]; xda = sc.x; xsa = -(sc.y + sc.z); } \
+                { f32x4 sc = xsc[xblk0 + kb + 3u]; xwb = xq[(xblk0 + kb + 3u) * 8u + x_word]; xdb = sc.x; xsb = -(sc.y + sc.z); } \
+            } \
+            lds_barrier(); \
+            if (active) { \
                 _Pragma("unroll") \
-                for (u32 w_ = 0u; w_ < 8u; w_++) { \
-                    u32x4 t_ = *(const u32x4*)&ws[h_][w_ * 68u + tx * 4u]; \
-                    wv[0][w_] = t_.x; wv[1][w_] = t_.y; wv[2][w_] = t_.z; wv[3][w_] = t_.w; \
-                } \
-                _Pragma("unroll") \
-                for (u32 j = 0u; j < 2u; j++) { \
-                    const u32* xp = &xs[h_][(ty * 2u + j) * 9u]; \
-                    float dx = xsd[h_][ty * 2u + j], sx = xsm[h_][ty * 2u + j]; \
+                for (u32 h_ = 0u; h_ < 2u; h_++) { \
+                    i32 s[2][4]; \
                     _Pragma("unroll") \
-                    for (u32 i = 0u; i < 4u; i++) { \
-                        const u32* wp = wv[i]; \
-                        i32 s = sdot4_zero(wp[0], xp[0]); \
-                        s = sdot4(wp[1], xp[1], s); s = sdot4(wp[2], xp[2], s); s = sdot4(wp[3], xp[3], s); \
-                        s = sdot4(wp[4], xp[4], s); s = sdot4(wp[5], xp[5], s); s = sdot4(wp[6], xp[6], s); \
-                        s = sdot4(wp[7], xp[7], s); \
-                        acc[j][i] = __fmaf_rn(wsd[h_][tx * 4u + i] * dx, (float)s, __fmaf_rn(wsm[h_][tx * 4u + i], sx, acc[j][i])); \
+                    for (u32 j = 0u; j < 2u; j++) for (u32 i = 0u; i < 4u; i++) s[j][i] = 0; \
+                    _Pragma("unroll") \
+                    for (u32 w_ = 0u; w_ < 8u; w_++) { \
+                        u32x4 t_ = *(const u32x4*)&ws[h_][w_ * 68u + tx * 4u]; \
+                        u32 x0_ = xs[h_][(ty * 2u) * 9u + w_]; \
+                        u32 x1_ = xs[h_][(ty * 2u + 1u) * 9u + w_]; \
+                        s[0][0] = sdot4(t_.x, x0_, s[0][0]); s[0][1] = sdot4(t_.y, x0_, s[0][1]); \
+                        s[0][2] = sdot4(t_.z, x0_, s[0][2]); s[0][3] = sdot4(t_.w, x0_, s[0][3]); \
+                        s[1][0] = sdot4(t_.x, x1_, s[1][0]); s[1][1] = sdot4(t_.y, x1_, s[1][1]); \
+                        s[1][2] = sdot4(t_.z, x1_, s[1][2]); s[1][3] = sdot4(t_.w, x1_, s[1][3]); \
+                    } \
+                    _Pragma("unroll") \
+                    for (u32 j = 0u; j < 2u; j++) { \
+                        float dx = xsd[h_][ty * 2u + j], sx = xsm[h_][ty * 2u + j]; \
+                        _Pragma("unroll") \
+                        for (u32 i = 0u; i < 4u; i++) { \
+                            acc[j][i] = __fmaf_rn(wsd[h_][tx * 4u + i] * dx, (float)s[j][i], __fmaf_rn(wsm[h_][tx * 4u + i], sx, acc[j][i])); \
+                        } \
                     } \
                 } \
             } \
+            lds_barrier(); \
         } \
-        lds_barrier(); \
-    } \
-    _Pragma("unroll") \
-    for (u32 j = 0u; j < 2u; j++) { \
-        u32 c = col0 + ty * 2u + j; \
-        if (c < cnt) { \
-            u32 entry = (use_list != 0u) ? list[n_groups + g * cap + c] : (c * n_groups + g); \
-            _Pragma("unroll") \
-            for (u32 i = 0u; i < 4u; i++) { \
-                u32 r = row0 + tx * 4u + i; \
-                if (r < m) y[(u64)y_off + (u64)entry * m + r] = acc[j][i]; \
+        _Pragma("unroll") \
+        for (u32 j = 0u; j < 2u; j++) { \
+            u32 c = col0 + ty * 2u + j; \
+            if (c < cnt) { \
+                u32 entry = (use_list != 0u) ? list[n_groups + g * cap + c] : (c * n_groups + g); \
+                _Pragma("unroll") \
+                for (u32 i = 0u; i < 4u; i++) { \
+                    u32 r = row0 + tx * 4u + i; \
+                    if (r < m) y[(u64)y_off + (u64)entry * m + r] = acc[j][i]; \
+                } \
             } \
         } \
     } \
@@ -2271,7 +2403,7 @@ void NAME( \
     float acc = 0.0f; \
     if (row < m) { \
         const u8* wr = w + (u64)ids[slot_base + s] * slice_bytes + (u64)row * row_bytes; \
-        u32 xb0 = s * x_stride_blk; \
+        u32 xb0 = qmvid_xb0(s, x_stride_blk); \
         for (u32 k0 = tid * 8u; k0 < k; k0 += 256u) { \
             u32 q0, q1; float d; \
             UNPACK(wr, tbl, k0, q0, q1, d); \
@@ -2299,7 +2431,7 @@ void NAME( \
     float acc = 0.0f; \
     if (row < m) { \
         const u8* wr = w + (u64)ids[slot_base + s] * slice_bytes + (u64)row * row_bytes; \
-        u32 xb0 = s * x_stride_blk; \
+        u32 xb0 = qmvid_xb0(s, x_stride_blk); \
         for (u32 k0 = tid * 8u; k0 < k; k0 += 256u) { \
             u32 q0, q1; float d, mn; \
             UNPACK(wr, tbl, k0, q0, q1, d, mn); \
@@ -2364,7 +2496,7 @@ void qmvid_q8_iq3_xxs_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = slane; blk < kblocks; blk += 16u) {
                 u32 q[8]; float d;
                 dqi32_moe_iq3_xxs(w32, stab, rb, blk, q, d);
@@ -2387,7 +2519,7 @@ void qmvid_q8_iq3_xxs_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = tid; blk < kblocks; blk += 32u) {
                 u32 q[8]; float d;
                 dqi32_moe_iq3_xxs(w32, stab, rb, blk, q, d);
@@ -2455,7 +2587,7 @@ void qmvid_q8_iq3_s_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = slane; blk < kblocks; blk += 16u) {
                 u32 q[8]; float d;
                 dqi32_moe_iq3_s(w32, stab, rb, blk, q, d);
@@ -2478,7 +2610,7 @@ void qmvid_q8_iq3_s_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = tid; blk < kblocks; blk += 32u) {
                 u32 q[8]; float d;
                 dqi32_moe_iq3_s(w32, stab, rb, blk, q, d);
@@ -2533,7 +2665,7 @@ void qmvid_q8_iq4_xs_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = slane; blk < kblocks; blk += 16u) {
                 u32 q[8]; float d;
                 dqi32_moe_iq4_xs(w32, rb, blk, q, d);
@@ -2556,7 +2688,7 @@ void qmvid_q8_iq4_xs_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = tid; blk < kblocks; blk += 32u) {
                 u32 q[8]; float d;
                 dqi32_moe_iq4_xs(w32, rb, blk, q, d);
@@ -2796,7 +2928,7 @@ void qmvid_q8_q8_0_b32(
         const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
         u32 rb = row * row_bytes;
         u32 kblocks = k >> 5;
-        u32 xb0 = s * x_stride_blk;
+        u32 xb0 = qmvid_xb0(s, x_stride_blk);
         for (u32 blk = tid; blk < kblocks; blk += 32u) {
             u32 q[8]; float d;
             dqi32_moe_q8_0(w32, rb, blk, q, d);
@@ -2827,7 +2959,7 @@ void qmvid_q8_mxfp4_b32(
     if (row < m) {
         const u8* wr = w + (u64)ids[slot_base + s] * slice_bytes + (u64)row * row_bytes;
         u32 kblocks = k >> 5;
-        u32 xb0 = s * x_stride_blk;
+        u32 xb0 = qmvid_xb0(s, x_stride_blk);
         for (u32 blk = tid; blk < kblocks; blk += 32u) {
             const u8* bp = wr + (u64)blk * 17u;
             float d = e8m0_half_f32(bp[0]);
@@ -2878,7 +3010,7 @@ void qmvid_q8_nvfp4_b32(
         const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
         u32 rb = row * row_bytes;
         u32 kblocks = k >> 5;
-        u32 xb0 = s * x_stride_blk;
+        u32 xb0 = qmvid_xb0(s, x_stride_blk);
         for (u32 blk = tid; blk < kblocks; blk += 32u) {
             u32 q[8]; float d0, d1;
             dqi32_moe_nvfp4(w32, rb, blk, q, d0, d1);
@@ -3006,7 +3138,7 @@ void qmvid_q8_q4_k_b32(
         const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
         u32 rb = row * row_bytes;
         u32 kblocks = k >> 5;
-        u32 xb0 = s * x_stride_blk;
+        u32 xb0 = qmvid_xb0(s, x_stride_blk);
         for (u32 blk = tid; blk < kblocks; blk += 32u) {
             u32 q[8]; float d, mn;
             dqi32_moe_q4_k(w32, rb, blk, q, d, mn);
@@ -3077,7 +3209,7 @@ void qmvid_q8_q5_k_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = slane; blk < kblocks; blk += 16u) {
                 u32 q[8]; float d, mn;
                 dqi32_moe_q5_k(w32, rb, blk, q, d, mn);
@@ -3102,7 +3234,7 @@ void qmvid_q8_q5_k_b32(
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
-            u32 xb0 = s * x_stride_blk;
+            u32 xb0 = qmvid_xb0(s, x_stride_blk);
             for (u32 blk = tid; blk < kblocks; blk += 32u) {
                 u32 q[8]; float d, mn;
                 dqi32_moe_q5_k(w32, rb, blk, q, d, mn);
@@ -3136,7 +3268,7 @@ void qmvid_q8_q6_k_b32(
         const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
         u32 rb = row * row_bytes;
         u32 kblocks = k >> 5;
-        u32 xb0 = s * x_stride_blk;
+        u32 xb0 = qmvid_xb0(s, x_stride_blk);
         for (u32 blk = tid; blk < kblocks; blk += 32u) {
             u32 q[8]; float d0, d1;
             dqi32_moe_q6_k(w32, rb, blk, q, d0, d1);
@@ -5291,6 +5423,171 @@ void qwen4_attn_sparse_split_f32(
         }
     }
 }
+
+// Register-GQA sparse split attention: 64-thread blocks (2 warps), each warp owns 4 query heads
+// and walks the same per-split position slice as `qwen4_attn_sparse_split_f32`. K/V rows are
+// decoded directly into registers with coalesced per-lane quad loads (no shared memory or
+// barriers); writes the same unnormalized per-(head, split) partial layout for the merge kernel.
+extern "C" __global__ __launch_bounds__(64)
+void qwen4_attn_sparse_split_gqa4_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ kvk,
+    const float* __restrict__ kvv,
+    float* __restrict__ scratch,
+    const u32* __restrict__ ids,
+    const u32* __restrict__ cnt,
+    const u32* __restrict__ pos_buf,
+    u32 n_heads,
+    u32 n_kv,
+    u32 hd,
+    u32 pos0,
+    u32 n_tokens,
+    u32 kpool,
+    u32 top,
+    float scale,
+    u32 kv_q8,
+    u32 token_off
+) {
+    u32 kvh = blockIdx.x;
+    u32 t = blockIdx.y;
+    u32 tg = t + token_off;
+    u32 split = blockIdx.z & 7u;
+    u32 gbase = (blockIdx.z >> 3u) * 8u;
+    u32 warp = threadIdx.x >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u32 base = (pos_buf ? pos_buf[1] : pos0) + tg;
+    u32 nb = cnt[tg];
+    u32 nsel = nb * kpool;
+    u32 n_tail = (base + 1u) % kpool;
+    u32 n_pos = nsel + n_tail;
+    u32 per = (n_pos + 7u) / 8u;
+    u32 lo = split * per;
+    u32 hi = min(n_pos, lo + per);
+    u32 group = n_heads / n_kv;
+    u32 grp_hi = min(gbase + 8u, group);
+    u32 head_lo = kvh * group + gbase + warp * 4u;
+    u32 head_hi = min(head_lo + 4u, kvh * group + grp_hi);
+    if (head_lo >= head_hi) return;
+    // Lane l owns dims 4*l..4*l+3 and (128 + 4*l)..+3.
+    float qv[4][2][4];
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        u32 h = head_lo + g;
+        bool live = h < head_hi;
+        const float* qp = q + ((u64)tg * n_heads + h) * hd;
+        #pragma unroll
+        for (u32 j = 0u; j < 2u; j++) {
+            u32 w = lane + j * 32u;
+            #pragma unroll
+            for (u32 k = 0u; k < 4u; k++) {
+                u32 d = 4u * w + k;
+                qv[g][j][k] = (live && d < hd) ? qp[d] * scale : 0.0f;
+            }
+        }
+    }
+    float acc[4][2][4];
+    float m[4], l[4];
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        m[g] = -3.402823466e38f;
+        l[g] = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 2u; j++) {
+            #pragma unroll
+            for (u32 k = 0u; k < 4u; k++) acc[g][j][k] = 0.0f;
+        }
+    }
+    u32 d0 = kvh * hd;
+    u64 row_words = (u64)(n_kv * hd / 32u);
+    for (u32 i = lo; i < hi; i++) {
+        u32 p = (i < nsel)
+            ? (ids[(u64)tg * top + i / kpool] * kpool + (i % kpool))
+            : (base + 1u - n_tail + (i - nsel));
+        u64 qbase = (u64)p * row_words * 9u;
+        const float* kp = kvk + ((u64)p * n_kv + kvh) * hd;
+        const float* vp = kvv + ((u64)p * n_kv + kvh) * hd;
+        float kval[2][4];
+        float vval[2][4];
+        #pragma unroll
+        for (u32 j = 0u; j < 2u; j++) {
+            u32 w = lane + j * 32u;
+            u32 d0w = 4u * w;
+            if (kv_q8 != 0u) {
+                if (d0w < hd) {
+                    u64 b = qbase + (u64)((d0 >> 5u) + (w >> 3u)) * 9u;
+                    u32 sub = w & 7u;
+                    u32 wk = ((const u32*)kvk)[b + sub];
+                    u32 wv = ((const u32*)kvv)[b + sub];
+                    float dk = __uint_as_float(((const u32*)kvk)[b + 8u]);
+                    float dv = __uint_as_float(((const u32*)kvv)[b + 8u]);
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) {
+                        float fk = (float)(i32)(i8)((wk >> (8u * k)) & 0xFFu) * dk;
+                        float fv = (float)(i32)(i8)((wv >> (8u * k)) & 0xFFu) * dv;
+                        kval[j][k] = (d0w + k < hd) ? fk : 0.0f;
+                        vval[j][k] = (d0w + k < hd) ? fv : 0.0f;
+                    }
+                } else {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) {
+                        kval[j][k] = 0.0f;
+                        vval[j][k] = 0.0f;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (u32 k = 0u; k < 4u; k++) {
+                    u32 d = d0w + k;
+                    kval[j][k] = (d < hd) ? kp[d] : 0.0f;
+                    vval[j][k] = (d < hd) ? vp[d] : 0.0f;
+                }
+            }
+        }
+        #pragma unroll
+        for (u32 g = 0u; g < 4u; g++) {
+            if (head_lo + g < head_hi) {
+                float part = 0.0f;
+                #pragma unroll
+                for (u32 j = 0u; j < 2u; j++) {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) part = __fmaf_rn(qv[g][j][k], kval[j][k], part);
+                }
+                float s = wave32_sum_f32(part);
+                float m_new = fmaxf(m[g], s);
+                float alpha = __expf(m[g] - m_new);
+                float pe = __expf(s - m_new);
+                l[g] = l[g] * alpha + pe;
+                #pragma unroll
+                for (u32 j = 0u; j < 2u; j++) {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) acc[g][j][k] = __fmaf_rn(acc[g][j][k], alpha, pe * vval[j][k]);
+                }
+                m[g] = m_new;
+            }
+        }
+    }
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        u32 h = head_lo + g;
+        if (h < head_hi) {
+            u64 stride = (u64)hd + 2u;
+            float* dst = scratch + (((u64)t * n_heads + h) * 8u + split) * stride;
+            #pragma unroll
+            for (u32 j = 0u; j < 2u; j++) {
+                u32 w = lane + j * 32u;
+                #pragma unroll
+                for (u32 k = 0u; k < 4u; k++) {
+                    u32 d = 4u * w + k;
+                    if (d < hd) dst[d] = acc[g][j][k];
+                }
+            }
+            if (lane == 0u) {
+                dst[hd] = m[g];
+                dst[hd + 1u] = l[g];
+            }
+        }
+    }
+}
 "#;
 
 /// Query tokens per wave in the MLA prefill kernel; must equal `#define MLA_QPW` in the kernel source.
@@ -5327,6 +5624,8 @@ pub struct HipMoeOps {
     hc_ffn_combine_norm_q8_f32: HipFunction,
     rms_norm_strided_q8_f32: HipFunction,
     rms_norm_hc_batch_q8_f32: HipFunction,
+    hc_combine_norm_batch_q8_f32: HipFunction,
+    hc_ffn_combine_norm_batch_q8_f32: HipFunction,
     hc_reduce_q8_f32: HipFunction,
     hc_reduce_batch_q8_f32: HipFunction,
     hc_lo_batch_q8_f32: HipFunction,
@@ -5343,6 +5642,7 @@ pub struct HipMoeOps {
     idx_topk_f32: HipFunction,
     qwen4_attn_sparse_f32: HipFunction,
     qwen4_attn_sparse_split_f32: HipFunction,
+    qwen4_attn_sparse_split_gqa4_f32: HipFunction,
     rms_norm_long_f32: HipFunction,
     qmv_id_any: HipFunction,
     qmv_id_nvfp4: HipFunction,
@@ -5443,6 +5743,8 @@ impl HipMoeOps {
             hc_ffn_combine_norm_q8_f32: module.function("hc_ffn_combine_norm_q8_f32")?,
             rms_norm_strided_q8_f32: module.function("rms_norm_strided_q8_f32")?,
             rms_norm_hc_batch_q8_f32: module.function("rms_norm_hc_batch_q8_f32")?,
+            hc_combine_norm_batch_q8_f32: module.function("hc_combine_norm_batch_q8_f32")?,
+            hc_ffn_combine_norm_batch_q8_f32: module.function("hc_ffn_combine_norm_batch_q8_f32")?,
             hc_reduce_q8_f32: module.function("hc_reduce_q8_f32")?,
             hc_reduce_batch_q8_f32: module.function("hc_reduce_batch_q8_f32")?,
             hc_lo_batch_q8_f32: module.function("hc_lo_batch_q8_f32")?,
@@ -5459,6 +5761,7 @@ impl HipMoeOps {
             idx_topk_f32: module.function("idx_topk_f32")?,
             qwen4_attn_sparse_f32: module.function("qwen4_attn_sparse_f32")?,
             qwen4_attn_sparse_split_f32: module.function("qwen4_attn_sparse_split_f32")?,
+            qwen4_attn_sparse_split_gqa4_f32: module.function("qwen4_attn_sparse_split_gqa4_f32")?,
             rms_norm_long_f32: module.function("rms_norm_long_f32")?,
             qmv_id_any: module.function("qmv_id_any")?,
             qmv_id_nvfp4: module.function("qmv_id_nvfp4")?,
@@ -6125,6 +6428,114 @@ impl HipMoeOps {
         ];
         unsafe {
             self.rms_norm_hc_batch_q8_f32
+                .launch(stream, (batch * hc, 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Batched `hc_combine_batch` + `rms_norm_hc_batch_q8`: update `res[t][s*n+d]` with the combined
+    /// sublayer output `y[t]` and write the per-stream RMSNorm + Q8 into `out`/`xq`/`xsc` in one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_norm_batch_q8(
+        &self,
+        stream: &HipStream,
+        res: &HipBuffer,
+        y: &HipBuffer,
+        inject: &HipBuffer,
+        w: &HipBuffer,
+        out: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n: u32,
+        hc: u32,
+        batch: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        if hc == 0 || batch == 0 {
+            return Ok(());
+        }
+        let mut rp = res.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut jp = inject.as_device_ptr();
+        let mut wp = w.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut b = batch;
+        let mut ep = eps;
+        let mut params: [*mut c_void; 11] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.hc_combine_norm_batch_q8_f32
+                .launch(stream, (batch * hc, 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Batched FFN epilogue + next HC mix's `rms_norm_hc_batch_q8`: update `res[t][s*n+d]` with the
+    /// routed/shared FFN output and write the per-stream RMSNorm + Q8 into `out`/`xq`/`xsc`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_ffn_combine_norm_batch_q8(
+        &self,
+        stream: &HipStream,
+        res: &HipBuffer,
+        routed: &HipBuffer,
+        shared: &HipBuffer,
+        sg: &HipBuffer,
+        inject: &HipBuffer,
+        w: &HipBuffer,
+        out: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n: u32,
+        hc: u32,
+        batch: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        if hc == 0 || batch == 0 {
+            return Ok(());
+        }
+        let mut rp = res.as_device_ptr();
+        let mut ap = routed.as_device_ptr();
+        let mut bp = shared.as_device_ptr();
+        let mut gp = sg.as_device_ptr();
+        let mut jp = inject.as_device_ptr();
+        let mut wp = w.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut b = batch;
+        let mut ep = eps;
+        let mut params: [*mut c_void; 13] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut ap as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.hc_ffn_combine_norm_batch_q8_f32
                 .launch(stream, (batch * hc, 1, 1), (256, 1, 1), 0, &mut params)
         }
     }
@@ -6817,6 +7228,99 @@ impl HipMoeOps {
         }
     }
 
+    /// Register-GQA sparse split attention: 64-thread blocks (4 query heads per warp) writing the
+    /// same per-(head, split) partial layout as `qwen4_attn_sparse_split` for `qwen4_attn_merge`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_attn_sparse_split_gqa4(
+        &self,
+        stream: &HipStream,
+        q: &HipBuffer,
+        kvk: &HipBuffer,
+        kvv: &HipBuffer,
+        _o: &HipBuffer,
+        ids: &HipBuffer,
+        cnt: &HipBuffer,
+        pos_buf: Option<&HipBuffer>,
+        n_heads: u32,
+        n_kv: u32,
+        head_dim: u32,
+        pos0: u32,
+        n_tokens: u32,
+        kpool: u32,
+        top: u32,
+        scale: f32,
+        kv_q8: bool,
+        scratch: &HipBuffer,
+        n_splits: u32,
+        token_off: u32,
+    ) -> Result<(), HipError> {
+        if n_splits != Self::QWEN4_SPARSE_SPLITS {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn_sparse_split_gqa4 only supports n_splits={} (got {n_splits})",
+                Self::QWEN4_SPARSE_SPLITS
+            )));
+        }
+        if n_heads == 0 || n_kv == 0 || !n_heads.is_multiple_of(n_kv) || head_dim == 0 || head_dim > 256 {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn_sparse_split_gqa4 invalid geometry heads={n_heads}/{n_kv} head_dim={head_dim} (1..=256)"
+            )));
+        }
+        if kpool == 0 || top == 0 {
+            return Err(HipError::InvalidArg("qwen4_attn_sparse_split_gqa4 invalid indexer geometry".into()));
+        }
+        if n_tokens == 0 {
+            return Ok(());
+        }
+        let need = n_tokens as usize * n_heads as usize * n_splits as usize * (head_dim as usize + 2) * 4;
+        if scratch.size() < need {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn_sparse_split_gqa4 scratch {} bytes < required {need}",
+                scratch.size()
+            )));
+        }
+        let mut qp = q.as_device_ptr();
+        let mut kp = kvk.as_device_ptr();
+        let mut vp = kvv.as_device_ptr();
+        let mut sp = scratch.as_device_ptr();
+        let mut ip = ids.as_device_ptr();
+        let mut cp = cnt.as_device_ptr();
+        let mut pb = pos_buf.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
+        let mut nh = n_heads;
+        let mut nk = n_kv;
+        let mut hd = head_dim;
+        let mut p0 = pos0;
+        let mut nt = n_tokens;
+        let mut kr = kpool;
+        let mut tp = top;
+        let mut sc = scale;
+        let mut q8 = u32::from(kv_q8);
+        let mut toff = token_off;
+        let mut params: [*mut c_void; 17] = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut pb as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut nk as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut p0 as *mut _ as *mut c_void,
+            &mut nt as *mut _ as *mut c_void,
+            &mut kr as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+            &mut q8 as *mut _ as *mut c_void,
+            &mut toff as *mut _ as *mut c_void,
+        ];
+        let groups_per_kv = (n_heads / n_kv).div_ceil(8);
+        unsafe {
+            self.qwen4_attn_sparse_split_gqa4_f32
+                .launch(stream, (n_kv, n_tokens, groups_per_kv * n_splits), (64, 1, 1), 0, &mut params)
+        }
+    }
+
     /// Q8_0 decode matvec (1 row) for K = 256 or 512, using 8- or 16-lane subwarps to pack multiple
     /// rows per warp. Bit-identical to `HipKernels::qmv(Q8_0, batch=1)`. Returns Ok(false) when K is not
     /// one of the specialized sizes (the caller uses the generic kernel).
@@ -7378,7 +7882,22 @@ impl HipMoeOps {
             &mut cp as *mut _ as *mut c_void,
             &mut sd as *mut _ as *mut c_void,
         ];
-        unsafe { func.launch(stream, (m.div_ceil(64), n_groups, cols.div_ceil(32)), (256, 1, 1), 0, &mut params) }?;
+        // The X2 kernels stride over 32-column tiles inside the block (instead of launching one
+        // block per z tile, mostly too short for the actual per-expert counts). Capping the
+        // launched block count near 32k keeps tile-level parallelism for skewed expert counts
+        // while avoiding tens of thousands of empty 256-thread blocks.
+        let loop_cols = x2
+            && matches!(
+                ty,
+                HipWType::IQ4XS | HipWType::Q4K | HipWType::IQ3S | HipWType::IQ3XXS | HipWType::IQ2XXS
+            );
+        let gz = if loop_cols {
+            let tiles = (32768u32 / (m.div_ceil(64) * n_groups).max(1)).max(1);
+            cols.div_ceil(32).min(tiles).max(1)
+        } else {
+            cols.div_ceil(32)
+        };
+        unsafe { func.launch(stream, (m.div_ceil(64), n_groups, gz), (256, 1, 1), 0, &mut params) }?;
         Ok(true)
     }
 
@@ -7418,6 +7937,55 @@ impl HipMoeOps {
             m,
             slice_bytes,
             x_stride_blk,
+            false,
+        )
+    }
+
+    /// `qmv_id_q8_batch` over several tokens at once: `count` slots are `(token, expert)` pairs in
+    /// `ids`, and each group of `slot_group` slots shares one activation row in `xq`/`xsc`
+    /// (`x_stride_blk` = blocks per activation row; `slot_group = 1` for one row per slot).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qmv_id_q8_batch_grouped(
+        &self,
+        stream: &HipStream,
+        ty: HipWType,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        tbl: &HipBuffer,
+        ids: &HipBuffer,
+        slot_base: u32,
+        count: u32,
+        y: &HipBuffer,
+        y_off: u32,
+        k: u32,
+        m: u32,
+        slice_bytes: u64,
+        x_stride_blk: u32,
+        slot_group: u32,
+    ) -> Result<bool, HipError> {
+        if x_stride_blk >= (1 << 16) || slot_group >= (1 << 16) {
+            return Err(HipError::InvalidArg(format!(
+                "qmv_id_q8_batch_grouped stride={x_stride_blk} group={slot_group} out of 16-bit range"
+            )));
+        }
+        let packed = x_stride_blk | (slot_group << 16);
+        self.qmv_id_q8_batch_impl(
+            stream,
+            ty,
+            w,
+            xq,
+            xsc,
+            tbl,
+            ids,
+            slot_base,
+            count,
+            y,
+            y_off,
+            k,
+            m,
+            slice_bytes,
+            packed,
             false,
         )
     }

@@ -332,7 +332,9 @@ void ssm_conv_silu_snap_f32(
     u32 channels,
     u32 k_conv,
     u32 batch,
-    u32 n_snaps
+    u32 n_snaps,
+    u32 x_stride,
+    u32 o_stride
 ) {
     u32 ch = blockIdx.x * 256u + threadIdx.x;
     if (ch >= channels) return;
@@ -348,7 +350,7 @@ void ssm_conv_silu_snap_f32(
     for (u32 t = 0u; t <= MAXD; t++) w[t] = (t <= d_conv) ? cw[wb + t] : 0.0f;
 
     for (u32 ti = 0u; ti < batch; ti++) {
-        float xv = x[(u64)ti * channels + ch];
+        float xv = x[(u64)ti * x_stride + ch];
         float acc = xv * w[d_conv];
         #pragma unroll
         for (u32 t = 0u; t < MAXD; t++) if (t < d_conv) acc = __fmaf_rn(h[t], w[t], acc);
@@ -356,7 +358,7 @@ void ssm_conv_silu_snap_f32(
         for (u32 t = 0u; t + 1u < MAXD; t++) if (t + 1u < d_conv) h[t] = h[t + 1u];
         #pragma unroll
         for (u32 t = 0u; t < MAXD; t++) if (t == d_conv - 1u) h[t] = xv;
-        o[(u64)ti * channels + ch] = acc / (1.0f + __expf(-acc));
+        o[(u64)ti * o_stride + ch] = acc / (1.0f + __expf(-acc));
         if (ti < n_snaps) {
             u64 snap_off = (u64)ti * st_elems + sb;
             #pragma unroll
@@ -600,6 +602,142 @@ void qwen4_attn_gqa_f32(
     }
 }
 
+// Register-GQA dense causal attention: 64-thread blocks (2 warps), each warp owns 4 query heads
+// and keeps Q/softmax state in registers; K/V rows are decoded per lane into registers (coalesced
+// quad loads) with no shared memory or barriers.
+extern "C" __global__ __launch_bounds__(64)
+void qwen4_attn_gqa4_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ kvk,
+    const float* __restrict__ kvv,
+    float* __restrict__ o,
+    const u32* __restrict__ pos_buf,
+    u32 n_heads, u32 n_kv, u32 hd, u32 pos0, u32 n_tokens, float scale, u32 kv_q8
+) {
+    u32 kvh = blockIdx.x;
+    u32 t = blockIdx.y;
+    u32 gbase = blockIdx.z * 8u;
+    u32 warp = threadIdx.x >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u32 base = pos_buf ? pos_buf[1] : pos0;
+    u32 n_pos = base + t + 1u;
+    u32 group = n_heads / n_kv;
+    u32 grp_hi = min(gbase + 8u, group);
+    u32 head_lo = kvh * group + gbase + warp * 4u;
+    u32 head_hi = min(head_lo + 4u, kvh * group + grp_hi);
+    if (head_lo >= head_hi) return;
+    float qv[4][2][4];
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        u32 h = head_lo + g;
+        bool live = h < head_hi;
+        const float* qp = q + ((u64)t * n_heads + h) * hd;
+        #pragma unroll
+        for (u32 j = 0u; j < 2u; j++) {
+            u32 w = lane + j * 32u;
+            #pragma unroll
+            for (u32 k = 0u; k < 4u; k++) {
+                u32 d = 4u * w + k;
+                qv[g][j][k] = (live && d < hd) ? qp[d] * scale : 0.0f;
+            }
+        }
+    }
+    float acc[4][2][4];
+    float m[4], l[4];
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        m[g] = -3.402823466e38f;
+        l[g] = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 2u; j++) {
+            #pragma unroll
+            for (u32 k = 0u; k < 4u; k++) acc[g][j][k] = 0.0f;
+        }
+    }
+    u32 d0 = kvh * hd;
+    u64 row_words = (u64)(n_kv * hd / 32u);
+    for (u32 p = 0u; p < n_pos; p++) {
+        u64 qbase = (u64)p * row_words * 9u;
+        const float* kp = kvk + ((u64)p * n_kv + kvh) * hd;
+        const float* vp = kvv + ((u64)p * n_kv + kvh) * hd;
+        float kval[2][4];
+        float vval[2][4];
+        #pragma unroll
+        for (u32 j = 0u; j < 2u; j++) {
+            u32 w = lane + j * 32u;
+            u32 d0w = 4u * w;
+            if (kv_q8 != 0u) {
+                if (d0w < hd) {
+                    u64 b = qbase + (u64)((d0 >> 5u) + (w >> 3u)) * 9u;
+                    u32 sub = w & 7u;
+                    u32 wk = ((const u32*)kvk)[b + sub];
+                    u32 wv = ((const u32*)kvv)[b + sub];
+                    float dk = __uint_as_float(((const u32*)kvk)[b + 8u]);
+                    float dv = __uint_as_float(((const u32*)kvv)[b + 8u]);
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) {
+                        float fk = (float)(i32)(i8)((wk >> (8u * k)) & 0xFFu) * dk;
+                        float fv = (float)(i32)(i8)((wv >> (8u * k)) & 0xFFu) * dv;
+                        kval[j][k] = (d0w + k < hd) ? fk : 0.0f;
+                        vval[j][k] = (d0w + k < hd) ? fv : 0.0f;
+                    }
+                } else {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) {
+                        kval[j][k] = 0.0f;
+                        vval[j][k] = 0.0f;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (u32 k = 0u; k < 4u; k++) {
+                    u32 d = d0w + k;
+                    kval[j][k] = (d < hd) ? kp[d] : 0.0f;
+                    vval[j][k] = (d < hd) ? vp[d] : 0.0f;
+                }
+            }
+        }
+        #pragma unroll
+        for (u32 g = 0u; g < 4u; g++) {
+            if (head_lo + g < head_hi) {
+                float part = 0.0f;
+                #pragma unroll
+                for (u32 j = 0u; j < 2u; j++) {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) part = __fmaf_rn(qv[g][j][k], kval[j][k], part);
+                }
+                float s = wave32_sum_f32(part);
+                float m_new = fmaxf(m[g], s);
+                float alpha = __expf(m[g] - m_new);
+                float pe = __expf(s - m_new);
+                l[g] = l[g] * alpha + pe;
+                #pragma unroll
+                for (u32 j = 0u; j < 2u; j++) {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) acc[g][j][k] = __fmaf_rn(acc[g][j][k], alpha, pe * vval[j][k]);
+                }
+                m[g] = m_new;
+            }
+        }
+    }
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        u32 h = head_lo + g;
+        if (h < head_hi) {
+            float* op = o + ((u64)t * n_heads + h) * hd;
+            #pragma unroll
+            for (u32 j = 0u; j < 2u; j++) {
+                u32 w = lane + j * 32u;
+                #pragma unroll
+                for (u32 k = 0u; k < 4u; k++) {
+                    u32 d = 4u * w + k;
+                    if (d < hd) op[d] = acc[g][j][k] / l[g];
+                }
+            }
+        }
+    }
+}
+
 // Merges the `n_splits` partial (unnormalized numerator, max, sum) states of one (token, head).
 extern "C" __global__ __launch_bounds__(256)
 void qwen4_attn_merge_f32(
@@ -794,9 +932,9 @@ void deltanet_step_f32(
                 kk = __fmaf_rn(kv, kv, kk);
                 kq = __fmaf_rn(kv, qv, kq);
             }
-            qq += __shfl_xor(qq, 4, 8); qq += __shfl_xor(qq, 2, 8); qq += __shfl_xor(qq, 1, 8);
-            kk += __shfl_xor(kk, 4, 8); kk += __shfl_xor(kk, 2, 8); kk += __shfl_xor(kk, 1, 8);
-            kq += __shfl_xor(kq, 4, 8); kq += __shfl_xor(kq, 2, 8); kq += __shfl_xor(kq, 1, 8);
+            qq = wave8_sum_f32(qq);
+            kk = wave8_sum_f32(kk);
+            kq = wave8_sum_f32(kq);
             if (lane == 0u) {
                 sc[tt] = { rsqrtf(qq + eps) * inv_sqrt_hd, rsqrtf(kk + eps), kq, 0.0f };
             }
@@ -814,8 +952,8 @@ void deltanet_step_f32(
                 sk0 = __fmaf_rn(s[r], k[r], sk0);
                 sq0 = __fmaf_rn(s[r], qv, sq0);
             }
-            sk0 += __shfl_xor(sk0, 4, 8); sk0 += __shfl_xor(sk0, 2, 8); sk0 += __shfl_xor(sk0, 1, 8);
-            sq0 += __shfl_xor(sq0, 4, 8); sq0 += __shfl_xor(sq0, 2, 8); sq0 += __shfl_xor(sq0, 1, 8);
+            sk0 = wave8_sum_f32(sk0);
+            sq0 = wave8_sum_f32(sq0);
             f32x4 scl = sc[tt];
             f32x2 gb = sgb[tt];
             float g = gb.x;
@@ -916,9 +1054,9 @@ void deltanet_step_hd128_f32(
                 kk = __fmaf_rn(kv, kv, kk);
                 kq = __fmaf_rn(kv, qv, kq);
             }
-            qq += __shfl_xor(qq, 4, 8); qq += __shfl_xor(qq, 2, 8); qq += __shfl_xor(qq, 1, 8);
-            kk += __shfl_xor(kk, 4, 8); kk += __shfl_xor(kk, 2, 8); kk += __shfl_xor(kk, 1, 8);
-            kq += __shfl_xor(kq, 4, 8); kq += __shfl_xor(kq, 2, 8); kq += __shfl_xor(kq, 1, 8);
+            qq = wave8_sum_f32(qq);
+            kk = wave8_sum_f32(kk);
+            kq = wave8_sum_f32(kq);
             if (lane == 0u) {
                 sc[tt] = { rsqrtf(qq + eps) * inv_sqrt_hd, rsqrtf(kk + eps), kq, 0.0f };
             }
@@ -936,8 +1074,8 @@ void deltanet_step_hd128_f32(
                 sk0 = __fmaf_rn(s[r], k[r], sk0);
                 sq0 = __fmaf_rn(s[r], qv, sq0);
             }
-            sk0 += __shfl_xor(sk0, 4, 8); sk0 += __shfl_xor(sk0, 2, 8); sk0 += __shfl_xor(sk0, 1, 8);
-            sq0 += __shfl_xor(sq0, 4, 8); sq0 += __shfl_xor(sq0, 2, 8); sq0 += __shfl_xor(sq0, 1, 8);
+            sk0 = wave8_sum_f32(sk0);
+            sq0 = wave8_sum_f32(sq0);
             f32x4 scl = sc[tt];
             f32x2 gb = sgb[tt];
             float g = gb.x;
@@ -1049,7 +1187,7 @@ void deltanet_chunk_f32(
                 float qv = sq[c * 128u + lane + DN_CL * r];
                 qq = __fmaf_rn(qv, qv, qq);
             }
-            qq += __shfl_xor(qq, 4, 8); qq += __shfl_xor(qq, 2, 8); qq += __shfl_xor(qq, 1, 8);
+            qq = wave8_sum_f32(qq);
             if (lane == 0u) sqn_[c] = qq;
         }
         // Raw grams over triangular pairs (t,u), u<=t.
@@ -1067,8 +1205,8 @@ void deltanet_chunk_f32(
                 kk = __fmaf_rn(kvu, sk[t * 128u + i], kk);
                 kq = __fmaf_rn(kvu, sq[t * 128u + i], kq);
             }
-            kk += __shfl_xor(kk, 4, 8); kk += __shfl_xor(kk, 2, 8); kk += __shfl_xor(kk, 1, 8);
-            kq += __shfl_xor(kq, 4, 8); kq += __shfl_xor(kq, 2, 8); kq += __shfl_xor(kq, 1, 8);
+            kk = wave8_sum_f32(kk);
+            kq = wave8_sum_f32(kq);
             if (lane == 0u) { gKK[t * DN_CH + u] = kk; gKQ[t * DN_CH + u] = kq; }
         }
         lds_barrier();
@@ -1101,7 +1239,7 @@ void deltanet_chunk_f32(
             if (c < nt && c <= t) {
                 float part = 0.0f;
                 for (u32 w = c + lane; w < t; w += DN_CL) part += sT[t * DN_CH + w] * sTinv[w * DN_CH + c];
-                part += __shfl_xor(part, 4, 8); part += __shfl_xor(part, 2, 8); part += __shfl_xor(part, 1, 8);
+                part = wave8_sum_f32(part);
                 if (lane == 0u) sTinv[t * DN_CH + c] = (c == t) ? 1.0f : -part;
             }
             lds_barrier();
@@ -1115,8 +1253,8 @@ void deltanet_chunk_f32(
                 p0 = __fmaf_rn(s[r], sk[t * 128u + i], p0);
                 q0 = __fmaf_rn(s[r], sq[t * 128u + i], q0);
             }
-            p0 += __shfl_xor(p0, 4, 8); p0 += __shfl_xor(p0, 2, 8); p0 += __shfl_xor(p0, 1, 8);
-            q0 += __shfl_xor(q0, 4, 8); q0 += __shfl_xor(q0, 2, 8); q0 += __shfl_xor(q0, 1, 8);
+            p0 = wave8_sum_f32(p0);
+            q0 = wave8_sum_f32(q0);
             if (lane == 0u) { sP0[t * DN_RPW + c] = p0; sQ0[t * DN_RPW + c] = q0; }
         }
         lds_barrier();
@@ -1127,7 +1265,7 @@ void deltanet_chunk_f32(
                 float rhs = sgb[u].y * (sv[u * DN_RPW + c] - sgam[u] * sks[u] * sP0[u * DN_RPW + c]);
                 acc += sTinv[t * DN_CH + u] * rhs;
             }
-            acc += __shfl_xor(acc, 4, 8); acc += __shfl_xor(acc, 2, 8); acc += __shfl_xor(acc, 1, 8);
+            acc = wave8_sum_f32(acc);
             if (lane == 0u) sU[t * DN_RPW + c] = acc;
         }
         lds_barrier();
@@ -1137,7 +1275,7 @@ void deltanet_chunk_f32(
         for (u32 t = 0u; t < nt; t++) {
             float acc = 0.0f;
             for (u32 u = lane; u <= t; u += DN_CL) acc += gKQ[t * DN_CH + u] * sU[u * DN_RPW + c];
-            acc += __shfl_xor(acc, 4, 8); acc += __shfl_xor(acc, 2, 8); acc += __shfl_xor(acc, 1, 8);
+            acc = wave8_sum_f32(acc);
             if (lane == 0u) o[(u64)(t0 + t) * v_total + (u64)h * hd + j] = sqs[t] * (sgam[t] * sQ0[t * DN_RPW + c] + acc);
         }
         lds_barrier();
@@ -1270,7 +1408,8 @@ void deltanet_step_tok_snap_f32(
     u32 head_dim,
     float eps,
     u32 batch,
-    u32 n_snaps
+    u32 n_snaps,
+    u32 ab_stride
 ) {
     u32 lane = threadIdx.x & 31u;
     u32 row = blockIdx.x * 8u + (threadIdx.x >> 5);
@@ -1316,10 +1455,10 @@ void deltanet_step_tok_snap_f32(
         float qs = rsqrtf(qq + eps) * inv_sqrt_hd;
         float ks = rsqrtf(kk + eps);
 
-        float ab = alpha[(u64)t * n_v_heads + h] + dt_b;
+        float ab = alpha[(u64)t * ab_stride + h] + dt_b;
         float sp = (ab > 20.0f) ? ab : logf(1.0f + expf(ab));
         float g = expf(sp * sa_h);
-        float b = 1.0f / (1.0f + expf(-beta[(u64)t * n_v_heads + h]));
+        float b = 1.0f / (1.0f + expf(-beta[(u64)t * ab_stride + h]));
 
         float sk = 0.0f;
         #pragma unroll
@@ -1797,6 +1936,7 @@ pub struct HipHybridOps {
     deltanet_chunk_f32: HipFunction,
     qwen4_attn_f32: HipFunction,
     qwen4_attn_gqa_f32: HipFunction,
+    qwen4_attn_gqa4_f32: HipFunction,
     qwen4_attn_merge_f32: HipFunction,
     kv_store_f32: HipFunction,
     kv_store_q8_f32: HipFunction,
@@ -1831,6 +1971,7 @@ impl HipHybridOps {
             deltanet_chunk_f32: module.function("deltanet_chunk_f32")?,
             qwen4_attn_f32: module.function("qwen4_attn_f32")?,
             qwen4_attn_gqa_f32: module.function("qwen4_attn_gqa_f32")?,
+            qwen4_attn_gqa4_f32: module.function("qwen4_attn_gqa4_f32")?,
             qwen4_attn_merge_f32: module.function("qwen4_attn_merge_f32")?,
             kv_store_f32: module.function("kv_store_f32")?,
             kv_store_q8_f32: module.function("kv_store_q8_f32")?,
@@ -2001,6 +2142,26 @@ impl HipHybridOps {
         batch: u32,
         n_snaps: u32,
     ) -> Result<(), HipError> {
+        self.ssm_conv_silu_snap_rows(stream, x, cw, st, o, snap, channels, k_conv, batch, n_snaps, channels, channels)
+    }
+
+    /// `ssm_conv_silu_snap` with explicit input/output row strides (e.g. Qwen4's interleaved qkv|z rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ssm_conv_silu_snap_rows(
+        &self,
+        stream: &HipStream,
+        x: &HipBuffer,
+        cw: &HipBuffer,
+        st: &HipBuffer,
+        o: &HipBuffer,
+        snap: &HipBuffer,
+        channels: u32,
+        k_conv: u32,
+        batch: u32,
+        n_snaps: u32,
+        x_stride: u32,
+        o_stride: u32,
+    ) -> Result<(), HipError> {
         if !(2..=9).contains(&k_conv) {
             return Err(HipError::InvalidArg(format!("ssm_conv_silu_snap k_conv={k_conv} out of 2..=9")));
         }
@@ -2013,7 +2174,9 @@ impl HipHybridOps {
         let mut kc = k_conv;
         let mut b = batch;
         let mut ns = n_snaps;
-        let mut params: [*mut c_void; 9] = [
+        let mut xs = x_stride;
+        let mut os = o_stride;
+        let mut params: [*mut c_void; 11] = [
             &mut xp as *mut _ as *mut c_void,
             &mut wp as *mut _ as *mut c_void,
             &mut sp as *mut _ as *mut c_void,
@@ -2023,6 +2186,8 @@ impl HipHybridOps {
             &mut kc as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
             &mut ns as *mut _ as *mut c_void,
+            &mut xs as *mut _ as *mut c_void,
+            &mut os as *mut _ as *mut c_void,
         ];
         unsafe {
             self.ssm_conv_silu_snap_f32
@@ -2048,6 +2213,32 @@ impl HipHybridOps {
         batch: u32,
         n_snaps: u32,
     ) -> Result<(), HipError> {
+        self.deltanet_step_snap_ab(
+            stream, qkv, alpha, beta, dt_bias, ssm_a, st, o, snap, n_k_heads, n_v_heads, head_dim, eps, batch, n_snaps, n_v_heads,
+        )
+    }
+
+    /// `deltanet_step_snap` with an explicit alpha/beta row stride (interleaved beta|alpha rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_step_snap_ab(
+        &self,
+        stream: &HipStream,
+        qkv: &HipBuffer,
+        alpha: &HipBuffer,
+        beta: &HipBuffer,
+        dt_bias: &HipBuffer,
+        ssm_a: &HipBuffer,
+        st: &HipBuffer,
+        o: &HipBuffer,
+        snap: &HipBuffer,
+        n_k_heads: u32,
+        n_v_heads: u32,
+        head_dim: u32,
+        eps: f32,
+        batch: u32,
+        n_snaps: u32,
+        ab_stride: u32,
+    ) -> Result<(), HipError> {
         if head_dim == 0 || head_dim > 128 || n_k_heads == 0 || n_v_heads == 0 {
             return Err(HipError::InvalidArg(format!(
                 "deltanet_step_snap invalid geometry head_dim={head_dim} (1..=128), n_k_heads={n_k_heads}, n_v_heads={n_v_heads}"
@@ -2067,7 +2258,8 @@ impl HipHybridOps {
         let mut eps = eps;
         let mut b = batch;
         let mut ns = n_snaps;
-        let mut params: [*mut c_void; 14] = [
+        let mut abs = ab_stride;
+        let mut params: [*mut c_void; 15] = [
             &mut qp as *mut _ as *mut c_void,
             &mut ap as *mut _ as *mut c_void,
             &mut bp as *mut _ as *mut c_void,
@@ -2082,6 +2274,7 @@ impl HipHybridOps {
             &mut eps as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
             &mut ns as *mut _ as *mut c_void,
+            &mut abs as *mut _ as *mut c_void,
         ];
         let gx = (n_v_heads * head_dim).div_ceil(8);
         unsafe {
@@ -2355,6 +2548,7 @@ impl HipHybridOps {
         }
         if n_splits == 1 && n_tokens > 4 && std::env::var("OCAK_QWEN4_DENSE_GQA").map_or(true, |v| v != "0") {
             let groups_per_kv = (n_heads / n_kv).div_ceil(8u32);
+            let old_gqa = std::env::var_os("OCAK_QWEN4_DENSE_GQA_OLD").is_some();
             let mut qp = q.as_device_ptr();
             let mut kp = kvk.as_device_ptr();
             let mut vp = kvv.as_device_ptr();
@@ -2381,10 +2575,12 @@ impl HipHybridOps {
                 &mut sc as *mut _ as *mut c_void,
                 &mut q8 as *mut _ as *mut c_void,
             ];
-            unsafe {
-                self.qwen4_attn_gqa_f32
-                    .launch(stream, (n_kv, n_tokens, groups_per_kv), (256, 1, 1), 0, &mut params)?
+            let (func, block) = if old_gqa {
+                (&self.qwen4_attn_gqa_f32, 256u32)
+            } else {
+                (&self.qwen4_attn_gqa4_f32, 64u32)
             };
+            unsafe { func.launch(stream, (n_kv, n_tokens, groups_per_kv), (block, 1, 1), 0, &mut params)? };
             return Ok(());
         }
         let mut qp = q.as_device_ptr();

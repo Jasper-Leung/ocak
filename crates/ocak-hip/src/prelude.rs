@@ -89,6 +89,22 @@ __device__ __forceinline__ float wave32_sum_f32(float v) {
 #endif
 }
 
+// Sum across the 8 lanes of a cluster (result in every lane), DPP-based on RDNA so it stays out of
+// the LDS pipe like `wave32_sum_f32`; bitwise-identical to `__shfl_xor` 4->2->1.
+__device__ __forceinline__ float wave8_sum_f32(float v) {
+#if defined(__GFX10__) || defined(__GFX11__)
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x164, 0xF, 0xF, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x162, 0xF, 0xF, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x161, 0xF, 0xF, false));
+    return v;
+#else
+    v += __shfl_xor(v, 4, 8);
+    v += __shfl_xor(v, 2, 8);
+    v += __shfl_xor(v, 1, 8);
+    return v;
+#endif
+}
+
 // Per-byte (b - c) for packed bytes with b in [0, 127], c <= 0x7F: no cross-byte borrows.
 __device__ __forceinline__ u32 sub_bytes(u32 x, u32 c) {
     return ((x | 0x80808080u) - c) ^ 0x80808080u;

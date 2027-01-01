@@ -319,6 +319,32 @@ void hc_combine_batch_f32(
     res[ro + i] = __fmaf_rn(w, y[(u64)t * n + d], res[ro + i]);
 }
 
+// Batched FFN epilogue: res[t][s*n+d] += 2*sigmoid(inject[t][s]) * (routed[t][d] + sg[t]*shared[t][d]).
+// Same arithmetic as routed add_scaled_id + shared add_scaled_id + hc_combine_batch in one kernel.
+extern "C" __global__ __launch_bounds__(256)
+void hc_combine_scaled_add_batch_f32(
+    float* __restrict__ res,
+    const float* __restrict__ routed,
+    const float* __restrict__ shared,
+    const float* __restrict__ sg,
+    const float* __restrict__ inject,
+    u32 n,
+    u32 hc,
+    u32 batch
+) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    u32 t = blockIdx.y;
+    u32 total = n * hc;
+    if (i >= total || t >= batch) return;
+    u32 s = i / n;
+    u32 d = i - s * n;
+    u64 ro = (u64)t * hc * n;
+    u64 row = (u64)t * n + d;
+    float w = 2.0f / (1.0f + __expf(-inject[(u64)t * hc + s]));
+    float y = __fmaf_rn(sg[t], shared[row], routed[row]);
+    res[ro + i] = __fmaf_rn(w, y, res[ro + i]);
+}
+
 // Batched sigmoid dot: out[t] = sigmoid(sum_i x[t*n+i] * w[i]) (shared-expert scalar gate).
 extern "C" __global__ __launch_bounds__(256)
 void dot_sig_f32(
@@ -2808,6 +2834,7 @@ pub struct HipKernels {
     hc_combine: HipFunction,
     hc_reduce_batch: HipFunction,
     hc_combine_batch: HipFunction,
+    hc_combine_scaled_add_batch: HipFunction,
     dot_sig: HipFunction,
     quant_q8_g256: HipFunction,
     qmv_f32: HipFunction,
@@ -2920,6 +2947,7 @@ impl HipKernels {
             hc_combine: module.function("hc_combine_f32")?,
             hc_reduce_batch: module.function("hc_reduce_batch_f32")?,
             hc_combine_batch: module.function("hc_combine_batch_f32")?,
+            hc_combine_scaled_add_batch: module.function("hc_combine_scaled_add_batch_f32")?,
             dot_sig: module.function("dot_sig_f32")?,
             quant_q8_g256: module.function("quant_q8_g256")?,
             qmv_f32: module.function("qmv_f32")?,
@@ -3253,6 +3281,45 @@ impl HipKernels {
         let total = n * hc;
         unsafe {
             self.hc_combine_batch
+                .launch(stream, (total.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Batched FFN epilogue: `res[t][s*n+d] += 2*sigmoid(inject[t][s]) * (routed[t][d] + sg[t]*shared[t][d])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_scaled_add_batch(
+        &self,
+        stream: &HipStream,
+        res: &HipBuffer,
+        routed: &HipBuffer,
+        shared: &HipBuffer,
+        sg: &HipBuffer,
+        inject: &HipBuffer,
+        n: u32,
+        hc: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let mut rp = res.as_device_ptr();
+        let mut ap = routed.as_device_ptr();
+        let mut bp = shared.as_device_ptr();
+        let mut gp = sg.as_device_ptr();
+        let mut jp = inject.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut b = batch;
+        let mut params: [*mut c_void; 8] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut ap as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        let total = n * hc;
+        unsafe {
+            self.hc_combine_scaled_add_batch
                 .launch(stream, (total.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
         }
     }

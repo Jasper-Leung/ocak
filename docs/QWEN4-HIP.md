@@ -28,10 +28,11 @@ detailed sections at the end.
   model's MTP experts. IQ4 prefill/decode went from ~300/30 tok/s fallback to ~592-620/51-52 tok/s
   with `PARITY OK` vs Vulkan.
 - **`cd4a53b` — gap fixes**:
-  - Prefill GTT->VRAM staging is now off for IQ4_XS experts unless `OCAK_QWEN4_STAGE_MIN=N` is set (direct GTT
+  - Prefill GTT->VRAM staging was off for IQ4_XS experts unless `OCAK_QWEN4_STAGE_MIN=N` was set (direct GTT
     faster on IQ4/IQ3: IQ4 745-token prefill 590.8 vs 464.9 tok/s). Staged/direct remains bitwise
-    (`STAGE_AB_MATCH`). (Revisited 2026-12-31: with `BATCH_MAX=1024` staging is a large IQ4 win on
-    long prompts, see the grouped-kernel section near the end; default still off.)
+    (`STAGE_AB_MATCH`). (Revisited 2026-12-31: with the 1024-row default chunk and tiled/X2 kernels
+    staging is a large IQ4 win; **staging is on by default for IQ4_XS too since 2026-12-31** — see
+    the end of this file.)
   - Model-aware expert-cache default: target 35 slots per GTT layer, capped 1536 MiB, solving GTT
     layer count iteratively. IQ4: 14/40 VRAM + 26 GTT + 1479 MiB cache (35 slots/layer) on the
     test run (live free VRAM can give 13/27/1536); IQ3: 25/40 VRAM + 15 GTT + 672 MiB (34 slots).
@@ -56,7 +57,8 @@ detailed sections at the end.
   layer): IQ3 ~25-26/40 routed-expert layers in VRAM +14-15 in pinned GTT; IQ4 ~13-14/40 VRAM +
   26-27 GTT; 0 CPU when the GTT budget fits. Model-aware VRAM expert cache targets 35 slots per GTT
   layer (640..1536 MiB): IQ3 ~672 MiB, IQ4 ~1479-1536 MiB. Prefill GTT-to-VRAM staging is
-  on for IQ3 experts and off for IQ4_XS (`OCAK_QWEN4_STAGE_MIN=N` turns it on there too). The model directory is read-only;
+  on by default for all expert formats, IQ4_XS included since 2026-12-31 (`OCAK_QWEN4_NO_STAGE=1`
+  disables, `OCAK_QWEN4_STAGE_MIN=N` sets the minimum chunk). The model directory is read-only;
   the PLE n-gram table stays host-mmap.
 - **Native HIP executor**: device-resident 4-stream residual pipeline, full decode hipGraph, cached
   batched verify graph for both greedy and sampled verify, a growable device sparse indexer/attention
@@ -86,8 +88,8 @@ detailed sections at the end.
   `OCAK_HIP_PREFILL_BLAS=1` (opt-in tuned rocBLAS dense prefill for F32/F16/BF16; non-bitwise),
   `OCAK_QWEN4_MTP_DEV=0`, `OCAK_QWEN4_QMV_SW=0`, `OCAK_QWEN4_VERIFY_BATCH=0`,
   `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`, `OCAK_QWEN4_HIP_GRAPH=0`,
-  `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=N` (staging from N tokens; off by default for IQ4_XS),
-  `OCAK_QWEN4_NO_STAGE=1`, `OCAK_QWEN4_EXPERT_CACHE_MB=640..1536`,
+  `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=N` (staging from N tokens, default 64; staging is on
+  by default for all formats), `OCAK_QWEN4_NO_STAGE=1`, `OCAK_QWEN4_EXPERT_CACHE_MB=640..1536`,
   `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_QWEN4_BATCH_MAX=N` (prefill chunk rows, 64..=2048, default 1024),
   `OCAK_HIP_QMMG_X2=0`, `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_QMM_FLOAT_TILED=0`, `OCAK_QWEN4_GDN_CHUNK=1`
   (opt into the WY chunkwise GDN prefill; default is the batched step kernel), `OCAK_HIP_PROFILE=1`,
@@ -627,12 +629,13 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
 
 - **Staging and the expert format**: the notes below were measured with IQ4_XS. Measured again when this was merged
   (another RX 6700 XT, 2-3 runs), IQ3_XXS reads prompts faster with staging: 820 tokens 532 -> 881 tok/s, 2513 tokens
-  519 -> 793, 4579 tokens 524 -> 600. So staging stays on by default there, and is off for IQ4_XS.
-- **Staging now opt-in**: direct GTT reads beat the double-buffered copy pipeline on the current
-  grouped Q8 kernels. `OCAK_QWEN4_STAGE_MIN=N` enables staging; default is off (`OCAK_QWEN4_NO_STAGE=1`
-  still forces it off). On UD-IQ4_XS 745-token prefill: direct 590.8 vs staged 464.9 tok/s; 2111-token
-  prefill: 517.5 vs 459.5. Staged vs direct still bitwise-identical (`qwen4_hip_stage_ab` n=64 on
-  IQ4: `STAGE_AB_MATCH`).
+  519 -> 793, 4579 tokens 524 -> 600. So staging stays on by default there.
+- **Staging was opt-in for IQ4_XS until 2026-12-31**: direct GTT reads beat the double-buffered copy
+  pipeline on the then-current grouped Q8 kernels (UD-IQ4_XS 745-token prefill: direct 590.8 vs
+  staged 464.9 tok/s; 2111-token: 517.5 vs 459.5). Staged vs direct is bitwise-identical
+  (`qwen4_hip_stage_ab` n=64 on IQ4: `STAGE_AB_MATCH`). **Superseded 2026-12-31**: with the 1024-row
+  default chunk and the tiled/X2 kernels, staging is on by default for IQ4_XS too (see the
+  grouped-kernel section near the end; `OCAK_QWEN4_NO_STAGE=1` restores direct reads).
 - **Model-aware expert cache default**: target ~35 slots per GTT layer (the IQ3 sweep saturated
   there), capped at 1536 MiB; GTT layer count is solved by a short fixed-point iteration. UD-IQ4_XS:
   1479 MiB, 35 slots in 26 GTT layers, 14 VRAM layers; IQ3: 672 MiB, 34 slots in 15 GTT layers,
@@ -894,8 +897,13 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   - **Verdict**: best IQ4 opt-in combo is 1024+staging; defaults left unchanged (512, IQ4 staging off)
     pending approval, since flipping `BATCH_MAX` default or IQ4 staging default is a tuning/placement
     decision.
-  - **Update 2026-12-31: `BATCH_MAX` default is now 1024** (approved, see approval packet §9); IQ4
-    staging remains off by default.
+  - **Update 2026-12-31: `BATCH_MAX` default is now 1024 and IQ4_XS staging is on by default**
+    (both approved). With chunk 1024 + staging: IQ4 6.2k prefill 671→1099-1100 tok/s (wall ~9.5-10.3→
+    5.7 s), 512/128 prefill ~650→981-1122 tok/s (~Vulkan parity); measured graphed decode cost
+    ~7% (last-32 84.4→78.3 tok/s). Staging allocation/placement logic is unchanged (arena 2×416 MiB
+    aliases the existing 1437 MiB IQ4 cache budget, 13/40 VRAM layers kept); bitwise-identical
+    (`STAGE_AB_MATCH`, 4096-token logits identical). `OCAK_QWEN4_NO_STAGE=1` disables staging,
+    `OCAK_QWEN4_BATCH_MAX=512` restores the old chunk size.
   - **IQ3 extended to X2 (2026-12-31)**: `qmmg_iq3_s_x2`, `qmmg_iq3_xxs_x2`, `qmmg_iq2_xxs_x2`,
     `qmmg_iq2_s_x2` added (same `OCAK_HIP_QMMG_X2` switch, bitwise test covers all six types). IQ3
     6.2k at `BATCH_MAX=1024`: `qmmg_iq3_s` 931.5→849.0 ms (-8.9%), `qmmg_iq2_s` 275.8→269.9,
@@ -966,3 +974,235 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   `hc_combine_norm_q8`/`add_scaled_id`, ~230 ms eager) then `qwen4_ffn_prep`/`qwen4_sh_down_dotsig`;
   (4) sparse attention prefill ~955 ms at 6.2k; (5) DeltaNet inversion barriers; then step 6
   planner/cache rebalance and step 7 final validation.
+
+## Decode graph attribution (2026-12-31)
+
+- **`HipGraphExec` labels**: `crates/ocak-hip/src/runtime.rs` adds `HipStream::capture_graph_labeled`
+  (label stored in `HipGraphExec`, reported by `OCAK_HIP_PROFILE=1`); `capture_graph` keeps the old
+  `hipGraph` label. `crates/ocak-engine/src/qwen4_hip.rs` labels the captured graphs
+  `hipGraph:draft`, `hipGraph:verify_batch{n}`, `hipGraph:verify_step{n}`, `hipGraph:layers`.
+  `OCAK_MTP_PROFILE=1` gives the same draft/v2 split for both HIP and Vulkan.
+- **IQ3 512/128 (`OCAK_HIP_PROFILE=1`, 52 verify calls n=2/3 + 74 draft calls, 74/74 MTP)**:
+  - `hipGraph:verify_batch2`: 621.1 ms / 30 calls (20.7 ms/call)
+  - `hipGraph:verify_batch3`: 578.8 ms / 22 calls (26.3 ms/call)
+  - `hipGraph:draft`: 117.0 ms / 74 calls (1.58 ms/call)
+  - verify = 91% of graphed decode (1200 of 1317 ms); draft = 9%.
+  - Verify scales as ~9.5 ms fixed per call + ~5.6 ms/token (n=2 20.7, n=3 26.3). Matches MTP-off
+    single-token decode 15.4 ms/token (64.7 tok/s) and the 97.6 tok/s graphed baseline.
+- **IQ4 512/128**: verify_batch2 24.2 ms/call (30), verify_batch3 28.4 ms/call (22), draft 1.60
+  ms/call (74): same split (~92% verify).
+- **Cross-backend (`OCAK_MTP_PROFILE=1`, 3 interleaved IQ3 512/128 runs, medians)**:
+  - HIP draft 122.1 ms / verify(v2) 1370.2 ms (runs: 1727.2, 1370.2, 1241.3)
+  - VK draft 92.8 ms / verify(v2) 843.4 ms (runs: 957.4, 842.4, 843.4)
+  - Gap is ~89% verify (+330-530 ms) and ~11% draft (+29 ms, mostly output-head `qmv1_q6_k`).
+- **Why HIP verify is slower**: Vulkan's `rec_routed` (`qwen4_vk.rs`) dedups expert ids across
+  verify rows (`qmv_id_dedup_batch` for gate/up), does one cache-head/fill over `bt*n_used` ids and
+  `add_scaled_id_tokens` across rows. HIP's `ffn_batch_dev` for `batch < 8` loops per token through
+  `routed_experts_gpu_launch_overlap_at` (separate resolve/fill, `qmv_id_q8_batch` gate/up/down,
+  swiglu and add per token) => for n=2/3 it launches 6-9 routed matvecs per layer and ~2-3x the
+  cache resolve/fill kernels. This is the next decode target after the attribution.
+- **Gates** after the label change: fmt/clippy/no-default clean; `ocak-hip` 61 passed/9 ignored;
+  engine qwen4 15 passed/10 ignored.
+
+## Decode verify-path batching (2026-12-31, working tree on top of `e1d8f03`)
+
+- **FFN verify batching**: `routed_experts_batch_gpu_launch_overlap` (GTT cached layers) now resolves
+  and fills all `batch * n_used <= MAX_IDS` ids at once under two cache events, runs one routed
+  `swiglu_q8` over all token-expert rows and one batched routed `add_scaled_id`. New
+  `routed_experts_vram_batch_preloaded` does the same for VRAM-resident layers (`f.cache.is_none()`).
+  Event profile call counts (8-prompt/128-decode): `moe_cache_resolve` 2233→975, `moe_cache_fill`
+  4466→1950, `swiglu_q8` 7388→4428 (same as Vulkan), `add_scaled_id` 7314→6056 before the epilogue
+  fusion below.
+- **Batched DeltaNet verify with snapshots**: `gdn_batch_dev` for `snap` batches 2..=4 now runs
+  `ssm_conv_silu_snap_rows` (new `x_stride`/`o_stride` params) + `deltanet_step_snap_ab` (new
+  `ab_stride` param for Qwen4's interleaved beta|alpha rows) + `gated_rms_norm_sig_q8_batch` once
+  per layer, writing the conv/SSM rollback snapshots for tokens 0..n-2 directly from the kernels.
+  `deltanet_step` calls 3810→1560, `ssm_conv_silu`/`gated_rms_norm_sig` likewise 3840→1560-1620.
+- **Fused FFN epilogue**: new `hc_combine_scaled_add_batch_f32`
+  (`res += 2*sigmoid(inject)*(routed + sg*shared)`) replaces shared `add_scaled_id` + `y_batch`
+  D2D copy + `hc_combine_batch` in `ffn_batch_dev` for both verify and prefill batches; bitwise
+  identical (test `hip_hc_combine_scaled_add_batch_matches_unfused`).
+- **PLE verify projections**: `ple_batch_dev` batches the key/value projections for `snap` batches
+  >=2 (per-token norms/conv and snapshot order unchanged; bitwise via MTP check).
+- **Measured (IQ3 512/128, `OCAK_HIP_PROFILE=1` graph labels, 2 runs)**: verify_batch2
+  621.1→581.4 ms (-6.4%), verify_batch3 578.8→529.0 ms (-8.6%), draft 117.0→117.1 ms. Clean
+  `OCAK_MTP_PROFILE=1` runs: verify `v2` 1150-1152 ms (was ~1200 in graph, 1241-1727 host-noisy
+  before), decode last-32 104.8-105.3 tok/s (from 97.6, +7.5%), MTP 74/74. IQ4 parity OK, MTP 74/74
+  (one warm run had a host stall; verify ~1376 ms not clean).
+- **Rejected/reverted**: row-tiled multi-token qmv kernels (`RT=2, MAXB=4` per warp, sharing
+  activation loads) regressed `hipGraph:verify_batch2` 590→647 ms and batch3 536→562 ms (halved
+  warp count / register pressure outweighed shared activation loads); VK `OCAK_MOE_DEDUP=gu` also
+  slows VK verify (843→1090 ms, 135→123 tok/s), so no expert-id dedup port.
+- **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 62 passed/9 ignored (new epilogue test);
+  `ocak-engine` qwen4 15 passed/10 ignored; `qwen4_hip_mtp_check` rows/rollback maxdiff 0.0000,
+  36/60; parity `PARITY OK` on IQ3 and IQ4.
+
+## HC batch op fusion / launch reduction (2026-12-31, working tree on top of `f4baa08`)
+
+- **`hc_combine_norm_batch_q8_f32`** (`moe_ops.rs`): batched equivalent of the existing single-token
+  `hc_combine_norm_q8`; applies `res[t][s*n+d] += 2*sigmoid(inject[t*hc+s])*y[t*n+d]` and writes
+  the per-stream RMSNorm + Q8 of the updated residual in one kernel. `hc_mix_batch_dev_after_combine`
+  now replaces the per-layer `hc_combine_batch_dev` + `hc_mix_batch_dev(hc_ffn)` launch pair in both
+  the prefill batch loop and `verify_batch_enqueue`. Bitwise test
+  `hip_hc_combine_norm_batch_q8_matches_unfused`.
+- **`hc_ffn_combine_norm_batch_q8_f32`** (`moe_ops.rs`): batch equivalent of single-token
+  `hc_ffn_combine_norm_q8`; folds the FFN epilogue (routed + gated shared FFN) into the *next* layer's
+  attn-mix RMSNorm + Q8. `ffn_batch_dev` now leaves the epilogue pending (`ffn_epilogue_batch_dev`
+  flushes it at PLE boundaries and before verify snapshots); `hc_mix_batch_dev_after_ffn_epilogue`
+  consumes it at the next layer's `hc_attn` mix (or the prefill head mix). Bitwise test
+  `hip_hc_ffn_combine_norm_batch_q8_matches_unfused`.
+- Removes one HC RMSNorm kernel + combine kernel per layer (and one FFN epilogue kernel for non-PLE
+  layers), shrinking the HC chain while keeping the exact arithmetic order.
+- **Measured (IQ3 512/128 graph labels)**: `hipGraph:verify_batch2` 581.4→578.0 ms,
+  `verify_batch3` 529.0→526.1 ms, draft unchanged 116.8 ms; verify total ~1104 ms (from 1200 ms at
+  `6ad6d0c`, -8.0%). Decode last-32 clean run **104.3 tok/s** (MTP 74/74).
+- **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 64 passed / 9 ignored (3 new bitwise
+  kernel tests); `ocak-engine` qwen4 15/10; `qwen4_hip_mtp_check` rows/rollback maxdiff 0.0000,
+  36/60; parity `PARITY OK` on IQ3 and IQ4.
+- **Again rejected**: row-tiled qmv kernels (`RT=2, MAXB=4`, VK `qmv_q8r` loop order included)
+  still regress HIP verify (581→652 ms batch2, 528→565 ms batch3); HIP's per-row `qmv2`/`qmv3`
+  kernels stay.
+
+## Grouped multi-token routed `qmv_id` (2026-12-31, working tree on top of `d7f66c1`)
+
+- **Kernel change**: all `qmvid_q8_*` kernels (`moe_ops.rs`, macro and `_b32` variants) now derive
+  `xb0` via `qmvid_xb0(s, x_stride_blk)`: the high 16 bits of `x_stride_blk` carry a token group
+  size (slot `s` reads activation row `s / group`; 0 behaves as 1). Existing single-token callers
+  are unchanged (upper bits 0 ⇒ group 1).
+- **API**: `HipMoeOps::qmv_id_q8_batch_grouped` packs `slot_group << 16 | x_stride_blk` and launches
+  one grid with `grid.y = batch * n_used` over all verify token-expert slots.
+- **Engine**: GTT-cached (`routed_experts_batch_gpu_launch_overlap`) and VRAM-resident
+  (`routed_experts_vram_batch_preloaded`) short-batch FFN paths now issue one `qmv_id` launch per
+  matrix per layer instead of one per token: gate/up use `slot_group = n_used` with `x_stride_blk =
+  k_gu/32` over the shared per-token quantized `bxq`/`bxsc`; down uses `slot_group = 1` with
+  `x_stride_blk = k_d/32` over the per-slot `qbuf`/`qsc`. Removes ~9k graph nodes per 128-token
+  decode and enlarges tiny grids from `gy=8` to `gy≈20`.
+- **Measured (IQ3 512/128 graph labels, 2 runs)**: `hipGraph:verify_batch2` 578.0→**566.5 ms**
+  (-2.0%), `verify_batch3` 526.1→**507.6 ms** (-3.5%), draft 116.8→117.1 ms. Verify total ~**1074 ms**
+  (from 1200 ms at `6ad6d0c`, -10.5%); clean `OCAK_MTP_PROFILE=1` decode last-32 **105.6-107.7
+  tok/s**, MTP 74/74.
+- **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 64/9; `ocak-engine` qwen4 15/10;
+  `qwen4_hip_mtp_check` rows/rollback `maxdiff 0.0000`, 36/60; parity `PARITY OK` on IQ3 and IQ4.
+
+## Sparse attention register-GQA rewrite (2026-12-31, working tree on top of `a14b93f`)
+
+- **New kernel `qwen4_attn_sparse_split_gqa4_f32`** (`moe_ops.rs`): 64-thread blocks (2 warps),
+  each warp owns 4 query heads of the GQA group and walks the same per-split position slice as
+  `qwen4_attn_sparse_split_f32`. K/V rows are decoded directly into registers (VK-style lane layout:
+  lane `l` owns dims `4l..4l+3` and `128+4l..+3`) with coalesced per-lane quad loads, no shared
+  memory and no barriers; writes the same unnormalized per-(head, split) partial layout for
+  `qwen4_attn_merge`. Selected by default; `OCAK_QWEN4_SPARSE_ATTN_OLD=1` restores the 8-warp shared
+  kernel. Non-bitwise vs old (different lane reduction order), tolerance test
+  `hip_qwen4_attn_sparse_gqa4_matches_split` (<2e-4 maxdiff, f32 and Q8 KV), parity OK on IQ3+IQ4,
+  MTP check rows/rollback `maxdiff 0.0000`.
+- **Measured (IQ3 6200 prompt, event kernel profile)**: sparse attention 918.9→**566.7 ms**
+  (-38.3%, 690 calls); `qwen4_attn_gqa_f32` unchanged 234 ms. Prefill wall 1090-1106→
+  **1181-1268 tok/s** (median 1264, +15.6%). Short decode graph unchanged (verify_batch2 ~566 ms,
+  batch3 ~507 ms, decode ~105.9 tok/s). Still ~1.23× VK sparse (461 ms).
+- **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 65 passed / 9 ignored; `ocak-engine`
+  qwen4 15/10.
+
+## DeltaNet 8-lane reduction via DPP (2026-12-31, working tree on top of `c3d9e6a`)
+
+- Added `wave8_sum_f32` in `prelude.rs`: 8-lane cluster reduction using `__builtin_amdgcn_update_dpp`
+  (`xor4/xor2/xor1` controls `0x164/0x162/0x161`), matching `wave32_sum_f32`'s register-crossbar
+  approach and staying out of the LDS pipe that `__shfl_xor`/`ds_bpermute` uses on gfx10/gfx11.
+  Bitwise-identical accumulation order to the old `__shfl_xor` 4→2→1 sequence.
+- Replaced every 8-lane reduction in `hybrid_ops.rs` (`deltanet_step_f32`,
+  `deltanet_step_hd128_f32`, `deltanet_chunk_f32`) with `wave8_sum_f32`.
+- **Measured (IQ3 6200 event kernel profile)**: `deltanet_step_hd128_f32` 247.3→**205.1 ms**
+  (-17.1%, 210 calls; VK reference 195 ms, now ~1.05×). Kernel profile total 4872 ms.
+  `launch_bounds(256,2)` on the HD128 kernel was tried and neutral (205.4 ms), reverted.
+- **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 65 passed / 9 ignored; `ocak-engine`
+  qwen4 15/10; `qwen4_hip_mtp_check` rows/rollback `maxdiff 0.0000`, 36/60; parity OK IQ3+IQ4.
+
+## Dense attention register-GQA rewrite (2026-12-31, working tree on top of `51e222e`)
+
+- **New kernel `qwen4_attn_gqa4_f32`** (`hybrid_ops.rs`): 64-thread blocks (2 warps), each warp
+  owns 4 query heads and keeps Q/softmax state in registers; K/V rows are decoded directly into
+  registers with coalesced per-lane quad loads (same lane layout as sparse GQA4), no shared memory
+  and no barriers. Default for prefill-sized dense attention (`n_tokens > 4`,
+  `OCAK_QWEN4_DENSE_GQA` not 0); `OCAK_QWEN4_DENSE_GQA_OLD=1` restores the old 8-warp shared
+  `qwen4_attn_gqa_f32`. Non-bitwise vs old (lane reduction order): existing reference test
+  `hip_qwen4_attn_prefill_gqa_matches_reference` passes (f32 1e-3 rel, Q8 2e-2 rel, pos_buf path
+  bitwise), parity OK IQ3+IQ4, `qwen4_hip_mtp_check` OK (acceptance 45/60 vs 36/60 from the
+  non-bitwise trajectory shift).
+- **Measured (IQ3 6200 event kernel profile)**: `qwen4_attn_gqa4_f32` **130.0 ms / 20 calls**
+  (old `qwen4_attn_gqa_f32` 234.3 ms, -44.5%); kernel profile total 4774.8→ down ~98 ms from
+  4872 ms. Combined attention now sparse 566.7 + dense 130.0 = ~697 ms (was 1153 ms before the two
+  GQA4 rewrites).
+- **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 65 passed / 9 ignored; `ocak-engine`
+  qwen4 15/10.
+
+## Session handoff (2026-12-31)
+
+- **Branch state**: `qwen4-hip` at `fork/qwen4-hip` `51e222e` (sparse register-GQA rewrite +
+  DPP DeltaNet reduction, on top of `04895dd` Mechres master merge) plus the local dense GQA4
+  commit on top; see `git log -1`. Working defaults unchanged except the two new GQA4 attention
+  paths (sparse + dense) and DPP DeltaNet reductions, all on by default with env fallbacks:
+  `OCAK_QWEN4_SPARSE_ATTN_OLD=1`, `OCAK_QWEN4_DENSE_GQA_OLD=1`, `OCAK_QWEN4_DENSE_GQA=0`.
+- **Defaults in effect**: `BATCH_MAX=1024`, prefill staging on for IQ3/IQ4, `X2` grouped kernels /
+  tiled dense float / decode fuse on, DeltaNet prefill batched step + HD128 + DPP reductions,
+  PLE verify projections batched, decode verify FFN/GDN batched (see sections above).
+- **Verified gates (dense GQA4 tree)**: fmt / CI clippy / no-default clean; `ocak-hip` 65 passed /
+  9 ignored; `ocak-engine` qwen4 15 passed / 10 ignored; parity `PARITY OK` IQ3 + IQ4;
+  `qwen4_hip_mtp_check` OK (`maxdiff 0.0000` on verify rows/rollback, acceptance 45/60);
+  tolerance `hip_qwen4_attn_sparse_gqa4_matches_split` (<2e-4) and
+  `hip_qwen4_attn_prefill_gqa_matches_reference` (f32 1e-3 / Q8 2e-2).
+- **Speed snapshot (RX 6700 XT)**:
+  - IQ3 512/128: decode ~105.9 tok/s (graph verify_batch2 ~566 ms, batch3 ~507 ms, draft ~117 ms);
+    MTP 74/74. Short prefill noisy.
+  - IQ3 6200 prompt: ~1267 tok/s median; kernel profile 4775 ms (`qmmg_iq3_s_x2` 853, sparse GQA4
+    567, `qmm_q8_0` 459, `qmm_q5_k` 401, `qmmg_iq2_s` 271, DeltaNet 205, dense GQA4 130).
+  - IQ4 6200 prompt: ~1137 tok/s; kernel profile 4735 ms (`qmmg_iq4_xs_x2` 758, `qmm_q8_0` 661,
+    `qmmg_q4_k_x2` 589, sparse GQA4 572, `qmm_q5_k` 516, dense GQA old 239 -> GQA4 expected ~130,
+    DeltaNet 205, `qmm_q6_k` 189).
+- **Next targets**:
+  1. IQ4 `qmmg_q4_k_x2`: 588.6 ms vs VK `qmmqg_q4_k` 370.6 ms (~218 ms, 1.59× per token) — largest
+     single-kernel IQ4 gap; compare MIN_X2 decode/scheduling against VK `qmm_q8.comp -DQ4_K`.
+  2. Sparse attention remainder: 566.7 vs VK 461 ms (~105 ms); options: 8-heads-per-warp (halves
+     duplicate K/V decode, higher regs) or Q8 quad load scheduling.
+  3. Decode dense qmv batch matvecs: ~250 ms gap per 128-token decode vs VK; row-tile RT=2 attempts
+     regressed (do not repeat without microbench-driven redesign).
+  4. `hc_reduce_batch_q8`/`hc_lo_batch_q8` (~160+ ms on IQ4) and cache fill (~162 ms raw) are the
+     remaining large non-matmul buckets.
+  5. Final validation: clean 3-run medians IQ3 + IQ4 (long IQ4 after dense GQA4), parity/MTP,
+     docs/notes sync; push local commit and open PR.
+- **Do not repeat**: grouped-MoE BN=64 column tiles (neutral, compute-bound), qmv row-tile RT=2
+  kernels (regressed twice), VK `OCAK_MOE_DEDUP=gu` (slows VK), sparse BT=2/4 shared/prefetch
+  variants, `launch_bounds(256,2)` on DeltaNet HD128 (neutral), pre-staging `staged` changes.
+
+### Follow-up (2026-12-31, uncommitted working tree): grouped q8 X2 scheduling + word-load unpack
+
+- **Changes** (`crates/ocak-hip/src/moe_ops.rs` only):
+  - `dqi8_moe_q4_k` / `dqi8_moe_iq4_xs`: aligned 32-bit header/scale/qs word loads instead of
+    byte loads (callers always pass `k0` a multiple of 8; block and row bytes are 4-byte aligned).
+    Bitwise identical.
+  - `DEFINE_QMMG_MIN_X2` (`qmmg_q4_k_x2`) and `DEFINE_QMMG_NOMIN_X2` (`qmmg_iq4_xs_x2`,
+    `qmmg_iq3_s_x2`, `qmmg_iq3_xxs_x2`, `qmmg_iq2_xxs_x2`): compute per 32-element block in
+    `i32 s[2][4]` accumulators loaded one shared `u32x4` word at a time (replaces `wv[4][8]`;
+    same integer sum, same float fixup order -> bitwise identical), and stride over 32-column
+    tiles inside the block (`blockIdx.z * 32`, step `gridDim.z * 32`) instead of launching one
+    block per z tile. Host launches `gz = min(cols/32, max(1, 32768 / (m/64 * n_groups)))`
+    (Q4_K down m=2048 -> gz=4; gate/up m=512 -> gz=16), avoiding tens of thousands of empty
+    256-thread blocks while keeping tile parallelism for skewed expert counts. X1 kernels still
+    use `grid.z = cols/32`.
+  - `NOMIN_X2` also loads `xq`/`xsc` per k-block just before the shared write instead of holding
+    x prefetch registers across compute: `qmmg_iq4_xs_x2` VGPR 86 -> **60**. `MIN_X2` keeps its
+    x prefetch (dropping it raised VGPR 80 -> 88 and regressed ~11%).
+- **Measured (event kernel profile, single runs; ±5% run noise)**:
+  - IQ4 6200: `qmmg_q4_k_x2` **596.1 -> 442.1 ms** (-25.8%; VK `qmmqg_q4_k` 370.4 ms, gap ~72 ms
+    / 1.19x), `qmmg_iq4_xs_x2` **767.8 -> 720.6 ms** (-6.1%), kernel profile total 4610 -> 4474 ms;
+    wall ~5.40-5.62 s (1115-1160 tok/s) vs 5.52 s / 1134.6 baseline.
+  - IQ3 6200: `qmmg_iq3_s_x2` **852.7 -> 710.9-750.3 ms** (-12..-17%), kernel profile total
+    4775 -> 4606-4648 ms; wall ~5.35-5.39 s (run noise).
+  - Isolated temporary microbench (removed): Q4K k=512,m=2048 2.723 -> **1.935 ms/call** (-29%),
+    IQ4_XS k=2048,m=512 1.797 -> **1.620 ms/call** (-10%).
+- **Verification**: `hip_qmmg_skips_dead_columns_bitwise` passes (x1 vs x2 and dead-column gate
+  bitwise, all formats incl. Q4K/IQ4XS/IQ3S/IQ3XXS/IQ2XXS); fmt / CI clippy / no-default clean;
+  `ocak-hip` 65 passed / 9 ignored; `ocak-engine` qwen4 15 passed / 10 ignored; parity `PARITY OK`
+  IQ3 + IQ4; `qwen4_hip_mtp_check` OK (`maxdiff 0.0000`, 45/60); 512/128 MTP 74/74 both.
+- **Rejected in this pass**: `__launch_bounds__(256, 6)` / `amdgpu_waves_per_eu(6)` on NOMIN_X2
+  (VGPR stayed 86 before the x-prefetch removal); grid-z budget 65536/131072 (worse than 32768);
+  `grid.z = 1` (skewed expert counts serialize tiles; IQ4 XS +21%); dropping MIN_X2 x prefetch
+  (VGPR 88, +11%).

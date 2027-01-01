@@ -1075,7 +1075,6 @@ pub struct Qwen4HipExec {
     cache_gateup: HipEvent,
     cache_down: HipEvent,
     /// Per-token gate/up and down fill events for pipelined short-batch verify.
-    cache_ev_tok: Vec<HipEvent>,
     kernels: HipKernels,
     iq_kernels: HipIqKernels,
     iq_tbl: HipBuffer,
@@ -1751,9 +1750,6 @@ impl Qwen4HipExec {
         let cache_fork = ctx.create_event(false).map_err(be)?;
         let cache_gateup = ctx.create_event(false).map_err(be)?;
         let cache_down = ctx.create_event(false).map_err(be)?;
-        let cache_ev_tok = (0..16)
-            .map(|_| ctx.create_event(false).map_err(be))
-            .collect::<Result<Vec<_>, _>>()?;
         let kernels = HipKernels::compile(&ctx).map_err(be)?;
         let iq_kernels = HipIqKernels::compile(&ctx).map_err(be)?;
         let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).map_err(be)?;
@@ -2392,17 +2388,16 @@ impl Qwen4HipExec {
         let mut arena_budget = cache_budget;
         let mut set_bytes = 0usize;
         let (mut gm, mut um, mut dm) = (0usize, 0usize, 0usize);
-        // IQ4_XS experts are read directly from GTT about as fast as through the staging copies, which are off for them
-        // unless `OCAK_QWEN4_STAGE_MIN` is set. With smaller experts (IQ3_XXS) staging makes prompts 10-70% faster.
-        let stage_wanted = std::env::var("OCAK_QWEN4_STAGE_MIN").is_ok()
-            || gtt_pick
-                .first()
-                .is_some_and(|&il| hip_wtype(layers[il].ffn.gate_exps.info.ty).is_ok_and(|ty| ty != HipWType::IQ4XS));
+        // Staging is on by default for every GTT expert format, IQ4_XS included (approved 2026-12-31):
+        // with the 1024-row default chunk and the tiled/X2 kernels it gives 25-60% IQ4 prefill gains
+        // and is bitwise-identical to direct reads; measured cost is ~7% graphed decode. The staging
+        // sets alias the decode cache region, and each staged layer's cache is invalidated after its
+        // chunk completes. `OCAK_QWEN4_NO_STAGE=1` disables staging; `OCAK_QWEN4_STAGE_MIN=N` changes
+        // the minimum chunk size (default 64).
         let mut stage_on = exps_on
             && cache_budget > 0
             && !gtt_pick.is_empty()
             && vram_override.is_none()
-            && stage_wanted
             && !std::env::var("OCAK_QWEN4_NO_STAGE").is_ok_and(|v| v == "1" || v == "true");
         if stage_on {
             for &il in &gtt_pick {
@@ -2751,7 +2746,6 @@ impl Qwen4HipExec {
             cache_fork,
             cache_gateup,
             cache_down,
-            cache_ev_tok,
             kernels,
             iq_kernels,
             iq_tbl,
@@ -3416,7 +3410,9 @@ impl Qwen4HipExec {
             if m.dev.as_ref().unwrap().graph.is_none() {
                 let exec = self
                     .stream
-                    .capture_graph(|_s| self.mtp_draft_enqueue(m, pos).map_err(|e| HipError::InvalidArg(e.to_string())))
+                    .capture_graph_labeled("hipGraph:draft", |_s| {
+                        self.mtp_draft_enqueue(m, pos).map_err(|e| HipError::InvalidArg(e.to_string()))
+                    })
                     .map_err(be)?;
                 m.dev.as_mut().unwrap().graph = Some(exec);
             }
@@ -4210,32 +4206,59 @@ impl Qwen4HipExec {
         if n_splits > 1 {
             let slots = (nh as usize) * (n_splits as usize) * (hd as usize + 2);
             let tile = (self.attn_split.size() / (slots * 4)).clamp(1, SPARSE_ATTN_SPLIT_TILE) as u32;
+            let old_attn = std::env::var_os("OCAK_QWEN4_SPARSE_ATTN_OLD").is_some();
             let mut t0 = 0u32;
             while t0 < n_tokens {
                 let nt = tile.min(n_tokens - t0);
-                moe.qwen4_attn_sparse_split(
-                    &self.stream,
-                    &self.attn_q,
-                    &ad.kvk,
-                    &ad.kvv,
-                    &self.attn_o,
-                    ids,
-                    cnt,
-                    pos_buf,
-                    nh,
-                    nkv,
-                    hd,
-                    pos0,
-                    nt,
-                    self.kpool as u32,
-                    top_pool,
-                    scale,
-                    ad.q8,
-                    &self.attn_split,
-                    n_splits,
-                    t0,
-                )
-                .map_err(be)?;
+                if old_attn {
+                    moe.qwen4_attn_sparse_split(
+                        &self.stream,
+                        &self.attn_q,
+                        &ad.kvk,
+                        &ad.kvv,
+                        &self.attn_o,
+                        ids,
+                        cnt,
+                        pos_buf,
+                        nh,
+                        nkv,
+                        hd,
+                        pos0,
+                        nt,
+                        self.kpool as u32,
+                        top_pool,
+                        scale,
+                        ad.q8,
+                        &self.attn_split,
+                        n_splits,
+                        t0,
+                    )
+                    .map_err(be)?;
+                } else {
+                    moe.qwen4_attn_sparse_split_gqa4(
+                        &self.stream,
+                        &self.attn_q,
+                        &ad.kvk,
+                        &ad.kvv,
+                        &self.attn_o,
+                        ids,
+                        cnt,
+                        pos_buf,
+                        nh,
+                        nkv,
+                        hd,
+                        pos0,
+                        nt,
+                        self.kpool as u32,
+                        top_pool,
+                        scale,
+                        ad.q8,
+                        &self.attn_split,
+                        n_splits,
+                        t0,
+                    )
+                    .map_err(be)?;
+                }
                 let o_tile = self
                     .attn_o
                     .sub_buffer(
@@ -4873,25 +4896,116 @@ impl Qwen4HipExec {
         write_q8: bool,
         exact_proj: bool,
     ) -> Result<(), EngineError> {
+        self.hc_mix_batch_dev_pre(hcw, with_inject, res, cur, inject, batch, write_q8, exact_proj, None, false)
+    }
+
+    /// `hc_mix_batch_dev` with the preceding sublayer combine folded into the leading RMSNorm:
+    /// `res += 2*sigmoid(inject)*y` then normalize into `bx`/`bxq`/`bxsc` in one launch.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix_batch_dev_after_combine(
+        &self,
+        hcw: &HipHc,
+        with_inject: bool,
+        res: &HipBuffer,
+        y: &HipBuffer,
+        cur: &HipBuffer,
+        inject: &HipBuffer,
+        batch: usize,
+        write_q8: bool,
+        exact_proj: bool,
+    ) -> Result<(), EngineError> {
+        self.hc_mix_batch_dev_pre(hcw, with_inject, res, cur, inject, batch, write_q8, exact_proj, Some(y), false)
+    }
+
+    /// `hc_mix_batch_dev` with the previous layer's FFN epilogue folded into the leading RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix_batch_dev_after_ffn_epilogue(
+        &self,
+        hcw: &HipHc,
+        with_inject: bool,
+        res: &HipBuffer,
+        cur: &HipBuffer,
+        inject: &HipBuffer,
+        batch: usize,
+        write_q8: bool,
+        exact_proj: bool,
+    ) -> Result<(), EngineError> {
+        self.hc_mix_batch_dev_pre(hcw, with_inject, res, cur, inject, batch, write_q8, exact_proj, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix_batch_dev_pre(
+        &self,
+        hcw: &HipHc,
+        with_inject: bool,
+        res: &HipBuffer,
+        cur: &HipBuffer,
+        inject: &HipBuffer,
+        batch: usize,
+        write_q8: bool,
+        exact_proj: bool,
+        combine_y: Option<&HipBuffer>,
+        ffn_epilogue: bool,
+    ) -> Result<(), EngineError> {
         let _p = phase::begin(phase::HC);
         let (n_embd, hc) = (self.n_embd, self.hc);
         let moe = self
             .moe_ops
             .as_ref()
             .ok_or_else(|| unsupported("qwen4exp: batch_dev needs the MoE kernels"))?;
-        moe.rms_norm_hc_batch_q8(
-            &self.stream,
-            res,
-            &hcw.norm_dev,
-            &self.bx,
-            &self.bxq,
-            &self.bxsc,
-            n_embd as u32,
-            hc as u32,
-            batch as u32,
-            self.eps,
-        )
-        .map_err(be)?;
+        if ffn_epilogue {
+            let sc = self
+                .ex
+                .as_ref()
+                .ok_or_else(|| unsupported("qwen4exp: batch_dev needs MoE scratch"))?;
+            moe.hc_ffn_combine_norm_batch_q8(
+                &self.stream,
+                res,
+                &sc.out,
+                &self.by,
+                &self.sg_batch,
+                inject,
+                &hcw.norm_dev,
+                &self.bx,
+                &self.bxq,
+                &self.bxsc,
+                n_embd as u32,
+                hc as u32,
+                batch as u32,
+                self.eps,
+            )
+            .map_err(be)?;
+        } else if let Some(y) = combine_y {
+            moe.hc_combine_norm_batch_q8(
+                &self.stream,
+                res,
+                y,
+                inject,
+                &hcw.norm_dev,
+                &self.bx,
+                &self.bxq,
+                &self.bxsc,
+                n_embd as u32,
+                hc as u32,
+                batch as u32,
+                self.eps,
+            )
+            .map_err(be)?;
+        } else {
+            moe.rms_norm_hc_batch_q8(
+                &self.stream,
+                res,
+                &hcw.norm_dev,
+                &self.bx,
+                &self.bxq,
+                &self.bxsc,
+                n_embd as u32,
+                hc as u32,
+                batch as u32,
+                self.eps,
+            )
+            .map_err(be)?;
+        }
         let down = match (hcw.down_inject.as_ref(), hcw.down.as_ref()) {
             (Some(di), _) => di,
             (None, Some(d)) => d,
@@ -4970,13 +5084,6 @@ impl Qwen4HipExec {
         Ok(())
     }
 
-    /// Batched hyper-connection combine on the device: `res[t][s*n+d] += y[t][d] * 2*sigmoid(inject[t][s])`.
-    fn hc_combine_batch_dev(&self, res: &HipBuffer, y: &HipBuffer, inject: &HipBuffer, batch: usize) -> Result<(), EngineError> {
-        self.kernels
-            .hc_combine_batch(&self.stream, res, y, inject, self.n_embd as u32, self.hc as u32, batch as u32)
-            .map_err(be)
-    }
-
     /// Batched device PLE for one layer: the per-token n-gram embeddings are already in `ple_emb_batch`;
     /// each token runs the PLE projections/norms/gate/conv on the stream in order (history updates
     /// sequentially), updating `res_batch[t]` in place with no host uploads or syncs.
@@ -4990,8 +5097,9 @@ impl Qwen4HipExec {
         let (kern, dil) = self.ple_hash.as_ref().map_or((0, 0), |h| (h.conv_kernel, h.ngram));
         // For full prefill chunks, project every token's PLE key/value in two batched matmuls instead of
         // two per-token qmv calls (the key weight alone is 8192 x 2048 BF16, re-read per token otherwise).
-        // Small batches keep the per-token projections so their logits stay bit-identical to decode.
-        let proj_batch = batch >= 64;
+        // Verify batches (snap) also batch the projections; the per-token norms/conv below keep their
+        // sequential history/snapshot order and stay bit-identical.
+        let proj_batch = batch >= 64 || (snap && batch >= 2);
         if proj_batch {
             if key_w.ty.uses_q8_act() || val_w.ty.uses_q8_act() {
                 self.kernels
@@ -5205,6 +5313,66 @@ impl Qwen4HipExec {
                     dim as u32,
                     self.eps,
                     batch as u32,
+                    ba_rows as u32,
+                )
+                .map_err(be)?;
+            let z = self.by.sub_buffer(conv_ch * 4, (batch * q_rows - conv_ch) * 4).map_err(be)?;
+            self.hops
+                .gated_rms_norm_sig_q8_batch(
+                    &self.stream,
+                    &self.attn_q,
+                    &g.norm_w,
+                    &z,
+                    &self.bx,
+                    &self.bxq,
+                    &self.bxsc,
+                    vh as u32,
+                    dim as u32,
+                    self.eps,
+                    batch as u32,
+                    q_rows as u32,
+                )
+                .map_err(be)?;
+        } else if snap && (2..=4).contains(&batch) && dim <= 128 && self.ver_snap_conv[il].is_some() && self.ver_snap_ssm[il].is_some() {
+            // Verify batch: conv+SiLU, recurrence and gated RMSNorm run batched over all tokens;
+            // the conv and SSM snapshots for rollback are written directly after tokens 0..n-2.
+            let n_snaps = (batch - 1) as u32;
+            let dc = self.ver_snap_conv[il].as_ref().unwrap();
+            let ds = self.ver_snap_ssm[il].as_ref().unwrap();
+            self.hops
+                .ssm_conv_silu_snap_rows(
+                    &self.stream,
+                    &self.by,
+                    &g.conv_w,
+                    &g.conv,
+                    &self.bx,
+                    dc,
+                    conv_ch as u32,
+                    self.ssm_conv as u32,
+                    batch as u32,
+                    n_snaps,
+                    q_rows as u32,
+                    conv_ch as u32,
+                )
+                .map_err(be)?;
+            let alpha = self.ba_batch.sub_buffer(vh * 4, (batch * ba_rows - vh) * 4).map_err(be)?;
+            self.hops
+                .deltanet_step_snap_ab(
+                    &self.stream,
+                    &self.bx,
+                    &alpha,
+                    &self.ba_batch,
+                    &g.dt_bias,
+                    &g.a,
+                    &g.ssm,
+                    &self.attn_q,
+                    ds,
+                    kh as u32,
+                    vh as u32,
+                    dim as u32,
+                    self.eps,
+                    batch as u32,
+                    n_snaps,
                     ba_rows as u32,
                 )
                 .map_err(be)?;
@@ -5619,7 +5787,11 @@ impl Qwen4HipExec {
         let us_buf = self.by.sub_buffer(batch * n_ff * 4, batch * n_ff * 4).map_err(be)?;
         self.gpu_mm_launch(&f.gate_sh, batch, &gs_buf)?;
         self.gpu_mm_launch(&f.up_sh, batch, &us_buf)?;
-        if batch < 8 && self.cache_overlap_ok(f) && f.cache.as_ref().is_some_and(|c| c.slots as usize >= batch * self.n_used) {
+        if batch < 8
+            && batch * self.n_used <= crate::expert_cache::MAX_IDS
+            && self.cache_overlap_ok(f)
+            && f.cache.as_ref().is_some_and(|c| c.slots as usize >= batch * self.n_used)
+        {
             // Pipelined verify batch: resolve every token up front and stream all fills while the
             // shared branch and earlier tokens' matvecs run on the main stream.
             self.routed_experts_batch_gpu_launch_overlap(moe, sc, f, gb, ub, db, batch, &gs_buf, &us_buf, gin)?;
@@ -5697,24 +5869,30 @@ impl Qwen4HipExec {
                 .dot_sig(&self.stream, &self.cur_batch, gin, &self.sg_batch, self.n_embd as u32, batch as u32)
                 .map_err(be)?;
         }
-        moe.add_scaled_id(
-            &self.stream,
-            &sc.out,
-            0,
-            &self.by,
-            0,
-            &self.sg_batch,
-            self.n_embd as u32,
-            0,
-            1,
-            false,
-            batch as u32,
-        )
-        .map_err(be)?;
-        self.y_batch
-            .copy_from_at_async(0, &sc.out, 0, batch * self.n_embd * 4, &self.stream)
-            .map_err(be)?;
+        // The FFN epilogue is left in `sc.out`/`self.by`/`sg_batch` (and the inject in `hc_inject`):
+        // the next batch consumer folds the residual update into its leading HC norm.
         Ok(())
+    }
+
+    /// Apply a deferred FFN epilogue to `res_batch` (used before PLE layers and at the end of verify).
+    fn ffn_epilogue_batch_dev(&self, batch: usize) -> Result<(), EngineError> {
+        let sc = self
+            .ex
+            .as_ref()
+            .ok_or_else(|| unsupported("qwen4exp: batch_dev needs MoE scratch"))?;
+        self.kernels
+            .hc_combine_scaled_add_batch(
+                &self.stream,
+                &self.res_batch,
+                &sc.out,
+                &self.by,
+                &self.sg_batch,
+                &self.hc_inject,
+                self.n_embd as u32,
+                self.hc as u32,
+                batch as u32,
+            )
+            .map_err(be)
     }
 
     /// Every layer has its experts and (for full attention) its KV cache on the device: a captured graph cannot
@@ -5772,7 +5950,7 @@ impl Qwen4HipExec {
         if self.graph_exec.is_none() {
             let exec = self
                 .stream
-                .capture_graph(|_s| {
+                .capture_graph_labeled("hipGraph:layers", |_s| {
                     let mape = |e: EngineError| HipError::InvalidArg(e.to_string());
                     let mut pending_ffn = false;
                     for il in 0..self.layers.len() {
@@ -7062,10 +7240,13 @@ impl Qwen4HipExec {
         ex_q8_type(ty_g) && ex_q8_type(ty_u) && ex_q8_type(ty_d)
     }
 
-    /// Pipelined short-batch overlap for a GTT-cached layer. All `batch` lookups resolve first (safe
-    /// when `slots >= batch * n_used`: later tokens only evict older slots), then the cache stream
-    /// copies every token's gate/up and down experts under per-token events. The main stream runs the
-    /// shared-expert branch while those copies start, then each token's matvecs as its events land.
+    /// Pipelined short-batch overlap for a GTT-cached layer. All `batch * n_used` lookups resolve at
+    /// once (safe when `slots >= batch * n_used` and at most `MAX_IDS` ids), then the cache stream
+    /// copies every token's gate/up and down experts under two events. The main stream runs the
+    /// shared-expert branch while those copies start, then each token's gate/up matvecs, one batched
+    /// routed SwiGLU+Q8 over all token-expert rows, the per-token down matvecs and one batched routed
+    /// `add_scaled_id` into `sc.out`. Token-expert rows live at `(t * n_used + e)` offsets in the
+    /// per-token scratch buffers, so the result matches the per-token loop and the captured graph.
     #[allow(clippy::too_many_arguments)]
     fn routed_experts_batch_gpu_launch_overlap(
         &self,
@@ -7095,171 +7276,105 @@ impl Qwen4HipExec {
             ty_d.row_bytes(k_d) as u64 * rows_d as u64,
         );
         let count = self.n_used as u32;
+        let total_ids = batch as u32 * count;
         let srcs = [gb, ub, db];
         let slices = [g_slice, u_slice, d_slice];
         let miss_bytes = (1 + 2 * crate::expert_cache::MAX_IDS) * 4;
-        let miss_at = |t: usize| self.cache_misses.sub_buffer(t * CACHE_MISS_STRIDE, miss_bytes).map_err(be);
-        for t in 0..batch {
-            let miss_t = miss_at(t)?;
-            cache
-                .resolve_at(
-                    &self.stream,
-                    moe,
-                    &sc.ids,
-                    (t * self.n_used) as u32,
-                    &self.cache_slot_ids,
-                    &miss_t,
-                    count,
-                    self.n_expert as u32,
-                )
-                .map_err(be)?;
-        }
+        let miss_all = self.cache_misses.sub_buffer(0, miss_bytes).map_err(be)?;
+        cache
+            .resolve_at(
+                &self.stream,
+                moe,
+                &sc.ids,
+                0,
+                &self.cache_slot_ids,
+                &miss_all,
+                total_ids,
+                self.n_expert as u32,
+            )
+            .map_err(be)?;
         self.cache_fork.record(&self.stream).map_err(be)?;
         self.cache_stream.wait_event(&self.cache_fork).map_err(be)?;
-        for t in 0..batch {
-            let miss_t = miss_at(t)?;
-            cache
-                .fill_tensors(&self.cache_stream, moe, &miss_t, count, &srcs, &slices, 0, 2)
-                .map_err(be)?;
-            self.cache_ev_tok[2 * t].record(&self.cache_stream).map_err(be)?;
-            cache
-                .fill_tensors(&self.cache_stream, moe, &miss_t, count, &srcs, &slices, 2, 3)
-                .map_err(be)?;
-            self.cache_ev_tok[2 * t + 1].record(&self.cache_stream).map_err(be)?;
-        }
+        cache
+            .fill_tensors(&self.cache_stream, moe, &miss_all, total_ids, &srcs, &slices, 0, 2)
+            .map_err(be)?;
+        self.cache_gateup.record(&self.cache_stream).map_err(be)?;
+        cache
+            .fill_tensors(&self.cache_stream, moe, &miss_all, total_ids, &srcs, &slices, 2, 3)
+            .map_err(be)?;
+        self.cache_down.record(&self.cache_stream).map_err(be)?;
         self.shared_ffn_batch_dev(f, batch, gs_buf, us_buf, gin)?;
-        let (e, nu) = (self.n_embd as u32, self.n_used as u32);
-        let xsc_bytes = (k_gu as usize / 32) * 16;
-        for t in 0..batch {
-            let row_off = t as u32 * e;
-            let id_off = t as u32 * nu;
-            let xq_t = self.bxq.sub_buffer(t * k_gu as usize, k_gu as usize).map_err(be)?;
-            let xsc_t = self.bxsc.sub_buffer(t * xsc_bytes, xsc_bytes).map_err(be)?;
-            self.stream.wait_event(&self.cache_ev_tok[2 * t]).map_err(be)?;
-            let mut done = moe
-                .qmv_id_q8_batch(
+        self.stream.wait_event(&self.cache_gateup).map_err(be)?;
+        for (ty, w, y, slice) in [(ty_g, &cache.bufs[0], &sc.gate, g_slice), (ty_u, &cache.bufs[1], &sc.up, u_slice)] {
+            if !moe
+                .qmv_id_q8_batch_grouped(
                     &self.stream,
-                    ty_g,
-                    &cache.bufs[0],
-                    &xq_t,
-                    &xsc_t,
+                    ty,
+                    w,
+                    &self.bxq,
+                    &self.bxsc,
                     &self.iq_tbl,
                     &self.cache_slot_ids,
-                    id_off,
-                    count,
-                    &sc.gate,
+                    0,
+                    total_ids,
+                    y,
                     0,
                     k_gu,
                     rows_gu,
-                    g_slice,
-                    0,
-                )
-                .map_err(be)?;
-            if !done {
-                moe.qmv_id_batch(
-                    &self.stream,
-                    ty_g,
-                    &cache.bufs[0],
-                    &self.iq_tbl,
-                    &self.cache_slot_ids,
-                    id_off,
+                    slice,
+                    k_gu / 32,
                     count,
-                    &self.bx,
-                    row_off,
-                    0,
-                    &sc.gate,
-                    0,
-                    k_gu,
-                    rows_gu,
-                    g_slice,
                 )
-                .map_err(be)?;
+                .map_err(be)?
+            {
+                return Err(EngineError::Backend(format!(
+                    "qwen4exp: qmv_id_q8_batch_grouped unavailable for {ty:?}"
+                )));
             }
-            done = moe
-                .qmv_id_q8_batch(
-                    &self.stream,
-                    ty_u,
-                    &cache.bufs[1],
-                    &xq_t,
-                    &xsc_t,
-                    &self.iq_tbl,
-                    &self.cache_slot_ids,
-                    id_off,
-                    count,
-                    &sc.up,
-                    0,
-                    k_gu,
-                    rows_gu,
-                    u_slice,
-                    0,
-                )
-                .map_err(be)?;
-            if !done {
-                moe.qmv_id_batch(
-                    &self.stream,
-                    ty_u,
-                    &cache.bufs[1],
-                    &self.iq_tbl,
-                    &self.cache_slot_ids,
-                    id_off,
-                    count,
-                    &self.bx,
-                    row_off,
-                    0,
-                    &sc.up,
-                    0,
-                    k_gu,
-                    rows_gu,
-                    u_slice,
-                )
-                .map_err(be)?;
-            }
-            self.ops
-                .swiglu_q8(&self.stream, &sc.gate, &sc.up, &sc.act, &sc.qbuf, &sc.qsc, count * rows_gu)
-                .map_err(be)?;
-            self.stream.wait_event(&self.cache_ev_tok[2 * t + 1]).map_err(be)?;
-            done = moe
-                .qmv_id_q8_batch(
-                    &self.stream,
-                    ty_d,
-                    &cache.bufs[2],
-                    &sc.qbuf,
-                    &sc.qsc,
-                    &self.iq_tbl,
-                    &self.cache_slot_ids,
-                    id_off,
-                    count,
-                    &sc.down,
-                    0,
-                    k_d,
-                    rows_d,
-                    d_slice,
-                    k_d / 32,
-                )
-                .map_err(be)?;
-            if !done {
-                moe.qmv_id_batch(
-                    &self.stream,
-                    ty_d,
-                    &cache.bufs[2],
-                    &self.iq_tbl,
-                    &self.cache_slot_ids,
-                    id_off,
-                    count,
-                    &sc.act,
-                    0,
-                    0,
-                    &sc.down,
-                    0,
-                    k_d,
-                    rows_d,
-                    d_slice,
-                )
-                .map_err(be)?;
-            }
-            moe.add_scaled_id(&self.stream, &sc.out, row_off, &sc.down, 0, &sc.wts, e, id_off, count, true, 1)
-                .map_err(be)?;
         }
+        self.ops
+            .swiglu_q8(&self.stream, &sc.gate, &sc.up, &sc.act, &sc.qbuf, &sc.qsc, total_ids * rows_gu)
+            .map_err(be)?;
+        self.stream.wait_event(&self.cache_down).map_err(be)?;
+        if !moe
+            .qmv_id_q8_batch_grouped(
+                &self.stream,
+                ty_d,
+                &cache.bufs[2],
+                &sc.qbuf,
+                &sc.qsc,
+                &self.iq_tbl,
+                &self.cache_slot_ids,
+                0,
+                total_ids,
+                &sc.down,
+                0,
+                k_d,
+                rows_d,
+                d_slice,
+                k_d / 32,
+                1,
+            )
+            .map_err(be)?
+        {
+            return Err(EngineError::Backend(format!(
+                "qwen4exp: qmv_id_q8_batch_grouped unavailable for {ty_d:?}"
+            )));
+        }
+        moe.add_scaled_id(
+            &self.stream,
+            &sc.out,
+            0,
+            &sc.down,
+            0,
+            &sc.wts,
+            self.n_embd as u32,
+            0,
+            count,
+            true,
+            batch as u32,
+        )
+        .map_err(be)?;
         Ok(())
     }
 
@@ -8515,6 +8630,11 @@ impl Qwen4HipExec {
             // Keep short batches (verify chunks) on the decode kernels so their logits match single-token steps.
             let k = gate_m.info.ne[0] as usize;
             if preloaded {
+                // VRAM-resident layers need no cache resolve/fill: batch the gate/up outputs, one
+                // SwiGLU+Q8 over all token-expert rows and one routed `add_scaled_id`.
+                if f.cache.is_none() && self.routed_experts_vram_batch_preloaded(moe, sc, f, gb, ub, db, n)? {
+                    return Ok(());
+                }
                 // The batch's Q8 activation is in bxq/bxsc; run each token's routed experts on the same
                 // stream with no sync so the whole batch can be captured in one graph.
                 let xq_bytes = k;
@@ -8746,6 +8866,112 @@ impl Qwen4HipExec {
         )
         .map_err(be)?;
         Ok(())
+    }
+
+    /// Short preloaded batch for a VRAM-resident routed-expert layer (no cache): per-token gate/up
+    /// matvecs into `(t * n_used + e)` scratch rows, one SwiGLU+Q8 over all rows, per-token down
+    /// matvecs and one batch `add_scaled_id`. Returns false if a weight type has no Q8 path.
+    #[allow(clippy::too_many_arguments)]
+    fn routed_experts_vram_batch_preloaded(
+        &self,
+        moe: &HipMoeOps,
+        sc: &HipExScratch,
+        f: &HipFfn,
+        gb: &HipBuffer,
+        ub: &HipBuffer,
+        db: &HipBuffer,
+        batch: usize,
+    ) -> Result<bool, EngineError> {
+        let gate_m = &f.gate_exps;
+        let up_m = &f.up_exps;
+        let down_m = &f.down_exps;
+        let (k_gu, rows_gu) = (gate_m.info.ne[0] as u32, gate_m.info.ne[1] as u32);
+        let (k_d, rows_d) = (down_m.info.ne[0] as u32, down_m.info.ne[1] as u32);
+        let (Ok(ty_g), Ok(ty_u), Ok(ty_d)) = (hip_wtype(gate_m.info.ty), hip_wtype(up_m.info.ty), hip_wtype(down_m.info.ty)) else {
+            return Ok(false);
+        };
+        if !ex_q8_type(ty_g) || !ex_q8_type(ty_u) || !ex_q8_type(ty_d) {
+            return Ok(false);
+        }
+        let (g_slice, u_slice, d_slice) = (
+            ty_g.row_bytes(k_gu) as u64 * rows_gu as u64,
+            ty_u.row_bytes(k_gu) as u64 * rows_gu as u64,
+            ty_d.row_bytes(k_d) as u64 * rows_d as u64,
+        );
+        let count = self.n_used as u32;
+        let total_ids = batch as u32 * count;
+        // One launch per matrix over all (token, expert) slots: gate/up share each token's
+        // activation row (slot_group = n_used), down reads one row per slot.
+        for (ty, w, y, slice) in [(ty_g, gb, &sc.gate, g_slice), (ty_u, ub, &sc.up, u_slice)] {
+            if !moe
+                .qmv_id_q8_batch_grouped(
+                    &self.stream,
+                    ty,
+                    w,
+                    &self.bxq,
+                    &self.bxsc,
+                    &self.iq_tbl,
+                    &sc.ids,
+                    0,
+                    total_ids,
+                    y,
+                    0,
+                    k_gu,
+                    rows_gu,
+                    slice,
+                    k_gu / 32,
+                    count,
+                )
+                .map_err(be)?
+            {
+                return Err(EngineError::Backend(format!(
+                    "qwen4exp: qmv_id_q8_batch_grouped unavailable for {ty:?}"
+                )));
+            }
+        }
+        self.ops
+            .swiglu_q8(&self.stream, &sc.gate, &sc.up, &sc.act, &sc.qbuf, &sc.qsc, total_ids * rows_gu)
+            .map_err(be)?;
+        if !moe
+            .qmv_id_q8_batch_grouped(
+                &self.stream,
+                ty_d,
+                db,
+                &sc.qbuf,
+                &sc.qsc,
+                &self.iq_tbl,
+                &sc.ids,
+                0,
+                total_ids,
+                &sc.down,
+                0,
+                k_d,
+                rows_d,
+                d_slice,
+                k_d / 32,
+                1,
+            )
+            .map_err(be)?
+        {
+            return Err(EngineError::Backend(format!(
+                "qwen4exp: qmv_id_q8_batch_grouped unavailable for {ty_d:?}"
+            )));
+        }
+        moe.add_scaled_id(
+            &self.stream,
+            &sc.out,
+            0,
+            &sc.down,
+            0,
+            &sc.wts,
+            self.n_embd as u32,
+            0,
+            count,
+            true,
+            batch as u32,
+        )
+        .map_err(be)?;
+        Ok(true)
     }
 
     /// `routed_experts_batch_gpu_launch` + the sync and download of the summed expert output.
@@ -9046,31 +9272,49 @@ impl Qwen4HipExec {
                 self.stage_fill(s, 1)?;
             }
         }
+        let mut pending_ffn = false;
         for il in 0..self.layers.len() {
             if self.layers[il].ple_key.is_some() {
+                if pending_ffn {
+                    self.ffn_epilogue_batch_dev(n)?;
+                    pending_ffn = false;
+                }
                 self.ple_batch_dev(il, n, false)?;
             }
             let is_recr = self.layers[il].mixer.qkvz.is_some();
-            self.hc_mix_batch_dev(
-                &self.layers[il].hc_attn,
-                true,
-                &self.res_batch,
-                &self.cur_batch,
-                &self.hc_inject,
-                n,
-                true,
-                false,
-            )?;
+            if pending_ffn {
+                self.hc_mix_batch_dev_after_ffn_epilogue(
+                    &self.layers[il].hc_attn,
+                    true,
+                    &self.res_batch,
+                    &self.cur_batch,
+                    &self.hc_inject,
+                    n,
+                    true,
+                    false,
+                )?;
+            } else {
+                self.hc_mix_batch_dev(
+                    &self.layers[il].hc_attn,
+                    true,
+                    &self.res_batch,
+                    &self.cur_batch,
+                    &self.hc_inject,
+                    n,
+                    true,
+                    false,
+                )?;
+            }
             if is_recr {
                 self.gdn_batch_dev(il, n, false)?;
             } else {
                 self.attn_batch_dev(il, pos0, n, false)?;
             }
-            self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
-            self.hc_mix_batch_dev(
+            self.hc_mix_batch_dev_after_combine(
                 &self.layers[il].hc_ffn,
                 true,
                 &self.res_batch,
+                &self.y_batch,
                 &self.cur_batch,
                 &self.hc_inject,
                 n,
@@ -9078,7 +9322,7 @@ impl Qwen4HipExec {
                 false,
             )?;
             self.ffn_batch_dev(il, n, stage)?;
-            self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
+            pending_ffn = true;
         }
         // Stage 2B: drain the copy stream once per chunk, then invalidate each staged GTT layer's decode
         // cache (staging overwrote the shared-arena region its slots live in); zeroing the state resets the
@@ -9096,16 +9340,29 @@ impl Qwen4HipExec {
             self.ple_dev_hist_dirty = false;
             self.ple_host_hist_dirty = true;
         }
-        self.hc_mix_batch_dev(
-            &self.head,
-            false,
-            &self.res_batch,
-            &self.cur_batch,
-            &self.hc_inject,
-            n,
-            false,
-            false,
-        )?;
+        if pending_ffn {
+            self.hc_mix_batch_dev_after_ffn_epilogue(
+                &self.head,
+                false,
+                &self.res_batch,
+                &self.cur_batch,
+                &self.hc_inject,
+                n,
+                false,
+                false,
+            )?;
+        } else {
+            self.hc_mix_batch_dev(
+                &self.head,
+                false,
+                &self.res_batch,
+                &self.cur_batch,
+                &self.hc_inject,
+                n,
+                false,
+                false,
+            )?;
+        }
         self.sync()?;
         if self.h_last.len() != ch {
             self.h_last.resize(ch, 0.0);
@@ -9342,31 +9599,49 @@ impl Qwen4HipExec {
     /// rows), with GDN/PLE state updated in token order and per-token rollback snapshots recorded.
     fn verify_batch_enqueue(&self, pos0: usize, n: usize) -> Result<(), EngineError> {
         let hc_n = self.hc * self.n_embd;
+        let mut pending_ffn = false;
         for il in 0..self.layers.len() {
             if self.layers[il].ple_key.is_some() {
+                if pending_ffn {
+                    self.ffn_epilogue_batch_dev(n)?;
+                    pending_ffn = false;
+                }
                 self.ple_batch_dev(il, n, true)?;
             }
             let is_recr = self.layers[il].mixer.qkvz.is_some();
-            self.hc_mix_batch_dev(
-                &self.layers[il].hc_attn,
-                true,
-                &self.res_batch,
-                &self.cur_batch,
-                &self.hc_inject,
-                n,
-                true,
-                false,
-            )?;
+            if pending_ffn {
+                self.hc_mix_batch_dev_after_ffn_epilogue(
+                    &self.layers[il].hc_attn,
+                    true,
+                    &self.res_batch,
+                    &self.cur_batch,
+                    &self.hc_inject,
+                    n,
+                    true,
+                    false,
+                )?;
+            } else {
+                self.hc_mix_batch_dev(
+                    &self.layers[il].hc_attn,
+                    true,
+                    &self.res_batch,
+                    &self.cur_batch,
+                    &self.hc_inject,
+                    n,
+                    true,
+                    false,
+                )?;
+            }
             if is_recr {
                 self.gdn_batch_dev(il, n, true)?;
             } else {
                 self.attn_batch_dev(il, pos0, n, true)?;
             }
-            self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
-            self.hc_mix_batch_dev(
+            self.hc_mix_batch_dev_after_combine(
                 &self.layers[il].hc_ffn,
                 true,
                 &self.res_batch,
+                &self.y_batch,
                 &self.cur_batch,
                 &self.hc_inject,
                 n,
@@ -9374,7 +9649,10 @@ impl Qwen4HipExec {
                 false,
             )?;
             self.ffn_batch_dev(il, n, None)?;
-            self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
+            pending_ffn = true;
+        }
+        if pending_ffn {
+            self.ffn_epilogue_batch_dev(n)?;
         }
         for i in 0..n - 1 {
             self.ver_snap_res[i]
@@ -9534,18 +9812,22 @@ impl Qwen4HipExec {
             if prof_batch {
                 eager_batch = true;
             } else {
+                let label = format!("hipGraph:verify_batch{n}");
                 let exec = self
                     .stream
-                    .capture_graph(|_s| self.verify_batch_enqueue(pos0, n).map_err(|e| HipError::InvalidArg(e.to_string())))
+                    .capture_graph_labeled(&label, |_s| {
+                        self.verify_batch_enqueue(pos0, n).map_err(|e| HipError::InvalidArg(e.to_string()))
+                    })
                     .map_err(be)?;
                 self.verify_graph = Some((n, exec));
             }
         }
         if need_capture && !batch_path {
             let n_vocab = n_vocab as u32;
+            let label = format!("hipGraph:verify_step{n}");
             let exec = self
                 .stream
-                .capture_graph(|_s| {
+                .capture_graph_labeled(&label, |_s| {
                     let mape = |e: EngineError| HipError::InvalidArg(e.to_string());
                     let maph = |e: HipError| e;
                     for i in 0..n {
