@@ -1,10 +1,13 @@
-//! Prefill matmuls on RDNA4's matrix units (`VK_KHR_cooperative_matrix`, `qmm_q8_cm.comp`): opt-in by `OCAK_QMM_COOPMAT`.
-//! Without it, or on any other GPU, no extension, feature or pipeline is added and every kernel stays as it is.
+//! Prefill matmuls on the matrix units of RDNA4 and NVIDIA (`VK_KHR_cooperative_matrix`, `qmm_q8_cm.comp`): opt-in by
+//! `OCAK_QMM_COOPMAT`. Without it, or on any other GPU, no extension, feature or pipeline is added and every kernel stays as
+//! it is.
 use ash::{vk, Entry, Instance};
 use std::ffi::CStr;
 
-/// Matrix size (M = N = K), subgroup size and workgroup size of `qmm_q8_cm.comp`.
+/// Matrix size (M = N), subgroup size and workgroup size of `qmm_q8_cm.comp`.
 const MD: u32 = 16;
+/// The K it has builds for. 32 is a whole block of weights; RDNA4 was measured with 16 and keeps it.
+const KD: [u32; 2] = [32, 16];
 pub(crate) const SGS: u32 = 32;
 const LOCAL_SIZE: u32 = 256;
 
@@ -21,9 +24,23 @@ macro_rules! set {
     };
 }
 
-/// The dense matmuls, 256 columns per workgroup (`QMMQ_BN`), and the MoE ones, 64 (`QMMQG_BN`).
-pub(crate) const DENSE: &Set = set!("qmmqcm");
-pub(crate) const GROUPED: &Set = set!("qmmqgcm");
+/// The dense matmuls, 256 columns per workgroup (`QMMQ_BN`), for matrices of this K.
+pub(crate) fn dense(k: u32) -> &'static Set {
+    if k == 32 {
+        set!("qmmqcm32")
+    } else {
+        set!("qmmqcm")
+    }
+}
+
+/// The MoE ones, 64 columns per workgroup (`QMMQG_BN`).
+pub(crate) fn grouped(k: u32) -> &'static Set {
+    if k == 32 {
+        set!("qmmqgcm32")
+    } else {
+        set!("qmmqgcm")
+    }
+}
 
 /// RDNA4 by the chip name RADV appends to the device name. The extension alone says nothing about speed: RADV has it from
 /// RDNA3 on, AMD's own driver on GPUs without matrix units too. `VK_EXT_shader_float8` is no test either (GFX11.7 has it).
@@ -31,7 +48,13 @@ fn is_rdna4(radv: bool, device_name: &str) -> bool {
     radv && device_name.contains("(RADV GFX120")
 }
 
-/// Whether this device runs them; `false` leaves everything as it is.
+/// GPUs whose matrix units may be used when asked for.
+fn has_units(radv: bool, device_name: &str) -> bool {
+    is_rdna4(radv, device_name) || device_name.contains("NVIDIA")
+}
+
+/// The K of the matrices this device runs them with; `None` leaves everything as it is. `OCAK_QMM_COOPMAT=any` tries any
+/// GPU whose driver has fitting matrices, for tests.
 pub(crate) unsafe fn pick(
     entry: &Entry,
     instance: &Instance,
@@ -39,24 +62,80 @@ pub(crate) unsafe fn pick(
     exts: &[vk::ExtensionProperties],
     radv: bool,
     device_name: &str,
-) -> bool {
-    if !std::env::var("OCAK_QMM_COOPMAT").is_ok_and(|v| v == "1") {
-        return false;
-    }
-    let checked = if is_rdna4(radv, device_name) {
-        check(entry, instance, phys, exts)
+) -> Option<u32> {
+    let any = match std::env::var("OCAK_QMM_COOPMAT").as_deref() {
+        Ok("1") => false,
+        Ok("any") => true,
+        _ => return None,
+    };
+    let checked = if any || has_units(radv, device_name) {
+        check(entry, instance, phys, exts, radv)
     } else {
-        Err(format!("{device_name} is not an RDNA4 GPU with Mesa RADV"))
+        Err(format!("{device_name} is neither an RDNA4 GPU with Mesa RADV nor an NVIDIA GPU"))
     };
     match &checked {
-        Ok(()) => eprintln!("ocak: prefill matmuls on the matrix units"),
+        Ok(k) => eprintln!("ocak: prefill matmuls on the matrix units ({MD}x{MD}x{k})"),
         Err(e) => eprintln!("ocak: OCAK_QMM_COOPMAT ignored: {e}"),
     }
-    checked.is_ok()
+    checked.ok()
+}
+
+/// The driver's matrices, such as `16x16x32 s8*s8+s32`.
+fn describe(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> String {
+    let ty = |t: vk::ComponentTypeKHR| match t {
+        vk::ComponentTypeKHR::FLOAT16 => "f16".to_string(),
+        vk::ComponentTypeKHR::FLOAT32 => "f32".to_string(),
+        vk::ComponentTypeKHR::SINT8 => "s8".to_string(),
+        vk::ComponentTypeKHR::UINT8 => "u8".to_string(),
+        vk::ComponentTypeKHR::SINT32 => "s32".to_string(),
+        vk::ComponentTypeKHR::UINT32 => "u32".to_string(),
+        t => format!("type{}", t.as_raw()),
+    };
+    let one = |p: &vk::CooperativeMatrixPropertiesKHR<'_>| {
+        let sat = if p.saturating_accumulation != 0 { " sat" } else { "" };
+        let scope = if p.scope == vk::ScopeKHR::SUBGROUP {
+            ""
+        } else {
+            " (not per subgroup)"
+        };
+        format!(
+            "{}x{}x{} {}*{}+{}{sat}{scope}",
+            p.m_size,
+            p.n_size,
+            p.k_size,
+            ty(p.a_type),
+            ty(p.b_type),
+            ty(p.c_type)
+        )
+    };
+    props.iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
+/// The K to use, if the driver has the int8 matrices and the FP32 ones that the results are added up in.
+fn fitting(props: &[vk::CooperativeMatrixPropertiesKHR<'_>], radv: bool) -> Option<u32> {
+    let (a, r) = (vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32);
+    let mut sizes = KD;
+    if radv {
+        sizes.reverse();
+    }
+    sizes.into_iter().find(|&k| {
+        props.iter().any(|p| {
+            (p.m_size, p.n_size, p.k_size) == (MD, MD, k)
+                && (p.a_type, p.b_type, p.c_type, p.result_type) == (a, a, r, r)
+                && p.saturating_accumulation == 0
+                && p.scope == vk::ScopeKHR::SUBGROUP
+        })
+    })
 }
 
 /// Everything `qmm_q8_cm.comp` needs from the driver.
-unsafe fn check(entry: &Entry, instance: &Instance, phys: vk::PhysicalDevice, exts: &[vk::ExtensionProperties]) -> Result<(), String> {
+unsafe fn check(
+    entry: &Entry,
+    instance: &Instance,
+    phys: vk::PhysicalDevice,
+    exts: &[vk::ExtensionProperties],
+    radv: bool,
+) -> Result<u32, String> {
     if !exts
         .iter()
         .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::cooperative_matrix::NAME)
@@ -98,17 +177,7 @@ unsafe fn check(entry: &Entry, instance: &Instance, phys: vk::PhysicalDevice, ex
     let props = cm_fn
         .get_physical_device_cooperative_matrix_properties(phys)
         .map_err(|e| e.to_string())?;
-    let (a, r) = (vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32);
-    let found = props.iter().any(|p| {
-        (p.m_size, p.n_size, p.k_size) == (MD, MD, MD)
-            && (p.a_type, p.b_type, p.c_type, p.result_type) == (a, a, r, r)
-            && p.saturating_accumulation == 0
-            && p.scope == vk::ScopeKHR::SUBGROUP
-    });
-    if !found {
-        return Err(format!("no {MD}x{MD}x{MD} int8 matrices"));
-    }
-    Ok(())
+    fitting(&props, radv).ok_or_else(|| format!("no {MD}x{MD}x{MD} or {MD}x{MD}x32 int8 matrices, only: {}", describe(&props)))
 }
 
 #[cfg(test)]
@@ -132,6 +201,41 @@ mod tests {
             assert!(!is_rdna4(true, n), "{n}");
         }
         assert!(!is_rdna4(false, "AMD Radeon RX 9070 XT"));
+        assert!(has_units(false, "NVIDIA GeForce RTX 5060"));
+        assert!(!has_units(false, "Intel(R) Arc(tm) B580 Graphics (BMG G21)"));
+        assert!(!has_units(true, "AMD Radeon RX 7600 (RADV NAVI33)"));
+    }
+
+    #[test]
+    fn a_whole_block_is_preferred() {
+        let (i8s, i32s, half) = (
+            vk::ComponentTypeKHR::SINT8,
+            vk::ComponentTypeKHR::SINT32,
+            vk::ComponentTypeKHR::FLOAT16,
+        );
+        let p = |k, a, c, scope| vk::CooperativeMatrixPropertiesKHR {
+            m_size: 16,
+            n_size: 16,
+            k_size: k,
+            a_type: a,
+            b_type: a,
+            c_type: c,
+            result_type: c,
+            scope,
+            ..Default::default()
+        };
+        let sub = vk::ScopeKHR::SUBGROUP;
+        assert_eq!(fitting(&[p(16, i8s, i32s, sub), p(32, i8s, i32s, sub)], false), Some(32));
+        assert_eq!(fitting(&[p(32, i8s, i32s, sub), p(16, i8s, i32s, sub)], true), Some(16));
+        assert_eq!(fitting(&[p(16, half, half, sub), p(16, i8s, i32s, sub)], false), Some(16));
+        assert_eq!(
+            fitting(&[p(16, half, half, sub), p(32, i8s, i32s, vk::ScopeKHR::WORKGROUP)], false),
+            None
+        );
+        assert_eq!(
+            describe(&[p(16, half, half, sub), p(32, i8s, i32s, sub)]),
+            "16x16x16 f16*f16+f16, 16x16x32 s8*s8+s32"
+        );
     }
 
     /// The sets are indexed by `qmmq_index`: a format out of place would run another format's kernel.
@@ -142,7 +246,12 @@ mod tests {
             Q4K, Q5K, Q6K, Q8_0, Q2K, Q3K, IQ4NL, IQ4XS, IQ3S, IQ3XXS, IQ2XS, IQ2S, IQ2XXS, IQ1S, IQ1M, NVFP4, PTQ1_0, Q5_0, Q4_0, Q5_1,
             MXFP4, Q2_0,
         ] {
-            for (set, build) in [(DENSE, "qmmqcm"), (GROUPED, "qmmqgcm")] {
+            for (set, build) in [
+                (dense(16), "qmmqcm_"),
+                (grouped(16), "qmmqgcm_"),
+                (dense(32), "qmmqcm32_"),
+                (grouped(32), "qmmqgcm32_"),
+            ] {
                 let format = set[crate::qmmq_index(ty).unwrap()].0.strip_prefix(build).unwrap();
                 assert_eq!(format.replace('_', ""), format!("{ty:?}").to_lowercase().replace('_', ""));
             }
