@@ -7,11 +7,16 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 // qmm_q8.comp with VK_KHR_cooperative_matrix: same bindings, push constants, loaders and result, but the inner product runs
-// on the matrix units. Only used when `coopmat::pick` allows it (RDNA4 with RADV, opt-in by OCAK_QMM_COOPMAT).
+// on the matrix units. Only used when `coopmat::pick` allows it (RDNA4 with RADV and NVIDIA, opt-in by OCAK_QMM_COOPMAT).
 // int8 x int8 -> int32 matrices; scales and mins are applied outside, in the same order as in qmm_q8.comp.
-#define MD 16u                  // matrix size (M = N = K)
+#define MD 16u                  // matrix size (M = N)
 #define SGS 32u                 // subgroup size the pipeline is pinned to; full subgroups, each owns NB matrix blocks
-#define NK (32u / MD)           // matrices per K block of 32
+#ifdef KD32
+#define KD 32u
+#else
+#define KD MD                   // K of the matrices: 16, or 32 (KD32) where the driver has int8 matrices only in that size
+#endif
+#define NK (32u / KD)           // matrices per K block of 32
 #if defined(Q6_K) || defined(Q3_K) || defined(IQ2_XS) || defined(IQ2_S) || defined(IQ1_M) || defined(NVFP4)
 #define SCALE16
 #endif
@@ -70,6 +75,10 @@ shared float xsm[BN];           // activation scale * sum per column
 #endif
 #endif
 shared int iota[MD];
+#if defined(SCALE16) && defined(KD32)
+#define HALF_MASK               // one matrix covers both 16-column halves of a block: this keeps the first one
+shared uint half8[WPR];
+#endif
 
 #include "dequant_i8.glsl"
 #if defined(HAS_DQI32) && !defined(GROUPED)
@@ -118,6 +127,9 @@ void main() {
     CMF acc[NB];
     for (uint j = 0u; j < NB; j++) acc[j] = CMF(0.0);
     if (lid < MD) iota[lid] = int(lid);
+#ifdef HALF_MASK
+    if (lid < WPR) half8[lid] = lid < WPR / 2u ? 0xFFFFFFFFu : 0u;
+#endif
     bool live = tok0 + cblk0 * MD < ncols;
 
     // Register prefetch: the next K block is loaded from global memory while the current one is computed.
@@ -185,9 +197,14 @@ void main() {
         }
         // Subgroups whose columns are all past the tile's last entry only load and hit the barriers.
         if (live) {
-            coopmat<int8_t, gl_ScopeSubgroup, MD, MD, gl_MatrixUseA> am[NK];
+            coopmat<int8_t, gl_ScopeSubgroup, MD, KD, gl_MatrixUseA> am[NK];
             for (uint q = 0u; q < NK; q++)
-                coopMatLoad(am[q], wm8, rblk * MD * WPR + q * (MD / EPW), WPR, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(am[q], wm8, rblk * MD * WPR + q * (KD / EPW), WPR, gl_CooperativeMatrixLayoutRowMajor);
+#ifdef HALF_MASK
+            coopmat<int8_t, gl_ScopeSubgroup, MD, KD, gl_MatrixUseA> a0;
+            coopMatLoad(a0, half8, 0u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            for (int i = 0; i < a0.length(); i++) a0[i] = am[0][i] & a0[i];
+#endif
             // Stride 0 repeats one vector of scales over the whole matrix.
             CMF sw; coopMatLoad(sw, wsd, rblk * MD, 0u, gl_CooperativeMatrixLayoutColumnMajor);
 #ifdef SCALE16
@@ -201,16 +218,21 @@ void main() {
 #endif
             for (uint j = 0u; j < NB; j++) {
                 uint cb = (cblk0 + j) * MD;
-                coopmat<int8_t, gl_ScopeSubgroup, MD, MD, gl_MatrixUseB> bm[NK];
+                coopmat<int8_t, gl_ScopeSubgroup, KD, MD, gl_MatrixUseB> bm[NK];
                 for (uint q = 0u; q < NK; q++)
-                    coopMatLoad(bm[q], xm8, cb * WPR + q * (MD / EPW), WPR, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(bm[q], xm8, cb * WPR + q * (KD / EPW), WPR, gl_CooperativeMatrixLayoutColumnMajor);
                 CMF sx; coopMatLoad(sx, xsd, cb, 0u, gl_CooperativeMatrixLayoutRowMajor);
 #ifdef SCALE16
                 CMI i0 = CMI(0), i1 = CMI(0);
+#ifdef HALF_MASK
+                i0 = coopMatMulAdd(a0, bm[0], i0);
+                i1 = coopMatMulAdd(am[0], bm[0], i1) - i0;
+#else
                 for (uint q = 0u; q < NK / 2u; q++) {
                     i0 = coopMatMulAdd(am[q], bm[q], i0);
                     i1 = coopMatMulAdd(am[q + NK / 2u], bm[q + NK / 2u], i1);
                 }
+#endif
                 CMF f0 = CMF(i0), f1 = CMF(i1);
                 for (int i = 0; i < sx.length(); i++) {
                     acc[j][i] += f0[i] * (sw[i] * sx[i]);

@@ -869,16 +869,16 @@ fn main() {
         "shaders/mla_attn.comp".to_string(),
         vec!["-DROW".to_string()],
     ));
-    // The int8 matmuls on RDNA4's matrix units (src/coopmat.rs), dense and grouped.
+    // The int8 matmuls on matrix units (src/coopmat.rs), dense and grouped: K = 16 for RDNA4, K = 32 for NVIDIA.
     let cm = "shaders/qmm_q8_cm.comp";
     println!("cargo:rerun-if-changed={cm}");
     for (name, def) in tiled.iter().filter(|(n, _)| !matches!(*n, "f16" | "f32" | "bf16")) {
-        jobs.push((format!("qmmqcm_{name}"), cm.to_string(), vec![format!("-D{def}")]));
-        jobs.push((
-            format!("qmmqgcm_{name}"),
-            cm.to_string(),
-            vec![format!("-D{def}"), "-DGROUPED".to_string()],
-        ));
+        for (k, size) in [("", None), ("32", Some("-DKD32".to_string()))] {
+            for (kind, grouped) in [("qmmqcm", None), ("qmmqgcm", Some("-DGROUPED".to_string()))] {
+                let defs = [Some(format!("-D{def}")), grouped, size.clone()].into_iter().flatten().collect();
+                jobs.push((format!("{kind}{k}_{name}"), cm.to_string(), defs));
+            }
+        }
     }
     // kind 0 = tiled, 1 = grouped tiled, 2 = small-batch matvec, 3 = MoE id matvec
     for (name, def, kind) in tiled.iter().flat_map(|&(n, d)| [(n, d, 0), (n, d, 1), (n, d, 2), (n, d, 3)]) {

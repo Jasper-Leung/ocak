@@ -2804,9 +2804,6 @@ fn bf16_wg_enabled() -> bool {
     })
 }
 
-/// Compiled matvec/matmul/quant/norm kernel bundle for `HipContext`.
-/// Largest batch (above the 8-row matvec limit) that `qmm_with_split` runs as groups of matvecs.
-/// `OCAK_HIP_SMALL_BATCH` overrides it (0 disables).
 /// True when dense F32/F16/BF16 prefill uses the tiled BM=64/BN=128/BK=32 kernel (bitwise identical to
 /// the legacy 32x32 tile); `OCAK_HIP_QMM_FLOAT_TILED=0` restores the old kernel.
 fn qmm_float_tiled_enabled() -> bool {
@@ -2814,6 +2811,8 @@ fn qmm_float_tiled_enabled() -> bool {
     *V.get_or_init(|| !std::env::var("OCAK_HIP_QMM_FLOAT_TILED").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
 }
 
+/// Largest batch (above the 8-row matvec limit) that `qmm_with_split` runs as groups of matvecs.
+/// `OCAK_HIP_SMALL_BATCH` overrides it (0 disables).
 pub(crate) fn small_batch_max() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -2824,6 +2823,7 @@ pub(crate) fn small_batch_max() -> u32 {
     })
 }
 
+/// Compiled matvec/matmul/quant/norm kernel bundle for `HipContext`.
 pub struct HipKernels {
     _module: Arc<HipModule>,
     rms_norm_f32: HipFunction,

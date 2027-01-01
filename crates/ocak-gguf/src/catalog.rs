@@ -79,6 +79,19 @@ pub fn companion_folder(path: &str) -> Option<&'static str> {
 /// `encoder.gguf`.
 const SPEECH_FOLDERS: [&str; 2] = ["tts", "token2wav-gguf"];
 
+/// Whether a file in one of these folders belongs to the voice. Other models may be in a folder of that name too.
+fn is_speech_file(path: &Path) -> bool {
+    let name = |p: Option<&std::ffi::OsStr>| p.and_then(|n| n.to_str()).unwrap_or("").to_string();
+    let file = name(path.file_name());
+    match name(path.parent().and_then(|d| d.file_name())).as_str() {
+        "tts" => file.contains("-tts-"),
+        "token2wav-gguf" => {
+            ["encoder", "flow_matching", "flow_extra", "causal_hift", "prompt_cache"].contains(&file.trim_end_matches(".gguf"))
+        }
+        _ => false,
+    }
+}
+
 /// The subfolder in which a file of a repository is saved (see `SPEECH_FOLDERS`); None for all others.
 pub fn kept_folder(path: &str) -> Option<&'static str> {
     let dir = path.split_once('/')?.0;
@@ -137,10 +150,6 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<CatalogEntry> {
         for p in paths {
             let mut files = Vec::new();
             if p.is_dir() {
-                // The voice of the model in `d`, whose files are no models of their own.
-                if p.file_name().is_some_and(|n| SPEECH_FOLDERS.iter().any(|s| n == *s)) {
-                    continue;
-                }
                 if let Ok(sub) = std::fs::read_dir(&p) {
                     let mut sp: Vec<_> = sub.filter_map(|e| e.ok()).map(|e| e.path()).collect();
                     sp.sort();
@@ -150,7 +159,7 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<CatalogEntry> {
                 files.push(p);
             }
             for f in files {
-                if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+                if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) && !is_speech_file(&f) {
                     if let Some(e) = describe(&f) {
                         out.push(e);
                     }
@@ -159,4 +168,28 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<CatalogEntry> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_voice_is_hidden_in_its_folders() {
+        for voice in [
+            "m/tts/MiniCPM-o-5_5-tts-F16.gguf",
+            "m/token2wav-gguf/encoder.gguf",
+            "m/token2wav-gguf/causal_hift.gguf",
+        ] {
+            assert!(is_speech_file(Path::new(voice)), "{voice}");
+        }
+        for model in [
+            "m/tts/Qwen3-1.7B-Q4_K_M.gguf",
+            "m/token2wav-gguf/Qwen3-1.7B-Q4_K_M.gguf",
+            "m/encoder.gguf",
+            "encoder.gguf",
+        ] {
+            assert!(!is_speech_file(Path::new(model)), "{model}");
+        }
+    }
 }

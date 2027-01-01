@@ -58,7 +58,7 @@ pub struct VkContext {
     /// Compute units, for `select::qmm_build`. 0, and no pipelines for it, unless `OCAK_QMM_ACC=auto` and the GPU is like the
     /// one its choices were measured on: RDNA before RDNA3, not with RADV (not measured), with an int8 dot product.
     pub(crate) qmm_cus: u32,
-    /// Prefill matmuls on the matrix units (`coopmat::pick`): `false` unless asked for on RDNA4.
+    /// Prefill matmuls on the matrix units (`coopmat::pick`): `false` unless asked for.
     pub(crate) coopmat: bool,
     /// Whether batched prefill matmuls use the int8 dot-product kernel (`select::use_mmq_prefill`).
     pub(crate) use_mmq_prefill: bool,
@@ -773,7 +773,10 @@ impl VkContext {
                 instance.get_physical_device_features2(phys, &mut avail2);
                 avail12.shader_float16 != 0
             };
-            let coopmat = has_fp16 && crate::coopmat::pick(&entry, &instance, phys, &exts, radv, &device_name);
+            let coopmat_k = has_fp16
+                .then(|| crate::coopmat::pick(&entry, &instance, phys, &exts, radv, &device_name))
+                .flatten();
+            let coopmat = coopmat_k.is_some();
             let coopmat_attn = has_fp16 && crate::coopmat_attn::pick(&entry, &instance, phys, coopmat);
             let mut dev_exts: Vec<*const std::ffi::c_char> = Vec::new();
             if coopmat {
@@ -967,7 +970,7 @@ impl VkContext {
                 attn16,
                 attn16_pin,
                 row_tiles || cfg!(test),
-                coopmat,
+                coopmat_k,
                 coopmat_attn,
                 attn_rows,
                 has_fp16,

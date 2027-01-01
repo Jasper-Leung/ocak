@@ -86,6 +86,29 @@ pub(crate) fn supported(cfg: &ModelConfig, backend: BackendKind) -> bool {
     matches!(backend, BackendKind::Vulkan) && !cfg.spec().custom_exec && (!cfg.is_hybrid || cfg.arch == "lfm3")
 }
 
+/// The file and repository of a drafter that Ocak was measured to be faster with, for a model that has none next to it.
+#[cfg(any(feature = "vulkan", test))]
+pub(crate) fn known_for(arch: &str, n_embd: usize, n_layer: usize) -> Option<(&'static str, &'static str)> {
+    match (arch, n_embd, n_layer) {
+        ("muse-glimmer", 6656, 52) => Some(("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", "meta-models/Muse-Glimmer-1.5-30B-GGUF")),
+        ("lfm3", 2048, 24) => Some(("LFM3-1.7B-DFlash2-Q4_0.gguf", "LiquidAI/LFM3-1.7B-DFlash2-GGUF")),
+        _ => None,
+    }
+}
+
+/// Says so when a model runs without the drafter that it could have.
+#[cfg(feature = "vulkan")]
+pub(crate) fn note_missing(cfg: &ModelConfig) {
+    if std::env::var("OCAK_DFLASH").is_ok_and(|v| v == "0") {
+        return;
+    }
+    if let Ok(p) = std::env::var("OCAK_DFLASH_MODEL") {
+        eprintln!("ocak: OCAK_DFLASH_MODEL: there is no file {p}");
+    } else if let Some((file, repo)) = known_for(&cfg.arch, cfg.n_embd, cfg.n_layer) {
+        eprintln!("ocak: this model can answer faster with its drafter: put {file} from {repo} next to it");
+    }
+}
+
 /// Whether `drafter` can draft for `model` here. Both may be headers only.
 pub fn usable(model: &GgufFile, drafter: &GgufFile, backend: BackendKind) -> bool {
     let Ok(cfg) = ModelConfig::from_gguf(model) else { return false };
@@ -124,6 +147,18 @@ mod tests {
         }
         assert!(!drafter_fits("neutrino-2-draft.gguf", "neutrino-3-packed"));
         assert!(!is_drafter_name("qwen3-0.6b-draft") && is_drafter_name("neutrino-2-draft"));
+    }
+
+    #[test]
+    fn a_suggested_drafter_would_be_found() {
+        for (arch, n_embd, n_layer, model) in [
+            ("muse-glimmer", 6656, 52, "muse-glimmer-1.5-30b-int4-q4_k"),
+            ("lfm3", 2048, 24, "lfm3-1.7b-q4_k_m"),
+        ] {
+            let (file, _) = super::known_for(arch, n_embd, n_layer).unwrap();
+            assert!(drafter_fits(&file.to_ascii_lowercase(), model), "{file}");
+        }
+        assert!(super::known_for("qwen3", 2048, 28).is_none());
     }
 
     #[test]

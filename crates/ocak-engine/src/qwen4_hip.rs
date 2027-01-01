@@ -20,12 +20,12 @@ use std::sync::Arc;
 /// Default max rows per batched prefill pass (dense qmm scratch is sized for this).
 /// `OCAK_QWEN4_BATCH_MAX` overrides it at load time (`env_batch_max`); larger chunks cut the number
 /// of full expert-weight passes over GTT at the cost of proportionally larger batch scratch.
-/// 1024 (was 512; approved 2026-12-31): bitwise-neutral, +18.7% IQ3 512/128 prefill with decode
-/// unchanged, and IQ4 keeps its 13/40 VRAM placement in the tested state.
+/// 1024 (was 512): same output bit for bit; on an RX 6700 XT +18.7% IQ3 512/128 prefill with decode
+/// unchanged, and IQ4 keeps its 13/40 VRAM placement.
 const BATCH_MAX: usize = 1024;
 
 /// `BATCH_MAX` override for batched prefill chunks: `OCAK_QWEN4_BATCH_MAX=N` with `64 <= N <= 2048`;
-/// anything else warns and keeps the 512 default.
+/// anything else warns and keeps the default.
 fn env_batch_max() -> usize {
     match std::env::var("OCAK_QWEN4_BATCH_MAX") {
         Ok(v) => match v.trim().parse::<usize>() {

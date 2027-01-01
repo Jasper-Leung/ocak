@@ -3053,7 +3053,7 @@ impl DiskExpertStore {
             .flatten()
             .map(|(n, ts)| (0..*n).map(|k| ts[k].expect("present tensor").n_bytes).sum::<u64>())
             .sum();
-        let avail_bytes = ocak_sysfs::amdgpu::host_memory().available_bytes;
+        let avail_bytes = ocak_sysfs::amdgpu::own_memory().available_bytes;
         let want_direct = resolve_direct_io(
             DirectIoMode::from_env_var("OCAK_EXPERT_DIRECT_IO"),
             avail_bytes,
@@ -3243,7 +3243,7 @@ impl DiskExpertStore {
             }
             layers[il] = Some(desc);
         }
-        let avail_bytes = ocak_sysfs::amdgpu::host_memory().available_bytes;
+        let avail_bytes = ocak_sysfs::amdgpu::own_memory().available_bytes;
         let want_direct = resolve_direct_io(
             DirectIoMode::from_env_var("OCAK_EXPERT_DIRECT_IO"),
             avail_bytes,
@@ -3876,7 +3876,7 @@ impl DiskExpertStore {
             return;
         }
         self.last_check = now;
-        let avail = ocak_sysfs::amdgpu::host_memory().available_bytes;
+        let avail = ocak_sysfs::amdgpu::own_memory().available_bytes;
         let low = self.low_mem.is_low();
         let (before, after) = self.adapt_step(avail, low, can_grow);
         if after > before {
@@ -3973,7 +3973,7 @@ impl DiskExpertStore {
         if self.cache.num_chunks() >= max_chunks || self.low_mem.is_low() {
             return;
         }
-        let mut avail = ocak_sysfs::amdgpu::host_memory().available_bytes;
+        let mut avail = ocak_sysfs::amdgpu::own_memory().available_bytes;
         let mut grown_bytes = 0u64;
         while self.cache.free_slots.len() < want_extra_slots && self.cache.num_chunks() < max_chunks {
             let need_free = self

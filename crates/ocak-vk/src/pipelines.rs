@@ -684,7 +684,7 @@ impl Pipelines {
         attn16: AttnSg16,
         attn16_pin: bool,
         row_tiles: bool,
-        coopmat: bool,
+        coopmat: Option<u32>,
         coopmat_attn: bool,
         attn_rows: bool,
         has_fp16: bool,
@@ -1791,13 +1791,13 @@ impl Pipelines {
                 bp(qmm_spv!("/qmmq256_q2_0.spv", "/qmmq256_16_q2_0.spv"), "qmmq256_q2_0", 5, 40)?,
             ],
             qmmqcm: coopmat
-                .then_some(crate::coopmat::DENSE)
+                .map(crate::coopmat::dense)
                 .into_iter()
                 .flatten()
                 .map(|&(name, spv)| build_pipeline(device, spv, name, 5, 40, use_push_desc, crate::coopmat::SGS, true, cache))
                 .collect::<Result<_, _>>()?,
             qmmqgcm: coopmat
-                .then_some(crate::coopmat::GROUPED)
+                .map(crate::coopmat::grouped)
                 .into_iter()
                 .flatten()
                 .map(|&(name, spv)| build_pipeline(device, spv, name, 6, 52, use_push_desc, crate::coopmat::SGS, true, cache))

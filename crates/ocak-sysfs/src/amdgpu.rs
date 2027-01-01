@@ -349,6 +349,98 @@ pub fn host_memory() -> HostMemory {
     fs::read_to_string("/proc/meminfo").map(|t| parse_meminfo(&t)).unwrap_or_default()
 }
 
+/// A control group around this process that limits its memory (Docker's `--memory`, systemd's `MemoryMax=`).
+#[cfg(target_os = "linux")]
+struct GroupLimit {
+    dir: PathBuf,
+    /// Names of the limit, usage and file cache counters, which differ between cgroup v1 and v2.
+    names: [&'static str; 4],
+}
+
+#[cfg(target_os = "linux")]
+const GROUP_V2: [&str; 4] = ["memory.max", "memory.current", "inactive_file", "active_file"];
+#[cfg(target_os = "linux")]
+const GROUP_V1: [&str; 4] = [
+    "memory.limit_in_bytes",
+    "memory.usage_in_bytes",
+    "total_inactive_file",
+    "total_active_file",
+];
+
+#[cfg(target_os = "linux")]
+impl GroupLimit {
+    /// What the limit leaves, `None` without one. The file cache counts as used but makes room when needed.
+    fn memory(&self) -> Option<HostMemory> {
+        let [limit, used, inactive, active] = self.names;
+        // "max", or a number near 2^63 in v1, means no limit.
+        let limit = read_u64(self.dir.join(limit)).filter(|&l| l < 1 << 60)?;
+        let used = read_u64(self.dir.join(used))?;
+        let stat = fs::read_to_string(self.dir.join("memory.stat")).unwrap_or_default();
+        let cache: u64 = stat
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(k, _)| [inactive, active].contains(k))
+            .filter_map(|(_, v)| v.trim().parse::<u64>().ok())
+            .sum();
+        Some(HostMemory {
+            total_bytes: limit,
+            available_bytes: limit.saturating_sub(used.saturating_sub(cache)),
+        })
+    }
+}
+
+/// The limited groups of a process with this `/proc/self/cgroup`, from its own group up to the root. In a container the
+/// root of `mount` is often the process's own group, whatever path the file names.
+#[cfg(target_os = "linux")]
+fn group_limits(proc_cgroup: &str, mount: &Path) -> Vec<GroupLimit> {
+    let mut out: Vec<GroupLimit> = Vec::new();
+    for line in proc_cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(id), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let (root, names) = if id == "0" && controllers.is_empty() {
+            (mount.to_path_buf(), GROUP_V2)
+        } else if controllers.split(',').any(|c| c == "memory") {
+            (mount.join("memory"), GROUP_V1)
+        } else {
+            continue;
+        };
+        let own = root.join(path.trim_start_matches('/'));
+        for dir in own.ancestors().take_while(|d| d.starts_with(&root)) {
+            let g = GroupLimit {
+                dir: dir.to_path_buf(),
+                names,
+            };
+            if g.memory().is_some() {
+                out.push(g);
+            }
+        }
+    }
+    out
+}
+
+/// RAM that this process may still allocate itself: `host_memory` within the limits of its control groups, which would
+/// kill it beyond them. Not for buffers that the GPU reads from RAM, which do not count towards those limits (amdgpu).
+pub fn own_memory() -> HostMemory {
+    #[allow(unused_mut)]
+    let mut m = host_memory();
+    #[cfg(target_os = "linux")]
+    {
+        static LIMITS: std::sync::OnceLock<Vec<GroupLimit>> = std::sync::OnceLock::new();
+        let limits = LIMITS.get_or_init(|| {
+            let proc = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+            group_limits(&proc, Path::new("/sys/fs/cgroup"))
+        });
+        for g in limits.iter().filter_map(GroupLimit::memory) {
+            m.total_bytes = m.total_bytes.min(g.total_bytes);
+            // 0 means unknown.
+            m.available_bytes = m.available_bytes.min(g.available_bytes.max(1));
+        }
+    }
+    m
+}
+
 /// True when any battery under `root` (normally `/sys/class/power_supply`) reports `Discharging`.
 pub fn on_battery_in(root: &Path) -> bool {
     let Ok(rd) = fs::read_dir(root) else { return false };
@@ -420,6 +512,47 @@ pub fn cpu_info() -> CpuInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn control_group_limits() {
+        let root = std::env::temp_dir().join(format!("ocak-cgroup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |dir: &str, file: &str, text: &str| {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join(file), text).unwrap();
+        };
+        // v2: the group's parent has the limit.
+        write("a.slice/b.scope", "memory.max", "max\n");
+        write("a.slice/b.scope", "memory.current", "100\n");
+        write("a.slice", "memory.max", "8000\n");
+        write("a.slice", "memory.current", "5000\n");
+        write(
+            "a.slice",
+            "memory.stat",
+            "anon 2000\nfile 3000\ninactive_file 1000\nactive_file 1500\n",
+        );
+        let found = group_limits("0::/a.slice/b.scope\n", &root);
+        assert_eq!(found.len(), 1);
+        let m = found[0].memory().unwrap();
+        assert_eq!((m.total_bytes, m.available_bytes), (8000, 5500));
+        // v1, in a container that does not see the group its file names: the root of the mount counts.
+        write("memory", "memory.limit_in_bytes", "4000\n");
+        write("memory", "memory.usage_in_bytes", "3900\n");
+        write(
+            "memory",
+            "memory.stat",
+            "inactive_file 7\ntotal_inactive_file 400\ntotal_active_file 0\n",
+        );
+        let found = group_limits("5:cpu:/x\n4:memory:/docker/abc\n", &root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].memory().unwrap().available_bytes, 500);
+        // No limit.
+        write("memory", "memory.limit_in_bytes", "9223372036854771712\n");
+        assert!(group_limits("4:memory:/docker/abc\n", &root).is_empty());
+        assert!(group_limits("", &root).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
     #[test]
     fn meminfo_parses() {
         let m = parse_meminfo("MemTotal:       1000 kB\nMemFree: 5 kB\nMemAvailable:    400 kB\n");

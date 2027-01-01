@@ -692,7 +692,7 @@ fn host_kv_budget_from(total_bytes: u64, available_bytes: u64) -> u64 {
 }
 
 fn host_kv_budget() -> Option<u64> {
-    let mem = ocak_sysfs::amdgpu::host_memory();
+    let mem = ocak_sysfs::amdgpu::own_memory();
     (mem.available_bytes > 0).then(|| host_kv_budget_from(mem.total_bytes, mem.available_bytes))
 }
 
