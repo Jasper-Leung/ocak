@@ -4669,6 +4669,109 @@ mod tests {
     }
 
     #[test]
+    fn hip_qwen4_attn_sparse_gqa4_matches_split() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(5151);
+        let (nh, nkv, hd) = (16usize, 2usize, 256usize);
+        let (kpool, top, npos, ntok) = (4usize, 16usize, 260usize, 2usize);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let q: Vec<f32> = (0..ntok * nh * hd).map(|_| rng.f()).collect();
+        let k: Vec<f32> = (0..npos * nkv * hd).map(|_| rng.f()).collect();
+        let v: Vec<f32> = (0..npos * nkv * hd).map(|_| rng.f()).collect();
+        let bq = ctx.buffer_from_slice(&q).unwrap();
+        let bk = ctx.buffer_from_slice(&k).unwrap();
+        let bv = ctx.buffer_from_slice(&v).unwrap();
+        let row_vals = nkv * hd;
+        let row_words = (row_vals / 32) * 9;
+        let bkq8 = ctx.alloc_buffer(npos * row_words * 4).unwrap();
+        let bvq8 = ctx.alloc_buffer(npos * row_words * 4).unwrap();
+        let bzero = ctx.buffer_from_slice(&[0u32, 0u32, 0u32]).unwrap();
+        hops.kv_store_q8(&stream, &bkq8, &bk, &bzero, row_vals as u32, npos as u32).unwrap();
+        hops.kv_store_q8(&stream, &bvq8, &bv, &bzero, row_vals as u32, npos as u32).unwrap();
+        let splits = HipMoeOps::QWEN4_SPARSE_SPLITS;
+        let sc_size = ntok * nh * splits as usize * (hd + 2) * 4;
+        let s_old = ctx.alloc_buffer(sc_size).unwrap();
+        let s_new = ctx.alloc_buffer(sc_size).unwrap();
+        let mut sids = vec![0u32; ntok * top];
+        let mut scnt = vec![0u32; ntok];
+        for t in 0..ntok {
+            let nb = 10 + t;
+            scnt[t] = nb as u32;
+            for i in 0..nb {
+                sids[t * top + i] = (1 + i * 3 + t) as u32;
+            }
+        }
+        let bids = ctx.buffer_from_slice(&sids).unwrap();
+        let bcnt = ctx.buffer_from_slice(&scnt).unwrap();
+        let pos0 = (npos - ntok) as u32;
+        for &q8 in &[false, true] {
+            let (bkvk, bkvv) = if q8 { (&bkq8, &bvq8) } else { (&bk, &bv) };
+            let bo = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+            let bn = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+            moe.qwen4_attn_sparse_split(
+                &stream,
+                &bq,
+                bkvk,
+                bkvv,
+                &bo,
+                &bids,
+                &bcnt,
+                None,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos0,
+                ntok as u32,
+                kpool as u32,
+                top as u32,
+                scale,
+                q8,
+                &s_old,
+                splits,
+                0,
+            )
+            .unwrap();
+            hops.qwen4_attn_merge(&stream, &s_old, &bo, nh as u32, hd as u32, ntok as u32, splits)
+                .unwrap();
+            moe.qwen4_attn_sparse_split_gqa4(
+                &stream,
+                &bq,
+                bkvk,
+                bkvv,
+                &bn,
+                &bids,
+                &bcnt,
+                None,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos0,
+                ntok as u32,
+                kpool as u32,
+                top as u32,
+                scale,
+                q8,
+                &s_new,
+                splits,
+                0,
+            )
+            .unwrap();
+            hops.qwen4_attn_merge(&stream, &s_new, &bn, nh as u32, hd as u32, ntok as u32, splits)
+                .unwrap();
+            stream.synchronize().unwrap();
+            let (mut o, mut n) = (vec![0f32; ntok * nh * hd], vec![0f32; ntok * nh * hd]);
+            bo.download(bytemuck::cast_slice_mut(&mut o)).unwrap();
+            bn.download(bytemuck::cast_slice_mut(&mut n)).unwrap();
+            let maxdiff = o.iter().zip(&n).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(maxdiff < 2e-4, "gqa4 q8={q8} maxdiff {maxdiff}");
+        }
+    }
+
+    #[test]
     fn hip_idx_score_matches_cpu_bitwise() {
         let Some((_g, ctx)) = try_ctx() else { return };
         ctx.synchronize().ok();

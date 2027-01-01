@@ -1083,3 +1083,21 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   tok/s**, MTP 74/74.
 - **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 64/9; `ocak-engine` qwen4 15/10;
   `qwen4_hip_mtp_check` rows/rollback `maxdiff 0.0000`, 36/60; parity `PARITY OK` on IQ3 and IQ4.
+
+## Sparse attention register-GQA rewrite (2026-12-31, working tree on top of `a14b93f`)
+
+- **New kernel `qwen4_attn_sparse_split_gqa4_f32`** (`moe_ops.rs`): 64-thread blocks (2 warps),
+  each warp owns 4 query heads of the GQA group and walks the same per-split position slice as
+  `qwen4_attn_sparse_split_f32`. K/V rows are decoded directly into registers (VK-style lane layout:
+  lane `l` owns dims `4l..4l+3` and `128+4l..+3`) with coalesced per-lane quad loads, no shared
+  memory and no barriers; writes the same unnormalized per-(head, split) partial layout for
+  `qwen4_attn_merge`. Selected by default; `OCAK_QWEN4_SPARSE_ATTN_OLD=1` restores the 8-warp shared
+  kernel. Non-bitwise vs old (different lane reduction order), tolerance test
+  `hip_qwen4_attn_sparse_gqa4_matches_split` (<2e-4 maxdiff, f32 and Q8 KV), parity OK on IQ3+IQ4,
+  MTP check rows/rollback `maxdiff 0.0000`.
+- **Measured (IQ3 6200 prompt, event kernel profile)**: sparse attention 918.9→**566.7 ms**
+  (-38.3%, 690 calls); `qwen4_attn_gqa_f32` unchanged 234 ms. Prefill wall 1090-1106→
+  **1181-1268 tok/s** (median 1264, +15.6%). Short decode graph unchanged (verify_batch2 ~566 ms,
+  batch3 ~507 ms, decode ~105.9 tok/s). Still ~1.23× VK sparse (461 ms).
+- **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 65 passed / 9 ignored; `ocak-engine`
+  qwen4 15/10.
