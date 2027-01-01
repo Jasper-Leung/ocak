@@ -602,6 +602,142 @@ void qwen4_attn_gqa_f32(
     }
 }
 
+// Register-GQA dense causal attention: 64-thread blocks (2 warps), each warp owns 4 query heads
+// and keeps Q/softmax state in registers; K/V rows are decoded per lane into registers (coalesced
+// quad loads) with no shared memory or barriers.
+extern "C" __global__ __launch_bounds__(64)
+void qwen4_attn_gqa4_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ kvk,
+    const float* __restrict__ kvv,
+    float* __restrict__ o,
+    const u32* __restrict__ pos_buf,
+    u32 n_heads, u32 n_kv, u32 hd, u32 pos0, u32 n_tokens, float scale, u32 kv_q8
+) {
+    u32 kvh = blockIdx.x;
+    u32 t = blockIdx.y;
+    u32 gbase = blockIdx.z * 8u;
+    u32 warp = threadIdx.x >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u32 base = pos_buf ? pos_buf[1] : pos0;
+    u32 n_pos = base + t + 1u;
+    u32 group = n_heads / n_kv;
+    u32 grp_hi = min(gbase + 8u, group);
+    u32 head_lo = kvh * group + gbase + warp * 4u;
+    u32 head_hi = min(head_lo + 4u, kvh * group + grp_hi);
+    if (head_lo >= head_hi) return;
+    float qv[4][2][4];
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        u32 h = head_lo + g;
+        bool live = h < head_hi;
+        const float* qp = q + ((u64)t * n_heads + h) * hd;
+        #pragma unroll
+        for (u32 j = 0u; j < 2u; j++) {
+            u32 w = lane + j * 32u;
+            #pragma unroll
+            for (u32 k = 0u; k < 4u; k++) {
+                u32 d = 4u * w + k;
+                qv[g][j][k] = (live && d < hd) ? qp[d] * scale : 0.0f;
+            }
+        }
+    }
+    float acc[4][2][4];
+    float m[4], l[4];
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        m[g] = -3.402823466e38f;
+        l[g] = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 2u; j++) {
+            #pragma unroll
+            for (u32 k = 0u; k < 4u; k++) acc[g][j][k] = 0.0f;
+        }
+    }
+    u32 d0 = kvh * hd;
+    u64 row_words = (u64)(n_kv * hd / 32u);
+    for (u32 p = 0u; p < n_pos; p++) {
+        u64 qbase = (u64)p * row_words * 9u;
+        const float* kp = kvk + ((u64)p * n_kv + kvh) * hd;
+        const float* vp = kvv + ((u64)p * n_kv + kvh) * hd;
+        float kval[2][4];
+        float vval[2][4];
+        #pragma unroll
+        for (u32 j = 0u; j < 2u; j++) {
+            u32 w = lane + j * 32u;
+            u32 d0w = 4u * w;
+            if (kv_q8 != 0u) {
+                if (d0w < hd) {
+                    u64 b = qbase + (u64)((d0 >> 5u) + (w >> 3u)) * 9u;
+                    u32 sub = w & 7u;
+                    u32 wk = ((const u32*)kvk)[b + sub];
+                    u32 wv = ((const u32*)kvv)[b + sub];
+                    float dk = __uint_as_float(((const u32*)kvk)[b + 8u]);
+                    float dv = __uint_as_float(((const u32*)kvv)[b + 8u]);
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) {
+                        float fk = (float)(i32)(i8)((wk >> (8u * k)) & 0xFFu) * dk;
+                        float fv = (float)(i32)(i8)((wv >> (8u * k)) & 0xFFu) * dv;
+                        kval[j][k] = (d0w + k < hd) ? fk : 0.0f;
+                        vval[j][k] = (d0w + k < hd) ? fv : 0.0f;
+                    }
+                } else {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) {
+                        kval[j][k] = 0.0f;
+                        vval[j][k] = 0.0f;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (u32 k = 0u; k < 4u; k++) {
+                    u32 d = d0w + k;
+                    kval[j][k] = (d < hd) ? kp[d] : 0.0f;
+                    vval[j][k] = (d < hd) ? vp[d] : 0.0f;
+                }
+            }
+        }
+        #pragma unroll
+        for (u32 g = 0u; g < 4u; g++) {
+            if (head_lo + g < head_hi) {
+                float part = 0.0f;
+                #pragma unroll
+                for (u32 j = 0u; j < 2u; j++) {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) part = __fmaf_rn(qv[g][j][k], kval[j][k], part);
+                }
+                float s = wave32_sum_f32(part);
+                float m_new = fmaxf(m[g], s);
+                float alpha = __expf(m[g] - m_new);
+                float pe = __expf(s - m_new);
+                l[g] = l[g] * alpha + pe;
+                #pragma unroll
+                for (u32 j = 0u; j < 2u; j++) {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) acc[g][j][k] = __fmaf_rn(acc[g][j][k], alpha, pe * vval[j][k]);
+                }
+                m[g] = m_new;
+            }
+        }
+    }
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        u32 h = head_lo + g;
+        if (h < head_hi) {
+            float* op = o + ((u64)t * n_heads + h) * hd;
+            #pragma unroll
+            for (u32 j = 0u; j < 2u; j++) {
+                u32 w = lane + j * 32u;
+                #pragma unroll
+                for (u32 k = 0u; k < 4u; k++) {
+                    u32 d = 4u * w + k;
+                    if (d < hd) op[d] = acc[g][j][k] / l[g];
+                }
+            }
+        }
+    }
+}
+
 // Merges the `n_splits` partial (unnormalized numerator, max, sum) states of one (token, head).
 extern "C" __global__ __launch_bounds__(256)
 void qwen4_attn_merge_f32(
@@ -1800,6 +1936,7 @@ pub struct HipHybridOps {
     deltanet_chunk_f32: HipFunction,
     qwen4_attn_f32: HipFunction,
     qwen4_attn_gqa_f32: HipFunction,
+    qwen4_attn_gqa4_f32: HipFunction,
     qwen4_attn_merge_f32: HipFunction,
     kv_store_f32: HipFunction,
     kv_store_q8_f32: HipFunction,
@@ -1834,6 +1971,7 @@ impl HipHybridOps {
             deltanet_chunk_f32: module.function("deltanet_chunk_f32")?,
             qwen4_attn_f32: module.function("qwen4_attn_f32")?,
             qwen4_attn_gqa_f32: module.function("qwen4_attn_gqa_f32")?,
+            qwen4_attn_gqa4_f32: module.function("qwen4_attn_gqa4_f32")?,
             qwen4_attn_merge_f32: module.function("qwen4_attn_merge_f32")?,
             kv_store_f32: module.function("kv_store_f32")?,
             kv_store_q8_f32: module.function("kv_store_q8_f32")?,
@@ -2410,6 +2548,7 @@ impl HipHybridOps {
         }
         if n_splits == 1 && n_tokens > 4 && std::env::var("OCAK_QWEN4_DENSE_GQA").map_or(true, |v| v != "0") {
             let groups_per_kv = (n_heads / n_kv).div_ceil(8u32);
+            let old_gqa = std::env::var_os("OCAK_QWEN4_DENSE_GQA_OLD").is_some();
             let mut qp = q.as_device_ptr();
             let mut kp = kvk.as_device_ptr();
             let mut vp = kvv.as_device_ptr();
@@ -2436,10 +2575,12 @@ impl HipHybridOps {
                 &mut sc as *mut _ as *mut c_void,
                 &mut q8 as *mut _ as *mut c_void,
             ];
-            unsafe {
-                self.qwen4_attn_gqa_f32
-                    .launch(stream, (n_kv, n_tokens, groups_per_kv), (256, 1, 1), 0, &mut params)?
+            let (func, block) = if old_gqa {
+                (&self.qwen4_attn_gqa_f32, 256u32)
+            } else {
+                (&self.qwen4_attn_gqa4_f32, 64u32)
             };
+            unsafe { func.launch(stream, (n_kv, n_tokens, groups_per_kv), (block, 1, 1), 0, &mut params)? };
             return Ok(());
         }
         let mut qp = q.as_device_ptr();

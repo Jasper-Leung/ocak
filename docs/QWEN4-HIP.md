@@ -1115,3 +1115,59 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   `launch_bounds(256,2)` on the HD128 kernel was tried and neutral (205.4 ms), reverted.
 - **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 65 passed / 9 ignored; `ocak-engine`
   qwen4 15/10; `qwen4_hip_mtp_check` rows/rollback `maxdiff 0.0000`, 36/60; parity OK IQ3+IQ4.
+
+## Dense attention register-GQA rewrite (2026-12-31, working tree on top of `51e222e`)
+
+- **New kernel `qwen4_attn_gqa4_f32`** (`hybrid_ops.rs`): 64-thread blocks (2 warps), each warp
+  owns 4 query heads and keeps Q/softmax state in registers; K/V rows are decoded directly into
+  registers with coalesced per-lane quad loads (same lane layout as sparse GQA4), no shared memory
+  and no barriers. Default for prefill-sized dense attention (`n_tokens > 4`,
+  `OCAK_QWEN4_DENSE_GQA` not 0); `OCAK_QWEN4_DENSE_GQA_OLD=1` restores the old 8-warp shared
+  `qwen4_attn_gqa_f32`. Non-bitwise vs old (lane reduction order): existing reference test
+  `hip_qwen4_attn_prefill_gqa_matches_reference` passes (f32 1e-3 rel, Q8 2e-2 rel, pos_buf path
+  bitwise), parity OK IQ3+IQ4, `qwen4_hip_mtp_check` OK (acceptance 45/60 vs 36/60 from the
+  non-bitwise trajectory shift).
+- **Measured (IQ3 6200 event kernel profile)**: `qwen4_attn_gqa4_f32` **130.0 ms / 20 calls**
+  (old `qwen4_attn_gqa_f32` 234.3 ms, -44.5%); kernel profile total 4774.8→ down ~98 ms from
+  4872 ms. Combined attention now sparse 566.7 + dense 130.0 = ~697 ms (was 1153 ms before the two
+  GQA4 rewrites).
+- **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 65 passed / 9 ignored; `ocak-engine`
+  qwen4 15/10.
+
+## Session handoff (2026-12-31)
+
+- **Branch state**: `qwen4-hip` at `fork/qwen4-hip` `51e222e` (sparse register-GQA rewrite +
+  DPP DeltaNet reduction, on top of `04895dd` Mechres master merge) plus the local dense GQA4
+  commit on top; see `git log -1`. Working defaults unchanged except the two new GQA4 attention
+  paths (sparse + dense) and DPP DeltaNet reductions, all on by default with env fallbacks:
+  `OCAK_QWEN4_SPARSE_ATTN_OLD=1`, `OCAK_QWEN4_DENSE_GQA_OLD=1`, `OCAK_QWEN4_DENSE_GQA=0`.
+- **Defaults in effect**: `BATCH_MAX=1024`, prefill staging on for IQ3/IQ4, `X2` grouped kernels /
+  tiled dense float / decode fuse on, DeltaNet prefill batched step + HD128 + DPP reductions,
+  PLE verify projections batched, decode verify FFN/GDN batched (see sections above).
+- **Verified gates (dense GQA4 tree)**: fmt / CI clippy / no-default clean; `ocak-hip` 65 passed /
+  9 ignored; `ocak-engine` qwen4 15 passed / 10 ignored; parity `PARITY OK` IQ3 + IQ4;
+  `qwen4_hip_mtp_check` OK (`maxdiff 0.0000` on verify rows/rollback, acceptance 45/60);
+  tolerance `hip_qwen4_attn_sparse_gqa4_matches_split` (<2e-4) and
+  `hip_qwen4_attn_prefill_gqa_matches_reference` (f32 1e-3 / Q8 2e-2).
+- **Speed snapshot (RX 6700 XT)**:
+  - IQ3 512/128: decode ~105.9 tok/s (graph verify_batch2 ~566 ms, batch3 ~507 ms, draft ~117 ms);
+    MTP 74/74. Short prefill noisy.
+  - IQ3 6200 prompt: ~1267 tok/s median; kernel profile 4775 ms (`qmmg_iq3_s_x2` 853, sparse GQA4
+    567, `qmm_q8_0` 459, `qmm_q5_k` 401, `qmmg_iq2_s` 271, DeltaNet 205, dense GQA4 130).
+  - IQ4 6200 prompt: ~1137 tok/s; kernel profile 4735 ms (`qmmg_iq4_xs_x2` 758, `qmm_q8_0` 661,
+    `qmmg_q4_k_x2` 589, sparse GQA4 572, `qmm_q5_k` 516, dense GQA old 239 -> GQA4 expected ~130,
+    DeltaNet 205, `qmm_q6_k` 189).
+- **Next targets**:
+  1. IQ4 `qmmg_q4_k_x2`: 588.6 ms vs VK `qmmqg_q4_k` 370.6 ms (~218 ms, 1.59× per token) — largest
+     single-kernel IQ4 gap; compare MIN_X2 decode/scheduling against VK `qmm_q8.comp -DQ4_K`.
+  2. Sparse attention remainder: 566.7 vs VK 461 ms (~105 ms); options: 8-heads-per-warp (halves
+     duplicate K/V decode, higher regs) or Q8 quad load scheduling.
+  3. Decode dense qmv batch matvecs: ~250 ms gap per 128-token decode vs VK; row-tile RT=2 attempts
+     regressed (do not repeat without microbench-driven redesign).
+  4. `hc_reduce_batch_q8`/`hc_lo_batch_q8` (~160+ ms on IQ4) and cache fill (~162 ms raw) are the
+     remaining large non-matmul buckets.
+  5. Final validation: clean 3-run medians IQ3 + IQ4 (long IQ4 after dense GQA4), parity/MTP,
+     docs/notes sync; push local commit and open PR.
+- **Do not repeat**: grouped-MoE BN=64 column tiles (neutral, compute-bound), qmv row-tile RT=2
+  kernels (regressed twice), VK `OCAK_MOE_DEDUP=gu` (slows VK), sparse BT=2/4 shared/prefetch
+  variants, `launch_bounds(256,2)` on DeltaNet HD128 (neutral), pre-staging `staged` changes.
