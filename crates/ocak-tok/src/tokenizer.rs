@@ -81,6 +81,7 @@ pub struct Tokenizer {
     /// Decoded bytes of every token, built on first use (JSON-mode masking reads all of them per
     /// generated token).
     bytes_table: std::sync::OnceLock<(Vec<u8>, Vec<u32>)>,
+    sorted_vocab: std::sync::OnceLock<Vec<(u32, u32)>>,
 }
 
 #[inline]
@@ -433,6 +434,7 @@ impl Tokenizer {
                 .get_bool("tokenizer.ggml.add_sep_token")
                 .unwrap_or(kind != VocabKind::Bpe || pre == "roberta-bpe"),
             bytes_table: std::sync::OnceLock::new(),
+            sorted_vocab: Default::default(),
         })
     }
 
@@ -1010,6 +1012,24 @@ impl Tokenizer {
 
     pub fn token_bytes(&self, id: u32) -> Vec<u8> {
         self.token_bytes_ref(id).to_vec()
+    }
+
+    /// The tokens that have bytes, sorted by them, each with the number of leading bytes that it shares with the one before.
+    pub(crate) fn sorted_vocab(&self) -> &[(u32, u32)] {
+        self.sorted_vocab.get_or_init(|| {
+            let (data, offs) = self.token_bytes_table();
+            let bytes = |id: u32| &data[offs[id as usize] as usize..offs[id as usize + 1] as usize];
+            let mut ids: Vec<u32> = (0..offs.len().saturating_sub(1) as u32).filter(|&i| !bytes(i).is_empty()).collect();
+            ids.sort_unstable_by(|&a, &b| bytes(a).cmp(bytes(b)));
+            let mut before: &[u8] = &[];
+            let with_shared = ids.into_iter().map(|id| {
+                let b = bytes(id);
+                let shared = b.iter().zip(before).take_while(|(x, y)| x == y).count();
+                before = b;
+                (id, shared as u32)
+            });
+            with_shared.collect()
+        })
     }
 
     /// Decoded bytes of all tokens: (data, offsets); token i is data[offs[i]..offs[i + 1]].

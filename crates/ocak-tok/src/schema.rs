@@ -4,14 +4,16 @@
 //! is regular), run lazily as a DFA with per-state vocabulary masks. Supported: `type` (string,
 //! number, integer, boolean, null, object, array, or a list of them), `enum`, `const`, `anyOf` /
 //! `oneOf`, `properties` + `required`, `items` with `minItems` / `maxItems`, local `$ref`
-//! (`#/$defs/..`, `#/definitions/..`, to a bounded depth) and `nullable`. Unknown keywords
-//! (`pattern`, `minLength`, numeric bounds, ...) are ignored; objects never gain properties the schema
-//! does not declare. An object schema without `properties` accepts any JSON object (nested to a
-//! bounded depth).
+//! (`#/$defs/..`, `#/definitions/..`, to a bounded depth), `nullable`, an `allOf` of one schema, `pattern`, `format`,
+//! `minLength` / `maxLength` and the bounds of numbers (see `text`). Unknown keywords are ignored; objects never gain
+//! properties the schema does not declare. An object schema without `properties` accepts any JSON object (nested to a
+//! bounded depth), or one with values as `additionalProperties` says.
 use crate::Tokenizer;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+
+mod text;
 
 #[derive(Clone, Copy, Default)]
 struct ByteSet([u64; 4]);
@@ -256,10 +258,15 @@ impl<'a> Compiler<'a> {
     }
 
     fn any_object(&mut self, depth: usize, next: u32) -> Res<u32> {
+        self.map(next, &|c, back| c.any_value(depth, back))
+    }
+
+    /// An object with any keys; `value` builds one value.
+    fn map(&mut self, next: u32, value: &dyn Fn(&mut Self, u32) -> Res<u32>) -> Res<u32> {
         let close = self.nfa.lit(b"}", next)?;
         let close_ws = self.nfa.ws(close)?;
         let kv = |c: &mut Self, back: u32| -> Res<u32> {
-            let v = c.any_value(depth, back)?;
+            let v = value(c, back)?;
             let vw = c.nfa.ws(v)?;
             let colon = c.nfa.lit(b":", vw)?;
             let cw = c.nfa.ws(colon)?;
@@ -280,9 +287,9 @@ impl<'a> Compiler<'a> {
 
     fn typed(&mut self, ty: &str, schema: &'a Value, depth: usize, next: u32) -> Res<u32> {
         match ty {
-            "string" => self.nfa.string(next),
-            "integer" => self.nfa.integer(next),
-            "number" => self.nfa.number(next),
+            "string" => self.nfa.string_as(schema, next),
+            "integer" => self.nfa.number_as(schema, true, next),
+            "number" => self.nfa.number_as(schema, false, next),
             "boolean" => {
                 let t = self.nfa.lit(b"true", next)?;
                 let f = self.nfa.lit(b"false", next)?;
@@ -355,6 +362,13 @@ impl<'a> Compiler<'a> {
 
     fn object(&mut self, schema: &'a Value, depth: usize, next: u32) -> Res<u32> {
         let Some(props) = schema.get("properties").and_then(|v| v.as_object()).filter(|p| !p.is_empty()) else {
+            let values = schema.get("additionalProperties");
+            if let Some(v) = values.filter(|v| v.as_object().is_some_and(|o| !o.is_empty())) {
+                return self.map(next, &|c, back| {
+                    let after = c.nfa.ws(back)?;
+                    c.value(v, depth + 1, after)
+                });
+            }
             return self.any_object(ANY_DEPTH.saturating_sub(1), next);
         };
         let required: Vec<&str> = schema
@@ -457,8 +471,12 @@ impl<'a> Compiler<'a> {
                 };
             }
         }
-        if schema.get("allOf").is_some() {
-            return Err("allOf is not supported".into());
+        if let Some(all) = schema.get("allOf") {
+            // Pydantic's way to put a description beside a `$ref`.
+            return match all.as_array().map(Vec::as_slice) {
+                Some([one]) if schema.get("properties").is_none() => self.value(one, depth + 1, next),
+                _ => Err("allOf is not supported".into()),
+            };
         }
         let nullable = schema.get("nullable").and_then(|v| v.as_bool()).unwrap_or(false);
         let types: Vec<String> = match schema.get("type") {
@@ -489,6 +507,9 @@ struct Dfa {
     accept: u32,
     sets: Vec<Vec<u32>>,
     index: HashMap<Vec<u32>, u32>,
+    /// The last round of `closure` that met a state.
+    seen: Vec<u64>,
+    round: u64,
     trans: Vec<[u32; 256]>,
     masks: HashMap<u32, Arc<Vec<u64>>>,
     tok_fp: u64,
@@ -503,12 +524,13 @@ const MAX_DFA_STATES: usize = 8192;
 const MAX_CACHED_MASKS: usize = 256;
 
 impl Dfa {
-    fn closure(&self, seed: &[u32]) -> Vec<u32> {
-        let mut seen = vec![false; self.nfa.edges.len()];
+    fn closure(&mut self, seed: &[u32]) -> Vec<u32> {
+        self.round += 1;
+        self.seen.resize(self.nfa.edges.len(), 0);
         let mut stack: Vec<u32> = seed.to_vec();
         let mut out = Vec::new();
         while let Some(s) = stack.pop() {
-            if std::mem::replace(&mut seen[s as usize], true) {
+            if std::mem::replace(&mut self.seen[s as usize], self.round) == self.round {
                 continue;
             }
             out.push(s);
@@ -582,61 +604,28 @@ impl Dfa {
         }
         let mut bits = vec![0u64; n.div_ceil(64)];
         let n_tab = n.min(offs.len().saturating_sub(1));
-        if sid != DEAD {
-            // Materialize all 256 first-byte transitions from `sid` once so the 248k-token loop
-            // rejects disallowed first bytes in O(1) and fast-scans self-looping states (strings,
-            // digits, whitespace) without touching `self.step`.
-            for b in 0..=255u8 {
-                if self.trans[sid as usize][b as usize] == UNKNOWN {
-                    let _ = self.step(sid, b);
-                }
+        // In sorted order, so that what tokens begin with in common is looked at once. `at[d]`: the state after `d` bytes.
+        let mut at = vec![sid];
+        for &(id, shared) in tok.sorted_vocab() {
+            let id = id as usize;
+            if id >= n_tab {
+                at.truncate(shared as usize + 1);
+                continue;
             }
-            let first = self.trans[sid as usize];
-            let mut self_loop = [false; 256];
-            let mut has_self_loop = false;
-            for b in 0..256 {
-                if first[b] == sid {
-                    self_loop[b] = true;
-                    has_self_loop = true;
-                }
-            }
-            for i in 0..n_tab {
-                let bytes = &data[offs[i] as usize..offs[i + 1] as usize];
-                if bytes.is_empty() {
-                    continue;
-                }
-                let mut s = first[bytes[0] as usize];
-                if s == DEAD {
-                    continue;
-                }
-                if bytes.len() == 1 {
-                    bits[i >> 6] |= 1u64 << (i & 63);
-                    continue;
-                }
-                let mut idx = 1usize;
-                if has_self_loop && s == sid {
-                    while idx < bytes.len() && self_loop[bytes[idx] as usize] {
-                        idx += 1;
-                    }
-                    if idx == bytes.len() {
-                        bits[i >> 6] |= 1u64 << (i & 63);
-                        continue;
-                    }
-                    s = first[bytes[idx] as usize];
-                    if s == DEAD {
-                        continue;
-                    }
-                    idx += 1;
-                }
-                for &b in &bytes[idx..] {
-                    s = self.step(s, b);
+            let bytes = &data[offs[id] as usize..offs[id + 1] as usize];
+            at.truncate(shared as usize + 1);
+            // Shorter than that: the common beginning is not allowed.
+            if at.len() == shared as usize + 1 {
+                for &b in &bytes[shared as usize..] {
+                    let s = self.step(at[at.len() - 1], b);
                     if s == DEAD {
                         break;
                     }
+                    at.push(s);
                 }
-                if s != DEAD {
-                    bits[i >> 6] |= 1u64 << (i & 63);
-                }
+            }
+            if at.len() == bytes.len() + 1 {
+                bits[id >> 6] |= 1u64 << (id & 63);
             }
         }
         let complete = self.is_accepting(sid);
@@ -720,6 +709,8 @@ impl SchemaGrammar {
             accept,
             sets: Vec::new(),
             index: HashMap::new(),
+            seen: Vec::new(),
+            round: 0,
             trans: Vec::new(),
             masks: HashMap::new(),
             tok_fp: 0,
@@ -748,6 +739,23 @@ impl SchemaGrammar {
             self.state = next;
             true
         }
+    }
+
+    /// Whether the mask of this state is there already.
+    pub fn mask_is_ready(&self) -> bool {
+        let d = self.dfa.lock().unwrap_or_else(|e| e.into_inner());
+        d.masks.contains_key(&self.state)
+    }
+
+    /// Whether the next token may be `id`.
+    pub fn allows(&self, tok: &Tokenizer, id: u32) -> bool {
+        let mut d = self.dfa.lock().unwrap_or_else(|e| e.into_inner());
+        if tok.is_eog(id) {
+            return d.is_accepting(self.state);
+        }
+        let bytes = tok.token_bytes_ref(id);
+        let end = bytes.iter().try_fold(self.state, |s, &b| Some(d.step(s, b)).filter(|&s| s != DEAD));
+        !bytes.is_empty() && end.is_some()
     }
 
     pub fn mask_logits(&self, tok: &Tokenizer, logits: &mut [f32]) {
@@ -874,7 +882,9 @@ mod tests {
 
     #[test]
     fn unsupported_constructs_name_themselves() {
-        let e = SchemaGrammar::new(&json!({ "allOf": [ { "type": "string" } ] })).err().unwrap();
+        let e = SchemaGrammar::new(&json!({ "allOf": [ { "type": "string" }, { "minLength": 1 } ] }))
+            .err()
+            .unwrap();
         assert!(e.contains("allOf"), "{e}");
         let e = SchemaGrammar::new(&json!({ "type": "widget" })).err().unwrap();
         assert!(e.contains("widget"), "{e}");

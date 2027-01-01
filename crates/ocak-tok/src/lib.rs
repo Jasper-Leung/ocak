@@ -1,5 +1,6 @@
 //! GGUF tokenizer (SentencePiece, byte-level BPE, WordPiece), chat templates, thinking budget, and JSON grammar.
 mod encoder_vocab;
+pub mod fim;
 mod forced_call;
 pub mod grammar;
 pub mod schema;

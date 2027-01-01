@@ -11,6 +11,8 @@ pub struct SamplerParams {
     pub frequency_penalty: f32,
     pub repeat_last_n: usize,
     pub seed: u64,
+    /// Added to the logits of these tokens (OpenAI `logit_bias`).
+    pub logit_bias: std::sync::Arc<[(u32, f32)]>,
 }
 
 impl Default for SamplerParams {
@@ -25,6 +27,7 @@ impl Default for SamplerParams {
             frequency_penalty: 0.0,
             repeat_last_n: 64,
             seed: 0,
+            logit_bias: Default::default(),
         }
     }
 }
@@ -34,6 +37,34 @@ impl SamplerParams {
         Self {
             temperature: 0.0,
             ..Default::default()
+        }
+    }
+
+    /// Whether the token is the one with the largest logit: nothing changes the logits, and nothing is drawn.
+    pub fn is_plain_greedy(&self) -> bool {
+        self.temperature <= 0.0
+            && (self.repeat_penalty - 1.0).abs() < 1e-6
+            && self.presence_penalty == 0.0
+            && self.frequency_penalty == 0.0
+            && self.logit_bias.is_empty()
+    }
+
+    /// How many of the best tokens `Sampler` looks at, if it is a few. The others need not be right then.
+    pub(crate) fn looks_at(&self) -> Option<usize> {
+        let as_is =
+            self.repeat_penalty == 1.0 && self.presence_penalty == 0.0 && self.frequency_penalty == 0.0 && self.logit_bias.is_empty();
+        match self.top_k {
+            _ if !as_is => None,
+            _ if self.temperature <= 0.0 => Some(1),
+            k => Some(k).filter(|k| (1..=64).contains(k)),
+        }
+    }
+
+    fn add_bias(&self, logits: &mut [f32]) {
+        for &(t, b) in self.logit_bias.iter() {
+            if let Some(l) = logits.get_mut(t as usize).filter(|l| l.is_finite() && b.is_finite()) {
+                *l += b;
+            }
         }
     }
 }
@@ -130,6 +161,7 @@ impl Sampler {
         if !p.min_p.is_finite() || p.min_p < 0.0 {
             p.min_p = 0.0;
         }
+        p.add_bias(logits);
         if p.repeat_last_n > 0 && (p.repeat_penalty != 1.0 || p.presence_penalty != 0.0 || p.frequency_penalty != 0.0) {
             let start = self.recent.len().saturating_sub(p.repeat_last_n);
             let slice = &self.recent[start..];
@@ -327,6 +359,7 @@ impl Sampler {
         if !p.min_p.is_finite() || p.min_p < 0.0 {
             p.min_p = 0.0;
         }
+        p.add_bias(logits);
         if p.repeat_last_n > 0 && (p.repeat_penalty != 1.0 || p.presence_penalty != 0.0 || p.frequency_penalty != 0.0) {
             let start = self.recent.len().saturating_sub(p.repeat_last_n);
             let slice = &self.recent[start..];
@@ -638,7 +671,7 @@ unsafe fn collect_ge_finite_avx2(logits: &[f32], thr: f32, out: &mut Vec<(u32, f
 
 /// The k largest finite logits as (id, logit), unordered, in one pass over the vocabulary,
 /// reusing `out` to avoid per-token heap allocations.
-fn top_k_scan_into(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
+pub(crate) fn top_k_scan_into(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
     out.clear();
     if k > 64 {
         top_k_heap_into(logits, k, out);
@@ -994,6 +1027,29 @@ mod tests {
             assert_eq!(a.sample(&mut l.clone()), b.sample(&mut l.clone()));
         }
     }
+    #[test]
+    fn logit_bias_bans_and_forces_tokens() {
+        let pick = |temperature, bias: &[(u32, f32)]| {
+            let p = SamplerParams {
+                temperature,
+                seed: 3,
+                logit_bias: bias.into(),
+                ..Default::default()
+            };
+            assert!(!p.is_plain_greedy() && p.looks_at().is_none());
+            let mut l = [1.0, 9.0, 2.0, f32::NEG_INFINITY];
+            let mut s = Sampler::new(p);
+            let (token, _) = s.verify_draft(&mut l.clone(), 1, &[(1, 1.0)]);
+            (s.sample(&mut l), token)
+        };
+        for t in [0.0, 0.7] {
+            assert_eq!(pick(t, &[(0, 100.0)]), (0, 0));
+            assert_eq!(pick(t, &[(0, 50.0), (1, -100.0)]), (0, 0));
+            // A token that the grammar forbids stays forbidden, and one that does not exist does no harm.
+            assert_eq!(pick(t, &[(3, 100.0), (1, 50.0), (99, 5.0)]), (1, 1));
+        }
+    }
+
     #[test]
     fn repeat_penalty_demotes_seen_token() {
         let mut s = Sampler::new(SamplerParams {

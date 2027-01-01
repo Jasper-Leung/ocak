@@ -75,10 +75,11 @@ pub(super) fn constrain(
     gov: &mut Option<ThinkingGovernor>,
     json: &mut Option<Gate>,
     logits: Option<&mut Vec<f32>>,
+    sampler: &Sampler,
 ) -> Option<u32> {
     let forced = gov.as_mut().and_then(|g| g.forced_next());
     if let (None, Some(jg), Some(l)) = (forced, json, logits) {
-        jg.mask_logits(tok, l);
+        jg.mask_logits(tok, l, sampler.params());
     }
     forced
 }
@@ -723,14 +724,7 @@ impl NativeEngine {
         // Layer rows that a verify left past the kept tokens when the reply ended at one of its drafts.
         #[cfg(feature = "vulkan")]
         let mut unkept_rows = 0usize;
-        let pure_greedy = req.sampler.temperature <= 0.0
-            && (req.sampler.repeat_penalty - 1.0).abs() < 1e-6
-            && req.sampler.presence_penalty == 0.0
-            && req.sampler.frequency_penalty == 0.0
-            && json_g.is_none()
-            && req.logprobs.is_none()
-            && req.hiddens.is_none()
-            && !use_mtp;
+        let pure_greedy = req.sampler.is_plain_greedy() && json_g.is_none() && req.logprobs.is_none() && req.hiddens.is_none() && !use_mtp;
         let prof_mtp = std::env::var("OCAK_MTP_PROFILE").is_ok();
         let mtp_fill_gaps = std::env::var("OCAK_MTP_NOFILL").is_err();
         // Greedy MTP drafts per step (chained through the drafter's own hidden state).
@@ -750,12 +744,7 @@ impl NativeEngine {
             1
         };
         // MTP verification may use device-side argmax when sampling is plain greedy. Log-probabilities need the logits.
-        let verify_greedy = req.sampler.temperature <= 0.0
-            && (req.sampler.repeat_penalty - 1.0).abs() < 1e-6
-            && req.sampler.presence_penalty == 0.0
-            && req.sampler.frequency_penalty == 0.0
-            && json_g.is_none()
-            && req.logprobs.is_none();
+        let verify_greedy = req.sampler.is_plain_greedy() && json_g.is_none() && req.logprobs.is_none();
         let (mut ms_draft, mut ms_v2, mut ms_rej) = (0.0f64, 0.0f64, 0.0f64);
         // Prompt-lookup drafting for models without an MTP drafter: propose the tokens that
         // followed the most recent earlier occurrence of the current n-gram, verified by the same
@@ -822,7 +811,7 @@ impl NativeEngine {
                 ft
             } else {
                 if let Some(jg) = &mut json_g {
-                    jg.mask_logits(&self.tokenizer, &mut logits_buf);
+                    jg.mask_logits(&self.tokenizer, &mut logits_buf, sampler.params());
                 }
                 sampler.sample(&mut logits_buf)
             };
@@ -1140,7 +1129,7 @@ impl NativeEngine {
                                 // Raw logits of the token that comes next, kept for the main loop if it is not a draft.
                                 logits_buf.copy_from_slice(&ls[0]);
                             }
-                            let forced = constrain(&self.tokenizer, &mut think_gov, &mut json_g, ls.first_mut());
+                            let forced = constrain(&self.tokenizer, &mut think_gov, &mut json_g, ls.first_mut(), &sampler);
                             let (mut chosen, mut accepted) = pick(&mut ls, 0, &mut sampler, forced);
                             while acc < nd && accepted {
                                 if acc >= 1 && !copy_now {
@@ -1238,7 +1227,7 @@ impl NativeEngine {
                                     if req.logprobs.is_some() {
                                         logits_buf.copy_from_slice(&ls[acc]);
                                     }
-                                    let forced = constrain(&self.tokenizer, &mut think_gov, &mut json_g, ls.get_mut(acc));
+                                    let forced = constrain(&self.tokenizer, &mut think_gov, &mut json_g, ls.get_mut(acc), &sampler);
                                     (chosen, accepted) = pick(&mut ls, acc, &mut sampler, forced);
                                 }
                             }
@@ -1377,7 +1366,7 @@ impl NativeEngine {
                         match self.exec.forward_verify2_argmax([next_tok, dt], pos, &pages) {
                             Ok(Some(([v1, v2], [h0, h1]))) => {
                                 ms_v2 += t2.elapsed().as_secs_f64() * 1000.0;
-                                let v1 = constrain(&self.tokenizer, &mut think_gov, &mut json_g, None).unwrap_or(v1);
+                                let v1 = constrain(&self.tokenizer, &mut think_gov, &mut json_g, None, &sampler).unwrap_or(v1);
                                 if v1 == dt {
                                     mtp_accepted += 1;
                                     eval_len = pos + 2;
@@ -1472,7 +1461,7 @@ impl NativeEngine {
                             if req.logprobs.is_some() {
                                 logits_buf.copy_from_slice(&l0);
                             }
-                            let forced = constrain(&self.tokenizer, &mut think_gov, &mut json_g, Some(&mut l0));
+                            let forced = constrain(&self.tokenizer, &mut think_gov, &mut json_g, Some(&mut l0), &sampler);
                             let v1 = forced.unwrap_or_else(|| sampler.sample(&mut l0));
                             if v1 == dt {
                                 // ACCEPTED! Emit draft token immediately and carry forward (l1, h1)!

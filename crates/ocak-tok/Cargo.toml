@@ -14,4 +14,5 @@ unicode-general-category = "1.1.0"
 unicode-normalization = "0.1.26"
 minijinja = { version = "3.1.0", features = ["json", "preserve_order", "loop_controls", "builtins", "multi_template", "serde", "fuel"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
+regex-syntax = "0.8.12"
 serde_json = { workspace = true, features = ["preserve_order"] }

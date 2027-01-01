@@ -1439,6 +1439,7 @@ dependencies = [
  "minijinja",
  "minijinja-contrib",
  "ocak-gguf",
+ "regex-syntax",
  "rustc-hash",
  "serde",
  "serde_json",

@@ -673,7 +673,7 @@ impl NativeEngine {
                 ft
             } else {
                 if let Some(jg) = &mut s.json_g {
-                    jg.mask_logits(&self.tokenizer, &mut s.logits);
+                    jg.mask_logits(&self.tokenizer, &mut s.logits, s.sampler.params());
                 }
                 s.sampler.sample(&mut s.logits)
             };
@@ -990,15 +990,7 @@ impl NativeEngine {
             let mut verified = false;
             if !drafts.is_empty() {
                 let vtoks: Vec<u32> = std::iter::once(next_tok).chain(drafts.iter().copied()).collect();
-                let greedy = {
-                    let p = s.sampler.params();
-                    p.temperature <= 0.0
-                        && (p.repeat_penalty - 1.0).abs() < 1e-6
-                        && p.presence_penalty == 0.0
-                        && p.frequency_penalty == 0.0
-                        && s.json_g.is_none()
-                        && s.lp_k.is_none()
-                };
+                let greedy = s.sampler.params().is_plain_greedy() && s.json_g.is_none() && s.lp_k.is_none();
                 let mut vrows: Option<Vec<u32>> = None;
                 let mut lsrows: Option<Vec<Vec<f32>>> = None;
                 let mut hs: Vec<Vec<f32>> = Vec::new();
@@ -1059,7 +1051,7 @@ impl NativeEngine {
                 // Raw logits of the token that comes next, kept for the next step if it is not a draft.
                 s.logits.copy_from_slice(l);
             }
-            let forced = constrain(tok, &mut s.think_gov, &mut s.json_g, row.as_deref_mut());
+            let forced = constrain(tok, &mut s.think_gov, &mut s.json_g, row.as_deref_mut(), &s.sampler);
             forced.unwrap_or_else(|| match (&vrows, row) {
                 (Some(v), _) => v[k],
                 (None, Some(l)) => s.sampler.sample(l),

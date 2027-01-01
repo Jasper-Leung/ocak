@@ -9,9 +9,10 @@ pub(super) enum Gate {
 }
 
 impl Gate {
-    pub(super) fn mask_logits(&mut self, tok: &Tokenizer, logits: &mut [f32]) {
+    /// Takes the tokens that are not allowed out of `logits`, for a sampler with these settings.
+    pub(super) fn mask_logits(&mut self, tok: &Tokenizer, logits: &mut [f32], sampler: &SamplerParams) {
         match self {
-            Gate::Json(g) => g.mask_logits(tok, logits),
+            Gate::Json(g) => g.mask_logits(tok, logits, sampler.looks_at()),
             Gate::Call(g) => g.mask_logits(tok, argmax_f32(logits), logits),
         }
     }
@@ -51,10 +52,16 @@ enum JsonG {
 }
 
 impl JsonG {
-    fn mask_logits(&self, tok: &Tokenizer, logits: &mut [f32]) {
+    fn mask_logits(&self, tok: &Tokenizer, logits: &mut [f32], best: Option<usize>) {
         match self {
             JsonG::Free(g) => g.mask_logits(tok, logits),
-            JsonG::Schema(g) => g.mask_logits(tok, logits),
+            JsonG::Schema(g) => {
+                // A mask takes milliseconds, and a string with a `maxLength` needs one per character.
+                let done = best.is_some_and(|k| !g.mask_is_ready() && keep_best(logits, k, |id| g.allows(tok, id)));
+                if !done {
+                    g.mask_logits(tok, logits);
+                }
+            }
         }
     }
     fn feed_byte(&mut self, b: u8) {
@@ -67,6 +74,24 @@ impl JsonG {
             }
         }
     }
+}
+
+/// Leaves only allowed tokens in `logits`, the best `k` of them at least. False, and nothing done, when those are not
+/// among the first ones.
+fn keep_best(logits: &mut [f32], k: usize, allowed: impl Fn(u32) -> bool) -> bool {
+    let mut top = Vec::new();
+    crate::sampler::top_k_scan_into(logits, 4 * k + 28, &mut top);
+    // Others with the same logit as the last one may be missing.
+    let last = top.iter().map(|t| t.1).fold(f32::INFINITY, f32::min);
+    top.retain(|&(id, l)| l > last && allowed(id));
+    if top.len() < k {
+        return false;
+    }
+    logits.fill(f32::NEG_INFINITY);
+    for (id, l) in top {
+        logits[id as usize] = l;
+    }
+    true
 }
 
 pub(super) struct JsonGate {
@@ -150,7 +175,7 @@ impl JsonGate {
         }
     }
 
-    pub(super) fn mask_logits(&mut self, tok: &Tokenizer, logits: &mut [f32]) {
+    pub(super) fn mask_logits(&mut self, tok: &Tokenizer, logits: &mut [f32], best: Option<usize>) {
         if let Some(c) = &self.channels {
             // The reply starts with a header. Text without one would never reach the grammar.
             if self.at_start {
@@ -174,7 +199,7 @@ impl JsonGate {
             }
         }
         if self.wait_close.is_none() {
-            self.g.mask_logits(tok, logits);
+            self.g.mask_logits(tok, logits, best);
         }
     }
 
@@ -228,5 +253,42 @@ mod tests {
         assert_eq!(feed(&[&thinks[..], &answer].concat()), Some(9));
         // A tool call is not the answer.
         assert_eq!(feed(&[(9, " to=functions.f"), ch, (9, "commentary json"), msg, (9, "{}")]), None);
+    }
+
+    #[test]
+    fn the_best_allowed_tokens_are_those_of_the_whole_mask() {
+        let mut seed = 7;
+        let mut worked = 0;
+        for round in 0..300u32 {
+            // Few different values for greedy, with many of them equal; where the best 40 end, either of two equal ones is right.
+            let few = 50 + 40 * u64::from(round);
+            let equal: Vec<f32> = (0..5000).map(|_| (crate::sampler::splitmix64(&mut seed) % few) as f32).collect();
+            let apart: Vec<f32> = (0..5000u32).map(|id| equal[id as usize] * 0.1 + id as f32 * 1e-5).collect();
+            let allowed = |id: u32| !(id + round).is_multiple_of(3);
+            for params in [
+                SamplerParams::greedy(),
+                SamplerParams {
+                    seed: 1 + u64::from(round),
+                    ..Default::default()
+                },
+            ] {
+                let logits = if params.temperature > 0.0 { &apart } else { &equal };
+                let mut quick = logits.clone();
+                if !keep_best(&mut quick, params.looks_at().unwrap(), allowed) {
+                    assert_eq!(quick, *logits);
+                    continue;
+                }
+                worked += 1;
+                let mut whole = logits.clone();
+                for (_, l) in whole.iter_mut().enumerate().filter(|(id, _)| !allowed(*id as u32)) {
+                    *l = f32::NEG_INFINITY;
+                }
+                let (mut a, mut b) = (Sampler::new(params.clone()), Sampler::new(params));
+                for _ in 0..5 {
+                    assert_eq!(a.sample(&mut quick.clone()), b.sample(&mut whole.clone()));
+                }
+            }
+        }
+        assert!(worked > 200, "{worked}");
     }
 }
