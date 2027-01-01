@@ -2408,6 +2408,8 @@ async fn requests_are_read_the_way_clients_write_them() {
             "echo",
         ),
         ("/infill", json!({ "input_prefix": "a" }), "no model is loaded"),
+        ("/tokenize", json!({ "content": "a" }), "no model is loaded"),
+        ("/detokenize", json!({ "model": "tiny", "tokens": "a" }), "expected a sequence"),
         ("/v1/messages", json!({ "messages": user }), "missing field `model`"),
     ];
     for (path, body, message) in bad {
@@ -2417,5 +2419,16 @@ async fn requests_are_read_the_way_clients_write_them() {
         assert!(v["error"]["message"].as_str().unwrap().contains(message), "{path}: {text}");
         assert_eq!(v["type"] == "error", path == "/v1/messages", "{text}");
     }
+    let (status, text) = call(&app, "POST", "/chat/completions", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(text.contains("use /v1/chat/completions"), "{text}");
+    let (status, text) = call(&app, "GET", "/v1/chat/completions", None).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(text.contains("does not take GET"), "{text}");
+    let (status, text) = call(&app, "GET", "/v1/models/tiny", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["id"], "tiny");
+    let (status, text) = call(&app, "GET", "/v1/models/other", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }

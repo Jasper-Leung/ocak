@@ -19,6 +19,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
 | `GET` | `/v1/models` | Models found in the models directory; `aliases` are the other names from the [preset file](CONFIGURATION.md#aliases); `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others; `ocak.modalities` lists the inputs it takes (`text`, `image`, `audio`, `video`; `voice` for a chat model that can speak its replies, `speech` for a text-to-speech model, `embedding` and `rerank` for text encoders, `decisions` for decision models) |
+| `GET` | `/v1/models/{id}` | One entry of that list, by id or alias |
 | `GET` | `/models` | The same list, at the path of llama.cpp's router. `status.value` is `unloaded`, `loading` or `loaded` |
 | `POST` | `/models/load` | `{"model": NAME}`: load a model, as in llama.cpp's router. Takes the exact id or an alias. Answers `{"success": true}` once the model is loaded (llama.cpp answers at once), 404 for an unknown model, 400 if it is already loaded |
 | `POST` | `/models/unload` | `{"model": NAME}`: unload a model and release the GPU, after a reply that is still being written. 400 if it is unknown or not loaded |
@@ -26,6 +27,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `POST` | `/v1/responses` | OpenAI Responses API (streaming, function tools, `text.format`, reasoning as summaries), see [below](#request-features) |
 | `POST` | `/v1/completions` | OpenAI legacy completions (raw prompts, streaming, fill-in-the-middle), see [below](#request-features) |
 | `POST` | `/infill` | Fill-in-the-middle as in llama.cpp, for its editor plugins (llama.vim, llama.vscode), see [below](#request-features) |
+| `POST` | `/tokenize`, `/detokenize` | As in llama.cpp: `{"content"}` (with `add_special`, `parse_special`, `with_pieces`) to `{"tokens"}`, and back. `model` is the loaded one when missing; the model need not be loaded |
 | `POST` | `/v1/embeddings` | L2-normalised embeddings, pooled as the model file says (Qwen3-Embedding: the last token; chat models: the mean over the text). `input` is a text, a list of the model's own token ids, or an array of up to 256 of them, each cut to the model's context. Token ids are read as they are, without added BOS, EOS or other marks; `dimensions` and `encoding_format` (`float`, `base64`) work as in the OpenAI API |
 | `POST` | `/v1/rerank` | Scores documents for a query, best first (also at `/rerank` and `/v2/rerank`), as in the Jina and Cohere APIs: `query`, `documents` (up to 1000 texts, or objects with a `text`), `top_n`, `return_documents`; without `model` the first reranker is used. Scores go from 0 to 1; `raw_scores: true` gives the number a `bert` model makes itself. With `texts` in place of `documents` the reply is that of text-embeddings-inference (`[{index, score}]`, `return_text`) |
 | `POST` | `/v1/systemone` | Typed answers of a [decision model](#decisions) about a text: a choice, a score or yes/no, with probabilities |
@@ -61,6 +63,8 @@ port; Ocak does not implement Ollama's `/api/*` endpoints).
 
 - **OpenAI SDKs, Open WebUI, Continue, aider, …**: base URL `http://127.0.0.1:8090/v1`, any API
   key (or the one set with `--api-key`).
+- **Code completion in editors**: load a code model (Qwen2.5-Coder, Mellum, StarCoder 2). llama.vim and llama.vscode take the
+  endpoint `http://127.0.0.1:8090/infill`; Continue and others that send `suffix` use `http://127.0.0.1:8090/v1`.
 - **Claude Code, OpenCode, Pi**: `ocak connect claude|opencode|pi` (v0.15.0 and newer) writes their settings from the
   running server's models (`--model`, `--addr`, `--api-key`, `--context`, `--global`, `--dry-run`,
   `--remove`; see `ocak connect --help`). For Claude Code it sets `ANTHROPIC_BASE_URL`,

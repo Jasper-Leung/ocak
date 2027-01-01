@@ -296,11 +296,25 @@ pub(crate) async fn metrics(State(st): State<Arc<AppState>>) -> String {
 }
 
 pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({ "object": "list", "data": models_json(&st).await }))
+}
+
+/// One entry of the list, by id or alias.
+pub(crate) async fn get_model(State(st): State<Arc<AppState>>, AxPath(name): AxPath<String>) -> Response {
+    let Some(entry) = st.find_model(&name) else {
+        return oai_error(StatusCode::NOT_FOUND, format!("unknown model {name}"));
+    };
+    match models_json(&st).await.into_iter().find(|m| m["id"] == entry.id.as_str()) {
+        Some(m) => Json(m).into_response(),
+        None => oai_error(StatusCode::NOT_FOUND, format!("unknown model {name}")),
+    }
+}
+
+async fn models_json(st: &AppState) -> Vec<Value> {
     let snap = st.status_snapshot().await;
     // Only the resident model has a served context: it is clamped to the VRAM free when it loaded.
     let active = snap.active.as_ref().map(|a| (a.id.clone(), a.max_ctx));
-    let data: Vec<Value> = snap
-        .models
+    snap.models
         .into_iter()
         .filter(|m| !m.is_mmproj)
         .map(|m| {
@@ -323,6 +337,5 @@ pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> 
                 }
             })
         })
-        .collect();
-    Json(json!({ "object": "list", "data": data }))
+        .collect()
 }

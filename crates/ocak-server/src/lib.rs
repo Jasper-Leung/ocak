@@ -88,6 +88,22 @@ impl Default for ServerConfig {
 /// Largest accepted request body (audio uploads, long agent prompts).
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+async fn no_such_path(uri: axum::http::Uri) -> axum::response::Response {
+    let path = uri.path();
+    // A base URL without `/v1`, or with two of them.
+    const KNOWN: [&str; 5] = ["/chat/completions", "/responses", "/completions", "/embeddings", "/messages"];
+    let hint = match KNOWN.iter().find(|k| path.ends_with(*k)) {
+        Some(k) => format!(": use /v1{k}"),
+        None => String::new(),
+    };
+    oai_error(axum::http::StatusCode::NOT_FOUND, format!("there is no {path} here{hint}"))
+}
+
+async fn wrong_method(method: axum::http::Method, uri: axum::http::Uri) -> axum::response::Response {
+    let message = format!("{} does not take {method} requests", uri.path());
+    oai_error(axum::http::StatusCode::METHOD_NOT_ALLOWED, message)
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     if state.cfg.allow_remote_host && state.cfg.api_key.is_none() {
         tracing::warn!(
@@ -100,6 +116,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/models", get(list_models))
+        .route("/v1/models/{id}", get(get_model))
         .route("/models", get(list_models))
         .route("/models/load", post(models_load))
         .route("/models/unload", post(models_unload))
@@ -107,6 +124,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/responses", post(responses))
         .route("/v1/completions", post(completions))
         .route("/infill", post(infill))
+        .route("/tokenize", post(tokenize))
+        .route("/detokenize", post(detokenize))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))
         .route("/v2/rerank", post(rerank))
@@ -138,6 +157,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/ocak/hf/downloads/clear", post(hf_clear))
         .route("/v1/ocak/hf/downloads/{id}/cancel", post(hf_cancel))
         .route("/v1/ocak/hf/downloads/{id}/resume", post(hf_resume))
+        .fallback(no_such_path)
+        .method_not_allowed_fallback(wrong_method)
         .layer(middleware::from_fn_with_state(state.clone(), security_middleware))
         // axum's extractors (Json, Bytes) apply their own 2 MB default unless told otherwise,
         // which made long audio uploads and very large prompts fail with 413 despite the 64 MB

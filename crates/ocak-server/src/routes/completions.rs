@@ -193,7 +193,7 @@ fn request(job: &Job, sampler: SamplerParams, max_tokens: Option<usize>, logprob
 }
 
 /// The model of a request, checked and ready to write.
-async fn native_entry(st: &Arc<AppState>, model: &str) -> Result<CatalogEntry, Response> {
+fn native_entry(st: &Arc<AppState>, model: &str) -> Result<CatalogEntry, Response> {
     let Some(entry) = st.find_model(model) else {
         return Err(oai_error(StatusCode::NOT_FOUND, "model not found"));
     };
@@ -217,7 +217,7 @@ const NO_FIM: &str = "this model has no tokens for filling in the middle: leave 
 
 pub(crate) async fn completions(State(st): State<Arc<AppState>>, Body(req): Body<CompReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
-    let entry = match native_entry(&st, &req.model).await {
+    let entry = match native_entry(&st, &req.model) {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -421,6 +421,82 @@ fn plain(s: &str) -> String {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct TokenizeReq {
+    /// The loaded model when missing, as in llama.cpp, which has only one.
+    model: Option<String>,
+    #[serde(default)]
+    content: String,
+    /// Adds the BOS token, if the model has one.
+    #[serde(default)]
+    add_special: bool,
+    #[serde(default)]
+    parse_special: Option<bool>,
+    #[serde(default)]
+    with_pieces: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DetokenizeReq {
+    model: Option<String>,
+    tokens: Vec<u32>,
+}
+
+fn named_or_loaded(st: &AppState, model: Option<&String>) -> Result<CatalogEntry, Response> {
+    let loaded = || st.active_meta.read().unwrap().as_ref().map(|m| m.0.clone());
+    let Some(model) = model.filter(|m| !m.is_empty()).cloned().or_else(loaded) else {
+        return Err(oai_error(StatusCode::BAD_REQUEST, "no model is loaded: name one in `model`"));
+    };
+    st.find_model(&model)
+        .ok_or_else(|| oai_error(StatusCode::NOT_FOUND, "model not found"))
+}
+
+async fn tokenizer_of(st: &AppState, model: Option<&String>) -> Result<Arc<ocak_tok::Tokenizer>, Response> {
+    let entry = named_or_loaded(st, model)?;
+    let tok = cached_tokenizer(entry.path.clone()).await;
+    tok.ok_or_else(|| oai_error(StatusCode::BAD_REQUEST, "this model has no tokenizer that Ocak can read"))
+}
+
+/// llama.cpp's `/tokenize`.
+pub(crate) async fn tokenize(State(st): State<Arc<AppState>>, Body(req): Body<TokenizeReq>) -> Response {
+    let tok = match tokenizer_of(&st, req.model.as_ref()).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let done = tokio::task::spawn_blocking(move || {
+        let ids = tok.encode(&req.content, req.add_special, req.parse_special.unwrap_or(true));
+        if !req.with_pieces {
+            return json!({ "tokens": ids });
+        }
+        let piece = |&id: &u32| {
+            // Special tokens by name; a part of a character as its bytes.
+            let bytes = match tok.is_special(id) {
+                true => tok.token_text(id).unwrap_or_default().as_bytes().to_vec(),
+                false => tok.token_bytes(id),
+            };
+            let piece = String::from_utf8(bytes).map_or_else(|e| json!(e.into_bytes()), |s| json!(s));
+            json!({ "id": id, "piece": piece })
+        };
+        json!({ "tokens": ids.iter().map(piece).collect::<Vec<_>>() })
+    });
+    match done.await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// llama.cpp's `/detokenize`.
+pub(crate) async fn detokenize(State(st): State<Arc<AppState>>, Body(req): Body<DetokenizeReq>) -> Response {
+    let tok = match tokenizer_of(&st, req.model.as_ref()).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    match tokens_text(&tok, &req.tokens) {
+        Ok(text) => Json(json!({ "content": plain(&text) })).into_response(),
+        Err(e) => oai_error(StatusCode::BAD_REQUEST, e.replace("prompt has", "there is")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct ExtraFile {
     #[serde(default)]
     filename: String,
@@ -454,11 +530,7 @@ pub(crate) struct InfillReq {
 /// llama.cpp's `/infill`, as its editor plugins use it.
 pub(crate) async fn infill(State(st): State<Arc<AppState>>, Body(req): Body<InfillReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
-    let loaded = || st.active_meta.read().unwrap().as_ref().map(|m| m.0.clone());
-    let Some(model) = req.model.clone().filter(|m| !m.is_empty()).or_else(loaded) else {
-        return oai_error(StatusCode::BAD_REQUEST, "no model is loaded: name one in `model`");
-    };
-    let entry = match native_entry(&st, &model).await {
+    let entry = match named_or_loaded(&st, req.model.as_ref()).and_then(|e| native_entry(&st, &e.id)) {
         Ok(e) => e,
         Err(r) => return r,
     };
