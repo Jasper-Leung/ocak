@@ -1101,3 +1101,17 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   batch3 ~507 ms, decode ~105.9 tok/s). Still ~1.23× VK sparse (461 ms).
 - **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 65 passed / 9 ignored; `ocak-engine`
   qwen4 15/10.
+
+## DeltaNet 8-lane reduction via DPP (2026-12-31, working tree on top of `c3d9e6a`)
+
+- Added `wave8_sum_f32` in `prelude.rs`: 8-lane cluster reduction using `__builtin_amdgcn_update_dpp`
+  (`xor4/xor2/xor1` controls `0x164/0x162/0x161`), matching `wave32_sum_f32`'s register-crossbar
+  approach and staying out of the LDS pipe that `__shfl_xor`/`ds_bpermute` uses on gfx10/gfx11.
+  Bitwise-identical accumulation order to the old `__shfl_xor` 4→2→1 sequence.
+- Replaced every 8-lane reduction in `hybrid_ops.rs` (`deltanet_step_f32`,
+  `deltanet_step_hd128_f32`, `deltanet_chunk_f32`) with `wave8_sum_f32`.
+- **Measured (IQ3 6200 event kernel profile)**: `deltanet_step_hd128_f32` 247.3→**205.1 ms**
+  (-17.1%, 210 calls; VK reference 195 ms, now ~1.05×). Kernel profile total 4872 ms.
+  `launch_bounds(256,2)` on the HD128 kernel was tried and neutral (205.4 ms), reverted.
+- **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 65 passed / 9 ignored; `ocak-engine`
+  qwen4 15/10; `qwen4_hip_mtp_check` rows/rollback `maxdiff 0.0000`, 36/60; parity OK IQ3+IQ4.

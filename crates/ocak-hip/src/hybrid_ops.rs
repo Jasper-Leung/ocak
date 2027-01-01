@@ -796,9 +796,9 @@ void deltanet_step_f32(
                 kk = __fmaf_rn(kv, kv, kk);
                 kq = __fmaf_rn(kv, qv, kq);
             }
-            qq += __shfl_xor(qq, 4, 8); qq += __shfl_xor(qq, 2, 8); qq += __shfl_xor(qq, 1, 8);
-            kk += __shfl_xor(kk, 4, 8); kk += __shfl_xor(kk, 2, 8); kk += __shfl_xor(kk, 1, 8);
-            kq += __shfl_xor(kq, 4, 8); kq += __shfl_xor(kq, 2, 8); kq += __shfl_xor(kq, 1, 8);
+            qq = wave8_sum_f32(qq);
+            kk = wave8_sum_f32(kk);
+            kq = wave8_sum_f32(kq);
             if (lane == 0u) {
                 sc[tt] = { rsqrtf(qq + eps) * inv_sqrt_hd, rsqrtf(kk + eps), kq, 0.0f };
             }
@@ -816,8 +816,8 @@ void deltanet_step_f32(
                 sk0 = __fmaf_rn(s[r], k[r], sk0);
                 sq0 = __fmaf_rn(s[r], qv, sq0);
             }
-            sk0 += __shfl_xor(sk0, 4, 8); sk0 += __shfl_xor(sk0, 2, 8); sk0 += __shfl_xor(sk0, 1, 8);
-            sq0 += __shfl_xor(sq0, 4, 8); sq0 += __shfl_xor(sq0, 2, 8); sq0 += __shfl_xor(sq0, 1, 8);
+            sk0 = wave8_sum_f32(sk0);
+            sq0 = wave8_sum_f32(sq0);
             f32x4 scl = sc[tt];
             f32x2 gb = sgb[tt];
             float g = gb.x;
@@ -918,9 +918,9 @@ void deltanet_step_hd128_f32(
                 kk = __fmaf_rn(kv, kv, kk);
                 kq = __fmaf_rn(kv, qv, kq);
             }
-            qq += __shfl_xor(qq, 4, 8); qq += __shfl_xor(qq, 2, 8); qq += __shfl_xor(qq, 1, 8);
-            kk += __shfl_xor(kk, 4, 8); kk += __shfl_xor(kk, 2, 8); kk += __shfl_xor(kk, 1, 8);
-            kq += __shfl_xor(kq, 4, 8); kq += __shfl_xor(kq, 2, 8); kq += __shfl_xor(kq, 1, 8);
+            qq = wave8_sum_f32(qq);
+            kk = wave8_sum_f32(kk);
+            kq = wave8_sum_f32(kq);
             if (lane == 0u) {
                 sc[tt] = { rsqrtf(qq + eps) * inv_sqrt_hd, rsqrtf(kk + eps), kq, 0.0f };
             }
@@ -938,8 +938,8 @@ void deltanet_step_hd128_f32(
                 sk0 = __fmaf_rn(s[r], k[r], sk0);
                 sq0 = __fmaf_rn(s[r], qv, sq0);
             }
-            sk0 += __shfl_xor(sk0, 4, 8); sk0 += __shfl_xor(sk0, 2, 8); sk0 += __shfl_xor(sk0, 1, 8);
-            sq0 += __shfl_xor(sq0, 4, 8); sq0 += __shfl_xor(sq0, 2, 8); sq0 += __shfl_xor(sq0, 1, 8);
+            sk0 = wave8_sum_f32(sk0);
+            sq0 = wave8_sum_f32(sq0);
             f32x4 scl = sc[tt];
             f32x2 gb = sgb[tt];
             float g = gb.x;
@@ -1051,7 +1051,7 @@ void deltanet_chunk_f32(
                 float qv = sq[c * 128u + lane + DN_CL * r];
                 qq = __fmaf_rn(qv, qv, qq);
             }
-            qq += __shfl_xor(qq, 4, 8); qq += __shfl_xor(qq, 2, 8); qq += __shfl_xor(qq, 1, 8);
+            qq = wave8_sum_f32(qq);
             if (lane == 0u) sqn_[c] = qq;
         }
         // Raw grams over triangular pairs (t,u), u<=t.
@@ -1069,8 +1069,8 @@ void deltanet_chunk_f32(
                 kk = __fmaf_rn(kvu, sk[t * 128u + i], kk);
                 kq = __fmaf_rn(kvu, sq[t * 128u + i], kq);
             }
-            kk += __shfl_xor(kk, 4, 8); kk += __shfl_xor(kk, 2, 8); kk += __shfl_xor(kk, 1, 8);
-            kq += __shfl_xor(kq, 4, 8); kq += __shfl_xor(kq, 2, 8); kq += __shfl_xor(kq, 1, 8);
+            kk = wave8_sum_f32(kk);
+            kq = wave8_sum_f32(kq);
             if (lane == 0u) { gKK[t * DN_CH + u] = kk; gKQ[t * DN_CH + u] = kq; }
         }
         lds_barrier();
@@ -1103,7 +1103,7 @@ void deltanet_chunk_f32(
             if (c < nt && c <= t) {
                 float part = 0.0f;
                 for (u32 w = c + lane; w < t; w += DN_CL) part += sT[t * DN_CH + w] * sTinv[w * DN_CH + c];
-                part += __shfl_xor(part, 4, 8); part += __shfl_xor(part, 2, 8); part += __shfl_xor(part, 1, 8);
+                part = wave8_sum_f32(part);
                 if (lane == 0u) sTinv[t * DN_CH + c] = (c == t) ? 1.0f : -part;
             }
             lds_barrier();
@@ -1117,8 +1117,8 @@ void deltanet_chunk_f32(
                 p0 = __fmaf_rn(s[r], sk[t * 128u + i], p0);
                 q0 = __fmaf_rn(s[r], sq[t * 128u + i], q0);
             }
-            p0 += __shfl_xor(p0, 4, 8); p0 += __shfl_xor(p0, 2, 8); p0 += __shfl_xor(p0, 1, 8);
-            q0 += __shfl_xor(q0, 4, 8); q0 += __shfl_xor(q0, 2, 8); q0 += __shfl_xor(q0, 1, 8);
+            p0 = wave8_sum_f32(p0);
+            q0 = wave8_sum_f32(q0);
             if (lane == 0u) { sP0[t * DN_RPW + c] = p0; sQ0[t * DN_RPW + c] = q0; }
         }
         lds_barrier();
@@ -1129,7 +1129,7 @@ void deltanet_chunk_f32(
                 float rhs = sgb[u].y * (sv[u * DN_RPW + c] - sgam[u] * sks[u] * sP0[u * DN_RPW + c]);
                 acc += sTinv[t * DN_CH + u] * rhs;
             }
-            acc += __shfl_xor(acc, 4, 8); acc += __shfl_xor(acc, 2, 8); acc += __shfl_xor(acc, 1, 8);
+            acc = wave8_sum_f32(acc);
             if (lane == 0u) sU[t * DN_RPW + c] = acc;
         }
         lds_barrier();
@@ -1139,7 +1139,7 @@ void deltanet_chunk_f32(
         for (u32 t = 0u; t < nt; t++) {
             float acc = 0.0f;
             for (u32 u = lane; u <= t; u += DN_CL) acc += gKQ[t * DN_CH + u] * sU[u * DN_RPW + c];
-            acc += __shfl_xor(acc, 4, 8); acc += __shfl_xor(acc, 2, 8); acc += __shfl_xor(acc, 1, 8);
+            acc = wave8_sum_f32(acc);
             if (lane == 0u) o[(u64)(t0 + t) * v_total + (u64)h * hd + j] = sqs[t] * (sgam[t] * sQ0[t * DN_RPW + c] + acc);
         }
         lds_barrier();
