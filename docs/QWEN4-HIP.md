@@ -1003,3 +1003,36 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   cache resolve/fill kernels. This is the next decode target after the attribution.
 - **Gates** after the label change: fmt/clippy/no-default clean; `ocak-hip` 61 passed/9 ignored;
   engine qwen4 15 passed/10 ignored.
+
+## Decode verify-path batching (2026-12-31, working tree on top of `e1d8f03`)
+
+- **FFN verify batching**: `routed_experts_batch_gpu_launch_overlap` (GTT cached layers) now resolves
+  and fills all `batch * n_used <= MAX_IDS` ids at once under two cache events, runs one routed
+  `swiglu_q8` over all token-expert rows and one batched routed `add_scaled_id`. New
+  `routed_experts_vram_batch_preloaded` does the same for VRAM-resident layers (`f.cache.is_none()`).
+  Event profile call counts (8-prompt/128-decode): `moe_cache_resolve` 2233→975, `moe_cache_fill`
+  4466→1950, `swiglu_q8` 7388→4428 (same as Vulkan), `add_scaled_id` 7314→6056 before the epilogue
+  fusion below.
+- **Batched DeltaNet verify with snapshots**: `gdn_batch_dev` for `snap` batches 2..=4 now runs
+  `ssm_conv_silu_snap_rows` (new `x_stride`/`o_stride` params) + `deltanet_step_snap_ab` (new
+  `ab_stride` param for Qwen4's interleaved beta|alpha rows) + `gated_rms_norm_sig_q8_batch` once
+  per layer, writing the conv/SSM rollback snapshots for tokens 0..n-2 directly from the kernels.
+  `deltanet_step` calls 3810→1560, `ssm_conv_silu`/`gated_rms_norm_sig` likewise 3840→1560-1620.
+- **Fused FFN epilogue**: new `hc_combine_scaled_add_batch_f32`
+  (`res += 2*sigmoid(inject)*(routed + sg*shared)`) replaces shared `add_scaled_id` + `y_batch`
+  D2D copy + `hc_combine_batch` in `ffn_batch_dev` for both verify and prefill batches; bitwise
+  identical (test `hip_hc_combine_scaled_add_batch_matches_unfused`).
+- **PLE verify projections**: `ple_batch_dev` batches the key/value projections for `snap` batches
+  >=2 (per-token norms/conv and snapshot order unchanged; bitwise via MTP check).
+- **Measured (IQ3 512/128, `OCAK_HIP_PROFILE=1` graph labels, 2 runs)**: verify_batch2
+  621.1→581.4 ms (-6.4%), verify_batch3 578.8→529.0 ms (-8.6%), draft 117.0→117.1 ms. Clean
+  `OCAK_MTP_PROFILE=1` runs: verify `v2` 1150-1152 ms (was ~1200 in graph, 1241-1727 host-noisy
+  before), decode last-32 104.8-105.3 tok/s (from 97.6, +7.5%), MTP 74/74. IQ4 parity OK, MTP 74/74
+  (one warm run had a host stall; verify ~1376 ms not clean).
+- **Rejected/reverted**: row-tiled multi-token qmv kernels (`RT=2, MAXB=4` per warp, sharing
+  activation loads) regressed `hipGraph:verify_batch2` 590→647 ms and batch3 536→562 ms (halved
+  warp count / register pressure outweighed shared activation loads); VK `OCAK_MOE_DEDUP=gu` also
+  slows VK verify (843→1090 ms, 135→123 tok/s), so no expert-id dedup port.
+- **Gates**: fmt / CI clippy / no-default clean; `ocak-hip` 62 passed/9 ignored (new epilogue test);
+  `ocak-engine` qwen4 15 passed/10 ignored; `qwen4_hip_mtp_check` rows/rollback maxdiff 0.0000,
+  36/60; parity `PARITY OK` on IQ3 and IQ4.

@@ -6686,4 +6686,45 @@ mod tests {
         br2.download(bytemuck::cast_slice_mut(&mut r2)).unwrap();
         assert_eq!(r1, r2, "res differs");
     }
+
+    #[test]
+    fn hip_hc_combine_scaled_add_batch_matches_unfused() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(71);
+        let (n, hc, batch) = (2048usize, 4usize, 3usize);
+        let routed: Vec<f32> = (0..batch * n).map(|_| rng.f()).collect();
+        let shared: Vec<f32> = (0..batch * n).map(|_| rng.f()).collect();
+        let sg: Vec<f32> = (0..batch).map(|_| rng.f()).collect();
+        let inj: Vec<f32> = (0..batch * hc).map(|_| rng.f()).collect();
+        let res: Vec<f32> = (0..batch * hc * n).map(|_| rng.f()).collect();
+        let brouted = ctx.buffer_from_slice(&routed).unwrap();
+        let bshared = ctx.buffer_from_slice(&shared).unwrap();
+        let bsg = ctx.buffer_from_slice(&sg).unwrap();
+        let binj = ctx.buffer_from_slice(&inj).unwrap();
+        let br1 = ctx.alloc_buffer(batch * hc * n * 4).unwrap();
+        br1.upload(bytemuck::cast_slice(&res)).unwrap();
+        let br2 = ctx.alloc_buffer(batch * hc * n * 4).unwrap();
+        br2.upload(bytemuck::cast_slice(&res)).unwrap();
+        // Unfused: shared add_scaled_id (count=1 per token) then hc_combine_batch.
+        let bout = ctx.alloc_buffer(batch * n * 4).unwrap();
+        bout.copy_from_at_async(0, &brouted, 0, batch * n * 4, &stream).unwrap();
+        moe.add_scaled_id(&stream, &bout, 0, &bshared, 0, &bsg, n as u32, 0, 1, false, batch as u32)
+            .unwrap();
+        kernels
+            .hc_combine_batch(&stream, &br1, &bout, &binj, n as u32, hc as u32, batch as u32)
+            .unwrap();
+        // Fused.
+        kernels
+            .hc_combine_scaled_add_batch(&stream, &br2, &brouted, &bshared, &bsg, &binj, n as u32, hc as u32, batch as u32)
+            .unwrap();
+        stream.synchronize().unwrap();
+        let (mut r1, mut r2) = (vec![0f32; batch * hc * n], vec![0f32; batch * hc * n]);
+        br1.download(bytemuck::cast_slice_mut(&mut r1)).unwrap();
+        br2.download(bytemuck::cast_slice_mut(&mut r2)).unwrap();
+        assert_eq!(r1, r2, "res differs");
+    }
 }

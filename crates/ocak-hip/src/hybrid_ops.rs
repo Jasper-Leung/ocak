@@ -332,7 +332,9 @@ void ssm_conv_silu_snap_f32(
     u32 channels,
     u32 k_conv,
     u32 batch,
-    u32 n_snaps
+    u32 n_snaps,
+    u32 x_stride,
+    u32 o_stride
 ) {
     u32 ch = blockIdx.x * 256u + threadIdx.x;
     if (ch >= channels) return;
@@ -348,7 +350,7 @@ void ssm_conv_silu_snap_f32(
     for (u32 t = 0u; t <= MAXD; t++) w[t] = (t <= d_conv) ? cw[wb + t] : 0.0f;
 
     for (u32 ti = 0u; ti < batch; ti++) {
-        float xv = x[(u64)ti * channels + ch];
+        float xv = x[(u64)ti * x_stride + ch];
         float acc = xv * w[d_conv];
         #pragma unroll
         for (u32 t = 0u; t < MAXD; t++) if (t < d_conv) acc = __fmaf_rn(h[t], w[t], acc);
@@ -356,7 +358,7 @@ void ssm_conv_silu_snap_f32(
         for (u32 t = 0u; t + 1u < MAXD; t++) if (t + 1u < d_conv) h[t] = h[t + 1u];
         #pragma unroll
         for (u32 t = 0u; t < MAXD; t++) if (t == d_conv - 1u) h[t] = xv;
-        o[(u64)ti * channels + ch] = acc / (1.0f + __expf(-acc));
+        o[(u64)ti * o_stride + ch] = acc / (1.0f + __expf(-acc));
         if (ti < n_snaps) {
             u64 snap_off = (u64)ti * st_elems + sb;
             #pragma unroll
@@ -1270,7 +1272,8 @@ void deltanet_step_tok_snap_f32(
     u32 head_dim,
     float eps,
     u32 batch,
-    u32 n_snaps
+    u32 n_snaps,
+    u32 ab_stride
 ) {
     u32 lane = threadIdx.x & 31u;
     u32 row = blockIdx.x * 8u + (threadIdx.x >> 5);
@@ -1316,10 +1319,10 @@ void deltanet_step_tok_snap_f32(
         float qs = rsqrtf(qq + eps) * inv_sqrt_hd;
         float ks = rsqrtf(kk + eps);
 
-        float ab = alpha[(u64)t * n_v_heads + h] + dt_b;
+        float ab = alpha[(u64)t * ab_stride + h] + dt_b;
         float sp = (ab > 20.0f) ? ab : logf(1.0f + expf(ab));
         float g = expf(sp * sa_h);
-        float b = 1.0f / (1.0f + expf(-beta[(u64)t * n_v_heads + h]));
+        float b = 1.0f / (1.0f + expf(-beta[(u64)t * ab_stride + h]));
 
         float sk = 0.0f;
         #pragma unroll
@@ -2001,6 +2004,26 @@ impl HipHybridOps {
         batch: u32,
         n_snaps: u32,
     ) -> Result<(), HipError> {
+        self.ssm_conv_silu_snap_rows(stream, x, cw, st, o, snap, channels, k_conv, batch, n_snaps, channels, channels)
+    }
+
+    /// `ssm_conv_silu_snap` with explicit input/output row strides (e.g. Qwen4's interleaved qkv|z rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ssm_conv_silu_snap_rows(
+        &self,
+        stream: &HipStream,
+        x: &HipBuffer,
+        cw: &HipBuffer,
+        st: &HipBuffer,
+        o: &HipBuffer,
+        snap: &HipBuffer,
+        channels: u32,
+        k_conv: u32,
+        batch: u32,
+        n_snaps: u32,
+        x_stride: u32,
+        o_stride: u32,
+    ) -> Result<(), HipError> {
         if !(2..=9).contains(&k_conv) {
             return Err(HipError::InvalidArg(format!("ssm_conv_silu_snap k_conv={k_conv} out of 2..=9")));
         }
@@ -2013,7 +2036,9 @@ impl HipHybridOps {
         let mut kc = k_conv;
         let mut b = batch;
         let mut ns = n_snaps;
-        let mut params: [*mut c_void; 9] = [
+        let mut xs = x_stride;
+        let mut os = o_stride;
+        let mut params: [*mut c_void; 11] = [
             &mut xp as *mut _ as *mut c_void,
             &mut wp as *mut _ as *mut c_void,
             &mut sp as *mut _ as *mut c_void,
@@ -2023,6 +2048,8 @@ impl HipHybridOps {
             &mut kc as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
             &mut ns as *mut _ as *mut c_void,
+            &mut xs as *mut _ as *mut c_void,
+            &mut os as *mut _ as *mut c_void,
         ];
         unsafe {
             self.ssm_conv_silu_snap_f32
@@ -2048,6 +2075,32 @@ impl HipHybridOps {
         batch: u32,
         n_snaps: u32,
     ) -> Result<(), HipError> {
+        self.deltanet_step_snap_ab(
+            stream, qkv, alpha, beta, dt_bias, ssm_a, st, o, snap, n_k_heads, n_v_heads, head_dim, eps, batch, n_snaps, n_v_heads,
+        )
+    }
+
+    /// `deltanet_step_snap` with an explicit alpha/beta row stride (interleaved beta|alpha rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_step_snap_ab(
+        &self,
+        stream: &HipStream,
+        qkv: &HipBuffer,
+        alpha: &HipBuffer,
+        beta: &HipBuffer,
+        dt_bias: &HipBuffer,
+        ssm_a: &HipBuffer,
+        st: &HipBuffer,
+        o: &HipBuffer,
+        snap: &HipBuffer,
+        n_k_heads: u32,
+        n_v_heads: u32,
+        head_dim: u32,
+        eps: f32,
+        batch: u32,
+        n_snaps: u32,
+        ab_stride: u32,
+    ) -> Result<(), HipError> {
         if head_dim == 0 || head_dim > 128 || n_k_heads == 0 || n_v_heads == 0 {
             return Err(HipError::InvalidArg(format!(
                 "deltanet_step_snap invalid geometry head_dim={head_dim} (1..=128), n_k_heads={n_k_heads}, n_v_heads={n_v_heads}"
@@ -2067,7 +2120,8 @@ impl HipHybridOps {
         let mut eps = eps;
         let mut b = batch;
         let mut ns = n_snaps;
-        let mut params: [*mut c_void; 14] = [
+        let mut abs = ab_stride;
+        let mut params: [*mut c_void; 15] = [
             &mut qp as *mut _ as *mut c_void,
             &mut ap as *mut _ as *mut c_void,
             &mut bp as *mut _ as *mut c_void,
@@ -2082,6 +2136,7 @@ impl HipHybridOps {
             &mut eps as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
             &mut ns as *mut _ as *mut c_void,
+            &mut abs as *mut _ as *mut c_void,
         ];
         let gx = (n_v_heads * head_dim).div_ceil(8);
         unsafe {
