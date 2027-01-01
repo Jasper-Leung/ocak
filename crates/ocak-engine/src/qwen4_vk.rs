@@ -15,6 +15,58 @@ use ocak_vk::{Buffer, SharedBuffer, VkContext, WType};
 use std::ops::Range;
 use std::sync::Arc;
 
+/// Builds the bounded L2 RAM + L3 NVMe expert store and shared miss-staging buffer for `Place::DiskCached` layers.
+fn build_disk_store(
+    ctx: &Arc<VkContext>,
+    g: &Arc<GgufFile>,
+    layers_w: &[crate::qwen4_exec::Layer],
+    layers: &[GLayer],
+) -> Result<(DiskExpertStore, SharedBuffer, usize, usize), EngineError> {
+    let layer_ts: Vec<Option<[&ocak_gguf::TensorInfo; 3]>> = layers_w
+        .iter()
+        .enumerate()
+        .map(|(il, l)| {
+            layers[il].exp.as_ref().is_some_and(|e| e.is_disk()).then_some([
+                &l.ffn.gate_exps.info,
+                &l.ffn.up_exps.info,
+                &l.ffn.down_exps.info,
+            ])
+        })
+        .collect();
+    let policy = DiskExpertStore::configured_policy();
+    let store = DiskExpertStore::from_gguf_with_policy(g, &layer_ts, policy)?;
+    let max_exp = layers
+        .iter()
+        .filter_map(|l| l.exp.as_ref().filter(|e| e.is_disk()))
+        .map(|e| (e.g_slice + e.u_slice + e.d_slice) as usize)
+        .max()
+        .unwrap_or(1)
+        .next_multiple_of(16);
+    let stage_cap = crate::expert_cache::MAX_IDS; // 32 experts (~39 MiB for IQ3_S)
+    let ms = ctx.create_shared_buffer((stage_cap * max_exp) as u64).map_err(be)?;
+    if policy.dynamic {
+        eprintln!(
+            "ocak: qwen4exp disk expert store: L2 RAM auto {}..{} MiB (initial {} MiB / {} slots, reserve {} MiB), direct_io={}, miss_stage {} MiB",
+            policy.min_bytes >> 20,
+            policy.max_bytes >> 20,
+            store.l2_capacity_bytes() >> 20,
+            store.l2_capacity_slots(),
+            policy.reserve_bytes >> 20,
+            store.is_direct_io(),
+            (stage_cap * max_exp) >> 20
+        );
+    } else {
+        eprintln!(
+            "ocak: qwen4exp disk expert store: L2 RAM fixed {} MiB ({} slots), direct_io={}, miss_stage {} MiB",
+            store.l2_capacity_bytes() >> 20,
+            store.l2_capacity_slots(),
+            store.is_direct_io(),
+            (stage_cap * max_exp) >> 20
+        );
+    }
+    Ok((store, ms, stage_cap, max_exp))
+}
+
 /// `(OCAK_EXPERT_K_ACTIVE, OCAK_EXPERT_K_ACTIVE_MIN_LAYER)`: from that layer on, only the first so many of a token's
 /// experts run (0 = all).
 fn active_experts() -> (u32, usize) {
@@ -1553,48 +1605,7 @@ impl Qwen4VkExec {
         }
         drop(ahead);
         let (disk_store, miss_stage, miss_stage_cap, miss_stage_stride) = if n_disk > 0 {
-            let layer_ts: Vec<Option<[&ocak_gguf::TensorInfo; 3]>> = layers_w
-                .iter()
-                .enumerate()
-                .map(|(il, l)| {
-                    layers[il].exp.as_ref().is_some_and(|e| e.is_disk()).then_some([
-                        &l.ffn.gate_exps.info,
-                        &l.ffn.up_exps.info,
-                        &l.ffn.down_exps.info,
-                    ])
-                })
-                .collect();
-            let policy = DiskExpertStore::configured_policy();
-            let store = DiskExpertStore::from_gguf_with_policy(&g, &layer_ts, policy)?;
-            let max_exp = layers
-                .iter()
-                .filter_map(|l| l.exp.as_ref().filter(|e| e.is_disk()))
-                .map(|e| (e.g_slice + e.u_slice + e.d_slice) as usize)
-                .max()
-                .unwrap_or(1)
-                .next_multiple_of(16);
-            let stage_cap = crate::expert_cache::MAX_IDS; // 32 experts (~39 MiB for IQ3_S)
-            let ms = ctx.create_shared_buffer((stage_cap * max_exp) as u64).map_err(be)?;
-            if policy.dynamic {
-                eprintln!(
-                    "ocak: qwen4exp disk expert store: L2 RAM auto {}..{} MiB (initial {} MiB / {} slots, reserve {} MiB), direct_io={}, miss_stage {} MiB",
-                    policy.min_bytes >> 20,
-                    policy.max_bytes >> 20,
-                    store.l2_capacity_bytes() >> 20,
-                    store.l2_capacity_slots(),
-                    policy.reserve_bytes >> 20,
-                    store.is_direct_io(),
-                    (stage_cap * max_exp) >> 20
-                );
-            } else {
-                eprintln!(
-                    "ocak: qwen4exp disk expert store: L2 RAM fixed {} MiB ({} slots), direct_io={}, miss_stage {} MiB",
-                    store.l2_capacity_bytes() >> 20,
-                    store.l2_capacity_slots(),
-                    store.is_direct_io(),
-                    (stage_cap * max_exp) >> 20
-                );
-            }
+            let (store, ms, stage_cap, max_exp) = build_disk_store(&ctx, &g, layers_w, &layers)?;
             (Some(store), Some(ms), stage_cap, max_exp)
         } else {
             (None, None, 0, 0)
@@ -2728,19 +2739,34 @@ impl Qwen4VkExec {
             }
             self.gs.place[il] = eff;
         }
-        // The staging buffers hold one host layer; pure DiskCached manages `self.stage` on demand for prefill.
+        // The staging buffers hold one host/disk layer; pure DiskCached manages `self.stage` on demand for prefill.
         let mut need = [0u64; 3];
         let mut any_gtt = false;
+        let mut any_disk = false;
         for (il, l) in self.layers.iter().enumerate() {
-            if !self.direct_host && l.exp.as_ref().is_some_and(|e| e.in_gtt()) {
-                any_gtt = true;
-                let f = &lw[il].ffn;
-                for (m, t) in need.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
-                    *m = (*m).max(t.info.n_bytes);
+            if let Some(e) = l.exp.as_ref() {
+                if (!self.direct_host && e.in_gtt()) || e.is_disk() {
+                    if !self.direct_host && e.in_gtt() {
+                        any_gtt = true;
+                    }
+                    if e.is_disk() {
+                        any_disk = true;
+                    }
+                    let f = &lw[il].ffn;
+                    for (m, t) in need.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
+                        *m = (*m).max(t.info.n_bytes);
+                    }
                 }
             }
         }
-        let fits = !any_gtt
+        if any_disk && self.disk_store.is_none() {
+            let (store, ms, stage_cap, max_exp) = build_disk_store(&ctx, &g, lw, &self.layers)?;
+            self.disk_store = Some(store);
+            self.miss_stage = Some(ms);
+            self.miss_stage_cap = stage_cap;
+            self.miss_stage_stride = max_exp;
+        }
+        let fits = (!any_gtt && !any_disk)
             || need.iter().all(|&n| n == 0)
             || self
                 .stage
